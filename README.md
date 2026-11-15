@@ -1,6 +1,6 @@
 # Sonomori
 
-Sonomori is an instrument plugin that slices an imported sound and plays it as a tempo-synced loop. Load a file, and it finds transients, then builds a one- or two-bar pattern across four lanes (Low, Mid, High, Extra) in sixteenth notes. The same seed and macro settings always rebuild the same pattern.
+Sonomori is an instrument plugin that slices an imported sound and plays it as a tempo-synced loop. Load a file, and it finds transients, then builds a one- or two-bar pattern across four lanes (Low, Mid, High, Extra). The grid defaults to 4/4 sixteenths. The Beat control also offers other meters, including 6/8, 7/8, and triplets. Click a step to cycle its velocity. Save and Load write the grid and the parameter values as JSON. The same seed and macro settings rebuild the same pattern; a step you have edited keeps that velocity until you randomize or load a file.
 
 It follows the host tempo and transport. The standalone app uses the Audition BPM in the editor instead. The imported file path is stored with the DAW project and reloaded on the next session. Files longer than 30 seconds are trimmed.
 

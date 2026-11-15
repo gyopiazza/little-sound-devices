@@ -6,8 +6,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::*;
 
+use crate::document::{self, PatternDocument};
+use crate::edits::{self, PatternEdits};
 use crate::features::SliceInfo;
-use crate::params::{SEED_MAX, SEED_MIN, SonomoriParams};
+use crate::params::{ParamValues, SEED_MAX, SEED_MIN, SonomoriParams, set_int};
 use crate::profile::{self, Watch};
 use crate::sample::{IMPORT_EXTENSIONS, MAX_SECONDS, SampleData, formats_phrase};
 use crate::score::{Lane, Pattern};
@@ -37,6 +39,12 @@ struct LoadFinished {
     result: Result<SampleData, String>,
 }
 
+enum PatternMsg {
+    Idle,
+    Saved(Result<(), String>),
+    Loaded(Result<PatternDocument, String>),
+}
+
 pub struct SonomoriEditor {
     gui: Option<GuiContext>,
     params: Arc<SonomoriParams>,
@@ -45,6 +53,9 @@ pub struct SonomoriEditor {
     snapshot: triple_buffer::Output<Snapshot>,
     path_input: String,
     undo_seed: Option<i32>,
+    undo_edits: Option<PatternEdits>,
+    edits: PatternEdits,
+    edits_src: String,
     load_tx: Sender<LoadFinished>,
     load_rx: Receiver<LoadFinished>,
     next_load_id: u64,
@@ -52,6 +63,11 @@ pub struct SonomoriEditor {
     import_tx: Sender<Option<PathBuf>>,
     import_rx: Receiver<Option<PathBuf>>,
     import_open: bool,
+    pattern_tx: Sender<PatternMsg>,
+    pattern_rx: Receiver<PatternMsg>,
+    pattern_open: bool,
+    pending_load: Option<PatternDocument>,
+    pattern_note: String,
     profile_checked: bool,
     profile: Watch,
 }
@@ -65,6 +81,7 @@ impl SonomoriEditor {
     ) -> Self {
         let (load_tx, load_rx) = mpsc::channel();
         let (import_tx, import_rx) = mpsc::channel();
+        let (pattern_tx, pattern_rx) = mpsc::channel();
         let path_input = params.sample_path.lock().clone();
         Self {
             gui: None,
@@ -74,6 +91,9 @@ impl SonomoriEditor {
             snapshot,
             path_input,
             undo_seed: None,
+            undo_edits: None,
+            edits: PatternEdits::default(),
+            edits_src: String::new(),
             load_tx,
             load_rx,
             next_load_id: 1,
@@ -81,6 +101,11 @@ impl SonomoriEditor {
             import_tx,
             import_rx,
             import_open: false,
+            pattern_tx,
+            pattern_rx,
+            pattern_open: false,
+            pending_load: None,
+            pattern_note: String::new(),
             profile_checked: false,
             profile: Watch::idle(),
         }
@@ -164,10 +189,56 @@ impl SonomoriEditor {
         }
     }
 
+    fn poll_pattern(&mut self) {
+        while let Ok(message) = self.pattern_rx.try_recv() {
+            self.pattern_open = false;
+            match message {
+                PatternMsg::Idle => {}
+                PatternMsg::Saved(Ok(())) => {
+                    self.pattern_note = "Saved the pattern.".to_string();
+                }
+                PatternMsg::Saved(Err(message)) | PatternMsg::Loaded(Err(message)) => {
+                    self.pattern_note = message;
+                }
+                PatternMsg::Loaded(Ok(file)) => {
+                    self.pattern_note = format!("Loaded {}.", file.pattern.beat.label());
+                    self.pending_load = Some(file);
+                }
+            }
+        }
+    }
+
+    fn sync_edits(&mut self) {
+        let Some(guard) = self.params.pattern_edits.try_lock() else {
+            return;
+        };
+        if *guard == self.edits_src {
+            return;
+        }
+        let src = guard.clone();
+        drop(guard);
+        self.edits = PatternEdits::from_persist(&src).unwrap_or_default();
+        self.edits_src = src;
+    }
+
+    fn store_edits(&mut self) {
+        let text = self.edits.to_persist();
+        *self.params.pattern_edits.lock() = text.clone();
+        self.edits_src = text;
+    }
+
+    fn shown_pattern(&mut self) -> Pattern {
+        let mut shown = self.snapshot.read().pattern;
+        self.edits.apply(&mut shown);
+        shown
+    }
+
     pub(crate) fn prepare(&mut self) {
         self.boot_profile();
         self.poll_loads();
         self.poll_import();
+        self.sync_edits();
+        self.poll_pattern();
     }
 
     pub(crate) fn path_input(&self) -> &str {
@@ -181,7 +252,9 @@ impl SonomoriEditor {
         hash = mix(hash, self.shared.standalone.load(Ordering::Relaxed) as u64);
         hash = mix(hash, self.shared.audition.load(Ordering::Relaxed) as u64);
         hash = mix(hash, self.import_open as u64);
+        hash = mix(hash, self.pattern_open as u64);
         hash = mix(hash, self.undo_seed.is_some() as u64);
+        hash = mix_str(hash, &self.pattern_note);
         hash = mix_str(hash, &self.path_input);
         let loaded = self.shared.sample.load();
         hash = mix(
@@ -192,6 +265,8 @@ impl SonomoriEditor {
                 .unwrap_or(0),
         );
         let snapshot = self.snapshot.read();
+        hash = mix(hash, snapshot.pattern.steps as u64);
+        hash = mix(hash, snapshot.pattern.beat.index() as u64);
         for lane in snapshot.pattern.lanes {
             hash = mix(hash, lane.start as u64);
             hash = mix(hash, lane.end as u64);
@@ -203,7 +278,10 @@ impl SonomoriEditor {
     }
 
     pub(crate) fn wants_pump(&self) -> bool {
-        self.import_open || matches!(*self.shared.status.lock(), LoadStatus::Loading { .. })
+        self.import_open
+            || self.pattern_open
+            || self.pending_load.is_some()
+            || matches!(*self.shared.status.lock(), LoadStatus::Loading { .. })
     }
 
     /// Whole-screen paint. A backend can paint the pieces below instead, so a
@@ -221,10 +299,31 @@ impl SonomoriEditor {
     }
 
     pub(crate) fn paint_top(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
+        if let Some(file) = self.pending_load.take() {
+            if let Some(values) = file.params {
+                values.apply(&self.params, setter);
+            } else {
+                set_int(setter, &self.params.beat, file.pattern.beat.index());
+                let per_bar = file.pattern.beat.steps_per_bar().max(1);
+                set_int(
+                    setter,
+                    &self.params.bars,
+                    (file.pattern.steps / per_bar) as i32,
+                );
+            }
+            self.edits.lock_pattern(&file.pattern);
+            self.store_edits();
+            self.undo_seed = None;
+            self.undo_edits = None;
+        }
+
         let sample = self.shared.sample.load_full();
         let snapshot = *self.snapshot.read();
         let mut queued_load = None;
         let mut request_import = false;
+        let mut save_json = None;
+        let mut request_pattern_load = false;
+        let dialog = self.import_open || self.pattern_open;
         let slices = sample
             .as_ref()
             .map(|loaded| loaded.slices(self.params.sensitivity.value()))
@@ -235,18 +334,38 @@ impl SonomoriEditor {
         ui.space(4.0);
 
         ui.row(|ui| {
-            if ui.button("Import", !self.import_open) {
+            if ui.button("Import", !dialog) {
                 request_import = true;
             }
             if ui.button("Randomize", true) {
+                self.undo_edits = Some(self.edits.clone());
+                self.edits.clear();
+                self.store_edits();
                 randomize(setter, &self.params, &mut self.undo_seed);
             }
             if ui.button("Undo", self.undo_seed.is_some())
                 && let Some(seed) = self.undo_seed.take()
             {
+                if let Some(edits) = self.undo_edits.take() {
+                    self.edits = edits;
+                    self.store_edits();
+                }
                 set_int(setter, &self.params.seed, seed);
             }
+            if ui.button("Save", !dialog) {
+                match document::to_json(&self.shown_pattern(), &ParamValues::capture(&self.params))
+                {
+                    Ok(json) => save_json = Some(json),
+                    Err(error) => self.pattern_note = error.message().to_string(),
+                }
+            }
+            if ui.button("Load", !dialog) {
+                request_pattern_load = true;
+            }
             ui.label(&format!("Seed {}", self.params.seed.value()));
+            if !self.pattern_note.is_empty() {
+                ui.label(&self.pattern_note);
+            }
         });
 
         ui.row(|ui| {
@@ -299,7 +418,7 @@ impl SonomoriEditor {
         }
 
         ui.space(6.0);
-        ui.label("Pattern");
+        ui.label(&format!("Pattern · {}", snapshot.pattern.beat.label()));
 
         if let Some(path) = queued_load {
             self.begin_load(path);
@@ -312,11 +431,56 @@ impl SonomoriEditor {
             // queued, and a later frame reads the chosen path.
             self.poll_import();
         }
+        if let Some(json) = save_json {
+            self.pattern_open = true;
+            ui.request_repaint();
+            open_save_dialog(self.pattern_tx.clone(), json);
+            self.poll_pattern();
+        }
+        if request_pattern_load {
+            self.pattern_open = true;
+            ui.request_repaint();
+            open_load_dialog(self.pattern_tx.clone());
+            self.poll_pattern();
+        }
     }
 
     pub(crate) fn paint_grid(&mut self, ui: &mut impl Surface) {
-        let snapshot = *self.snapshot.read();
-        paint_pattern(ui, &snapshot);
+        let mut shown = self.shown_pattern();
+        let playhead = self.snapshot.read().playhead;
+        let mut edits = self.edits.clone();
+        let mut changed = false;
+        for lane in Lane::ALL {
+            let lane_index = lane.index();
+            ui.row(|ui| {
+                let color = lane_color(lane);
+                ui.canvas(
+                    Breadth::Fixed(10.0),
+                    10.0,
+                    Sense::Hover,
+                    |swatch, painter, _| {
+                        painter.fill(swatch, 2.0, color);
+                    },
+                );
+                ui.label(lane_name(lane));
+            });
+            ui.canvas(Breadth::Fill, 22.0, Sense::Click, |rect, painter, click| {
+                if let Some(pointer) = click
+                    && shown.steps > 0
+                {
+                    let step = step_index(pointer.x, rect, shown.steps);
+                    let next = edits::next_velocity(shown.lanes[lane_index].velocity[step]);
+                    edits.set(lane_index, step, next);
+                    shown.lanes[lane_index].velocity[step] = next;
+                    changed = true;
+                }
+                paint_lane(painter, rect, &shown, lane, playhead);
+            });
+        }
+        if changed {
+            self.edits = edits;
+            self.store_edits();
+        }
     }
 
     pub(crate) fn paint_sliders(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
@@ -329,6 +493,7 @@ impl SonomoriEditor {
             left.param_slider("Pattern variation", &params.pattern_var, setter);
             left.param_slider("Swing", &params.swing, setter);
             left.param_slider("Bars", &params.bars, setter);
+            left.param_slider("Beat", &params.beat, setter);
 
             right.param_slider("Sound variation", &params.sound_var, setter);
             right.param_slider("Decay", &params.decay, setter);
@@ -356,7 +521,7 @@ impl SonomoriEditor {
         let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
         ui.progress(normalized, &format!("{db:.1} dB"));
         ui.hint(
-            "Click a slice to preview it. Randomize picks new slices and a new groove. The macros reshape that groove.",
+            "Click a step to cycle its velocity from off to full. Save and Load write the pattern and the parameter values as JSON. Randomize clears those edits and picks a new groove. Macros reshape steps you have not edited.",
             12.0,
         );
     }
@@ -367,18 +532,71 @@ impl SonomoriEditor {
 /// macOS aborts if `NSSavePanel.runModal` is called from the display-link
 /// callback that paints this window.
 fn open_import_dialog(tx: Sender<Option<PathBuf>>) {
-    let show = move || {
+    off_display_link(move || {
         let path = rfd::FileDialog::new()
             .set_title("Import a sound")
             .add_filter("Audio", IMPORT_EXTENSIONS)
             .pick_file();
         let _ = tx.send(path);
-    };
+    });
+}
 
+fn open_save_dialog(tx: Sender<PatternMsg>, json: String) {
+    off_display_link(move || {
+        let path = rfd::FileDialog::new()
+            .set_title("Save pattern")
+            .add_filter("Pattern", &["json"])
+            .set_file_name("pattern.json")
+            .save_file();
+        let message = match path {
+            None => PatternMsg::Idle,
+            Some(path) => {
+                let path = if path.extension().is_some() {
+                    path
+                } else {
+                    path.with_extension("json")
+                };
+                PatternMsg::Saved(
+                    std::fs::write(&path, json)
+                        .map_err(|_| format!("Could not write {}.", path.display())),
+                )
+            }
+        };
+        let _ = tx.send(message);
+    });
+}
+
+fn open_load_dialog(tx: Sender<PatternMsg>) {
+    off_display_link(move || {
+        let path = rfd::FileDialog::new()
+            .set_title("Load pattern")
+            .add_filter("Pattern", &["json"])
+            .pick_file();
+        let message = match path {
+            None => PatternMsg::Idle,
+            Some(path) => {
+                let message = match std::fs::read_to_string(&path) {
+                    Ok(text) => match document::from_json(&text) {
+                        Ok(file) => PatternMsg::Loaded(Ok(file)),
+                        Err(error) => PatternMsg::Loaded(Err(error.message().to_string())),
+                    },
+                    Err(_) => {
+                        PatternMsg::Loaded(Err(format!("Could not read {}.", path.display())))
+                    }
+                };
+                message
+            }
+        };
+        let _ = tx.send(message);
+    });
+}
+
+/// macOS aborts if a file panel runs inside the display-link callback that paints this window.
+fn off_display_link(task: impl FnOnce() + Send + 'static) {
     #[cfg(target_os = "macos")]
-    dispatch2::DispatchQueue::main().exec_async(show);
+    dispatch2::DispatchQueue::main().exec_async(task);
     #[cfg(not(target_os = "macos"))]
-    show();
+    task();
 }
 
 fn mix(hash: u64, value: u64) -> u64 {
@@ -417,12 +635,6 @@ fn randomize(setter: &ParamSetter<'_>, params: &SonomoriParams, undo_seed: &mut 
         };
     }
     set_int(setter, &params.seed, next);
-}
-
-fn set_int(setter: &ParamSetter<'_>, param: &IntParam, value: i32) {
-    setter.begin_set_parameter(param);
-    setter.set_parameter(param, value);
-    setter.end_set_parameter(param);
 }
 
 fn status_line(shared: &Shared, sample: Option<&SampleData>, slice_count: usize) -> String {
@@ -546,46 +758,44 @@ fn paint_waveform_contents(
     }
 }
 
-fn paint_pattern(ui: &mut impl Surface, snapshot: &Snapshot) {
-    let pattern: &Pattern = &snapshot.pattern;
+fn step_index(x: f32, rect: Rect, steps: usize) -> usize {
+    let steps = steps.max(1);
+    let width = rect.width().max(1.0);
+    let t = ((x - rect.left()) / width).clamp(0.0, 0.999_999);
+    ((t * steps as f32) as usize).min(steps - 1)
+}
+
+fn paint_lane(
+    painter: &mut impl Painter,
+    rect: Rect,
+    pattern: &Pattern,
+    lane: Lane,
+    playhead: Option<usize>,
+) {
     let steps = pattern.steps.max(1);
-    for lane in Lane::ALL {
-        ui.row(|ui| {
-            let color = lane_color(lane);
-            ui.canvas(
-                Breadth::Fixed(10.0),
-                10.0,
-                Sense::Hover,
-                |swatch, painter, _| {
-                    painter.fill(swatch, 2.0, color);
-                },
-            );
-            ui.label(lane_name(lane));
-        });
-        ui.canvas(Breadth::Fill, 18.0, Sense::Hover, |rect, painter, _| {
-            let cell = rect.width() / steps as f32;
-            for step in 0..steps {
-                let x = rect.left() + cell * step as f32;
-                let cell_rect = Rect::from_min_size(
-                    Point {
-                        x: x + 1.0,
-                        y: rect.top(),
-                    },
-                    (cell - 2.0).max(1.0),
-                    rect.height(),
-                );
-                let velocity = pattern.lanes[lane.index()].velocity[step];
-                let color = if velocity > 0.0 {
-                    lane_color(lane).fade(0.35 + 0.65 * velocity)
-                } else {
-                    TRACK
-                };
-                painter.fill(cell_rect, 2.0, color);
-                if snapshot.playhead == Some(step) {
-                    painter.highlight(cell_rect.shrink(1.0), 1.0, Color::rgba(255, 255, 255, 70));
-                }
-            }
-        });
+    let cell = rect.width() / steps as f32;
+    for step in 0..pattern.steps {
+        let x = rect.left() + cell * step as f32;
+        let cell_rect = Rect::from_min_size(
+            Point {
+                x: x + 1.0,
+                y: rect.top(),
+            },
+            (cell - 2.0).max(1.0),
+            rect.height(),
+        );
+        let velocity = pattern.lanes[lane.index()].velocity[step];
+        let color = if velocity > 0.0 {
+            lane_color(lane).fade(0.35 + 0.65 * velocity)
+        } else if pattern.beat.place(step).downbeat {
+            Color::rgb(52, 54, 62)
+        } else {
+            TRACK
+        };
+        painter.fill(cell_rect, 2.0, color);
+        if playhead == Some(step) {
+            painter.highlight(cell_rect.shrink(1.0), 1.0, Color::rgba(255, 255, 255, 70));
+        }
     }
 }
 
@@ -633,5 +843,14 @@ mod tests {
                 ._internal_set_plain_value(editor.params.tempo.value() + 10.0);
         }
         assert_ne!(editor.chrome_key(), first);
+    }
+
+    #[test]
+    fn a_click_lands_in_the_step_under_the_pointer() {
+        let rect = crate::ui::Rect::from_min_size(crate::ui::Point { x: 0.0, y: 0.0 }, 160.0, 22.0);
+        assert_eq!(super::step_index(0.0, rect, 16), 0);
+        assert_eq!(super::step_index(10.0, rect, 16), 1);
+        assert_eq!(super::step_index(159.0, rect, 16), 15);
+        assert_eq!(super::step_index(-4.0, rect, 16), 0);
     }
 }

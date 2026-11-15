@@ -1,6 +1,9 @@
+mod document;
 mod editor;
+mod edits;
 mod engine;
 mod features;
+mod json;
 mod params;
 mod pattern;
 mod profile;
@@ -18,6 +21,7 @@ use std::sync::atomic::Ordering;
 use nice_plug::prelude::*;
 
 use editor::SonomoriEditor;
+use edits::PatternEdits;
 use engine::{Audio, Engine, FrameInput, Preview};
 use params::{SonomoriParams, gen_params};
 use pattern::{GenParams, cache_key};
@@ -50,7 +54,13 @@ pub struct Sonomori {
     preview_rx: rtrb::Consumer<u32>,
     snapshot_tx: triple_buffer::Input<Snapshot>,
     engine: Engine,
+    /// Groove from the seed, before click overrides.
+    generated: Pattern,
+    /// What the engine plays. Generated groove with overrides applied.
     pattern: Pattern,
+    edits: PatternEdits,
+    pattern_edit_src: String,
+    rebuild_playing: bool,
     pattern_key: Option<(Option<u64>, usize, GenParams)>,
     beats: BeatCursor,
     attempted_path: String,
@@ -79,7 +89,11 @@ impl Default for Sonomori {
             preview_rx,
             snapshot_tx,
             engine: Engine::new(DEFAULT_SAMPLE_RATE),
+            generated: Pattern::default(),
             pattern: Pattern::default(),
+            edits: PatternEdits::default(),
+            pattern_edit_src: String::new(),
+            rebuild_playing: false,
             pattern_key: None,
             beats: BeatCursor::default(),
             attempted_path: String::new(),
@@ -92,6 +106,19 @@ impl Default for Sonomori {
 }
 
 impl Sonomori {
+    fn poll_edits(&mut self) {
+        let Some(guard) = self.params.pattern_edits.try_lock() else {
+            return;
+        };
+        if *guard == self.pattern_edit_src {
+            return;
+        }
+        self.pattern_edit_src.clone_from(&guard);
+        drop(guard);
+        self.edits = PatternEdits::from_persist(&self.pattern_edit_src).unwrap_or_default();
+        self.rebuild_playing = true;
+    }
+
     fn maybe_load_persisted(&mut self) {
         let path = self.params.sample_path.lock().clone();
         if path.is_empty() {
@@ -195,6 +222,7 @@ impl Plugin for Sonomori {
             preview_index = Some(index as usize);
         }
 
+        self.poll_edits();
         let sensitivity = self.params.sensitivity.value();
         let generation = sample.map(|loaded| loaded.generation);
         let settings = cache_key(&gen_params(&self.params));
@@ -203,8 +231,14 @@ impl Plugin for Sonomori {
             let slices = sample
                 .map(|loaded| loaded.slices(sensitivity))
                 .unwrap_or(&[]);
-            self.pattern = pattern::generate(slices, &settings);
+            self.generated = pattern::generate(slices, &settings);
             self.pattern_key = Some(key);
+            self.rebuild_playing = true;
+        }
+        if self.rebuild_playing {
+            self.pattern = self.generated;
+            self.edits.apply(&mut self.pattern);
+            self.rebuild_playing = false;
             self.pattern_serial = self.pattern_serial.wrapping_add(1);
         }
 
@@ -291,7 +325,12 @@ impl Plugin for Sonomori {
 
         let steps = self.pattern.steps.clamp(1, MAX_STEPS);
         let playhead = if playing {
-            Some(step_at(start_beats, swing as f64, steps))
+            Some(step_at(
+                start_beats,
+                swing as f64,
+                steps,
+                self.pattern.steps_per_quarter(),
+            ))
         } else {
             None
         };
@@ -316,7 +355,9 @@ impl Plugin for Sonomori {
             UiWake::Now => {
                 if self.ui_view.musical_ne(next_view) {
                     self.snapshot_tx.write(Snapshot {
-                        pattern: self.pattern,
+                        // The editor paints click overrides itself, so a cleared
+                        // edit shows on this frame instead of waiting for audio.
+                        pattern: self.generated,
                         playhead,
                         clock,
                     });

@@ -6,8 +6,9 @@ use std::sync::Arc;
 use nice_plug::prelude::*;
 use parking_lot::Mutex;
 
+use crate::json::{self, Cursor};
 use crate::pattern::GenParams;
-use crate::score::{BARS_MAX, BARS_MIN, SWING_MAX, SWING_MIN};
+use crate::score::{BARS_MAX, BARS_MIN, Beat, SWING_MAX, SWING_MIN};
 use crate::session::DEFAULT_BPM;
 
 pub const SEED_MIN: i32 = 1;
@@ -37,6 +38,8 @@ pub struct SonomoriParams {
     pub sensitivity: FloatParam,
     #[id = "bars"]
     pub bars: IntParam,
+    #[id = "beat"]
+    pub beat: IntParam,
     #[id = "tempo"]
     pub tempo: FloatParam,
     #[id = "output"]
@@ -47,6 +50,9 @@ pub struct SonomoriParams {
     /// Restored with the DAW project so the imported file reloads next session.
     #[persist = "sample_path"]
     pub sample_path: Mutex<String>,
+    /// Click overrides. Empty means the generated groove plays as written.
+    #[persist = "pattern_edits"]
+    pub pattern_edits: Mutex<String>,
 }
 
 impl Default for SonomoriParams {
@@ -76,6 +82,18 @@ impl Default for SonomoriParams {
                     max: BARS_MAX as i32,
                 },
             ),
+            beat: IntParam::new(
+                "Beat",
+                groove.beat.index(),
+                IntRange::Linear {
+                    min: 0,
+                    max: Beat::COUNT - 1,
+                },
+            )
+            .with_value_to_string(Arc::new(|value| {
+                Beat::from_index(value).label().to_string()
+            }))
+            .with_string_to_value(Arc::new(|text| Beat::parse(text).map(Beat::index))),
             tempo: FloatParam::new(
                 "Audition BPM",
                 DEFAULT_BPM,
@@ -105,6 +123,7 @@ impl Default for SonomoriParams {
                 },
             ),
             sample_path: Mutex::new(String::new()),
+            pattern_edits: Mutex::new(String::new()),
         }
     }
 }
@@ -127,6 +146,7 @@ impl SonomoriParams {
         hash = mix_float(hash, &self.output);
         hash = mix_int(hash, &self.pitch);
         hash = mix_int(hash, &self.bars);
+        hash = mix_int(hash, &self.beat);
         mix_int(hash, &self.seed)
     }
 }
@@ -143,7 +163,282 @@ pub fn gen_params(params: &SonomoriParams) -> GenParams {
         pitch: params.pitch.value() as f32,
         tone: params.tone.value(),
         bars: (params.bars.value() as usize).clamp(BARS_MIN, BARS_MAX),
+        beat: Beat::from_index(params.beat.value()),
     }
+}
+
+/// The knobs a pattern file stores. Beat and bars are included because they
+/// are parameters. The lane arrays live with the pattern, and a file is only
+/// valid when those arrays match this beat and bar count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamValues {
+    pub density: f32,
+    pub syncopation: f32,
+    pub symmetry: f32,
+    pub pattern_var: f32,
+    pub sound_var: f32,
+    pub swing: f32,
+    pub decay: f32,
+    pub pitch: i32,
+    pub tone: f32,
+    pub sensitivity: f32,
+    pub bars: i32,
+    pub beat: Beat,
+    pub tempo: f32,
+    pub output: f32,
+    pub seed: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    Syntax,
+    Invalid,
+}
+
+impl From<json::Error> for ReadError {
+    fn from(_: json::Error) -> Self {
+        ReadError::Syntax
+    }
+}
+
+const DENSITY: u16 = 1 << 0;
+const SYNCOPATION: u16 = 1 << 1;
+const SYMMETRY: u16 = 1 << 2;
+const PATTERN_VAR: u16 = 1 << 3;
+const SOUND_VAR: u16 = 1 << 4;
+const SWING: u16 = 1 << 5;
+const DECAY: u16 = 1 << 6;
+const PITCH: u16 = 1 << 7;
+const TONE: u16 = 1 << 8;
+const SENSITIVITY: u16 = 1 << 9;
+const BARS: u16 = 1 << 10;
+const BEAT: u16 = 1 << 11;
+const TEMPO: u16 = 1 << 12;
+const OUTPUT: u16 = 1 << 13;
+const SEED: u16 = 1 << 14;
+const ALL_PARAMS: u16 = DENSITY
+    | SYNCOPATION
+    | SYMMETRY
+    | PATTERN_VAR
+    | SOUND_VAR
+    | SWING
+    | DECAY
+    | PITCH
+    | TONE
+    | SENSITIVITY
+    | BARS
+    | BEAT
+    | TEMPO
+    | OUTPUT
+    | SEED;
+
+impl Default for ParamValues {
+    fn default() -> Self {
+        Self::capture(&SonomoriParams::default())
+    }
+}
+
+impl ParamValues {
+    pub fn capture(params: &SonomoriParams) -> Self {
+        Self {
+            density: params.density.value(),
+            syncopation: params.syncopation.value(),
+            symmetry: params.symmetry.value(),
+            pattern_var: params.pattern_var.value(),
+            sound_var: params.sound_var.value(),
+            swing: params.swing.value(),
+            decay: params.decay.value(),
+            pitch: params.pitch.value(),
+            tone: params.tone.value(),
+            sensitivity: params.sensitivity.value(),
+            bars: params.bars.value(),
+            beat: Beat::from_index(params.beat.value()),
+            tempo: params.tempo.value(),
+            output: params.output.value(),
+            seed: params.seed.value(),
+        }
+    }
+
+    pub fn apply(&self, params: &SonomoriParams, setter: &ParamSetter<'_>) {
+        set_float(setter, &params.density, self.density);
+        set_float(setter, &params.syncopation, self.syncopation);
+        set_float(setter, &params.symmetry, self.symmetry);
+        set_float(setter, &params.pattern_var, self.pattern_var);
+        set_float(setter, &params.sound_var, self.sound_var);
+        set_float(setter, &params.swing, self.swing);
+        set_float(setter, &params.decay, self.decay);
+        set_int(setter, &params.pitch, self.pitch);
+        set_float(setter, &params.tone, self.tone);
+        set_float(setter, &params.sensitivity, self.sensitivity);
+        set_int(setter, &params.bars, self.bars);
+        set_int(setter, &params.beat, self.beat.index());
+        set_float(setter, &params.tempo, self.tempo);
+        set_float(setter, &params.output, self.output);
+        set_int(setter, &params.seed, self.seed);
+    }
+
+    pub(crate) fn write_json(&self) -> String {
+        let fields = [
+            format!("    \"density\": {}", json::format_number(self.density)),
+            format!(
+                "    \"syncopation\": {}",
+                json::format_number(self.syncopation)
+            ),
+            format!("    \"symmetry\": {}", json::format_number(self.symmetry)),
+            format!(
+                "    \"pattern_var\": {}",
+                json::format_number(self.pattern_var)
+            ),
+            format!("    \"sound_var\": {}", json::format_number(self.sound_var)),
+            format!("    \"swing\": {}", json::format_number(self.swing)),
+            format!("    \"decay\": {}", json::format_number(self.decay)),
+            format!("    \"pitch\": {}", self.pitch),
+            format!("    \"tone\": {}", json::format_number(self.tone)),
+            format!(
+                "    \"sensitivity\": {}",
+                json::format_number(self.sensitivity)
+            ),
+            format!("    \"bars\": {}", self.bars),
+            format!("    \"beat\": \"{}\"", self.beat.label()),
+            format!("    \"tempo\": {}", json::format_number(self.tempo)),
+            format!("    \"output\": {}", json::format_number(self.output)),
+            format!("    \"seed\": {}", self.seed),
+        ];
+        format!("{{\n{}\n  }}", fields.join(",\n"))
+    }
+
+    /// `cursor` is positioned on the params object.
+    pub(crate) fn read(cursor: &mut Cursor<'_>) -> Result<Self, ReadError> {
+        cursor.expect(b'{')?;
+        let mut values = Self::default();
+        let mut seen = 0u16;
+        let mut invalid = false;
+        cursor.object(|cursor, key| {
+            match key {
+                "density" => {
+                    values.density = cursor.number()?;
+                    seen |= DENSITY;
+                }
+                "syncopation" => {
+                    values.syncopation = cursor.number()?;
+                    seen |= SYNCOPATION;
+                }
+                "symmetry" => {
+                    values.symmetry = cursor.number()?;
+                    seen |= SYMMETRY;
+                }
+                "pattern_var" => {
+                    values.pattern_var = cursor.number()?;
+                    seen |= PATTERN_VAR;
+                }
+                "sound_var" => {
+                    values.sound_var = cursor.number()?;
+                    seen |= SOUND_VAR;
+                }
+                "swing" => {
+                    values.swing = cursor.number()?;
+                    seen |= SWING;
+                }
+                "decay" => {
+                    values.decay = cursor.number()?;
+                    seen |= DECAY;
+                }
+                "pitch" => {
+                    values.pitch = read_i32(cursor, &mut invalid)?;
+                    seen |= PITCH;
+                }
+                "tone" => {
+                    values.tone = cursor.number()?;
+                    seen |= TONE;
+                }
+                "sensitivity" => {
+                    values.sensitivity = cursor.number()?;
+                    seen |= SENSITIVITY;
+                }
+                "bars" => {
+                    values.bars = read_i32(cursor, &mut invalid)?;
+                    seen |= BARS;
+                }
+                "beat" => {
+                    match Beat::parse(&cursor.string()?) {
+                        Some(beat) => values.beat = beat,
+                        None => invalid = true,
+                    }
+                    seen |= BEAT;
+                }
+                "tempo" => {
+                    values.tempo = cursor.number()?;
+                    seen |= TEMPO;
+                }
+                "output" => {
+                    values.output = cursor.number()?;
+                    seen |= OUTPUT;
+                }
+                "seed" => {
+                    values.seed = read_i32(cursor, &mut invalid)?;
+                    seen |= SEED;
+                }
+                _ => cursor.skip_value()?,
+            }
+            Ok(())
+        })?;
+        cursor.expect(b'}')?;
+        if invalid || seen != ALL_PARAMS {
+            return Err(ReadError::Invalid);
+        }
+        values.clamp_knobs();
+        Ok(values)
+    }
+
+    /// Keep the musical ranges the sliders already enforce. Bars stay raw so
+    /// the pattern file can reject a bar count the grid cannot play.
+    fn clamp_knobs(&mut self) {
+        self.density = unit(self.density);
+        self.syncopation = finite(self.syncopation).clamp(-1.0, 1.0);
+        self.symmetry = unit(self.symmetry);
+        self.pattern_var = unit(self.pattern_var);
+        self.sound_var = unit(self.sound_var);
+        self.swing = finite(self.swing).clamp(SWING_MIN, SWING_MAX);
+        self.decay = unit(self.decay);
+        self.pitch = self.pitch.clamp(-12, 12);
+        self.tone = unit(self.tone);
+        self.sensitivity = unit(self.sensitivity);
+        self.tempo = finite(self.tempo).clamp(40.0, 240.0);
+        let quiet = util::db_to_gain(-24.0);
+        let loud = util::db_to_gain(6.0);
+        self.output = finite(self.output).clamp(quiet.min(loud), quiet.max(loud));
+        self.seed = self.seed.clamp(SEED_MIN, SEED_MAX);
+    }
+}
+
+fn read_i32(cursor: &mut Cursor<'_>, invalid: &mut bool) -> Result<i32, json::Error> {
+    let value = cursor.integer()?;
+    if value < i32::MIN as i64 || value > i32::MAX as i64 {
+        *invalid = true;
+        Ok(0)
+    } else {
+        Ok(value as i32)
+    }
+}
+
+fn unit(value: f32) -> f32 {
+    finite(value).clamp(0.0, 1.0)
+}
+
+fn finite(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+pub(crate) fn set_int(setter: &ParamSetter<'_>, param: &IntParam, value: i32) {
+    setter.begin_set_parameter(param);
+    setter.set_parameter(param, value);
+    setter.end_set_parameter(param);
+}
+
+pub(crate) fn set_float(setter: &ParamSetter<'_>, param: &FloatParam, value: f32) {
+    setter.begin_set_parameter(param);
+    setter.set_parameter(param, value);
+    setter.end_set_parameter(param);
 }
 
 fn bipolar_param(name: &'static str, default: f32) -> FloatParam {

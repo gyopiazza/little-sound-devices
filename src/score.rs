@@ -1,6 +1,6 @@
 //! The loop the generator writes and the engine plays.
 //!
-//! Lanes, step count, and the swing and bar limits live here so a change to the
+//! Lanes, meters, and the swing and bar limits live here so a change to the
 //! grid shows up in one place for playback, generation, and the parameter ranges.
 
 /// Fraction of an eighth note given to the first sixteenth. Higher delays the off-sixteenth.
@@ -13,8 +13,8 @@ pub const BARS_MAX: usize = 2;
 pub const BEATS_PER_BAR: usize = 4;
 pub const STEPS_PER_BEAT: usize = 4;
 pub const STEPS_PER_BAR: usize = BEATS_PER_BAR * STEPS_PER_BEAT;
-pub const HALF_BAR: usize = STEPS_PER_BAR / 2;
-pub const MAX_STEPS: usize = STEPS_PER_BAR * BARS_MAX;
+/// Two bars of sixteenth-note triplets, the longest grid the picker offers.
+pub const MAX_STEPS: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -31,6 +31,15 @@ impl Lane {
     pub const fn index(self) -> usize {
         self as usize
     }
+
+    pub const fn json_name(self) -> &'static str {
+        match self {
+            Lane::Low => "low",
+            Lane::Mid => "mid",
+            Lane::High => "high",
+            Lane::Extra => "extra",
+        }
+    }
 }
 
 pub const LANES: usize = Lane::ALL.len();
@@ -43,6 +52,291 @@ pub const LANE_MID: usize = Lane::Mid as usize;
 pub const LANE_HIGH: usize = Lane::High as usize;
 #[cfg(test)]
 pub const LANE_EXTRA: usize = Lane::Extra as usize;
+
+/// Where one step sits in the bar. The 4/4 sixteenth case matches the original grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub pos: usize,
+    pub downbeat: bool,
+    pub eighth_off: bool,
+    pub sixteenth: bool,
+    pub anticipation: bool,
+    pub backbeat: bool,
+    /// The medium kick, beat 3 in 4/4.
+    pub secondary: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Beat {
+    FourFour = 0,
+    TwoFour = 1,
+    ThreeFour = 2,
+    FiveFour = 3,
+    SixEight = 4,
+    SevenEight = 5,
+    FiveEight = 6,
+    NineEight = 7,
+    TwelveEight = 8,
+    Triplets = 9,
+    ThreeFourTriplets = 10,
+    SixteenthTriplets = 11,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    /// Four steps a quarter. Swing delays the second of each pair.
+    Straight,
+    /// Three equal steps a pulse (eighth-note triplets, or compound eighths).
+    Triple,
+    /// Six equal steps a quarter.
+    Sextuple,
+    FiveEight,
+    SevenEight,
+}
+
+#[derive(Clone, Copy)]
+struct Spec {
+    label: &'static str,
+    steps_per_bar: usize,
+    steps_per_quarter: usize,
+    steps_per_beat: usize,
+    beats: usize,
+    kind: Kind,
+}
+
+const SPECS: [Spec; 12] = [
+    Spec {
+        label: "4/4",
+        steps_per_bar: 16,
+        steps_per_quarter: 4,
+        steps_per_beat: 4,
+        beats: 4,
+        kind: Kind::Straight,
+    },
+    Spec {
+        label: "2/4",
+        steps_per_bar: 8,
+        steps_per_quarter: 4,
+        steps_per_beat: 4,
+        beats: 2,
+        kind: Kind::Straight,
+    },
+    Spec {
+        label: "3/4",
+        steps_per_bar: 12,
+        steps_per_quarter: 4,
+        steps_per_beat: 4,
+        beats: 3,
+        kind: Kind::Straight,
+    },
+    Spec {
+        label: "5/4",
+        steps_per_bar: 20,
+        steps_per_quarter: 4,
+        steps_per_beat: 4,
+        beats: 5,
+        kind: Kind::Straight,
+    },
+    Spec {
+        label: "6/8",
+        steps_per_bar: 6,
+        steps_per_quarter: 2,
+        steps_per_beat: 3,
+        beats: 2,
+        kind: Kind::Triple,
+    },
+    Spec {
+        label: "7/8",
+        steps_per_bar: 7,
+        steps_per_quarter: 2,
+        steps_per_beat: 1,
+        beats: 7,
+        kind: Kind::SevenEight,
+    },
+    Spec {
+        label: "5/8",
+        steps_per_bar: 5,
+        steps_per_quarter: 2,
+        steps_per_beat: 1,
+        beats: 5,
+        kind: Kind::FiveEight,
+    },
+    Spec {
+        label: "9/8",
+        steps_per_bar: 9,
+        steps_per_quarter: 2,
+        steps_per_beat: 3,
+        beats: 3,
+        kind: Kind::Triple,
+    },
+    Spec {
+        label: "12/8",
+        steps_per_bar: 12,
+        steps_per_quarter: 2,
+        steps_per_beat: 3,
+        beats: 4,
+        kind: Kind::Triple,
+    },
+    Spec {
+        label: "Triplets",
+        steps_per_bar: 12,
+        steps_per_quarter: 3,
+        steps_per_beat: 3,
+        beats: 4,
+        kind: Kind::Triple,
+    },
+    Spec {
+        label: "3/4 tri",
+        steps_per_bar: 9,
+        steps_per_quarter: 3,
+        steps_per_beat: 3,
+        beats: 3,
+        kind: Kind::Triple,
+    },
+    Spec {
+        label: "16th tri",
+        steps_per_bar: 24,
+        steps_per_quarter: 6,
+        steps_per_beat: 6,
+        beats: 4,
+        kind: Kind::Sextuple,
+    },
+];
+
+impl Beat {
+    pub const ALL: [Beat; 12] = [
+        Beat::FourFour,
+        Beat::TwoFour,
+        Beat::ThreeFour,
+        Beat::FiveFour,
+        Beat::SixEight,
+        Beat::SevenEight,
+        Beat::FiveEight,
+        Beat::NineEight,
+        Beat::TwelveEight,
+        Beat::Triplets,
+        Beat::ThreeFourTriplets,
+        Beat::SixteenthTriplets,
+    ];
+
+    pub const COUNT: i32 = SPECS.len() as i32;
+
+    pub fn from_index(index: i32) -> Self {
+        Self::ALL
+            .get(index.max(0) as usize)
+            .copied()
+            .unwrap_or(Self::FourFour)
+    }
+
+    pub const fn index(self) -> i32 {
+        self as i32
+    }
+
+    pub fn label(self) -> &'static str {
+        self.spec().label
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if let Some(index) = SPECS.iter().position(|spec| spec.label == text) {
+            return Some(Self::from_index(index as i32));
+        }
+        let index = match text.to_ascii_lowercase().as_str() {
+            "triplets" | "4/4 triplets" | "4/4 tri" => Beat::Triplets,
+            "3/4 triplets" | "3/4 triplet" => Beat::ThreeFourTriplets,
+            "16th triplets" | "sixteenth triplets" => Beat::SixteenthTriplets,
+            _ => return None,
+        };
+        Some(index)
+    }
+
+    pub fn steps_per_bar(self) -> usize {
+        self.spec().steps_per_bar
+    }
+
+    pub fn steps_per_quarter(self) -> usize {
+        self.spec().steps_per_quarter
+    }
+
+    pub fn place(self, step: usize) -> Place {
+        let spec = self.spec();
+        let pos = step % spec.steps_per_bar.max(1);
+        match spec.kind {
+            Kind::FiveEight => manual(pos, &FIVE_EIGHT),
+            Kind::SevenEight => manual(pos, &SEVEN_EIGHT),
+            Kind::Straight | Kind::Triple | Kind::Sextuple => pulsed(spec, pos),
+        }
+    }
+
+    fn spec(self) -> Spec {
+        SPECS[self.index() as usize]
+    }
+}
+
+/// downbeat, eighth_off, sixteenth, anticipation, backbeat, secondary
+const FIVE_EIGHT: [(bool, bool, bool, bool, bool, bool); 5] = [
+    (true, false, false, false, false, false),
+    (false, true, false, false, false, false),
+    (false, false, true, true, false, false),
+    (true, false, false, false, true, true),
+    (false, false, true, true, false, false),
+];
+
+const SEVEN_EIGHT: [(bool, bool, bool, bool, bool, bool); 7] = [
+    (true, false, false, false, false, false),
+    (false, true, false, false, false, false),
+    (true, false, false, false, true, false),
+    (false, true, false, false, false, false),
+    (true, false, false, false, false, true),
+    (false, true, false, false, false, false),
+    (false, false, true, true, false, false),
+];
+
+fn manual(pos: usize, table: &[(bool, bool, bool, bool, bool, bool)]) -> Place {
+    let (downbeat, eighth_off, sixteenth, anticipation, backbeat, secondary) = table
+        .get(pos)
+        .copied()
+        .unwrap_or((false, false, false, false, false, false));
+    Place {
+        pos,
+        downbeat,
+        eighth_off,
+        sixteenth,
+        anticipation,
+        backbeat,
+        secondary,
+    }
+}
+
+fn pulsed(spec: Spec, pos: usize) -> Place {
+    let spb = spec.steps_per_beat.max(1);
+    let sub = pos % spb;
+    let beat_index = pos / spb;
+    let downbeat = sub == 0;
+    let (eighth_off, sixteenth, anticipation) = match spec.kind {
+        Kind::Straight => (
+            spb.is_multiple_of(2) && sub == spb / 2,
+            spb == 4 && sub % 2 == 1,
+            sub + 1 == spb,
+        ),
+        Kind::Triple => (sub == 1, sub == 2, sub == 2),
+        Kind::Sextuple => (sub == 3, sub != 0 && sub != 3, sub == 5),
+        Kind::FiveEight | Kind::SevenEight => (false, false, false),
+    };
+    let beats = spec.beats.max(1);
+    let backbeat = downbeat && beat_index > 0 && (beat_index % 2 == 1 || beat_index + 1 == beats);
+    let mid = spb * (beats / 2);
+    Place {
+        pos,
+        downbeat,
+        eighth_off,
+        sixteenth,
+        anticipation,
+        backbeat,
+        secondary: mid > 0 && pos == mid,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LanePattern {
@@ -80,6 +374,7 @@ impl Default for LanePattern {
 pub struct Pattern {
     pub lanes: [LanePattern; LANES],
     pub steps: usize,
+    pub beat: Beat,
 }
 
 impl Default for Pattern {
@@ -87,20 +382,60 @@ impl Default for Pattern {
         Self {
             lanes: [LanePattern::default(); LANES],
             steps: STEPS_PER_BAR,
+            beat: Beat::FourFour,
         }
     }
 }
 
-pub fn step_at(beats: f64, swing: f64, steps: usize) -> usize {
+impl Pattern {
+    pub fn steps_per_quarter(self) -> usize {
+        self.beat.steps_per_quarter()
+    }
+}
+
+/// Map a host position in quarter notes onto a step.
+///
+/// Swing lengthens the first note of each pair and shortens the second. On a
+/// sixteenth grid that pair is two sixteenths. On an eighth grid it is two
+/// eighths. A triplet grid has no even pair inside the quarter, so the middle
+/// note waits and the next downbeat stays on the quarter.
+pub fn step_at(beats: f64, swing: f64, steps: usize, steps_per_quarter: usize) -> usize {
     let steps = steps.max(1);
-    let pattern_beats = steps as f64 / STEPS_PER_BEAT as f64;
+    let per_quarter = steps_per_quarter.max(1);
+    let pattern_beats = steps as f64 / per_quarter as f64;
     let phase = beats.rem_euclid(pattern_beats);
-    let eighths = phase * (STEPS_PER_BEAT as f64 / 2.0);
-    let pair = eighths.floor() as usize;
-    let frac = eighths - pair as f64;
     let swing = swing.clamp(f64::from(SWING_MIN), f64::from(SWING_MAX));
-    let step_in_pair = if frac < swing { 0 } else { 1 };
-    (pair * (STEPS_PER_BEAT / 2) + step_in_pair).min(steps - 1)
+    let index = if per_quarter.is_multiple_of(2) {
+        let pairs = phase * (per_quarter as f64 / 2.0);
+        let pair = pairs.floor() as usize;
+        let frac = pairs - pair as f64;
+        let step_in_pair = if frac < swing { 0 } else { 1 };
+        pair * 2 + step_in_pair
+    } else {
+        odd_division_step(phase, per_quarter, swing)
+    };
+    index.min(steps - 1)
+}
+
+/// Delay each odd note inside the quarter. Even onsets, including the next
+/// downbeat, stay where the straight grid put them.
+fn odd_division_step(phase: f64, per_quarter: usize, swing: f64) -> usize {
+    let quarter = phase.floor();
+    let frac = phase - quarter;
+    let n = per_quarter as f64;
+    let mut local = 0usize;
+    for step in 1..per_quarter {
+        let start = if step.is_multiple_of(2) {
+            step as f64 / n
+        } else {
+            ((step - 1) as f64 + 2.0 * swing) / n
+        };
+        if frac < start {
+            break;
+        }
+        local = step;
+    }
+    quarter as usize * per_quarter + local
 }
 
 #[cfg(test)]
@@ -109,18 +444,157 @@ mod tests {
 
     #[test]
     fn straight_grid_lands_on_sixteenths() {
-        assert_eq!(step_at(0.0, 0.5, 16), 0);
-        assert_eq!(step_at(0.24, 0.5, 16), 0);
-        assert_eq!(step_at(0.25, 0.5, 16), 1);
-        assert_eq!(step_at(0.5, 0.5, 16), 2);
-        assert_eq!(step_at(1.0, 0.5, 16), 4);
-        assert_eq!(step_at(4.0, 0.5, 16), 0);
+        assert_eq!(step_at(0.0, 0.5, 16, 4), 0);
+        assert_eq!(step_at(0.24, 0.5, 16, 4), 0);
+        assert_eq!(step_at(0.25, 0.5, 16, 4), 1);
+        assert_eq!(step_at(0.5, 0.5, 16, 4), 2);
+        assert_eq!(step_at(1.0, 0.5, 16, 4), 4);
+        assert_eq!(step_at(4.0, 0.5, 16, 4), 0);
     }
 
     #[test]
     fn swing_delays_the_off_sixteenth() {
-        assert_eq!(step_at(0.25, 0.66, 16), 0);
-        assert_eq!(step_at(0.34, 0.66, 16), 1);
-        assert_eq!(step_at(0.5, 0.66, 16), 2);
+        assert_eq!(step_at(0.25, 0.66, 16, 4), 0);
+        assert_eq!(step_at(0.34, 0.66, 16, 4), 1);
+        assert_eq!(step_at(0.5, 0.66, 16, 4), 2);
+    }
+
+    #[test]
+    fn a_second_bar_continues_the_sixteenth_grid() {
+        assert_eq!(step_at(4.0, 0.5, 32, 4), 16);
+        assert_eq!(step_at(8.0, 0.5, 32, 4), 0);
+    }
+
+    #[test]
+    fn triplets_divide_the_quarter_in_three() {
+        assert_eq!(step_at(0.0, 0.5, 12, 3), 0);
+        assert_eq!(step_at(1.0 / 3.0 - 0.01, 0.5, 12, 3), 0);
+        assert_eq!(step_at(1.0 / 3.0, 0.5, 12, 3), 1);
+        assert_eq!(step_at(2.0 / 3.0, 0.5, 12, 3), 2);
+        assert_eq!(step_at(1.0, 0.5, 12, 3), 3);
+        assert_eq!(step_at(4.0, 0.5, 12, 3), 0);
+    }
+
+    #[test]
+    fn swing_delays_the_middle_triplet_and_keeps_the_downbeat() {
+        assert_eq!(step_at(1.0 / 3.0, 0.75, 12, 3), 0);
+        assert_eq!(step_at(0.5, 0.75, 12, 3), 1);
+        assert_eq!(step_at(2.0 / 3.0, 0.75, 12, 3), 2);
+        assert_eq!(step_at(1.0, 0.75, 12, 3), 3);
+    }
+
+    #[test]
+    fn six_eight_lasts_three_quarters() {
+        assert_eq!(Beat::SixEight.steps_per_bar(), 6);
+        assert_eq!(step_at(0.5, 0.5, 6, 2), 1);
+        assert_eq!(step_at(0.5, 0.75, 6, 2), 0);
+        assert_eq!(step_at(0.75, 0.75, 6, 2), 1);
+        assert_eq!(step_at(1.0, 0.75, 6, 2), 2);
+        assert_eq!(step_at(1.5, 0.5, 6, 2), 3);
+        assert_eq!(step_at(3.0, 0.5, 6, 2), 0);
+    }
+
+    #[test]
+    fn seven_eight_lasts_three_and_a_half_quarters() {
+        assert_eq!(Beat::SevenEight.steps_per_bar(), 7);
+        assert_eq!(step_at(0.5, 0.5, 7, 2), 1);
+        assert_eq!(step_at(0.5, 0.75, 7, 2), 0);
+        assert_eq!(step_at(3.0, 0.75, 7, 2), 6);
+        assert_eq!(step_at(3.5, 0.5, 7, 2), 0);
+    }
+
+    #[test]
+    fn swing_moves_every_meter_without_moving_its_downbeats() {
+        for beat in Beat::ALL {
+            let steps = beat.steps_per_bar();
+            let per = beat.steps_per_quarter();
+            let mut quarter = 0usize;
+            loop {
+                let step = quarter * per;
+                if step >= steps {
+                    break;
+                }
+                let at = quarter as f64;
+                assert_eq!(
+                    step_at(at, 0.5, steps, per),
+                    step,
+                    "{} straight at {at}",
+                    beat.label()
+                );
+                assert_eq!(
+                    step_at(at, 0.75, steps, per),
+                    step,
+                    "{} swung downbeat at {at}",
+                    beat.label()
+                );
+                quarter += 1;
+            }
+            let off = 1.0 / per as f64;
+            assert_eq!(step_at(off, 0.5, steps, per), 1, "{}", beat.label());
+            assert_eq!(step_at(off, 0.75, steps, per), 0, "{}", beat.label());
+        }
+    }
+
+    #[test]
+    fn every_beat_fits_in_two_bars() {
+        for beat in Beat::ALL {
+            let steps = beat.steps_per_bar() * BARS_MAX;
+            assert!(steps <= MAX_STEPS, "{} needs {steps} steps", beat.label());
+            assert!(beat.steps_per_quarter() > 0);
+        }
+    }
+
+    #[test]
+    fn four_four_places_match_the_original_grid() {
+        let flags = |step| {
+            let place = Beat::FourFour.place(step);
+            (
+                place.downbeat,
+                place.eighth_off,
+                place.sixteenth,
+                place.anticipation,
+                place.backbeat,
+                place.secondary,
+            )
+        };
+        let down = (true, false, false, false, false, false);
+        let e = (false, false, true, false, false, false);
+        let and = (false, true, false, false, false, false);
+        let a = (false, false, true, true, false, false);
+        let back = (true, false, false, false, true, false);
+        let mid = (true, false, false, false, false, true);
+        assert_eq!(flags(0), down);
+        assert_eq!(flags(1), e);
+        assert_eq!(flags(2), and);
+        assert_eq!(flags(3), a);
+        assert_eq!(flags(4), back);
+        assert_eq!(flags(8), mid);
+        assert_eq!(flags(12), back);
+        assert_eq!(flags(15), a);
+    }
+
+    #[test]
+    fn triplet_places_keep_the_quarter_accents() {
+        let place = Beat::Triplets.place(0);
+        assert!(place.downbeat);
+        assert!(!place.sixteenth);
+        let middle = Beat::Triplets.place(1);
+        assert!(middle.eighth_off);
+        assert!(!middle.sixteenth);
+        let last = Beat::Triplets.place(2);
+        assert!(last.anticipation && last.sixteenth);
+        assert!(Beat::Triplets.place(3).backbeat);
+        assert!(Beat::Triplets.place(6).secondary);
+    }
+
+    #[test]
+    fn beat_labels_round_trip() {
+        for beat in Beat::ALL {
+            assert_eq!(Beat::parse(beat.label()), Some(beat));
+            assert_eq!(Beat::from_index(beat.index()), beat);
+        }
+        assert_eq!(Beat::parse("4/4 triplets"), Some(Beat::Triplets));
+        assert_eq!(Beat::from_index(100), Beat::FourFour);
+        assert_eq!(Beat::from_index(-1), Beat::FourFour);
     }
 }

@@ -9,10 +9,7 @@
 //! hit. The seed only chooses among slices that already fit that lane.
 
 use crate::features::{self, MAX_SLICES, Role, RoleScores, SliceInfo};
-use crate::score::{
-    BARS_MAX, BARS_MIN, BEATS_PER_BAR, HALF_BAR, LANES, Lane, Pattern, STEPS_PER_BAR,
-    STEPS_PER_BEAT,
-};
+use crate::score::{BARS_MAX, BARS_MIN, Beat, LANES, Lane, Pattern, Place};
 
 fn lane_gain(lane: Lane) -> f32 {
     match lane {
@@ -42,6 +39,7 @@ pub struct GenParams {
     pub pitch: f32,
     pub tone: f32,
     pub bars: usize,
+    pub beat: Beat,
 }
 
 /// Collapse knob noise so the cache misses only when a macro actually moves.
@@ -58,6 +56,7 @@ pub fn cache_key(params: &GenParams) -> GenParams {
         pitch: quantize_unit(params.pitch),
         tone: quantize_unit(params.tone),
         bars: params.bars,
+        beat: params.beat,
     }
 }
 
@@ -78,13 +77,17 @@ impl Default for GenParams {
             pitch: 0.0,
             tone: 0.78,
             bars: 1,
+            beat: Beat::FourFour,
         }
     }
 }
 
 pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
     let bars = params.bars.clamp(BARS_MIN, BARS_MAX);
-    let steps = bars * STEPS_PER_BAR;
+    let beat = params.beat;
+    let steps_per_bar = beat.steps_per_bar().max(1);
+    let steps = bars * steps_per_bar;
+    let half = steps_per_bar / 2;
     let density = params.density.clamp(0.0, 1.0);
     let sync = params.syncopation.clamp(-1.0, 1.0);
     let symmetry = params.symmetry.clamp(0.0, 1.0);
@@ -93,6 +96,7 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
 
     let mut pattern = Pattern {
         steps,
+        beat,
         ..Pattern::default()
     };
 
@@ -113,22 +117,24 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
     }
 
     for bar in 0..bars {
-        for step in 0..HALF_BAR {
-            let index = bar * STEPS_PER_BAR + step;
+        for step in 0..half {
+            let index = bar * steps_per_bar + step;
             write_step(
                 &mut pattern,
                 params.seed,
+                beat,
                 bar,
                 step,
                 index,
+                steps_per_bar,
                 density,
                 sync,
                 pattern_var,
             );
         }
-        for step in HALF_BAR..STEPS_PER_BAR {
-            let index = bar * STEPS_PER_BAR + step;
-            let source = bar * STEPS_PER_BAR + (step - HALF_BAR);
+        for step in half..steps_per_bar {
+            let index = bar * steps_per_bar + step;
+            let source = bar * steps_per_bar + (step - half);
             for lane in Lane::ALL {
                 let lane_index = lane.index();
                 let copy = symmetry >= 0.999
@@ -138,22 +144,31 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
                     pattern.lanes[lane_index].velocity[index] =
                         pattern.lanes[lane_index].velocity[source];
                 } else {
-                    pattern.lanes[lane_index].velocity[index] =
-                        hit(params.seed, lane, bar, step, density, sync, pattern_var);
+                    pattern.lanes[lane_index].velocity[index] = hit(
+                        params.seed,
+                        lane,
+                        beat,
+                        bar,
+                        step,
+                        steps_per_bar,
+                        density,
+                        sync,
+                        pattern_var,
+                    );
                 }
             }
         }
     }
 
     for bar in 1..bars {
-        for step in 0..STEPS_PER_BAR {
+        for step in 0..steps_per_bar {
             for lane in Lane::ALL {
                 let lane_index = lane.index();
                 let keep = pattern_var <= 0.001
                     || hash01(params.seed, 120 + lane_index as u32, step as u32)
                         < (1.0 - pattern_var);
                 if keep {
-                    pattern.lanes[lane_index].velocity[bar * STEPS_PER_BAR + step] =
+                    pattern.lanes[lane_index].velocity[bar * steps_per_bar + step] =
                         pattern.lanes[lane_index].velocity[step];
                 }
             }
@@ -166,107 +181,97 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
 fn write_step(
     pattern: &mut Pattern,
     seed: u32,
+    beat: Beat,
     bar: usize,
     step: usize,
     index: usize,
+    steps_per_bar: usize,
     density: f32,
     sync: f32,
     pattern_var: f32,
 ) {
     for lane in Lane::ALL {
-        pattern.lanes[lane.index()].velocity[index] =
-            hit(seed, lane, bar, step, density, sync, pattern_var);
+        pattern.lanes[lane.index()].velocity[index] = hit(
+            seed,
+            lane,
+            beat,
+            bar,
+            step,
+            steps_per_bar,
+            density,
+            sync,
+            pattern_var,
+        );
     }
 }
 
 fn hit(
     seed: u32,
     lane: Lane,
+    beat: Beat,
     bar: usize,
     step: usize,
+    steps_per_bar: usize,
     density: f32,
     sync: f32,
     pattern_var: f32,
 ) -> f32 {
     let lane_index = lane.index() as u32;
-    let weight = step_weight(lane, step, density, sync);
-    let jitter = (hash01(seed, 200 + lane_index, (bar * STEPS_PER_BAR + step) as u32) - 0.5)
-        * pattern_var
-        * 0.45;
+    let place = beat.place(step);
+    let weight = step_weight(lane, place, density, sync);
+    let at = (bar * steps_per_bar + step) as u32;
+    let jitter = (hash01(seed, 200 + lane_index, at) - 0.5) * pattern_var * 0.45;
     let probability = (weight + jitter).clamp(0.0, 0.98);
     let roll = hash01(
         seed,
         400 + lane_index,
-        (bar * (STEPS_PER_BAR * 2) + step) as u32,
+        (bar * (steps_per_bar * 2) + step) as u32,
     );
     if roll >= probability {
         return 0.0;
     }
-    let accent = if is_accent(lane, step) { 0.82 } else { 0.48 };
-    let variation = hash01(seed, 600 + lane_index, (bar * STEPS_PER_BAR + step) as u32);
+    let accent = if is_accent(lane, place) { 0.82 } else { 0.48 };
+    let variation = hash01(seed, 600 + lane_index, at);
     (accent + variation * 0.18).clamp(0.2, 1.0)
 }
 
-struct Grid {
-    pos: usize,
-    downbeat: bool,
-    eighth_off: bool,
-    sixteenth: bool,
-    anticipation: bool,
-    backbeat: bool,
-}
-
-fn grid(step: usize) -> Grid {
-    let pos = step % STEPS_PER_BAR;
-    Grid {
-        pos,
-        downbeat: pos % STEPS_PER_BEAT == 0,
-        eighth_off: pos % STEPS_PER_BEAT == STEPS_PER_BEAT / 2,
-        sixteenth: pos % (STEPS_PER_BEAT / 2) == 1,
-        anticipation: pos % STEPS_PER_BEAT == STEPS_PER_BEAT - 1,
-        backbeat: pos == STEPS_PER_BEAT || pos == STEPS_PER_BEAT * (BEATS_PER_BAR - 1),
-    }
-}
-
-fn is_accent(lane: Lane, step: usize) -> bool {
-    let grid = grid(step);
+fn is_accent(lane: Lane, place: Place) -> bool {
     match lane {
-        Lane::Low => grid.downbeat,
-        Lane::Mid => grid.backbeat,
-        Lane::High => grid.downbeat || grid.eighth_off,
-        Lane::Extra => grid.eighth_off,
+        Lane::Low => place.downbeat,
+        Lane::Mid => place.backbeat,
+        Lane::High => place.downbeat || place.eighth_off,
+        Lane::Extra => place.eighth_off,
     }
 }
 
-fn step_weight(lane: Lane, step: usize, density: f32, sync: f32) -> f32 {
-    let grid = grid(step);
-    let pos = grid.pos;
+fn step_weight(lane: Lane, place: Place, density: f32, sync: f32) -> f32 {
+    let pos = place.pos;
     let sync_pos = (sync + 1.0) * 0.5;
 
     match lane {
         Lane::Low => {
             if pos == 0 {
                 0.25 + 0.75 * density
-            } else if pos == HALF_BAR {
+            } else if place.secondary {
                 density * (0.35 + 0.55 * (1.0 - sync_pos * 0.35))
-            } else if grid.backbeat {
+            } else if place.backbeat {
                 density * 0.28 * (1.0 - sync_pos * 0.5)
-            } else if grid.eighth_off {
+            } else if place.eighth_off {
                 density * (0.08 + 0.42 * sync_pos)
-            } else if grid.anticipation {
+            } else if place.anticipation {
                 density * 0.38 * sync_pos
             } else {
                 density * 0.05 * sync_pos
             }
         }
         Lane::Mid => {
-            if grid.backbeat {
+            if place.backbeat {
                 0.35 + 0.6 * density
-            } else if grid.anticipation {
+            } else if place.anticipation {
                 density * (0.08 + 0.7 * sync_pos)
-            } else if grid.sixteenth {
+            } else if place.sixteenth {
                 density * 0.22 * sync_pos
-            } else if grid.downbeat {
+            } else if place.downbeat {
                 density * 0.08 * (1.0 - sync_pos)
             } else {
                 density * 0.06
@@ -274,9 +279,9 @@ fn step_weight(lane: Lane, step: usize, density: f32, sync: f32) -> f32 {
         }
         Lane::High => {
             let base = 0.08 + density * 0.88;
-            if grid.sixteenth {
+            if place.sixteenth {
                 base * (0.08 + 0.92 * sync_pos)
-            } else if grid.eighth_off {
+            } else if place.eighth_off {
                 base * (0.45 + 0.35 * sync_pos)
             } else {
                 base * (0.92 - 0.55 * sync_pos)
@@ -284,11 +289,11 @@ fn step_weight(lane: Lane, step: usize, density: f32, sync: f32) -> f32 {
         }
         Lane::Extra => {
             let base = density * 0.42;
-            if grid.anticipation {
+            if place.anticipation {
                 base * (0.35 + 0.9 * sync_pos)
-            } else if grid.eighth_off {
+            } else if place.eighth_off {
                 base * (0.55 + 0.4 * sync_pos)
-            } else if grid.downbeat {
+            } else if place.downbeat {
                 base * (0.7 - 0.35 * sync_pos)
             } else {
                 base * (0.25 + 0.4 * sync_pos)
@@ -482,7 +487,7 @@ fn active_hits(pattern: &Pattern) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::score::{LANE_EXTRA, LANE_HIGH, LANE_LOW, LANE_MID};
+    use crate::score::{LANE_EXTRA, LANE_HIGH, LANE_LOW, LANE_MID, STEPS_PER_BAR};
 
     fn dummy_slices(count: usize) -> Vec<SliceInfo> {
         (0..count)
@@ -664,6 +669,7 @@ mod tests {
             },
         );
         assert_eq!(pattern.steps, 32);
+        assert_eq!(pattern.beat, Beat::FourFour);
         for lane in 0..LANES {
             for step in 0..STEPS_PER_BAR {
                 assert_eq!(
@@ -702,5 +708,232 @@ mod tests {
             }
         }
         assert!(pushed > straight, "pushed {pushed} straight {straight}");
+    }
+
+    #[test]
+    fn other_beats_change_the_length() {
+        let slices = dummy_slices(4);
+        let three = generate(
+            &slices,
+            &GenParams {
+                beat: Beat::ThreeFour,
+                ..GenParams::default()
+            },
+        );
+        assert_eq!(three.steps, 12);
+        let compound = generate(
+            &slices,
+            &GenParams {
+                beat: Beat::SixEight,
+                bars: 2,
+                ..GenParams::default()
+            },
+        );
+        assert_eq!(compound.steps, 12);
+        let trips = generate(
+            &slices,
+            &GenParams {
+                beat: Beat::Triplets,
+                ..GenParams::default()
+            },
+        );
+        assert_eq!(trips.steps, 12);
+    }
+
+    #[test]
+    fn every_beat_still_hears_the_macros() {
+        let slices = dummy_slices(8);
+        for beat in Beat::ALL {
+            let mut sparse = 0;
+            let mut dense = 0;
+            let mut sync_changed = false;
+            for seed in 1..20 {
+                sparse += active_hits(&generate(
+                    &slices,
+                    &GenParams {
+                        seed,
+                        beat,
+                        density: 0.05,
+                        syncopation: 0.0,
+                        symmetry: 0.0,
+                        pattern_var: 0.0,
+                        ..GenParams::default()
+                    },
+                ));
+                dense += active_hits(&generate(
+                    &slices,
+                    &GenParams {
+                        seed,
+                        beat,
+                        density: 0.95,
+                        syncopation: 0.0,
+                        symmetry: 0.0,
+                        pattern_var: 0.0,
+                        ..GenParams::default()
+                    },
+                ));
+                let straight = generate(
+                    &slices,
+                    &GenParams {
+                        seed,
+                        beat,
+                        syncopation: -1.0,
+                        symmetry: 0.0,
+                        pattern_var: 0.0,
+                        ..GenParams::default()
+                    },
+                );
+                let pushed = generate(
+                    &slices,
+                    &GenParams {
+                        seed,
+                        beat,
+                        syncopation: 1.0,
+                        symmetry: 0.0,
+                        pattern_var: 0.0,
+                        ..GenParams::default()
+                    },
+                );
+                if straight.lanes != pushed.lanes {
+                    sync_changed = true;
+                }
+            }
+            assert!(
+                dense > sparse,
+                "{} density {dense} vs {sparse}",
+                beat.label()
+            );
+            assert!(sync_changed, "{} ignores syncopation", beat.label());
+
+            let per_bar = beat.steps_per_bar();
+            let mirrored = generate(
+                &slices,
+                &GenParams {
+                    beat,
+                    symmetry: 1.0,
+                    pattern_var: 0.0,
+                    density: 0.8,
+                    ..GenParams::default()
+                },
+            );
+            let half = per_bar / 2;
+            for lane in 0..LANES {
+                for step in half..per_bar {
+                    assert_eq!(
+                        mirrored.lanes[lane].velocity[step],
+                        mirrored.lanes[lane].velocity[step - half],
+                        "{} symmetry lane {lane} step {step}",
+                        beat.label()
+                    );
+                }
+            }
+
+            let repeated = generate(
+                &slices,
+                &GenParams {
+                    beat,
+                    bars: 2,
+                    pattern_var: 0.0,
+                    symmetry: 0.4,
+                    density: 0.7,
+                    ..GenParams::default()
+                },
+            );
+            for lane in 0..LANES {
+                for step in 0..per_bar {
+                    assert_eq!(
+                        repeated.lanes[lane].velocity[step],
+                        repeated.lanes[lane].velocity[per_bar + step],
+                        "{} pattern variation lane {lane} step {step}",
+                        beat.label()
+                    );
+                }
+            }
+
+            let flat = generate(
+                &slices,
+                &GenParams {
+                    beat,
+                    pitch: 0.0,
+                    decay: 0.4,
+                    tone: 0.3,
+                    sound_var: 0.0,
+                    ..GenParams::default()
+                },
+            );
+            let lifted = generate(
+                &slices,
+                &GenParams {
+                    beat,
+                    pitch: 7.0,
+                    decay: 0.9,
+                    tone: 0.85,
+                    sound_var: 0.0,
+                    ..GenParams::default()
+                },
+            );
+            let spread = generate(
+                &slices,
+                &GenParams {
+                    beat,
+                    pitch: 0.0,
+                    sound_var: 1.0,
+                    ..GenParams::default()
+                },
+            );
+            for lane in 0..LANES {
+                assert!(
+                    (flat.lanes[lane].pitch).abs() < 0.001,
+                    "{} sound variation still pitches lane {lane}",
+                    beat.label()
+                );
+                assert!(
+                    (lifted.lanes[lane].pitch - 7.0).abs() < 0.001,
+                    "{} pitch",
+                    beat.label()
+                );
+                assert!(
+                    lifted.lanes[lane].decay > flat.lanes[lane].decay,
+                    "{} decay",
+                    beat.label()
+                );
+                assert!(
+                    lifted.lanes[lane].tone > flat.lanes[lane].tone,
+                    "{} tone",
+                    beat.label()
+                );
+            }
+            assert_ne!(
+                spread.lanes.map(|lane| lane.pitch),
+                flat.lanes.map(|lane| lane.pitch),
+                "{} sound variation",
+                beat.label()
+            );
+        }
+    }
+
+    #[test]
+    fn full_symmetry_mirrors_six_eight() {
+        let slices = dummy_slices(4);
+        let pattern = generate(
+            &slices,
+            &GenParams {
+                beat: Beat::SixEight,
+                symmetry: 1.0,
+                pattern_var: 0.0,
+                density: 0.8,
+                ..GenParams::default()
+            },
+        );
+        assert_eq!(pattern.steps, 6);
+        for lane in 0..LANES {
+            for step in 0..3 {
+                assert_eq!(
+                    pattern.lanes[lane].velocity[step],
+                    pattern.lanes[lane].velocity[step + 3],
+                    "lane {lane} step {step}"
+                );
+            }
+        }
     }
 }

@@ -215,6 +215,8 @@ impl Screen {
             editor.paint_top(&mut face, &setter);
         }
         drop(editor);
+        // The lane grid paints during `view`, before this lazy rebuild. Leave
+        // the click latched until the top has read it, then drop it here.
         self.chrome.end_input();
         if self.chrome.wants_frame.get() {
             self.repaint.notify();
@@ -810,7 +812,7 @@ mod tests {
             tempo,
             output
         );
-        int!(pitch, bars, seed);
+        int!(pitch, bars, seed, beat);
     }
 
     struct Fixture {
@@ -858,7 +860,7 @@ mod tests {
         let mut fx = fixture();
         render_editor(&mut fx.editor, &fx.chrome);
         let log = fx.chrome.log.borrow();
-        assert_eq!(log.readouts.len(), 13);
+        assert_eq!(log.readouts.len(), 14);
         assert!(log.hint, "the hint was not built");
         assert!(
             log.readouts
@@ -886,6 +888,7 @@ mod tests {
             fx.params.pitch.value(),
             fx.params.bars.value(),
             fx.params.seed.value(),
+            fx.params.beat.value(),
         ];
         for (density, sound, sync) in [
             (1.0, 1.0, 0.0),
@@ -926,7 +929,8 @@ mod tests {
             [
                 fx.params.pitch.value(),
                 fx.params.bars.value(),
-                fx.params.seed.value()
+                fx.params.seed.value(),
+                fx.params.beat.value(),
             ],
             ints
         );

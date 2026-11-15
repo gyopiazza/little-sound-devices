@@ -146,7 +146,12 @@ impl Engine {
 
         let steps = input.pattern.steps.clamp(1, MAX_STEPS);
         if input.playing {
-            let step = step_at(input.beats, input.swing as f64, steps);
+            let step = step_at(
+                input.beats,
+                input.swing as f64,
+                steps,
+                input.pattern.steps_per_quarter(),
+            );
             if self.last_step != Some(step) {
                 self.trigger_step(input.audio, input.pattern, step);
                 self.last_step = Some(step);
@@ -360,6 +365,7 @@ mod tests {
         let mut pattern = Pattern {
             steps: 16,
             lanes: [LanePattern::default(); LANES],
+            ..Pattern::default()
         };
         pattern.lanes[0].slice = 0;
         pattern.lanes[0].start = slice.start;
