@@ -19,7 +19,11 @@ nice-plug = { version = "0.4.2", features = ["standalone"] }
 # The thread pool is the executor the poll subscription needs. Fira Sans is
 # the embedded UI face.
 # `lazy` keeps the waveform and sliders from rebuilding on every playhead step.
+# `advanced` is the custom-widget surface. The waveform and the lanes are
+# quads in one batch. A cached mesh splits the render pass and drops frames
+# on the retina target.
 nice-plug-iced = { version = "0.5.0", default-features = false, features = [
+    "advanced",
     "canvas",
     "fira-sans",
     "lazy",

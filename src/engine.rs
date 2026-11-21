@@ -130,6 +130,21 @@ impl Engine {
         self.voices.iter().any(|voice| voice.active) || self.preview.active || self.stop_env > 0.0
     }
 
+    /// Normalized sample position of each lane voice. Idle lanes are negative.
+    pub(crate) fn lane_positions(&self, frames: usize) -> [f32; LANES] {
+        let mut positions = [-1.0; LANES];
+        if frames == 0 {
+            return positions;
+        }
+        let denom = frames as f32;
+        for (lane, voice) in self.voices.iter().enumerate() {
+            if voice.active {
+                positions[lane] = (voice.pos as f32 / denom).clamp(0.0, 0.999);
+            }
+        }
+        positions
+    }
+
     pub fn frame(&mut self, input: FrameInput<'_>) -> (f32, f32) {
         let fade_step = 1.0 / (0.012 * self.sample_rate).max(1.0);
         if input.playing {

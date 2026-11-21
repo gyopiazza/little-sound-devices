@@ -4,7 +4,9 @@
 //! that decision and writes the audition toggle.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
+
+use crate::score::LANES;
 
 use arc_swap::ArcSwapOption;
 use atomic_float::AtomicF32;
@@ -15,6 +17,8 @@ use crate::score::Pattern;
 
 /// Below this a falling meter counts as silence for the editor wake.
 pub const METER_ACTIVE: f32 = 0.001;
+
+const INACTIVE_LANE: u32 = (-1.0f32).to_bits();
 
 pub const DEFAULT_BPM: f32 = 120.0;
 
@@ -27,6 +31,13 @@ pub struct Shared {
     /// The standalone wrapper reports a playing transport for the whole session.
     /// Playback and tempo then come from the editor instead of that transport.
     pub standalone: Arc<AtomicBool>,
+    /// Transport is running. The editor reads this on each paint.
+    pub playing: Arc<AtomicBool>,
+    /// Continuous step position while playing, or a negative value while stopped.
+    /// `step_cursor` is the producer. The floor is the sounding step.
+    pub cursor: Arc<AtomicU32>,
+    /// Sample position of each lane voice, `0..1`, or negative when that voice is idle.
+    pub lanes: Arc<[AtomicU32; LANES]>,
 }
 
 impl Shared {
@@ -37,6 +48,9 @@ impl Shared {
             audition: Arc::new(AtomicBool::new(false)),
             meter: Arc::new(AtomicF32::new(0.0)),
             standalone: Arc::new(AtomicBool::new(false)),
+            playing: Arc::new(AtomicBool::new(false)),
+            cursor: Arc::new(AtomicU32::new((-1.0f32).to_bits())),
+            lanes: Arc::new([const { AtomicU32::new(INACTIVE_LANE) }; LANES]),
         }
     }
 

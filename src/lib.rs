@@ -25,10 +25,8 @@ use edits::PatternEdits;
 use engine::{Audio, Engine, FrameInput, Preview};
 use params::{SonomoriParams, gen_params};
 use pattern::{GenParams, cache_key};
-use score::{MAX_STEPS, Pattern, step_at};
-use session::{
-    BeatCursor, Clock, LoadStatus, METER_ACTIVE, Shared, Snapshot, beats_from_samples, running,
-};
+use score::{MAX_STEPS, Pattern, cursor_f32, step_at, step_cursor};
+use session::{BeatCursor, Clock, LoadStatus, METER_ACTIVE, Shared, Snapshot, beats_from_samples};
 use slice::sensitivity_bucket;
 
 pub(crate) const WINDOW_SIZE: nice_plug::editor::dpi::LogicalSize<f32> =
@@ -36,13 +34,6 @@ pub(crate) const WINDOW_SIZE: nice_plug::editor::dpi::LogicalSize<f32> =
 pub(crate) const MIN_WINDOW_SIZE: nice_plug::editor::dpi::LogicalSize<f32> =
     nice_plug::editor::dpi::LogicalSize::new(760.0, 960.0);
 const DEFAULT_SAMPLE_RATE: f32 = 44_100.0;
-/// How often a stopped, decaying meter may wake the editor. While the
-/// transport is running the editor wakes on the playhead step instead.
-const METER_SECONDS: f32 = 0.10;
-
-fn samples_for(sample_rate: f32, seconds: f32) -> usize {
-    ((sample_rate * seconds) as usize).max(1)
-}
 const RESIZE_HINT: ResizeHint = ResizeHint::resizable().with_min_logical_size(MIN_WINDOW_SIZE);
 
 pub struct Sonomori {
@@ -68,8 +59,8 @@ pub struct Sonomori {
     /// byte-wise compare of the score on the audio thread.
     pattern_serial: u64,
     ui_view: UiView,
-    meter_interval: usize,
-    repaint_accum: usize,
+    /// Last block was animating. The edge starts and stops the frame pump.
+    ui_hot: bool,
 }
 
 impl Default for Sonomori {
@@ -99,8 +90,7 @@ impl Default for Sonomori {
             attempted_path: String::new(),
             pattern_serial: 0,
             ui_view: UiView::default(),
-            meter_interval: samples_for(DEFAULT_SAMPLE_RATE, METER_SECONDS),
-            repaint_accum: 0,
+            ui_hot: false,
         }
     }
 }
@@ -195,7 +185,6 @@ impl Plugin for Sonomori {
             context.plugin_api() == PluginApi::Standalone,
             Ordering::Relaxed,
         );
-        self.meter_interval = samples_for(buffer_config.sample_rate, METER_SECONDS);
         self.maybe_load_persisted();
         true
     }
@@ -324,52 +313,62 @@ impl Plugin for Sonomori {
         self.shared.meter.store(next_meter, Ordering::Relaxed);
 
         let steps = self.pattern.steps.clamp(1, MAX_STEPS);
-        let playhead = if playing {
-            Some(step_at(
-                start_beats,
+        let per_quarter = self.pattern.steps_per_quarter();
+        let cursor = if playing {
+            cursor_f32(step_cursor(
+                start_beats + advanced,
                 swing as f64,
                 steps,
-                self.pattern.steps_per_quarter(),
+                per_quarter,
             ))
         } else {
-            None
+            -1.0
         };
+        self.shared
+            .cursor
+            .store(cursor.to_bits(), Ordering::Relaxed);
+        self.shared.playing.store(playing, Ordering::Relaxed);
+        let frames_loaded = sample.map(|loaded| loaded.len()).unwrap_or(0);
+        for (slot, position) in self
+            .shared
+            .lanes
+            .iter()
+            .zip(self.engine.lane_positions(frames_loaded))
+        {
+            slot.store(position.to_bits(), Ordering::Relaxed);
+        }
+
         let next_view = UiView {
-            step: playhead,
             host_playing: clock.host_playing,
             audition,
             standalone,
             bpm_tenth: clock.bpm_tenth(),
             pattern: self.pattern_serial,
-            meter: meter_bucket(next_meter),
         };
-        // The picture only changes when the step, transport, pattern, or a
-        // stopped meter moves. Copying the score into the snapshot and waking
-        // the window on every block redraws an unchanged editor.
-        match ui_wake(
-            self.ui_view,
-            next_view,
-            self.repaint_accum,
-            self.meter_interval,
-        ) {
-            UiWake::Now => {
-                if self.ui_view.musical_ne(next_view) {
-                    self.snapshot_tx.write(Snapshot {
-                        // The editor paints click overrides itself, so a cleared
-                        // edit shows on this frame instead of waiting for audio.
-                        pattern: self.generated,
-                        playhead,
-                        clock,
-                    });
-                }
-                self.ui_view = next_view;
-                self.repaint_accum = 0;
-                if ui::is_open(&self.editor_state) {
-                    ui::request_repaint(&self.repaint_notifier);
-                }
+        // The playhead and the meter move from these atomics. Wake the editor
+        // only when the picture's structure changes, or when that motion starts
+        // or stops. A steady loop must not rebuild the widget tree.
+        let hot = playing || next_meter >= METER_ACTIVE;
+        if ui_wake(self.ui_view, next_view, self.ui_hot, hot) {
+            if self.ui_view != next_view {
+                let playhead = if playing {
+                    Some(step_at(start_beats, swing as f64, steps, per_quarter))
+                } else {
+                    None
+                };
+                self.snapshot_tx.write(Snapshot {
+                    // The editor paints click overrides itself, so a cleared
+                    // edit shows on this frame instead of waiting for audio.
+                    pattern: self.generated,
+                    playhead,
+                    clock,
+                });
             }
-            UiWake::Wait => self.repaint_accum += frames,
-            UiWake::Idle => self.repaint_accum = 0,
+            self.ui_view = next_view;
+            self.ui_hot = hot;
+            if ui::is_open(&self.editor_state) {
+                ui::request_repaint(&self.repaint_notifier);
+            }
         }
 
         if playing || self.engine.any_active() {
@@ -404,75 +403,31 @@ impl Vst3Plugin for Sonomori {
 }
 
 /// What the open editor is currently showing. Compared on the audio thread
-/// so a steady loop does not wake the window on every block.
+/// so a steady loop does not wake the window on every block. The playhead
+/// step is not here: the editor reads it from `Shared` while it animates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UiView {
-    step: Option<usize>,
     host_playing: bool,
     audition: bool,
     standalone: bool,
     bpm_tenth: i16,
     pattern: u64,
-    meter: u16,
 }
 
 impl Default for UiView {
     fn default() -> Self {
         Self {
-            step: None,
             host_playing: false,
             audition: false,
             standalone: false,
             bpm_tenth: 0,
             pattern: 0,
-            meter: 0,
         }
     }
 }
 
-impl UiView {
-    fn playing(self) -> bool {
-        running(self.host_playing, self.audition)
-    }
-
-    fn musical_ne(self, other: Self) -> bool {
-        self.step != other.step
-            || self.host_playing != other.host_playing
-            || self.audition != other.audition
-            || self.standalone != other.standalone
-            || self.bpm_tenth != other.bpm_tenth
-            || self.pattern != other.pattern
-    }
-}
-
-enum UiWake {
-    Now,
-    Wait,
-    Idle,
-}
-
-fn meter_bucket(meter: f32) -> u16 {
-    if meter < METER_ACTIVE {
-        return 0;
-    }
-    (meter.clamp(0.0, 1.0) * 32.0) as u16
-}
-
-fn ui_wake(previous: UiView, next: UiView, elapsed: usize, meter_interval: usize) -> UiWake {
-    if previous.musical_ne(next) {
-        return UiWake::Now;
-    }
-    // A running loop samples the meter on the next step. A stopped meter
-    // still falls, but only as fast as the bucket interval.
-    if previous.meter != next.meter && !next.playing() {
-        if elapsed >= meter_interval {
-            UiWake::Now
-        } else {
-            UiWake::Wait
-        }
-    } else {
-        UiWake::Idle
-    }
+fn ui_wake(previous: UiView, next: UiView, was_hot: bool, hot: bool) -> bool {
+    previous != next || was_hot != hot
 }
 
 nice_export_clap!(Sonomori);
@@ -484,51 +439,29 @@ mod ui_wake_tests {
 
     fn view() -> UiView {
         UiView {
-            step: None,
             host_playing: false,
             audition: false,
             standalone: true,
             bpm_tenth: 1200,
             pattern: 1,
-            meter: 0,
         }
     }
 
     #[test]
-    fn a_step_change_wakes_immediately() {
-        let mut previous = view();
-        previous.audition = true;
-        previous.step = Some(0);
-        let mut next = previous;
-        next.step = Some(1);
-        next.meter = 20;
-        assert!(matches!(ui_wake(previous, next, 0, 1_000), UiWake::Now));
+    fn a_steady_loop_does_not_wake() {
+        let mut playing = view();
+        playing.audition = true;
+        assert!(!ui_wake(playing, playing, true, true));
+        assert!(!ui_wake(view(), view(), false, false));
     }
 
     #[test]
-    fn meter_motion_while_playing_does_not_wake() {
-        let mut previous = view();
-        previous.audition = true;
-        previous.step = Some(3);
-        previous.meter = 10;
-        let mut next = previous;
-        next.meter = 4;
-        assert!(matches!(ui_wake(previous, next, 10_000, 100), UiWake::Idle));
-    }
-
-    #[test]
-    fn a_falling_meter_waits_out_the_interval() {
+    fn playback_and_the_meter_edge_wake_once() {
         let previous = view();
         let mut next = previous;
-        next.meter = 8;
-        assert!(matches!(ui_wake(previous, next, 10, 1_000), UiWake::Wait));
-        assert!(matches!(ui_wake(previous, next, 1_000, 1_000), UiWake::Now));
-    }
-
-    #[test]
-    fn silence_and_full_scale_land_in_distinct_buckets() {
-        assert_eq!(meter_bucket(0.0), 0);
-        assert!(meter_bucket(1.0) > meter_bucket(0.1));
-        assert_eq!(meter_bucket(4.0), meter_bucket(1.0));
+        next.audition = true;
+        assert!(ui_wake(previous, next, false, true));
+        assert!(ui_wake(previous, previous, false, true));
+        assert!(ui_wake(next, next, true, false));
     }
 }

@@ -158,6 +158,15 @@ pub trait Surface: Sized {
     fn text_field(&mut self, text: &mut String, hint: &str, width: f32);
     fn param_slider<P: Param>(&mut self, label: &str, param: &P, setter: &ParamSetter<'_>);
     fn progress(&mut self, fraction: f32, text: &str);
+
+    /// The next `canvas` is the waveform. `frames` is the loaded sample length.
+    /// A backend can redraw playheads over a cached waveform.
+    fn animate_wave(&mut self, _frames: u32) {}
+
+    /// The next `canvas` is one pattern lane. `steps` is the grid length.
+    /// A backend can move that lane's playhead without rebuilding the cells.
+    fn animate_lane(&mut self, _steps: u16) {}
+
     fn canvas<'a, R>(
         &'a mut self,
         breadth: Breadth,

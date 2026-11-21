@@ -7,23 +7,30 @@
 //! separate canvas so a drag that leaves the 14 px track still moves.
 
 use std::cell::{Cell, RefCell};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use nice_plug::prelude::{Param, ParamSetter};
-use nice_plug_iced::iced::widget::{button, column, container, lazy, row, stack, text, text_input};
+use nice_plug_iced::iced::widget::{button, column, container, lazy, row, text_input};
 use nice_plug_iced::iced::{
     self, Element, Length, PollSubNotifier, Renderer, Subscription, Task, Theme,
 };
 use nice_plug_iced::{IcedNiceContext, PersistentState};
 
 use crate::editor::SonomoriEditor;
-use crate::ui::{ACCENT, Breadth, Color, MUTED, Painter, Point, Rect, Sense, Surface, TRACK};
+use crate::session::Shared;
+use crate::ui::{Breadth, Color, Point, Rect, Sense, Surface};
 
 mod marks;
+mod motion;
+mod plate;
+mod scene;
 mod slider;
 
 use marks::{Mark, MarkPainter, marks_canvas};
+use motion::{Live, Meter};
+use plate::BUTTON_HEIGHT;
 use slider::{DragMem, SliderEvent, Track, apply_slider};
 
 const COLUMN_GAP: f32 = 6.0;
@@ -53,6 +60,8 @@ struct Counters {
     reuse: AtomicU64,
     built: AtomicU64,
     chrome: AtomicU64,
+    presents: AtomicU64,
+    present_hz: AtomicU64,
 }
 
 static COUNTERS: Counters = Counters {
@@ -63,6 +72,8 @@ static COUNTERS: Counters = Counters {
     reuse: AtomicU64::new(0),
     built: AtomicU64::new(0),
     chrome: AtomicU64::new(0),
+    presents: AtomicU64::new(0),
+    present_hz: AtomicU64::new(0),
 };
 
 pub(super) struct Screen {
@@ -81,14 +92,15 @@ struct Chrome {
     shift: Cell<bool>,
     command: Cell<bool>,
     wants_frame: Cell<bool>,
+    /// Consumed by the next canvas. The waveform sets one, each lane the other.
+    pending_wave: Cell<Option<u32>>,
+    pending_lane: Cell<Option<u16>>,
     ids: Cell<u32>,
-    /// Mark buffers kept across frames so a steady loop does not allocate.
-    mark_pool: RefCell<Vec<Vec<Mark>>>,
-    /// Last cached-mesh fingerprint for each canvas, in paint order.
+    /// Fingerprint of each canvas, in paint order. A match counts as a reuse.
+    /// The marks still go to the widget: the quad batch replays them every present.
     slots: RefCell<Vec<u64>>,
     slot_cursor: Cell<usize>,
     input_epoch: Cell<u64>,
-    stats_at: Cell<Instant>,
     #[cfg(test)]
     log: RefCell<LayoutLog>,
 }
@@ -170,12 +182,12 @@ impl Screen {
         };
         if pump {
             // Loading and the file panel need another look. Playback does not:
-            // the audio thread wakes the editor when the playhead actually moves.
+            // the meter keeps the frame pump running without a message.
             self.repaint.notify();
         }
 
-        // The waveform and the sliders do not change on a playhead step. `lazy`
-        // keeps their widget trees, so a step only rebuilds the grid and the meter.
+        // Playback does not reach this function. `lazy` keeps the waveform and
+        // the sliders when a structural wake does rebuild the tree.
         let top = lazy(key, |_| self.rebuild_top());
         let sliders = lazy(key, |_| self.rebuild_sliders());
         let pattern = self.with_editor(|editor, face| editor.paint_grid(face));
@@ -199,15 +211,19 @@ impl Screen {
         .style(paper);
         self.chrome.finish_frame(&self.repaint);
         self.note_frame(started);
-        root.into()
+        // Shapes and labels record during draw. The host flushes chrome quads,
+        // cached labels, and the playhead layer.
+        scene::host(root)
     }
 
     fn rebuild_top(&self) -> El<'static> {
         COUNTERS.chrome.fetch_add(1, Ordering::Relaxed);
         let mut editor = self.editor.borrow_mut();
+        let shared = editor.shared();
         let gui = editor.gui();
         let mut face = Face {
             chrome: &self.chrome,
+            shared,
             children: Vec::new(),
         };
         if let Some(gui) = gui {
@@ -227,9 +243,11 @@ impl Screen {
     fn rebuild_sliders(&self) -> El<'static> {
         COUNTERS.chrome.fetch_add(1, Ordering::Relaxed);
         let mut editor = self.editor.borrow_mut();
+        let shared = editor.shared();
         let gui = editor.gui();
         let mut face = Face {
             chrome: &self.chrome,
+            shared,
             children: Vec::new(),
         };
         if let Some(gui) = gui {
@@ -244,8 +262,10 @@ impl Screen {
         body: impl FnOnce(&mut crate::editor::SonomoriEditor, &mut Face<'_>),
     ) -> Vec<El<'static>> {
         let mut editor = self.editor.borrow_mut();
+        let shared = editor.shared();
         let mut face = Face {
             chrome: &self.chrome,
+            shared,
             children: Vec::new(),
         };
         body(&mut editor, &mut face);
@@ -257,11 +277,7 @@ impl Screen {
         COUNTERS
             .view_ns
             .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if self.chrome.stats_at.get().elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        self.chrome.stats_at.set(Instant::now());
-        write_stats();
+        maybe_write_stats();
     }
 
     pub(super) fn subscription(_state: &Self) -> Subscription<Message> {
@@ -280,6 +296,55 @@ impl Drop for Screen {
     }
 }
 
+/// One present of the moving picture. The meter is the only canvas that
+/// counts, so a lane or a waveform draw is not a second frame.
+pub(super) fn note_present() {
+    COUNTERS.presents.fetch_add(1, Ordering::Relaxed);
+    publish_present_hz();
+    maybe_write_stats();
+}
+
+fn publish_present_hz() {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    static WINDOW_START_MS: AtomicU64 = AtomicU64::new(0);
+    static WINDOW_PRESENTS: AtomicU64 = AtomicU64::new(0);
+    let origin = ORIGIN.get_or_init(Instant::now);
+    let now_ms = origin.elapsed().as_millis() as u64;
+    let start = WINDOW_START_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(start) < 1_000 {
+        return;
+    }
+    if WINDOW_START_MS
+        .compare_exchange(start, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let presents = COUNTERS.presents.load(Ordering::Relaxed);
+    let previous = WINDOW_PRESENTS.swap(presents, Ordering::Relaxed);
+    let seconds = (now_ms - start).max(1) as f64 / 1_000.0;
+    let hz = (presents.saturating_sub(previous) as f64 / seconds).round() as u64;
+    COUNTERS.present_hz.store(hz, Ordering::Relaxed);
+}
+
+fn maybe_write_stats() {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let origin = ORIGIN.get_or_init(Instant::now);
+    let now_ms = origin.elapsed().as_millis() as u64;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 1_000 {
+        return;
+    }
+    if LAST_MS
+        .compare_exchange(last, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    write_stats();
+}
+
 /// Cumulative frame counters for the profile script. Absent unless
 /// `SONOMORI_STATS` is set, and rewritten at most once a second.
 fn write_stats() {
@@ -290,12 +355,14 @@ fn write_stats() {
     let nanos = COUNTERS.view_ns.load(Ordering::Relaxed);
     let mean = if views == 0 { 0 } else { nanos / views };
     let body = format!(
-        "views {views}\nview_ns_mean {mean}\ngeom_hits {}\ngeom_misses {}\nmark_reuse {}\nmark_build {}\nchrome_rebuilds {}\n",
+        "views {views}\nview_ns_mean {mean}\ngeom_hits {}\ngeom_misses {}\nmark_reuse {}\nmark_build {}\nchrome_rebuilds {}\npresents {}\npresent_hz {}\n",
         COUNTERS.hits.load(Ordering::Relaxed),
         COUNTERS.misses.load(Ordering::Relaxed),
         COUNTERS.reuse.load(Ordering::Relaxed),
         COUNTERS.built.load(Ordering::Relaxed),
         COUNTERS.chrome.load(Ordering::Relaxed),
+        COUNTERS.presents.load(Ordering::Relaxed),
+        COUNTERS.present_hz.load(Ordering::Relaxed),
     );
     let tmp = format!("{path}.tmp");
     if std::fs::write(&tmp, body).is_ok() {
@@ -334,12 +401,12 @@ impl Chrome {
             shift: Cell::new(false),
             command: Cell::new(false),
             wants_frame: Cell::new(false),
+            pending_wave: Cell::new(None),
+            pending_lane: Cell::new(None),
             ids: Cell::new(0),
-            mark_pool: RefCell::new(Vec::new()),
             slots: RefCell::new(Vec::new()),
             slot_cursor: Cell::new(0),
             input_epoch: Cell::new(0),
-            stats_at: Cell::new(Instant::now()),
             #[cfg(test)]
             log: RefCell::new(LayoutLog::default()),
         }
@@ -349,6 +416,8 @@ impl Chrome {
         self.ids.set(0);
         self.slot_cursor.set(0);
         self.wants_frame.set(false);
+        self.pending_wave.set(None);
+        self.pending_lane.set(None);
         #[cfg(test)]
         self.log.borrow_mut().clear();
     }
@@ -374,29 +443,16 @@ impl Chrome {
         mix(base, epoch)
     }
 
-    fn rent_marks(&self) -> Vec<Mark> {
-        self.mark_pool
-            .borrow_mut()
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(40))
-    }
-
-    fn recycle_marks(&self, mut marks: Vec<Mark>) {
-        marks.clear();
-        self.mark_pool.borrow_mut().push(marks);
-    }
-
-    /// Keep the tessellated mesh when this canvas paints the same base marks.
-    /// The returned vec is empty on a hit so the caller does not retain a copy.
+    /// Count a repeated canvas without dropping its marks. The quad batch
+    /// replays this vec on every present, and nothing else stores the waveform
+    /// or the lane cells.
     fn resolve_marks(&self, fingerprint: u64, marks: Vec<Mark>) -> Vec<Mark> {
         let index = self.slot_cursor.get();
         self.slot_cursor.set(index + 1);
         let mut slots = self.slots.borrow_mut();
         if slots.len() > index && slots[index] == fingerprint {
-            drop(slots);
-            self.recycle_marks(marks);
             COUNTERS.reuse.fetch_add(1, Ordering::Relaxed);
-            return Vec::new();
+            return marks;
         }
         if slots.len() == index {
             slots.push(fingerprint);
@@ -443,6 +499,7 @@ impl LayoutLog {
 
 struct Face<'a> {
     chrome: &'a Chrome,
+    shared: Shared,
     children: Vec<El<'static>>,
 }
 
@@ -459,28 +516,16 @@ impl Surface for Face<'_> {
         Self: 'a;
 
     fn heading(&mut self, text_value: &str) {
-        self.push(
-            text(text_value.to_owned())
-                .size(HEADING)
-                .color(ink(TEXT))
-                .width(Length::Fill)
-                .wrapping(iced::widget::text::Wrapping::Word),
-        );
+        self.push(plate::line(text_value, HEADING, TEXT));
     }
 
     fn label(&mut self, text_value: &str) {
-        self.push(body(text_value));
+        self.push(plate::line(text_value, BODY, TEXT));
     }
 
     fn hint(&mut self, text_value: &str, size: f32) {
         self.chrome.note_hint();
-        self.push(
-            text(text_value.to_owned())
-                .size(size)
-                .color(ink(MUTED))
-                .width(Length::Fill)
-                .wrapping(iced::widget::text::Wrapping::Word),
-        );
+        self.push(plate::hint(text_value, size));
     }
 
     fn space(&mut self, amount: f32) {
@@ -494,9 +539,11 @@ impl Surface for Face<'_> {
     fn button(&mut self, label: &str, enabled: bool) -> bool {
         let id = self.chrome.alloc();
         let pressed = enabled && self.chrome.pressed.get() == Some(id);
-        let mut widget = button(body(label).width(Length::Shrink))
-            .padding([4.0, 10.0])
-            .style(move |_theme, _status| button_look(enabled));
+        let mut widget = button(plate::button_face(label, enabled))
+            .width(Length::Fixed(plate::button_width(label)))
+            .height(Length::Fixed(BUTTON_HEIGHT))
+            .padding(0.0)
+            .style(|_theme, _status| button_look());
         if enabled {
             widget = widget.on_press(Message::Press(id));
         }
@@ -507,6 +554,7 @@ impl Surface for Face<'_> {
     fn row(&mut self, body: impl FnOnce(&mut Self)) {
         let mut nested = Face {
             chrome: self.chrome,
+            shared: self.shared.clone(),
             children: Vec::new(),
         };
         body(&mut nested);
@@ -521,10 +569,12 @@ impl Surface for Face<'_> {
     fn split_two(&mut self, body: impl FnOnce(&mut Self, &mut Self)) {
         let mut left = Face {
             chrome: self.chrome,
+            shared: self.shared.clone(),
             children: Vec::new(),
         };
         let mut right = Face {
             chrome: self.chrome,
+            shared: self.shared.clone(),
             children: Vec::new(),
         };
         body(&mut left, &mut right);
@@ -562,7 +612,7 @@ impl Surface for Face<'_> {
         let fraction = param.modulated_normalized_value();
         self.push(
             column([
-                body(label).into(),
+                plate::line(label, BODY, TEXT).into(),
                 row([
                     iced::widget::canvas(Track {
                         ptr: param.as_ptr(),
@@ -571,12 +621,9 @@ impl Surface for Face<'_> {
                     .width(track)
                     .height(Length::Fixed(TRACK_HEIGHT))
                     .into(),
-                    text(param.to_string())
-                        .size(BODY)
-                        .color(ink(TEXT))
+                    container(plate::readout(&param.to_string()))
                         .width(readout)
                         .align_x(iced::alignment::Horizontal::Right)
-                        .wrapping(iced::widget::text::Wrapping::None)
                         .into(),
                 ])
                 .spacing(ROW_GAP)
@@ -589,37 +636,24 @@ impl Surface for Face<'_> {
         );
     }
 
-    fn progress(&mut self, fraction: f32, text_value: &str) {
-        let mut painter = MarkPainter::new(self.chrome.rent_marks());
-        let rect = Rect::from_min_size(Point { x: 0.0, y: 0.0 }, VIRTUAL_WIDTH, METER_HEIGHT);
-        painter.fill(rect, 4.0, TRACK);
-        let width = (fraction.clamp(0.0, 1.0) * VIRTUAL_WIDTH).max(0.0);
-        if width >= 0.5 {
-            painter.fill(
-                Rect::from_min_size(Point { x: 0.0, y: 0.0 }, width, METER_HEIGHT),
-                4.0,
-                ACCENT,
-            );
-        }
-        painter.finish();
-        let fingerprint = mix(painter.fingerprint, METER_HEIGHT.to_bits() as u64);
-        let overlay_fp = painter.overlay_fp;
-        let marks = self.chrome.resolve_marks(fingerprint, painter.marks);
+    fn progress(&mut self, _fraction: f32, _text_value: &str) {
+        // The numbers passed in are the values from the last view. The meter
+        // reads the atomic itself, including on frames that do not rebuild.
         self.push(
-            stack([
-                marks_canvas(marks, None, VIRTUAL_WIDTH, None, fingerprint, overlay_fp).into(),
-                text(text_value.to_owned())
-                    .size(BODY)
-                    .color(ink(TEXT))
-                    .width(Length::Fill)
-                    .height(Length::Fixed(METER_HEIGHT))
-                    .align_x(iced::alignment::Horizontal::Center)
-                    .align_y(iced::alignment::Vertical::Center)
-                    .into(),
-            ])
+            iced::widget::canvas(Meter {
+                shared: self.shared.clone(),
+            })
             .width(Length::Fill)
             .height(Length::Fixed(METER_HEIGHT)),
         );
+    }
+
+    fn animate_wave(&mut self, frames: u32) {
+        self.chrome.pending_wave.set(Some(frames));
+    }
+
+    fn animate_lane(&mut self, steps: u16) {
+        self.chrome.pending_lane.set(Some(steps));
     }
 
     fn canvas<'a, R>(
@@ -644,15 +678,27 @@ impl Surface for Face<'_> {
                 .and_then(|(stored, x, y)| (stored == id).then_some(Point { x, y }))
         });
         let rect = Rect::from_min_size(Point { x: 0.0, y: 0.0 }, virtual_w, height);
-        let mut painter = MarkPainter::new(self.chrome.rent_marks());
+        let mut painter = MarkPainter::new(Vec::new());
         let result = draw(rect, &mut painter, click);
         painter.finish();
         let mut fingerprint = mix(painter.fingerprint, virtual_w.to_bits() as u64);
         fingerprint = mix(fingerprint, height.to_bits() as u64);
-        let overlay_fp = painter.overlay_fp;
         let overlay = painter.overlay.take();
         let marks = self.chrome.resolve_marks(fingerprint, painter.marks);
-        let mut widget = marks_canvas(marks, overlay, virtual_w, id, fingerprint, overlay_fp);
+        let live = if let Some(frames) = self.chrome.pending_wave.take() {
+            Some(Live::Wave {
+                shared: self.shared.clone(),
+                frames,
+            })
+        } else if let Some(steps) = self.chrome.pending_lane.take() {
+            Some(Live::Lane {
+                shared: self.shared.clone(),
+                steps,
+            })
+        } else {
+            None
+        };
+        let mut widget = marks_canvas(marks, overlay, virtual_w, id, fingerprint, live);
         widget = match breadth {
             Breadth::Fixed(width) => widget.width(Length::Fixed(width)),
             Breadth::Fill => widget.width(Length::Fill),
@@ -675,30 +721,20 @@ impl Face<'_> {
     }
 }
 
-fn body(value: impl Into<String>) -> iced::widget::Text<'static, Theme, Renderer> {
-    text(value.into())
-        .size(BODY)
-        .color(ink(TEXT))
-        .width(Length::Fill)
-        .wrapping(iced::widget::text::Wrapping::Word)
-}
-
-fn button_look(enabled: bool) -> iced::widget::button::Style {
+fn button_look() -> iced::widget::button::Style {
+    // The face is a quad in the frame batch. A style background would be a second one.
     iced::widget::button::Style {
-        background: Some(iced::Background::Color(ink(if enabled {
-            BUTTON
-        } else {
-            BUTTON_OFF
-        }))),
-        text_color: ink(if enabled { TEXT } else { MUTED }),
+        background: None,
+        text_color: ink(TEXT),
         ..iced::widget::button::Style::default()
     }
 }
 
 fn paper(_theme: &Theme) -> iced::widget::container::Style {
+    // The window clears to PAPER. Another full-window quad would upload every frame.
     iced::widget::container::Style {
         text_color: Some(ink(TEXT)),
-        background: Some(iced::Background::Color(ink(PAPER))),
+        background: None,
         ..iced::widget::container::Style::default()
     }
 }
@@ -738,9 +774,11 @@ mod tests {
 
     fn render_editor(editor: &mut SonomoriEditor, chrome: &Chrome) {
         chrome.begin_frame();
+        let shared = editor.shared();
         let gui = editor.gui();
         let mut face = super::Face {
             chrome,
+            shared,
             children: Vec::new(),
         };
         if let Some(gui) = gui {
@@ -1042,6 +1080,28 @@ mod tests {
         assert_eq!(fx.params.density.value(), start);
         assert!(fx.chrome.drag.get().is_none());
         assert_eq!(fx.dummy.ends.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_repeated_canvas_keeps_its_marks() {
+        use super::marks::Mark;
+        use crate::ui::Color;
+
+        let chrome = Chrome::new();
+        let cell = || Mark::Fill {
+            x: 1.0,
+            y: 2.0,
+            w: 3.0,
+            h: 4.0,
+            radius: 0.0,
+            color: Color::rgb(232, 168, 74),
+        };
+        chrome.begin_frame();
+        let first = chrome.resolve_marks(11, vec![cell()]);
+        assert_eq!(first.len(), 1);
+        chrome.begin_frame();
+        let second = chrome.resolve_marks(11, vec![cell()]);
+        assert_eq!(second.len(), 1);
     }
 
     #[test]

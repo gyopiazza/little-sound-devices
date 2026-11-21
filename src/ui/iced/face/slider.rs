@@ -1,12 +1,12 @@
-use std::cell::Cell;
-
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::ParamPtr;
 use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::{self, Rectangle, Renderer, Theme};
 
-use super::marks::fill_round;
-use super::{ACCENT, Chrome, Message, TRACK, TRACK_HEIGHT};
+use super::scene;
+use crate::ui::{ACCENT, TRACK};
+
+use super::{Chrome, Message, TRACK_HEIGHT};
 
 const GRANULAR_DRAG: f32 = 0.0015;
 
@@ -47,8 +47,6 @@ pub(super) struct Track {
 pub(super) struct TrackState {
     dragging: bool,
     previous: Option<iced::core::mouse::Click>,
-    cache: canvas::Cache,
-    fraction_bits: Cell<u32>,
 }
 
 impl canvas::Program<Message, Theme, Renderer> for Track {
@@ -138,26 +136,26 @@ impl canvas::Program<Message, Theme, Renderer> for Track {
 
     fn draw(
         &self,
-        state: &TrackState,
-        renderer: &Renderer,
+        _state: &TrackState,
+        _renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let bits = self.fraction.clamp(0.0, 1.0).to_bits();
-        if state.fraction_bits.get() != bits {
-            state.cache.clear();
-            state.fraction_bits.set(bits);
+        let radius = TRACK_HEIGHT * 0.5;
+        scene::quad(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            radius,
+            TRACK,
+        );
+        let fill_w = (self.fraction.clamp(0.0, 1.0) * bounds.width).max(0.0);
+        if fill_w >= 0.5 {
+            scene::quad(bounds.x, bounds.y, fill_w, bounds.height, radius, ACCENT);
         }
-        let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            let radius = TRACK_HEIGHT * 0.5;
-            fill_round(frame, 0.0, 0.0, bounds.width, bounds.height, radius, TRACK);
-            let fill_w = (self.fraction.clamp(0.0, 1.0) * bounds.width).max(0.0);
-            if fill_w >= 0.5 {
-                fill_round(frame, 0.0, 0.0, fill_w, bounds.height, radius, ACCENT);
-            }
-        });
-        vec![geometry]
+        Vec::new()
     }
 
     fn mouse_interaction(

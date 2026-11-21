@@ -1,9 +1,10 @@
 //! The iced editor.
 //!
 //! wgpu only: the software renderer redraws the whole window on macOS and
-//! spikes the CPU while the playhead moves. The window is not redrawn unless
-//! the audio thread (or a gesture) sets the flag. The poll is only how long
-//! that flag can wait before the editor paints.
+//! spikes the CPU while the playhead moves. The poll is the frame period while
+//! the playhead or the meter is moving. `always_redraw` stays off: vsync is
+//! off, so an uncapped redraw would spin. A still picture does not request a
+//! frame, and the timer draw is skipped.
 
 mod face;
 
@@ -21,8 +22,8 @@ use crate::editor::SonomoriEditor;
 
 use face::{Screen, window_style};
 
-/// Longest a playhead step waits before the editor paints it.
-const POLL: Duration = Duration::from_millis(30);
+/// One frame at 60 Hz. This is the present cap while the picture is moving.
+const POLL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
 pub type EditorState = IcedEditorState;
 pub type Repaint = PollSubNotifier;

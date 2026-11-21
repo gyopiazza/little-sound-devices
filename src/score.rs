@@ -417,6 +417,88 @@ pub fn step_at(beats: f64, swing: f64, steps: usize, steps_per_quarter: usize) -
     index.min(steps - 1)
 }
 
+/// Continuous step position for the same grid `step_at` quantizes.
+///
+/// The result stays in `0..steps`. Its floor is the step that is sounding,
+/// including swing, so a cursor can move inside the step instead of jumping.
+pub fn step_cursor(beats: f64, swing: f64, steps: usize, steps_per_quarter: usize) -> f64 {
+    let steps = steps.max(1);
+    let per_quarter = steps_per_quarter.max(1);
+    let pattern_beats = steps as f64 / per_quarter as f64;
+    let phase = beats.rem_euclid(pattern_beats);
+    let swing = swing.clamp(f64::from(SWING_MIN), f64::from(SWING_MAX));
+    let cursor = if per_quarter.is_multiple_of(2) {
+        even_cursor(phase, per_quarter, swing)
+    } else {
+        odd_cursor(phase, per_quarter, swing)
+    };
+    cursor.clamp(0.0, steps as f64 - 1.0e-4)
+}
+
+/// `step_cursor` as an `f32` whose floor is still that step.
+///
+/// The value sits just below the next integer. Casting the `f64` straight to
+/// `f32` rounds those positions up and the playhead lights the wrong cell.
+pub(crate) fn cursor_f32(cursor: f64) -> f32 {
+    if cursor < 0.0 {
+        return -1.0;
+    }
+    let step = cursor.floor();
+    let base = step as f32;
+    let narrow = base + (cursor - step) as f32;
+    if narrow >= base + 1.0 {
+        (base + 1.0).next_down()
+    } else {
+        narrow
+    }
+}
+
+fn even_cursor(phase: f64, per_quarter: usize, swing: f64) -> f64 {
+    let pairs = phase * (per_quarter as f64 / 2.0);
+    let pair = pairs.floor();
+    let frac = pairs - pair;
+    if frac < swing {
+        place_in_step(pair * 2.0, frac / swing.max(1.0e-6))
+    } else {
+        place_in_step(pair * 2.0 + 1.0, (frac - swing) / (1.0 - swing).max(1.0e-6))
+    }
+}
+
+fn odd_cursor(phase: f64, per_quarter: usize, swing: f64) -> f64 {
+    let quarter = phase.floor();
+    let frac = phase - quarter;
+    let n = per_quarter as f64;
+    let mut start = 0.0;
+    for step in 1..per_quarter {
+        let next = if step.is_multiple_of(2) {
+            step as f64 / n
+        } else {
+            ((step - 1) as f64 + 2.0 * swing) / n
+        };
+        if frac < next {
+            let span = (next - start).max(1.0e-9);
+            return place_in_step(quarter * n + (step - 1) as f64, (frac - start) / span);
+        }
+        start = next;
+    }
+    let span = (1.0 - start).max(1.0e-9);
+    place_in_step(
+        quarter * n + (per_quarter - 1) as f64,
+        (frac - start) / span,
+    )
+}
+
+/// `along` is 0 at the start of `step` and 1 at the next one. Adding them can
+/// round onto the next integer, which would light the wrong cell.
+fn place_in_step(step: f64, along: f64) -> f64 {
+    let cursor = step + along.clamp(0.0, 1.0);
+    if cursor >= step + 1.0 {
+        (step + 1.0).next_down()
+    } else {
+        cursor
+    }
+}
+
 /// Delay each odd note inside the quarter. Even onsets, including the next
 /// downbeat, stay where the straight grid put them.
 fn odd_division_step(phase: f64, per_quarter: usize, swing: f64) -> usize {
@@ -441,6 +523,42 @@ fn odd_division_step(phase: f64, per_quarter: usize, swing: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_floor_is_the_sounding_step() {
+        let grids = [
+            (0.5_f64, 16_usize, 4_usize),
+            (0.66, 16, 4),
+            (0.5, 12, 3),
+            (0.75, 12, 3),
+            (0.5, 6, 2),
+            (0.75, 7, 2),
+        ];
+        for (swing, steps, per) in grids {
+            let mut previous = 0.0;
+            for index in 0..2_000 {
+                let beats = index as f64 / 200.0;
+                let cursor = step_cursor(beats, swing, steps, per);
+                let step = step_at(beats, swing, steps, per);
+                assert!(
+                    (0.0..steps as f64).contains(&cursor),
+                    "cursor {cursor} left the grid at {beats}"
+                );
+                assert_eq!(cursor.floor() as usize, step, "swing {swing} beats {beats}");
+                assert_eq!(
+                    cursor_f32(cursor).floor() as usize,
+                    step,
+                    "f32 swing {swing} beats {beats}"
+                );
+                let wrapped = cursor + 0.05 < previous;
+                assert!(
+                    cursor + 1.0e-6 >= previous || wrapped,
+                    "cursor moved backwards at {beats}"
+                );
+                previous = cursor;
+            }
+        }
+    }
 
     #[test]
     fn straight_grid_lands_on_sixteenths() {

@@ -16,7 +16,7 @@ use crate::score::{Lane, Pattern};
 use crate::session::{LoadStatus, Shared, Snapshot};
 use crate::ui::{Breadth, Color, MUTED, Painter, Point, Rect, Sense, Surface, TRACK};
 
-fn lane_color(lane: Lane) -> Color {
+pub(crate) fn lane_color(lane: Lane) -> Color {
     match lane {
         Lane::Low => Color::rgb(232, 168, 74),
         Lane::Mid => Color::rgb(224, 92, 78),
@@ -245,6 +245,10 @@ impl SonomoriEditor {
         &self.path_input
     }
 
+    pub(crate) fn shared(&self) -> Shared {
+        self.shared.clone()
+    }
+
     /// Inputs of the waveform, transport, and sliders. The playhead is not one
     /// of them: it moves every step and is drawn on its own.
     pub(crate) fn chrome_key(&mut self) -> u64 {
@@ -464,6 +468,7 @@ impl SonomoriEditor {
                 );
                 ui.label(lane_name(lane));
             });
+            ui.animate_lane(shown.steps as u16);
             ui.canvas(Breadth::Fill, 22.0, Sense::Click, |rect, painter, click| {
                 if let Some(pointer) = click
                     && shown.steps > 0
@@ -669,6 +674,7 @@ fn paint_waveform(
     snapshot: &Snapshot,
     preview_tx: &mut rtrb::Producer<u32>,
 ) {
+    ui.animate_wave(sample.len() as u32);
     ui.canvas(
         Breadth::Fill,
         128.0,
