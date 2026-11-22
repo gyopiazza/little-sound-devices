@@ -5,6 +5,9 @@
 //! virtual width and replayed into one canvas frame, with X scaled to the
 //! laid-out width and stroke widths left in pixels. Slider tracks are a
 //! separate canvas so a drag that leaves the 14 px track still moves.
+//!
+//! The page is a column of panels from `crate::ui::iced::kit`. Output is a
+//! small rotary from that kit. The other parameters stay on tracks.
 
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
@@ -22,6 +25,9 @@ use crate::editor::SonomoriEditor;
 use crate::session::Shared;
 use crate::ui::{Breadth, Color, Point, Rect, Sense, Surface};
 
+use super::kit;
+
+mod knob;
 mod marks;
 mod motion;
 mod plate;
@@ -35,7 +41,6 @@ use slider::{DragMem, SliderEvent, Track, apply_slider};
 
 const COLUMN_GAP: f32 = 6.0;
 const ROW_GAP: f32 = 8.0;
-const PADDING: f32 = 8.0;
 const READOUT_WIDTH: f32 = 84.0;
 const TRACK_HEIGHT: f32 = 14.0;
 const METER_HEIGHT: f32 = 16.0;
@@ -46,7 +51,6 @@ const BODY: f32 = 13.0;
 const HEADING: f32 = 20.0;
 
 const TEXT: Color = Color::rgb(232, 232, 236);
-const PAPER: Color = Color::rgb(24, 24, 27);
 const BUTTON: Color = Color::rgb(46, 48, 54);
 const BUTTON_OFF: Color = Color::rgb(36, 38, 42);
 
@@ -89,6 +93,7 @@ struct Chrome {
     pressed: Cell<Option<u32>>,
     canvas: Cell<Option<(u32, f32, f32)>>,
     drag: Cell<Option<DragMem>>,
+    knob_drag: Cell<Option<knob::Drag>>,
     shift: Cell<bool>,
     command: Cell<bool>,
     wants_frame: Cell<bool>,
@@ -114,6 +119,7 @@ pub(super) enum Message {
     Mods(iced::keyboard::Modifiers),
     Slider(SliderEvent),
     Canvas { id: u32, x: f32, y: f32 },
+    Knob(knob::Msg),
 }
 
 #[cfg(test)]
@@ -121,6 +127,7 @@ pub(super) enum Message {
 struct LayoutLog {
     readouts: Vec<Length>,
     tracks: Vec<Length>,
+    knobs: u32,
     hint: bool,
 }
 
@@ -153,6 +160,11 @@ impl Screen {
             Message::Slider(event) => {
                 if let Some(gui) = self.editor.borrow().gui() {
                     apply_slider(&gui, &self.chrome, event);
+                }
+            }
+            Message::Knob(event) => {
+                if let Some(gui) = self.editor.borrow().gui() {
+                    knob::apply(&gui, &self.chrome, event);
                 }
             }
             Message::Canvas { id, x, y } => self.chrome.canvas.set(Some((id, x, y))),
@@ -193,18 +205,20 @@ impl Screen {
         let pattern = self.with_editor(|editor, face| editor.paint_grid(face));
         let readout = self.with_editor(|editor, face| editor.paint_readout(face));
 
-        let mut children = Vec::with_capacity(pattern.len() + readout.len() + 2);
-        children.push(top.into());
-        children.extend(pattern);
-        children.push(sliders.into());
-        children.extend(readout);
-
+        // Four cards. The kit draws the fill, the corner, and the top line.
+        // Playback still skips this function, so the cards are not rebuilt
+        // on a playhead step.
         let root = container(
-            column(children)
-                .spacing(COLUMN_GAP)
-                .padding(PADDING)
-                .width(Length::Fill)
-                .height(Length::Fill),
+            column([
+                kit::panel(top),
+                kit::panel(column(pattern).spacing(COLUMN_GAP).width(Length::Fill)),
+                kit::panel(sliders),
+                kit::panel(column(readout).spacing(COLUMN_GAP).width(Length::Fill)),
+            ])
+            .spacing(kit::SPACE.gap)
+            .padding(kit::SPACE.page)
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -371,9 +385,11 @@ fn write_stats() {
 }
 
 pub(super) fn window_style(_state: &Screen, _theme: &Theme) -> iced::theme::Style {
+    // The window clears to the kit canvas. A second full-window quad would
+    // upload every frame. Panels paint their own fills on top of this.
     iced::theme::Style {
-        background_color: ink(PAPER),
-        text_color: ink(TEXT),
+        background_color: kit::PALETTE.canvas,
+        text_color: kit::PALETTE.text,
     }
 }
 
@@ -398,6 +414,7 @@ impl Chrome {
             pressed: Cell::new(None),
             canvas: Cell::new(None),
             drag: Cell::new(None),
+            knob_drag: Cell::new(None),
             shift: Cell::new(false),
             command: Cell::new(false),
             wants_frame: Cell::new(false),
@@ -480,6 +497,13 @@ impl Chrome {
         let _ = (readout, track);
     }
 
+    fn note_knob(&self) {
+        #[cfg(test)]
+        {
+            self.log.borrow_mut().knobs += 1;
+        }
+    }
+
     fn note_hint(&self) {
         #[cfg(test)]
         {
@@ -493,6 +517,7 @@ impl LayoutLog {
     fn clear(&mut self) {
         self.readouts.clear();
         self.tracks.clear();
+        self.knobs = 0;
         self.hint = false;
     }
 }
@@ -636,6 +661,37 @@ impl Surface for Face<'_> {
         );
     }
 
+    fn param_knob<P: Param>(&mut self, label: &str, param: &P, _setter: &ParamSetter<'_>) {
+        self.chrome.note_knob();
+        let fraction = param.modulated_normalized_value();
+        let ptr = param.as_ptr();
+        let readout = param.to_string();
+        self.push(
+            column([
+                plate::line(label, BODY, TEXT).into(),
+                row([
+                    kit::knob(
+                        fraction,
+                        kit::KnobSize::Small,
+                        kit::Track::Ticks,
+                        move |gesture| Message::Knob(knob::Msg { ptr, gesture }),
+                    )
+                    .into(),
+                    container(plate::readout(&readout))
+                        .width(Length::Fixed(READOUT_WIDTH))
+                        .align_x(iced::alignment::Horizontal::Right)
+                        .into(),
+                ])
+                .spacing(ROW_GAP)
+                .width(Length::Fill)
+                .align_y(iced::alignment::Vertical::Center)
+                .into(),
+            ])
+            .spacing(2.0)
+            .width(Length::Fill),
+        );
+    }
+
     fn progress(&mut self, _fraction: f32, _text_value: &str) {
         // The numbers passed in are the values from the last view. The meter
         // reads the atomic itself, including on frames that do not rebuild.
@@ -731,7 +787,8 @@ fn button_look() -> iced::widget::button::Style {
 }
 
 fn paper(_theme: &Theme) -> iced::widget::container::Style {
-    // The window clears to PAPER. Another full-window quad would upload every frame.
+    // The window already clears to the kit canvas. This container only
+    // carries the column of panels.
     iced::widget::container::Style {
         text_color: Some(ink(TEXT)),
         background: None,
@@ -768,7 +825,9 @@ mod tests {
     use crate::params::SonomoriParams;
     use crate::session::{Shared, Snapshot};
 
+    use super::super::kit::Gesture;
     use super::Chrome;
+    use super::knob::{self, Msg as KnobMsg};
     use super::marks::{scale_x, unscale_x};
     use super::slider::{SliderEvent, apply_slider};
 
@@ -888,8 +947,16 @@ mod tests {
             apply_slider(&self.gui, &self.chrome, event);
         }
 
+        fn turn(&self, event: KnobMsg) {
+            knob::apply(&self.gui, &self.chrome, event);
+        }
+
         fn density(&self) -> ParamPtr {
             self.params.density.as_ptr()
+        }
+
+        fn output(&self) -> ParamPtr {
+            self.params.output.as_ptr()
         }
     }
 
@@ -898,7 +965,8 @@ mod tests {
         let mut fx = fixture();
         render_editor(&mut fx.editor, &fx.chrome);
         let log = fx.chrome.log.borrow();
-        assert_eq!(log.readouts.len(), 14);
+        assert_eq!(log.readouts.len(), 13);
+        assert_eq!(log.knobs, 1, "output is the rotary");
         assert!(log.hint, "the hint was not built");
         assert!(
             log.readouts
@@ -1080,6 +1148,84 @@ mod tests {
         assert_eq!(fx.params.density.value(), start);
         assert!(fx.chrome.drag.get().is_none());
         assert_eq!(fx.dummy.ends.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn dragging_output_leaves_density() {
+        let fx = fixture();
+        let before = fx.params.output.value();
+        let density = fx.params.density.value();
+        let ptr = fx.output();
+        fx.turn(KnobMsg {
+            ptr,
+            gesture: Gesture::Started,
+        });
+        fx.turn(KnobMsg {
+            ptr,
+            gesture: Gesture::Changed(0.25),
+        });
+        fx.turn(KnobMsg {
+            ptr,
+            gesture: Gesture::Ended,
+        });
+        let now = fx.params.output.modulated_normalized_value();
+        assert!(
+            (now - 0.25).abs() < 0.02,
+            "a knob change left output at {now}"
+        );
+        assert!(
+            (fx.params.output.value() - before).abs() > 0.01,
+            "output did not move"
+        );
+        assert_eq!(fx.params.density.value(), density);
+        assert_eq!(fx.dummy.begins.load(Ordering::Relaxed), 1);
+        assert_eq!(fx.dummy.ends.load(Ordering::Relaxed), 1);
+        assert!(fx.chrome.knob_drag.get().is_none());
+    }
+
+    #[test]
+    fn escape_on_the_knob_restores_the_press() {
+        let fx = fixture();
+        let start = fx.params.output.value();
+        let ptr = fx.output();
+        fx.turn(KnobMsg {
+            ptr,
+            gesture: Gesture::Started,
+        });
+        fx.turn(KnobMsg {
+            ptr,
+            gesture: Gesture::Changed(0.1),
+        });
+        assert!((fx.params.output.value() - start).abs() > 0.01);
+        fx.turn(KnobMsg {
+            ptr,
+            gesture: Gesture::Cancelled,
+        });
+        assert_eq!(fx.params.output.value(), start);
+        assert!(fx.chrome.knob_drag.get().is_none());
+        assert_eq!(fx.dummy.ends.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fx.params.density.value(),
+            fx.params.density.default_plain_value()
+        );
+    }
+
+    #[test]
+    fn resetting_the_knob_closes_the_gesture() {
+        let fx = fixture();
+        unsafe { fx.params.output._internal_set_plain_value(0.1) };
+        let ptr = fx.output();
+        fx.turn(KnobMsg {
+            ptr,
+            gesture: Gesture::Reset,
+        });
+        assert_eq!(
+            fx.params.output.value(),
+            fx.params.output.default_plain_value()
+        );
+        assert_eq!(fx.dummy.begins.load(Ordering::Relaxed), 1);
+        assert_eq!(fx.dummy.ends.load(Ordering::Relaxed), 1);
+        assert!(fx.chrome.knob_drag.get().is_none());
     }
 
     #[test]

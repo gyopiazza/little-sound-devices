@@ -157,6 +157,11 @@ pub trait Surface: Sized {
     fn split_two(&mut self, body: impl FnOnce(&mut Self, &mut Self));
     fn text_field(&mut self, text: &mut String, hint: &str, width: f32);
     fn param_slider<P: Param>(&mut self, label: &str, param: &P, setter: &ParamSetter<'_>);
+
+    /// Rotary control for one parameter. The backend draws it and reports the
+    /// normalized value. A gesture still opens and closes on the host, the
+    /// same way [`param_slider`](Self::param_slider) does.
+    fn param_knob<P: Param>(&mut self, label: &str, param: &P, setter: &ParamSetter<'_>);
     fn progress(&mut self, fraction: f32, text: &str);
 
     /// The next `canvas` is the waveform. `frames` is the loaded sample length.

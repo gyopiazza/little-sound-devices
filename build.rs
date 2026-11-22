@@ -38,10 +38,7 @@ fn main() {
     }
     let Some(cfg) = choice else {
         let names: Vec<&str> = BACKENDS.iter().map(|(needle, _)| *needle).collect();
-        panic!(
-            "src/ui/ui.rs must set BACKEND to {}",
-            names.join(", ")
-        );
+        panic!("src/ui/ui.rs must set BACKEND to {}", names.join(", "));
     };
     println!("cargo:rustc-cfg={cfg}");
 }

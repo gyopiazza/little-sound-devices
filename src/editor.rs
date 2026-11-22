@@ -511,7 +511,9 @@ impl SonomoriEditor {
                 "Audition tempo"
             };
             right.param_slider(tempo_label, &params.tempo, setter);
-            right.param_slider("Output", &params.output, setter);
+            // The level is the first rotary. The other parameters stay on
+            // tracks until the rest of the controls move over.
+            right.param_knob("Output", &params.output, setter);
         });
     }
 

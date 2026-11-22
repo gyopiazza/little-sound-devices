@@ -7,6 +7,7 @@
 //! frame, and the timer draw is skipped.
 
 mod face;
+mod kit;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,7 +74,7 @@ pub fn open(
                 Screen::update,
                 Screen::view,
             )
-            .antialiasing(false)
+            .antialiasing(true)
             .theme(Theme::Dark)
             .style(window_style)
             .subscription(Screen::subscription)

@@ -1,0 +1,292 @@
+//! Numbers and colors shared by the chrome widgets.
+//!
+//! A new control reads these instead of picking its own hex. The face that
+//! still draws labels and sliders keeps its own constants until those pieces
+//! move here.
+//!
+//! Panel and knob colors are the Figma components `Panel` (`1:8`) and `Knob`
+//! (`1:60`). Floats are the paint values from the file, straight sRGB. The
+//! renderer premultiplies, so these stay unmultiplied.
+
+use nice_plug_iced::iced::Color;
+
+/// Page, gap, and the padding inside a panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui::iced) struct Space {
+    pub page: f32,
+    pub gap: f32,
+    pub panel: f32,
+}
+
+pub(in crate::ui::iced) const SPACE: Space = Space {
+    page: 8.0,
+    gap: 8.0,
+    panel: 10.0,
+};
+
+/// Corner radius of a panel. The Figma base rectangle is 10.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Radii {
+    pub panel: f32,
+}
+
+pub(super) const RADII: Radii = Radii { panel: 10.0 };
+
+/// Inside stroke of a panel, in pixels. Figma stroke weight, aligned inside.
+pub(super) const PANEL_STROKE: f32 = 2.0;
+
+/// Where the panel stroke has faded out, as a fraction of the card height.
+///
+/// Figma linear stop on the base rectangle: opaque at the top, clear at
+/// `0.34134498` of the height. The rest of the stroke is invisible.
+pub(super) const PANEL_STROKE_FADE: f32 = 0.3413449823856354;
+
+/// Colors. Straight sRGB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui::iced) struct Palette {
+    /// Window fill behind the panels.
+    pub canvas: Color,
+    /// Panel fill. Figma base `rgb(0.2, 0.2, 0.2)`.
+    pub surface: Color,
+    /// Panel stroke at the top edge, before it fades.
+    pub panel_stroke: Color,
+    pub text: Color,
+    pub muted: Color,
+    /// Lit ticks and other active marks.
+    pub accent: Color,
+    /// Black ring under the knob face. Figma layer `Hole`.
+    pub knob_hole: Color,
+    /// Knob face. Same gray as the panel fill in the file.
+    pub knob_face: Color,
+    /// Face stroke. Opaque at the up-left and down-right poles.
+    pub knob_edge: Color,
+    /// Hard inner light on the hole. Figma inner shadow color.
+    pub knob_hole_light: Color,
+    /// The capsule on the knob face. Figma layer `Indicator`.
+    pub knob_mark: Color,
+    /// Drop shadow under the hole. Black at 35%.
+    pub knob_shadow: Color,
+    /// Hard lip just above the hole. Offset `(0, -1)`, blur `0`, alpha `0.25`.
+    pub knob_hole_lip: Color,
+    /// A tick the value has not reached.
+    pub tick: Color,
+}
+
+pub(in crate::ui::iced) const PALETTE: Palette = Palette {
+    canvas: Color::from_rgba8(18, 18, 20, 1.0),
+    surface: Color::from_rgb(0.2, 0.2, 0.2),
+    panel_stroke: Color::from_rgb(0.2773505747318268, 0.2773505747318268, 0.2773505747318268),
+    text: Color::from_rgba8(232, 232, 236, 1.0),
+    muted: Color::from_rgba8(140, 144, 150, 1.0),
+    accent: Color::from_rgba8(255, 90, 36, 1.0),
+    knob_hole: Color::from_rgb(0.0470588244497776, 0.0470588244497776, 0.0470588244497776),
+    knob_face: Color::from_rgb(0.2, 0.2, 0.2),
+    knob_edge: Color::from_rgb(0.2862745225429535, 0.2862745225429535, 0.2862745225429535),
+    knob_hole_light: Color::from_rgb(
+        0.20972473919391632,
+        0.20972473919391632,
+        0.20972473919391632,
+    ),
+    knob_mark: Color::from_rgb(
+        0.40784314274787903,
+        0.40784314274787903,
+        0.40784314274787903,
+    ),
+    knob_shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+    knob_hole_lip: Color::from_rgba(
+        0.21800509095191956,
+        0.217993825674057,
+        0.217993825674057,
+        0.25,
+    ),
+    tick: Color::from_rgba8(110, 110, 118, 1.0),
+};
+
+/// Full-scale drag, in pixels, and the shift-drag rate.
+///
+/// Shift matches the slider: `0.0015` of the normalized range per pixel.
+pub(super) const FINE_PER_PX: f32 = 0.0015;
+
+/// Figma `Knob` component. The hole is the black disc. The face sits inside
+/// it. Dashes are not in the file; they are drawn outside the hole.
+pub(super) const FIGMA_HOLE: f32 = 299.0;
+pub(super) const FIGMA_FACE: f32 = 271.0;
+pub(super) const FIGMA_FACE_STROKE: f32 = 3.0;
+pub(super) const FIGMA_INDICATOR_LENGTH: f32 = 60.0;
+pub(super) const FIGMA_INDICATOR_THICKNESS: f32 = 20.0;
+/// Center of the indicator, measured from the hole center.
+///
+/// The rectangle sits at `(190, 114)` with size `60×20` before its rotation,
+/// so its center is `(220, 124)`. The hole center is `(149.5, 149.5)`.
+pub(super) const FIGMA_INDICATOR_DISTANCE: f32 = 74.96999;
+/// Inner shadow on the hole: offset `(0, -4)`, spread `-1`, blur `0`.
+pub(super) const FIGMA_HOLE_LIGHT_OFFSET_Y: f32 = -4.0;
+pub(super) const FIGMA_HOLE_LIGHT_SPREAD: f32 = -1.0;
+/// Drop shadow on the hole: offset `(0, 3)`, blur `6`, spread `0`.
+pub(super) const FIGMA_SHADOW_OFFSET_Y: f32 = 3.0;
+pub(super) const FIGMA_SHADOW_BLUR: f32 = 6.0;
+/// Hard lip above the hole: offset `(0, -1)`, blur `0`.
+pub(super) const FIGMA_LIP_OFFSET_Y: f32 = -1.0;
+/// Clear pixels between the hole's edge and the inner end of a tick.
+///
+/// The knob component is 391 px. The hole sits at `(46, 46)`. A 22 px tick
+/// ends 21.5 px outside the hole. Our dashes are shorter; this gap stays.
+pub(super) const FIGMA_RING_GAP: f32 = 21.5;
+
+/// Geometry of one knob size.
+///
+/// `hole` is the black disc. `face` is the gray disc inside it, always
+/// smaller, so the ring shows. `tick_gap` is the clear space between the
+/// hole and our dashes. `diameter` includes that ring. `travel` is the
+/// vertical drag that covers the normalized range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct KnobMetrics {
+    pub diameter: f32,
+    pub hole: f32,
+    pub face: f32,
+    pub face_stroke: f32,
+    pub tick_count: u16,
+    pub tick_length: f32,
+    pub tick_width: f32,
+    pub tick_gap: f32,
+    pub indicator_length: f32,
+    pub indicator_thickness: f32,
+    /// Center of the indicator, measured from the disc center.
+    pub indicator_distance: f32,
+    pub travel: f32,
+}
+
+/// The control mounted on Output.
+///
+/// Same 48 px footprint as the first small knob: a 28 px face, 17 dashes of
+/// 4×1 with a 2 px gap, and the short radial mark. The hole is 34 px, so the
+/// black ring is 3 px all the way around.
+pub(super) const KNOB_SMALL: KnobMetrics = KnobMetrics {
+    diameter: 48.0,
+    hole: 34.0,
+    face: 28.0,
+    face_stroke: 1.5,
+    tick_count: 17,
+    tick_length: 4.0,
+    tick_width: 1.0,
+    tick_gap: 2.0,
+    indicator_length: 8.0,
+    indicator_thickness: 2.0,
+    indicator_distance: 8.5,
+    travel: 96.0,
+};
+
+/// Half-scale of the Figma knob, with the medium dash set.
+pub(super) const KNOB_MEDIUM: KnobMetrics = scaled_knob(150.0, 25, 6.0, 1.5, 130.0);
+
+/// The Figma knob. The hole is 299 px. Our dashes sit in the 21.5 px gap.
+pub(super) const KNOB_LARGE: KnobMetrics = scaled_knob(FIGMA_HOLE, 31, 9.0, 2.0, 170.0);
+
+const fn scaled_knob(
+    hole: f32,
+    tick_count: u16,
+    tick_length: f32,
+    tick_width: f32,
+    travel: f32,
+) -> KnobMetrics {
+    let scale = hole / FIGMA_HOLE;
+    let face = FIGMA_FACE * scale;
+    let tick_gap = FIGMA_RING_GAP * scale;
+    KnobMetrics {
+        diameter: diameter_for(hole, tick_gap, tick_length),
+        hole,
+        face,
+        face_stroke: FIGMA_FACE_STROKE * scale,
+        tick_count,
+        tick_length,
+        tick_width,
+        tick_gap,
+        indicator_length: FIGMA_INDICATOR_LENGTH * scale,
+        indicator_thickness: FIGMA_INDICATOR_THICKNESS * scale,
+        indicator_distance: FIGMA_INDICATOR_DISTANCE * scale,
+        travel,
+    }
+}
+
+pub(super) const fn tick_outer(metrics: KnobMetrics) -> f32 {
+    metrics.hole * 0.5 + metrics.tick_gap + metrics.tick_length
+}
+
+const fn diameter_for(hole: f32, tick_gap: f32, tick_length: f32) -> f32 {
+    (hole * 0.5 + tick_gap + tick_length) * 2.0 + 2.0
+}
+
+/// The disc, the pip, and the tick ring all sit inside `diameter`.
+pub(super) const fn metrics_fit(metrics: KnobMetrics) -> bool {
+    let outer = tick_outer(metrics);
+    let scale = metrics.hole / FIGMA_HOLE;
+    let shadow = (FIGMA_SHADOW_OFFSET_Y + FIGMA_SHADOW_BLUR) * scale;
+    metrics.diameter >= outer * 2.0 + 2.0
+        && metrics.hole > metrics.face
+        && metrics.face > 0.0
+        && metrics.tick_gap > shadow
+        && metrics.indicator_distance + metrics.indicator_length * 0.5 < metrics.face * 0.5
+        && metrics.indicator_thickness > 0.0
+        && metrics.tick_count >= 2
+        && metrics.tick_length > 0.0
+        && metrics.tick_width > 0.0
+        && metrics.travel > 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FIGMA_FACE, FIGMA_FACE_STROKE, FIGMA_HOLE, FIGMA_INDICATOR_DISTANCE,
+        FIGMA_INDICATOR_LENGTH, FIGMA_INDICATOR_THICKNESS, FIGMA_RING_GAP, KNOB_LARGE, KNOB_MEDIUM,
+        KNOB_SMALL, metrics_fit,
+    };
+
+    #[test]
+    fn the_three_sizes_grow_and_each_holds_its_ring() {
+        assert!(KNOB_SMALL.diameter < KNOB_MEDIUM.diameter);
+        assert!(KNOB_MEDIUM.diameter < KNOB_LARGE.diameter);
+        assert!(KNOB_SMALL.face < KNOB_MEDIUM.face);
+        assert!(KNOB_MEDIUM.face < KNOB_LARGE.face);
+        assert!(metrics_fit(KNOB_SMALL));
+        assert!(metrics_fit(KNOB_MEDIUM));
+        assert!(metrics_fit(KNOB_LARGE));
+    }
+
+    #[test]
+    fn the_large_knob_is_the_figma_component() {
+        assert_eq!(KNOB_LARGE.hole, FIGMA_HOLE);
+        assert_eq!(KNOB_LARGE.face, FIGMA_FACE);
+        assert_eq!(KNOB_LARGE.face_stroke, FIGMA_FACE_STROKE);
+        assert_eq!(KNOB_LARGE.indicator_length, FIGMA_INDICATOR_LENGTH);
+        assert_eq!(KNOB_LARGE.indicator_thickness, FIGMA_INDICATOR_THICKNESS);
+        assert!((KNOB_LARGE.indicator_distance - FIGMA_INDICATOR_DISTANCE).abs() < 1.0e-3);
+        let dx = 220.0_f32 - 149.5;
+        let dy = 124.0_f32 - 149.5;
+        let distance = (dx * dx + dy * dy).sqrt();
+        assert!((FIGMA_INDICATOR_DISTANCE - distance).abs() < 1.0e-3);
+        assert!((KNOB_LARGE.tick_gap - FIGMA_RING_GAP).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn the_small_knob_keeps_its_original_footprint() {
+        assert_eq!(KNOB_SMALL.diameter, 48.0);
+        assert_eq!(KNOB_SMALL.face, 28.0);
+        assert_eq!(KNOB_SMALL.hole, 34.0);
+        assert_eq!(KNOB_SMALL.tick_count, 17);
+        assert_eq!(KNOB_SMALL.tick_length, 4.0);
+        assert_eq!(KNOB_SMALL.tick_gap, 2.0);
+        let ring = (KNOB_SMALL.hole - KNOB_SMALL.face) * 0.5;
+        assert!((ring - 3.0).abs() < 1.0e-3);
+        assert!(metrics_fit(KNOB_SMALL));
+    }
+
+    #[test]
+    fn every_size_shows_the_hole_clear_of_the_dashes() {
+        for metrics in [KNOB_SMALL, KNOB_MEDIUM, KNOB_LARGE] {
+            let ring = (metrics.hole - metrics.face) * 0.5;
+            assert!(ring > 2.5, "the ring is {ring} px");
+            assert!(metrics.tick_gap > 0.0);
+            assert!(metrics_fit(metrics));
+        }
+    }
+}

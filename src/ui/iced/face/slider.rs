@@ -245,19 +245,19 @@ fn drag_to(gui: &GuiContext, chrome: &Chrome, ptr: ParamPtr, x: f32, width: f32,
 
 /// `ptr` addresses a field of the editor's `SonomoriParams`. The gesture runs
 /// on the GUI thread while that object is alive.
-fn begin(gui: &GuiContext, ptr: ParamPtr) {
+pub(super) fn begin(gui: &GuiContext, ptr: ParamPtr) {
     unsafe { gui.raw_begin_set_parameter(ptr) }
 }
 
-fn end(gui: &GuiContext, ptr: ParamPtr) {
+pub(super) fn end(gui: &GuiContext, ptr: ParamPtr) {
     unsafe { gui.raw_end_set_parameter(ptr) }
 }
 
-fn normalized(ptr: ParamPtr) -> f32 {
+pub(super) fn normalized(ptr: ParamPtr) -> f32 {
     unsafe { ptr.modulated_normalized_value() }
 }
 
-fn set_snapped(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
+pub(super) fn set_snapped(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
     unsafe {
         let plain = ptr.preview_plain(norm);
         if plain != ptr.modulated_plain_value() {
@@ -267,13 +267,13 @@ fn set_snapped(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
     }
 }
 
-fn reset(gui: &GuiContext, ptr: ParamPtr) {
+pub(super) fn reset(gui: &GuiContext, ptr: ParamPtr) {
     unsafe {
         let plain = ptr.default_plain_value();
         gui.raw_set_parameter_normalized(ptr, ptr.preview_normalized(plain));
     }
 }
 
-fn restore(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
+pub(super) fn restore(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
     unsafe { gui.raw_set_parameter_normalized(ptr, norm) }
 }
