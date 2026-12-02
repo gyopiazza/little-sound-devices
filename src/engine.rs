@@ -1,5 +1,5 @@
 use crate::features::MIN_SLICE_SAMPLES;
-use crate::score::{LANES, Lane, MAX_STEPS, Pattern, step_at};
+use crate::score::{LANES, Lane, MAX_STEPS, Pattern, samples_on_step, step_at};
 
 const ATTACK_SAMPLES: u32 = 16;
 const END_FADE_SAMPLES: f64 = 64.0;
@@ -50,15 +50,34 @@ struct DcBlock {
 
 impl DcBlock {
     fn process(&mut self, input: f32) -> f32 {
-        let output = input - self.x1 + 0.995 * self.y1;
+        let output = input - self.x1 + COEFFICIENT * self.y1;
         self.x1 = input;
         self.y1 = output;
         if output.abs() < 1.0e-20 { 0.0 } else { output }
     }
+
+    /// `frames` samples of silence, matching `process(0.0)` called that many times.
+    fn silence(&mut self, frames: u32) {
+        if frames == 0 {
+            return;
+        }
+        let first = -self.x1 + COEFFICIENT * self.y1;
+        self.x1 = 0.0;
+        let decayed = first * COEFFICIENT.powi(frames as i32 - 1);
+        self.y1 = if decayed.abs() < 1.0e-20 {
+            0.0
+        } else {
+            decayed
+        };
+    }
 }
+
+const COEFFICIENT: f32 = 0.995;
 
 pub struct Engine {
     sample_rate: f32,
+    /// Stop-envelope step. Cached so a playing block does not divide per sample.
+    fade_step: f32,
     voices: [Voice; LANES],
     /// Click-to-preview ignores the transport fade. The lane voices do not.
     preview: Voice,
@@ -82,6 +101,7 @@ pub struct Preview {
     pub norm_gain: f32,
 }
 
+#[cfg(test)]
 pub struct FrameInput<'a> {
     pub audio: Option<Audio<'a>>,
     pub pattern: &'a Pattern,
@@ -94,8 +114,10 @@ pub struct FrameInput<'a> {
 
 impl Engine {
     pub fn new(sample_rate: f32) -> Self {
+        let sample_rate = sample_rate.max(1.0);
         Self {
-            sample_rate: sample_rate.max(1.0),
+            sample_rate,
+            fade_step: fade_step(sample_rate),
             voices: [Voice::default(); LANES],
             preview: Voice::default(),
             last_step: None,
@@ -107,6 +129,7 @@ impl Engine {
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate.max(1.0);
+        self.fade_step = fade_step(self.sample_rate);
     }
 
     pub fn sample_rate(&self) -> f32 {
@@ -145,12 +168,101 @@ impl Engine {
         positions
     }
 
+    #[cfg(test)]
     pub fn frame(&mut self, input: FrameInput<'_>) -> (f32, f32) {
-        let fade_step = 1.0 / (0.012 * self.sample_rate).max(1.0);
-        if input.playing {
-            self.stop_env = (self.stop_env + fade_step).min(1.0);
+        let mut sample = (0.0, 0.0);
+        self.render_block(
+            input.audio,
+            input.pattern,
+            input.playing,
+            input.beats,
+            0.0,
+            input.swing as f64,
+            input.preview,
+            1,
+            |_| input.gain,
+            |_, left, right| sample = (left, right),
+        );
+        sample
+    }
+
+    /// Let the DC blockers finish settling across a silent block.
+    pub(crate) fn decay_dc(&mut self, frames: u32) {
+        self.dc_l.silence(frames);
+        self.dc_r.silence(frames);
+    }
+
+    /// Render `frames` samples. While playing, samples that share a step are
+    /// triggered once. `gain_at` and `write` run once per sample, in order.
+    #[inline]
+    pub(crate) fn render_block<G, W>(
+        &mut self,
+        audio: Option<Audio<'_>>,
+        pattern: &Pattern,
+        playing: bool,
+        start_beats: f64,
+        beats_per_sample: f64,
+        swing: f64,
+        mut preview: Option<Preview>,
+        frames: usize,
+        mut gain_at: G,
+        mut write: W,
+    ) -> f32
+    where
+        G: FnMut(usize) -> f32,
+        W: FnMut(usize, f32, f32),
+    {
+        let steps = pattern.steps.clamp(1, MAX_STEPS);
+        let per_quarter = pattern.steps_per_quarter();
+        let mut frame = 0;
+        let mut peak = 0.0f32;
+        while frame < frames {
+            let count = if playing {
+                let beats = start_beats + frame as f64 * beats_per_sample;
+                let count = samples_on_step(
+                    beats,
+                    beats_per_sample,
+                    swing,
+                    steps,
+                    per_quarter,
+                    frames - frame,
+                );
+                let step = step_at(beats, swing, steps, per_quarter);
+                self.trigger_if_new(audio, pattern, step);
+                count
+            } else {
+                1
+            };
+            for offset in 0..count {
+                let index = frame + offset;
+                let preview = if index == 0 { preview.take() } else { None };
+                let (left, right) = self.render_sample(audio, playing, preview, gain_at(index));
+                peak = peak.max(left.abs()).max(right.abs());
+                write(index, left, right);
+            }
+            frame += count;
+        }
+        peak
+    }
+
+    fn trigger_if_new(&mut self, audio: Option<Audio<'_>>, pattern: &Pattern, step: usize) {
+        if self.last_step != Some(step) {
+            self.trigger_step(audio, pattern, step);
+            self.last_step = Some(step);
+        }
+    }
+
+    fn render_sample(
+        &mut self,
+        audio: Option<Audio<'_>>,
+        playing: bool,
+        preview: Option<Preview>,
+        gain: f32,
+    ) -> (f32, f32) {
+        if playing {
+            self.stop_env = (self.stop_env + self.fade_step).min(1.0);
         } else {
-            self.stop_env = (self.stop_env - fade_step).max(0.0);
+            self.stop_env = (self.stop_env - self.fade_step).max(0.0);
             if self.stop_env == 0.0 {
                 for voice in &mut self.voices {
                     voice.active = false;
@@ -159,27 +271,13 @@ impl Engine {
             }
         }
 
-        let steps = input.pattern.steps.clamp(1, MAX_STEPS);
-        if input.playing {
-            let step = step_at(
-                input.beats,
-                input.swing as f64,
-                steps,
-                input.pattern.steps_per_quarter(),
-            );
-            if self.last_step != Some(step) {
-                self.trigger_step(input.audio, input.pattern, step);
-                self.last_step = Some(step);
-            }
-        }
-
-        if let Some(preview) = input.preview {
-            self.trigger_preview(input.audio, preview);
+        if let Some(preview) = preview {
+            self.trigger_preview(audio, preview);
         }
 
         let mut left = 0.0f32;
         let mut right = 0.0f32;
-        if let Some(audio) = input.audio {
+        if let Some(audio) = audio {
             for voice in &mut self.voices {
                 let (voice_l, voice_r) = voice.render(audio);
                 left += voice_l * self.stop_env;
@@ -190,9 +288,10 @@ impl Engine {
             right += preview_r;
         }
 
-        left = soft_clip(self.dc_l.process(left) * input.gain);
-        right = soft_clip(self.dc_r.process(right) * input.gain);
-        (left, right)
+        (
+            soft_clip(self.dc_l.process(left) * gain),
+            soft_clip(self.dc_r.process(right) * gain),
+        )
     }
 
     fn trigger_step(&mut self, audio: Option<Audio<'_>>, pattern: &Pattern, step: usize) {
@@ -280,6 +379,7 @@ impl Voice {
         self.active = true;
     }
 
+    #[inline]
     fn render(&mut self, audio: Audio<'_>) -> (f32, f32) {
         if !self.active {
             return (0.0, 0.0);
@@ -346,8 +446,23 @@ fn lowpass_coef(tone: f32, sample_rate: f32) -> f32 {
     coefficient.clamp(0.0001, 1.0)
 }
 
+fn fade_step(sample_rate: f32) -> f32 {
+    1.0 / (0.012 * sample_rate).max(1.0)
+}
+
+/// `tanh(sample * 1.15)` via a Padé approximant. Past the knee the two agree
+/// to well under a thousandth, which is the soft clip already saturating.
+#[inline]
 fn soft_clip(sample: f32) -> f32 {
-    (sample * 1.15).tanh()
+    let x = sample * 1.15;
+    let ax = x.abs();
+    if ax >= 5.0 {
+        return x.signum();
+    }
+    let x2 = x * x;
+    let numerator = x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)));
+    let denominator = 135135.0 + x2 * (62370.0 + x2 * (3150.0 + x2 * 28.0));
+    numerator / denominator
 }
 
 #[cfg(test)]
@@ -447,5 +562,114 @@ mod tests {
         buffer[start.min(buffer.len())..end.min(buffer.len())]
             .iter()
             .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+    }
+
+    #[test]
+    fn soft_clip_stays_with_tanh() {
+        let mut worst = 0.0f32;
+        for index in 0..=20_000 {
+            let sample = -6.0 + 12.0 * index as f32 / 20_000.0;
+            let error = (soft_clip(sample) - (sample * 1.15).tanh()).abs();
+            worst = worst.max(error);
+        }
+        assert!(worst < 2.0e-4, "soft clip drifted by {worst}");
+    }
+
+    #[test]
+    fn dc_silence_matches_sample_by_sample() {
+        let mut closed = DcBlock { x1: 0.2, y1: -0.15 };
+        let mut stepped = closed;
+        closed.silence(17);
+        for _ in 0..17 {
+            stepped.process(0.0);
+        }
+        assert!((closed.x1 - stepped.x1).abs() < 1.0e-6);
+        assert!((closed.y1 - stepped.y1).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn a_block_matches_rendering_one_sample_at_a_time() {
+        let sample_rate = 48_000.0;
+        let mut mono = vec![0.0f32; 8_000];
+        for (index, sample) in mono.iter_mut().enumerate() {
+            *sample = ((index as f32) * 0.07).sin() * 0.8;
+        }
+        let sample = SampleData::from_channels(
+            mono.clone(),
+            mono,
+            sample_rate,
+            "tone".into(),
+            String::new(),
+            false,
+        );
+        let audio = Audio {
+            sample_rate,
+            left: &sample.left,
+            right: &sample.right,
+        };
+        let mut pattern = Pattern {
+            steps: 12,
+            beat: crate::score::Beat::Triplets,
+            lanes: [LanePattern::default(); LANES],
+            ..Pattern::default()
+        };
+        pattern.lanes[0].start = 0;
+        pattern.lanes[0].end = sample.left.len();
+        pattern.lanes[0].gain = 0.8;
+        pattern.lanes[0].norm_gain = 1.0;
+        pattern.lanes[0].decay = 0.9;
+        pattern.lanes[0].tone = 0.7;
+        pattern.lanes[1] = pattern.lanes[0];
+        for step in 0..12 {
+            pattern.lanes[step % 2].velocity[step] = 0.8;
+        }
+        let swing = 0.66f32;
+        let bpm = 137.0f64;
+        let bps = crate::session::beats_from_samples(1.0, bpm, f64::from(sample_rate));
+        let frames = 4_000;
+        let mut per_sample = Engine::new(sample_rate);
+        let mut blocked = Engine::new(sample_rate);
+        let mut left_a = vec![0.0f32; frames];
+        let mut right_a = vec![0.0f32; frames];
+        let mut left_b = vec![0.0f32; frames];
+        let mut right_b = vec![0.0f32; frames];
+        for index in 0..frames {
+            let beats = index as f64 * bps;
+            let (left, right) = per_sample.frame(FrameInput {
+                audio: Some(audio),
+                pattern: &pattern,
+                playing: true,
+                beats,
+                swing,
+                preview: None,
+                gain: 0.9,
+            });
+            left_a[index] = left;
+            right_a[index] = right;
+        }
+        blocked.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            0.0,
+            bps,
+            swing as f64,
+            None,
+            frames,
+            |_| 0.9,
+            |index, left, right| {
+                left_b[index] = left;
+                right_b[index] = right;
+            },
+        );
+        for index in 0..frames {
+            assert!(
+                (left_a[index] - left_b[index]).abs() < 1.0e-5
+                    && (right_a[index] - right_b[index]).abs() < 1.0e-5,
+                "sample {index} diverged: {} vs {}",
+                left_a[index],
+                left_b[index]
+            );
+        }
     }
 }

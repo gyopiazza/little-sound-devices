@@ -47,7 +47,52 @@ symphonia = { version = "0.5", default-features = false, features = [
 triple_buffer = "9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
 dispatch2 = "0.3"
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSColor",
+    "NSGraphics",
+    "NSView",
+    "NSWindow",
+    "objc2-quartz-core",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "CGBitmapContext",
+    "CGColor",
+    "CGColorSpace",
+    "CGContext",
+    "CGImage",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "block2",
+    "NSDate",
+    "NSObjCRuntime",
+    "NSRunLoop",
+    "NSString",
+    "NSTimer",
+    "std",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "CAAnimation",
+    "CALayer",
+    "CAMediaTiming",
+    "CAMediaTimingFunction",
+    "CATextLayer",
+    "CATransaction",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+raw-window-handle = "0.6"
+
+[patch.crates-io]
+# The published shell presents from a 60 Hz timer even when the picture is
+# still. The vendored copy wakes the display link only when a frame was asked
+# for. See vendor/iced_baseview/src/shell/mod.rs.
+iced_baseview = { path = "vendor/iced_baseview" }
 
 [profile.dev]
 opt-level = 1

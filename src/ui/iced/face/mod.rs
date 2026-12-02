@@ -32,6 +32,7 @@ use super::kit;
 mod knob;
 mod marks;
 mod motion;
+mod overlay;
 mod plate;
 mod scene;
 mod slider;
@@ -66,6 +67,8 @@ struct Counters {
     chrome: AtomicU64,
     presents: AtomicU64,
     present_hz: AtomicU64,
+    overlay: AtomicU64,
+    overlay_hz: AtomicU64,
 }
 
 static COUNTERS: Counters = Counters {
@@ -78,6 +81,8 @@ static COUNTERS: Counters = Counters {
     chrome: AtomicU64::new(0),
     presents: AtomicU64::new(0),
     present_hz: AtomicU64::new(0),
+    overlay: AtomicU64::new(0),
+    overlay_hz: AtomicU64::new(0),
 };
 
 pub(super) struct Screen {
@@ -121,7 +126,11 @@ pub(super) enum Message {
     /// directly, and the arm stays so that path still closes a gesture.
     #[allow(dead_code)]
     Slider(SliderEvent),
-    Canvas { id: u32, x: f32, y: f32 },
+    Canvas {
+        id: u32,
+        x: f32,
+        y: f32,
+    },
     Knob(knob::Msg),
 }
 
@@ -139,15 +148,22 @@ impl Screen {
         mut persistent: PersistentState<SonomoriEditor>,
         ctx: IcedNiceContext,
         repaint: PollSubNotifier,
-    ) -> Self {
+    ) -> (Self, Task<Message>) {
         persistent.attach_gui(ctx.nice_context.clone());
         ctx.sync_window_size();
-        Self {
+        let screen = Self {
             editor: RefCell::new(persistent),
             ctx,
             repaint,
             chrome: Chrome::new(),
-        }
+        };
+        // The playhead clock is not an iced frame. Attach it once the view exists.
+        overlay::prepare(screen.editor.borrow().shared(), screen.repaint.clone());
+        let task = iced::window::run(iced::window::Id::unique(), |window| {
+            overlay::attach(window);
+        })
+        .map(|()| Message::Poll);
+        (screen, task)
     }
 
     pub(super) fn update(&mut self, message: Message) -> Task<Message> {
@@ -311,23 +327,32 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        overlay::shutdown();
         self.editor.borrow_mut().detach_gui();
         write_stats();
     }
 }
 
-/// One present of the moving picture. The meter is the only canvas that
+/// One present of the iced picture. The meter is the only canvas that
 /// counts, so a lane or a waveform draw is not a second frame.
 pub(super) fn note_present() {
     COUNTERS.presents.fetch_add(1, Ordering::Relaxed);
-    publish_present_hz();
+    publish_rates();
     maybe_write_stats();
 }
 
-fn publish_present_hz() {
+/// One Core Animation tick of the playhead and meter. This is not a present.
+pub(super) fn note_overlay() {
+    COUNTERS.overlay.fetch_add(1, Ordering::Relaxed);
+    publish_rates();
+    maybe_write_stats();
+}
+
+fn publish_rates() {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
     static WINDOW_START_MS: AtomicU64 = AtomicU64::new(0);
     static WINDOW_PRESENTS: AtomicU64 = AtomicU64::new(0);
+    static WINDOW_OVERLAY: AtomicU64 = AtomicU64::new(0);
     let origin = ORIGIN.get_or_init(Instant::now);
     let now_ms = origin.elapsed().as_millis() as u64;
     let start = WINDOW_START_MS.load(Ordering::Relaxed);
@@ -340,11 +365,15 @@ fn publish_present_hz() {
     {
         return;
     }
-    let presents = COUNTERS.presents.load(Ordering::Relaxed);
-    let previous = WINDOW_PRESENTS.swap(presents, Ordering::Relaxed);
     let seconds = (now_ms - start).max(1) as f64 / 1_000.0;
-    let hz = (presents.saturating_sub(previous) as f64 / seconds).round() as u64;
-    COUNTERS.present_hz.store(hz, Ordering::Relaxed);
+    let presents = COUNTERS.presents.load(Ordering::Relaxed);
+    let previous_presents = WINDOW_PRESENTS.swap(presents, Ordering::Relaxed);
+    let present_hz = (presents.saturating_sub(previous_presents) as f64 / seconds).round() as u64;
+    COUNTERS.present_hz.store(present_hz, Ordering::Relaxed);
+    let overlays = COUNTERS.overlay.load(Ordering::Relaxed);
+    let previous_overlays = WINDOW_OVERLAY.swap(overlays, Ordering::Relaxed);
+    let overlay_hz = (overlays.saturating_sub(previous_overlays) as f64 / seconds).round() as u64;
+    COUNTERS.overlay_hz.store(overlay_hz, Ordering::Relaxed);
 }
 
 fn maybe_write_stats() {
@@ -375,7 +404,7 @@ fn write_stats() {
     let nanos = COUNTERS.view_ns.load(Ordering::Relaxed);
     let mean = if views == 0 { 0 } else { nanos / views };
     let body = format!(
-        "views {views}\nview_ns_mean {mean}\ngeom_hits {}\ngeom_misses {}\nmark_reuse {}\nmark_build {}\nchrome_rebuilds {}\npresents {}\npresent_hz {}\n",
+        "views {views}\nview_ns_mean {mean}\ngeom_hits {}\ngeom_misses {}\nmark_reuse {}\nmark_build {}\nchrome_rebuilds {}\npresents {}\npresent_hz {}\noverlay {}\noverlay_hz {}\n",
         COUNTERS.hits.load(Ordering::Relaxed),
         COUNTERS.misses.load(Ordering::Relaxed),
         COUNTERS.reuse.load(Ordering::Relaxed),
@@ -383,6 +412,8 @@ fn write_stats() {
         COUNTERS.chrome.load(Ordering::Relaxed),
         COUNTERS.presents.load(Ordering::Relaxed),
         COUNTERS.present_hz.load(Ordering::Relaxed),
+        COUNTERS.overlay.load(Ordering::Relaxed),
+        COUNTERS.overlay_hz.load(Ordering::Relaxed),
     );
     let tmp = format!("{path}.tmp");
     if std::fs::write(&tmp, body).is_ok() {

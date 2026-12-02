@@ -1,10 +1,10 @@
 //! The iced editor.
 //!
 //! wgpu only: the software renderer redraws the whole window on macOS and
-//! spikes the CPU while the playhead moves. The poll is the frame period while
-//! the playhead or the meter is moving. `always_redraw` stays off: vsync is
-//! off, so an uncapped redraw would spin. A still picture does not request a
-//! frame, and the timer draw is skipped.
+//! spikes the CPU while the playhead moves. A full present of this window is
+//! too expensive to run at 60 Hz, so playback does not ask for one. The
+//! playhead and the meter move on Core Animation layers. `always_redraw`
+//! stays off. The poll timer is a one-second watchdog, not the frame clock.
 
 mod face;
 mod kit;
@@ -23,8 +23,10 @@ use crate::editor::SonomoriEditor;
 
 use face::{Screen, window_style};
 
-/// One frame at 60 Hz. This is the present cap while the picture is moving.
-const POLL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+/// Watchdog for a notify the display link missed. Frames come from input and
+/// from [`request_repaint`], not from this timer. A 60 Hz poll is a present
+/// clock, and a still window was spending about 1% just to wake.
+const POLL: Duration = Duration::from_secs(1);
 
 pub type EditorState = IcedEditorState;
 pub type Repaint = PollSubNotifier;

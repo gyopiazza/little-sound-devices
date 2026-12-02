@@ -1,11 +1,13 @@
-//! Playhead and meter, drawn on top of cached geometry.
+//! Playhead and meter.
 //!
-//! `draw` reads the audio thread's atomics. The widget tree stays as it was
-//! on the last structural change. Only the meter asks for the next frame, and
-//! only while something on screen is still moving.
+//! `draw` reads the audio thread's atomics and records where those marks sit.
+//! Once the Core Animation overlay is up, it moves them and this canvas does
+//! not ask for another present. Before that, a slow redraw keeps the marks
+//! visible.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::{self, Rectangle, Renderer, Theme};
@@ -28,8 +30,18 @@ pub(super) enum Live {
 
 pub(super) fn record(bounds: Rectangle, live: &Live) {
     match live {
-        Live::Wave { shared, frames } => record_wave(bounds, shared, *frames),
-        Live::Lane { shared, steps } => record_lane(bounds, shared, *steps),
+        Live::Wave { shared, frames } => {
+            super::overlay::note_wave(bounds);
+            if !super::overlay::ready() {
+                record_wave(bounds, shared, *frames);
+            }
+        }
+        Live::Lane { shared, steps } => {
+            super::overlay::note_lane(bounds, *steps);
+            if !super::overlay::ready() {
+                record_lane(bounds, shared, *steps);
+            }
+        }
     }
 }
 
@@ -124,11 +136,14 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
         };
         let playing = self.shared.playing.load(Ordering::Relaxed);
         let meter = self.shared.meter.load(Ordering::Relaxed);
-        if playing || meter >= METER_ACTIVE {
-            Some(canvas::Action::request_redraw())
-        } else {
-            None
+        if !(playing || meter >= METER_ACTIVE) || super::overlay::ready() {
+            return None;
         }
+        // The overlay is not up yet. A full present at 60 Hz is the cost we
+        // are leaving, so this fallback is only a few times a second.
+        Some(canvas::Action::request_redraw_at(
+            Instant::now() + Duration::from_millis(50),
+        ))
     }
 
     fn draw(
@@ -140,7 +155,10 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         super::note_present();
+        super::overlay::note_meter(bounds);
+        let playing = self.shared.playing.load(Ordering::Relaxed);
         let meter = self.shared.meter.load(Ordering::Relaxed);
+        let hot = playing || meter >= METER_ACTIVE;
         let db = if meter > 1.0e-8 {
             20.0 * meter.log10()
         } else {
@@ -152,6 +170,10 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
             *state.label.borrow_mut() = format!("{:.1} dB", tenth as f32 / 10.0);
         }
         scene::quad(bounds.x, bounds.y, bounds.width, bounds.height, 4.0, TRACK);
+        // The moving bar is a layer. Baking one here would sit under it.
+        if super::overlay::ready() && hot {
+            return Vec::new();
+        }
         let fraction = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
         let bar_w = fraction * bounds.width;
         if bar_w >= 0.5 {

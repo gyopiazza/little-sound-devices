@@ -520,6 +520,42 @@ fn odd_division_step(phase: f64, per_quarter: usize, swing: f64) -> usize {
     quarter as usize * per_quarter + local
 }
 
+/// How many samples from `beats` stay on the step `step_at` returns there.
+///
+/// A step lasts thousands of samples. Taking the remainder once per sample
+/// shows up in a DAW's CPU meter, so playback asks for a whole run at once.
+/// The count is at most `max_samples`.
+pub fn samples_on_step(
+    beats: f64,
+    beats_per_sample: f64,
+    swing: f64,
+    steps: usize,
+    steps_per_quarter: usize,
+    max_samples: usize,
+) -> usize {
+    if max_samples <= 1 || !(beats_per_sample > 0.0) {
+        return max_samples.min(1);
+    }
+    let step = step_at(beats, swing, steps, steps_per_quarter);
+    let last = beats + (max_samples as f64 - 1.0) * beats_per_sample;
+    if step_at(last, swing, steps, steps_per_quarter) == step {
+        return max_samples;
+    }
+    // The run ends inside this block. The first index whose step differs is the count.
+    let mut lo = 1usize;
+    let mut hi = max_samples - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let at = beats + mid as f64 * beats_per_sample;
+        if step_at(at, swing, steps, steps_per_quarter) == step {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,5 +750,51 @@ mod tests {
         assert_eq!(Beat::parse("4/4 triplets"), Some(Beat::Triplets));
         assert_eq!(Beat::from_index(100), Beat::FourFour);
         assert_eq!(Beat::from_index(-1), Beat::FourFour);
+    }
+
+    #[test]
+    fn a_span_stays_on_one_step_and_stops_at_the_next() {
+        let cases = [
+            (16_usize, 4_usize, 0.5_f64),
+            (16, 4, 0.66),
+            (16, 4, 0.75),
+            (12, 3, 0.5),
+            (12, 3, 0.66),
+            (7, 2, 0.5),
+            (7, 2, 0.72),
+            (48, 6, 0.66),
+            (5, 2, 0.5),
+            (9, 3, 0.75),
+        ];
+        let bpms = [40.0_f64, 120.0, 173.0];
+        for (steps, per, swing) in cases {
+            for &bpm in &bpms {
+                let bps = crate::session::beats_from_samples(1.0, bpm, 48_000.0);
+                let mut beats = -0.4;
+                while beats < 5.0 {
+                    let room = 4_096usize;
+                    let n = samples_on_step(beats, bps, swing, steps, per, room);
+                    assert!(n >= 1, "empty span at {beats}");
+                    let step = step_at(beats, swing, steps, per);
+                    for k in 0..n {
+                        let at = beats + k as f64 * bps;
+                        assert_eq!(
+                            step_at(at, swing, steps, per),
+                            step,
+                            "left step {step} at {at} (start {beats}, k {k}, swing {swing}, grid {steps}/{per})"
+                        );
+                    }
+                    if n < room {
+                        let next = beats + n as f64 * bps;
+                        assert_ne!(
+                            step_at(next, swing, steps, per),
+                            step,
+                            "span ended early at {next} swing {swing} grid {steps}/{per}"
+                        );
+                    }
+                    beats += n as f64 * bps;
+                }
+            }
+        }
     }
 }

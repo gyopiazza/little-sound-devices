@@ -24,14 +24,29 @@ pub(super) struct DragMem {
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::ui::iced) enum SliderEvent {
-    Down { ptr: ParamPtr, x: f32 },
-    Move { ptr: ParamPtr, x: f32, width: f32 },
-    Up { ptr: ParamPtr, x: f32, width: f32 },
+    Down {
+        ptr: ParamPtr,
+        x: f32,
+    },
+    Move {
+        ptr: ParamPtr,
+        x: f32,
+        width: f32,
+    },
+    Up {
+        ptr: ParamPtr,
+        x: f32,
+        width: f32,
+    },
     /// Double-click on the old track. Nothing constructs it now. The match
     /// stays so a reset still closes the host gesture if one arrives.
     #[allow(dead_code)]
-    Reset { ptr: ParamPtr },
-    Cancel { ptr: ParamPtr },
+    Reset {
+        ptr: ParamPtr,
+    },
+    Cancel {
+        ptr: ParamPtr,
+    },
 }
 
 fn drag_norm(origin_norm: f32, origin_x: f32, x: f32, width: f32, shift: bool) -> f32 {

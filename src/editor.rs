@@ -420,10 +420,15 @@ impl SonomoriEditor {
         if let Some(loaded) = sample.as_ref() {
             paint_waveform(ui, loaded, slices, &snapshot, &mut self.preview_tx);
         } else {
-            ui.canvas(Breadth::Fill, WAVE_EMPTY_HEIGHT, Sense::Hover, |rect, painter, _| {
-                painter.fill(rect, 4.0, Color::rgb(22, 24, 28));
-                painter.text_centered(rect.center(), "No sound loaded", 14.0, MUTED);
-            });
+            ui.canvas(
+                Breadth::Fill,
+                WAVE_EMPTY_HEIGHT,
+                Sense::Hover,
+                |rect, painter, _| {
+                    painter.fill(rect, 4.0, Color::rgb(22, 24, 28));
+                    painter.text_centered(rect.center(), "No sound loaded", 14.0, MUTED);
+                },
+            );
         }
 
         ui.label(&format!("Pattern · {}", snapshot.pattern.beat.label()));
@@ -473,18 +478,23 @@ impl SonomoriEditor {
                 ui.label(lane_name(lane));
             });
             ui.animate_lane(shown.steps as u16);
-            ui.canvas(Breadth::Fill, LANE_HEIGHT, Sense::Click, |rect, painter, click| {
-                if let Some(pointer) = click
-                    && shown.steps > 0
-                {
-                    let step = step_index(pointer.x, rect, shown.steps);
-                    let next = edits::next_velocity(shown.lanes[lane_index].velocity[step]);
-                    edits.set(lane_index, step, next);
-                    shown.lanes[lane_index].velocity[step] = next;
-                    changed = true;
-                }
-                paint_lane(painter, rect, &shown, lane, playhead);
-            });
+            ui.canvas(
+                Breadth::Fill,
+                LANE_HEIGHT,
+                Sense::Click,
+                |rect, painter, click| {
+                    if let Some(pointer) = click
+                        && shown.steps > 0
+                    {
+                        let step = step_index(pointer.x, rect, shown.steps);
+                        let next = edits::next_velocity(shown.lanes[lane_index].velocity[step]);
+                        edits.set(lane_index, step, next);
+                        shown.lanes[lane_index].velocity[step] = next;
+                        changed = true;
+                    }
+                    paint_lane(painter, rect, &shown, lane, playhead);
+                },
+            );
         }
         if changed {
             self.edits = edits;

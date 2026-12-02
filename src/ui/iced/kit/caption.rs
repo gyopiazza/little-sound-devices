@@ -30,10 +30,7 @@ where
     caption(readout.into(), PALETTE.text)
 }
 
-fn caption<Message>(
-    content: String,
-    color: Color,
-) -> Element<'static, Message, Theme, Renderer>
+fn caption<Message>(content: String, color: Color) -> Element<'static, Message, Theme, Renderer>
 where
     Message: 'static,
 {

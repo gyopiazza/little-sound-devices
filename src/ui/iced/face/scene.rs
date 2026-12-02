@@ -1,6 +1,7 @@
 //! Chrome, the waveform, the lanes, and the meter share one instanced quad
-//! draw. Labels share one cached text draw. The playhead is a later layer of
-//! a few quads, so it can move without rebuilding those labels.
+//! draw. Labels share one cached text draw. While the window is still, the
+//! playhead and the meter move on Core Animation layers instead of this batch.
+//! The live quads are the same marks before that overlay is attached.
 //!
 //! A cached mesh would sit in its own render pass and drop the present below
 //! 60 Hz on the retina window. A retained texture of the same shapes cost
@@ -482,10 +483,12 @@ impl Widget<Message, Theme, Renderer> for Host<'_> {
         viewport: &Rectangle,
     ) {
         begin();
+        super::overlay::begin_frame();
         self.content
             .as_widget()
             .draw(tree, renderer, theme, style, layout, cursor, viewport);
         flush(renderer, layout.bounds());
+        super::overlay::sync();
     }
 
     fn overlay<'a>(

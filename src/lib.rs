@@ -22,7 +22,7 @@ use nice_plug::prelude::*;
 
 use editor::SonomoriEditor;
 use edits::PatternEdits;
-use engine::{Audio, Engine, FrameInput, Preview};
+use engine::{Audio, Engine, Preview};
 use params::{SonomoriParams, gen_params};
 use pattern::{GenParams, cache_key};
 use score::{MAX_STEPS, Pattern, cursor_f32, step_at, step_cursor};
@@ -264,7 +264,6 @@ impl Plugin for Sonomori {
         let channels = buffer.channels();
         let beats_per_sample = beats_from_samples(1.0, bpm, sample_rate as f64);
         let outputs = buffer.as_slice();
-        let mut peak = 0.0f32;
         let preview = preview_index.and_then(|index| {
             let slice = sample?.slices(sensitivity).get(index)?;
             Some(Preview {
@@ -273,36 +272,63 @@ impl Plugin for Sonomori {
                 norm_gain: slice.norm_gain,
             })
         });
-        let mut pending_preview = preview;
+        let pending_preview = preview;
         let audio = sample.map(|loaded| Audio {
             sample_rate: loaded.sample_rate,
             left: &loaded.left,
             right: &loaded.right,
         });
 
-        for frame in 0..frames {
-            let gain = self.params.output.smoothed.next();
-            let beats = start_beats + frame as f64 * beats_per_sample;
-            let (left, right) = self.engine.frame(FrameInput {
-                audio,
-                pattern: &self.pattern,
-                playing,
-                beats,
-                swing,
-                preview: pending_preview.take(),
-                gain,
-            });
-            peak = peak.max(left.abs()).max(right.abs());
-            if channels == 1 {
-                outputs[0][frame] = 0.5 * (left + right);
-            } else if channels >= 2 {
-                outputs[0][frame] = left;
-                outputs[1][frame] = right;
-                for extra in outputs.iter_mut().skip(2) {
-                    extra[frame] = 0.0;
-                }
+        // A stopped block used to walk every sample, including a waveshaper
+        // on silence. That alone held the process near a percent.
+        let idle = !playing && pending_preview.is_none() && !self.engine.any_active();
+        let peak = if idle {
+            for channel in outputs.iter_mut() {
+                let count = frames.min(channel.len());
+                channel[..count].fill(0.0);
             }
-        }
+            if frames > 0 {
+                let _ = self.params.output.smoothed.next_step(frames as u32);
+            }
+            self.engine.decay_dc(frames as u32);
+            0.0
+        } else {
+            let smoothing = self.params.output.smoothed.is_smoothing();
+            let steady_gain = if smoothing || frames == 0 {
+                0.0
+            } else {
+                self.params.output.smoothed.next_step(frames as u32)
+            };
+            let params = &self.params;
+            self.engine.render_block(
+                audio,
+                &self.pattern,
+                playing,
+                start_beats,
+                beats_per_sample,
+                swing as f64,
+                pending_preview,
+                frames,
+                move |_| {
+                    if smoothing {
+                        params.output.smoothed.next()
+                    } else {
+                        steady_gain
+                    }
+                },
+                |frame, left, right| {
+                    if channels == 1 {
+                        outputs[0][frame] = 0.5 * (left + right);
+                    } else if channels >= 2 {
+                        outputs[0][frame] = left;
+                        outputs[1][frame] = right;
+                        for extra in outputs.iter_mut().skip(2) {
+                            extra[frame] = 0.0;
+                        }
+                    }
+                },
+            )
+        };
 
         let advanced = frames as f64 * beats_per_sample;
         self.beats.commit(&block, advanced);

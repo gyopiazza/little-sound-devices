@@ -93,15 +93,11 @@ where
     })
     .width(Length::Fixed(metrics.diameter))
     .height(Length::Fixed(metrics.diameter));
-    column([
-        caption::label(name),
-        dial.into(),
-        caption::value(readout),
-    ])
-    .spacing(CAPTION_GAP)
-    .width(Length::Fill)
-    .align_x(Horizontal::Center)
-    .into()
+    column([caption::label(name), dial.into(), caption::value(readout)])
+        .spacing(CAPTION_GAP)
+        .width(Length::Fill)
+        .align_x(Horizontal::Center)
+        .into()
 }
 
 fn normalized(value: f32) -> f32 {

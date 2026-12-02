@@ -1539,8 +1539,6 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 [[package]]
 name = "iced_baseview"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dabaf341974217bc4c244fa3110125e9fa5c7ef60fd0a406ee57299eb28d0ab8"
 dependencies = [
  "baseview",
  "crossbeam-utils",
@@ -2714,6 +2712,7 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
 ]
 
@@ -3382,10 +3381,18 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "atomic_float",
+ "block2 0.6.2",
  "dispatch2",
  "nice-plug",
  "nice-plug-iced",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "parking_lot",
+ "raw-window-handle",
  "rfd",
  "rtrb",
  "symphonia",
