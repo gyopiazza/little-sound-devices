@@ -88,12 +88,6 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
 ] }
 raw-window-handle = "0.6"
 
-[patch.crates-io]
-# The published shell presents from a 60 Hz timer even when the picture is
-# still. The vendored copy wakes the display link only when a frame was asked
-# for. See vendor/iced_baseview/src/shell/mod.rs.
-iced_baseview = { path = "vendor/iced_baseview" }
-
 [profile.dev]
 opt-level = 1
 

@@ -4,7 +4,7 @@
 //! spikes the CPU while the playhead moves. A full present of this window is
 //! too expensive to run at 60 Hz, so playback does not ask for one. The
 //! playhead and the meter move on Core Animation layers. `always_redraw`
-//! stays off. The poll timer is a one-second watchdog, not the frame clock.
+//! stays off. The published shell paints from the poll timer below.
 
 mod face;
 mod kit;
@@ -23,10 +23,11 @@ use crate::editor::SonomoriEditor;
 
 use face::{Screen, window_style};
 
-/// Watchdog for a notify the display link missed. Frames come from input and
-/// from [`request_repaint`], not from this timer. A 60 Hz poll is a present
-/// clock, and a still window was spending about 1% just to wake.
-const POLL: Duration = Duration::from_secs(1);
+/// Frame clock. Published `iced_baseview` paints when this timer fires, and a
+/// one-second interval holds every click and the first playback frame until
+/// the next tick. `1/64` s is that crate's own default. A tick with nothing
+/// queued skips the GPU present. `always_redraw` stays off.
+const POLL: Duration = Duration::from_nanos(1_000_000_000 / 64);
 
 pub type EditorState = IcedEditorState;
 pub type Repaint = PollSubNotifier;
