@@ -1,8 +1,7 @@
 //! Numbers and colors shared by the chrome widgets.
 //!
-//! A new control reads these instead of picking its own hex. The face that
-//! still draws labels and sliders keeps its own constants until those pieces
-//! move here.
+//! A new control reads these instead of picking its own hex. The face still
+//! draws its own headings, buttons, and the meter.
 //!
 //! Panel and knob colors are the Figma components `Panel` (`1:8`) and `Knob`
 //! (`1:60`). Floats are the paint values from the file, straight sRGB. The
@@ -16,13 +15,25 @@ pub(in crate::ui::iced) struct Space {
     pub page: f32,
     pub gap: f32,
     pub panel: f32,
+    /// Gap between knobs in one card. Tighter than [`Self::gap`] so a row of
+    /// seven captions still fits the minimum window.
+    pub control: f32,
 }
 
 pub(in crate::ui::iced) const SPACE: Space = Space {
     page: 8.0,
     gap: 8.0,
     panel: 10.0,
+    control: 4.0,
 };
+
+/// Control name and readout, in pixels. One line, so a longer number cannot
+/// push the disc around.
+pub(in crate::ui::iced) const CAPTION_SIZE: f32 = 12.0;
+pub(in crate::ui::iced) const CAPTION_LINE: f32 = 16.0;
+
+/// Clear pixels between the disc and a caption.
+pub(in crate::ui::iced) const CAPTION_GAP: f32 = 4.0;
 
 /// Corner radius of a panel. The Figma base rectangle is 10.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -156,7 +167,7 @@ pub(super) struct KnobMetrics {
     pub travel: f32,
 }
 
-/// The control mounted on Output.
+/// The control mounted on every parameter.
 ///
 /// Same 48 px footprint as the first small knob: a 28 px face, 17 dashes of
 /// 4×1 with a 2 px gap, and the short radial mark. The hole is 34 px, so the

@@ -3,11 +3,13 @@
 //! `Screen` latches input while iced updates, then the next view reads those
 //! latches through [`Surface`]. Waveform and pattern marks are recorded in a
 //! virtual width and replayed into one canvas frame, with X scaled to the
-//! laid-out width and stroke widths left in pixels. Slider tracks are a
-//! separate canvas so a drag that leaves the 14 px track still moves.
+//! laid-out width and stroke widths left in pixels. A knob drag is the
+//! canvas under the captions, so a drag that leaves the disc still moves.
 //!
-//! The page is a column of panels from `crate::ui::iced::kit`. Output is a
-//! small rotary from that kit. The other parameters stay on tracks.
+//! The page is a column of panels from `crate::ui::iced::kit`. Every
+//! parameter is a small rotary from that kit. The groove sits in one card
+//! and the sound, clock, and level sit in another. A knob gesture uses the
+//! slider helpers in this module to open and close the parameter on the host.
 
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
@@ -37,12 +39,10 @@ mod slider;
 use marks::{Mark, MarkPainter, marks_canvas};
 use motion::{Live, Meter};
 use plate::BUTTON_HEIGHT;
-use slider::{DragMem, SliderEvent, Track, apply_slider};
+use slider::{DragMem, SliderEvent, apply_slider};
 
 const COLUMN_GAP: f32 = 6.0;
 const ROW_GAP: f32 = 8.0;
-const READOUT_WIDTH: f32 = 84.0;
-const TRACK_HEIGHT: f32 = 14.0;
 const METER_HEIGHT: f32 = 16.0;
 /// Fill-width canvases are painted in this width. A click is mapped back by
 /// the same ratio the frame uses to place marks.
@@ -117,6 +117,9 @@ pub(super) enum Message {
     Poll,
     Resized,
     Mods(iced::keyboard::Modifiers),
+    /// The track used to publish this. Tests call [`slider::apply_slider`]
+    /// directly, and the arm stays so that path still closes a gesture.
+    #[allow(dead_code)]
     Slider(SliderEvent),
     Canvas { id: u32, x: f32, y: f32 },
     Knob(knob::Msg),
@@ -125,9 +128,9 @@ pub(super) enum Message {
 #[cfg(test)]
 #[derive(Default)]
 struct LayoutLog {
-    readouts: Vec<Length>,
-    tracks: Vec<Length>,
     knobs: u32,
+    /// How many controls each card held, in paint order.
+    groups: Vec<u32>,
     hint: bool,
 }
 
@@ -199,20 +202,20 @@ impl Screen {
         }
 
         // Playback does not reach this function. `lazy` keeps the waveform and
-        // the sliders when a structural wake does rebuild the tree.
+        // the knobs when a structural wake does rebuild the tree.
         let top = lazy(key, |_| self.rebuild_top());
-        let sliders = lazy(key, |_| self.rebuild_sliders());
+        let controls = lazy(key, |_| self.rebuild_controls());
         let pattern = self.with_editor(|editor, face| editor.paint_grid(face));
         let readout = self.with_editor(|editor, face| editor.paint_readout(face));
 
-        // Four cards. The kit draws the fill, the corner, and the top line.
-        // Playback still skips this function, so the cards are not rebuilt
-        // on a playhead step.
+        // Header, pattern, two knob cards, and the meter. The kit draws the
+        // fill, the corner, and the top line. Playback still skips this
+        // function, so the cards are not rebuilt on a playhead step.
         let root = container(
             column([
                 kit::panel(top),
                 kit::panel(column(pattern).spacing(COLUMN_GAP).width(Length::Fill)),
-                kit::panel(sliders),
+                controls.into(),
                 kit::panel(column(readout).spacing(COLUMN_GAP).width(Length::Fill)),
             ])
             .spacing(kit::SPACE.gap)
@@ -254,7 +257,7 @@ impl Screen {
         face.into_column()
     }
 
-    fn rebuild_sliders(&self) -> El<'static> {
+    fn rebuild_controls(&self) -> El<'static> {
         COUNTERS.chrome.fetch_add(1, Ordering::Relaxed);
         let mut editor = self.editor.borrow_mut();
         let shared = editor.shared();
@@ -266,9 +269,12 @@ impl Screen {
         };
         if let Some(gui) = gui {
             let setter = gui.param_setter();
-            editor.paint_sliders(&mut face, &setter);
+            editor.paint_controls(&mut face, &setter);
         }
-        face.into_column()
+        column(face.children)
+            .spacing(kit::SPACE.gap)
+            .width(Length::Fill)
+            .into()
     }
 
     fn with_editor(
@@ -486,22 +492,20 @@ impl Chrome {
         id
     }
 
-    fn note_slider(&self, readout: Length, track: Length) {
-        #[cfg(test)]
-        {
-            let mut log = self.log.borrow_mut();
-            log.readouts.push(readout);
-            log.tracks.push(track);
-        }
-        #[cfg(not(test))]
-        let _ = (readout, track);
-    }
-
     fn note_knob(&self) {
         #[cfg(test)]
         {
             self.log.borrow_mut().knobs += 1;
         }
+    }
+
+    fn note_group(&self, knobs: u32) {
+        #[cfg(test)]
+        {
+            self.log.borrow_mut().groups.push(knobs);
+        }
+        #[cfg(not(test))]
+        let _ = knobs;
     }
 
     fn note_hint(&self) {
@@ -515,9 +519,8 @@ impl Chrome {
 #[cfg(test)]
 impl LayoutLog {
     fn clear(&mut self) {
-        self.readouts.clear();
-        self.tracks.clear();
         self.knobs = 0;
+        self.groups.clear();
         self.hint = false;
     }
 }
@@ -553,14 +556,6 @@ impl Surface for Face<'_> {
         self.push(plate::hint(text_value, size));
     }
 
-    fn space(&mut self, amount: f32) {
-        self.push(
-            iced::widget::Space::new()
-                .width(Length::Fill)
-                .height(amount),
-        );
-    }
-
     fn button(&mut self, label: &str, enabled: bool) -> bool {
         let id = self.chrome.alloc();
         let pressed = enabled && self.chrome.pressed.get() == Some(id);
@@ -591,23 +586,20 @@ impl Surface for Face<'_> {
         );
     }
 
-    fn split_two(&mut self, body: impl FnOnce(&mut Self, &mut Self)) {
-        let mut left = Face {
+    fn group(&mut self, body: impl FnOnce(&mut Self)) {
+        let mut nested = Face {
             chrome: self.chrome,
             shared: self.shared.clone(),
             children: Vec::new(),
         };
-        let mut right = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
-        body(&mut left, &mut right);
-        self.push(
-            row([left.into_column(), right.into_column()])
-                .spacing(ROW_GAP)
-                .width(Length::Fill),
-        );
+        body(&mut nested);
+        self.chrome.note_group(nested.children.len() as u32);
+        self.push(kit::panel(
+            row(nested.children)
+                .spacing(kit::SPACE.control)
+                .width(Length::Fill)
+                .align_y(iced::alignment::Vertical::Center),
+        ));
     }
 
     fn text_field(&mut self, value: &mut String, hint: &str, width: f32) {
@@ -630,66 +622,19 @@ impl Surface for Face<'_> {
         );
     }
 
-    fn param_slider<P: Param>(&mut self, label: &str, param: &P, _setter: &ParamSetter<'_>) {
-        let readout = Length::Fixed(READOUT_WIDTH);
-        let track = Length::Fill;
-        self.chrome.note_slider(readout, track);
-        let fraction = param.modulated_normalized_value();
-        self.push(
-            column([
-                plate::line(label, BODY, TEXT).into(),
-                row([
-                    iced::widget::canvas(Track {
-                        ptr: param.as_ptr(),
-                        fraction,
-                    })
-                    .width(track)
-                    .height(Length::Fixed(TRACK_HEIGHT))
-                    .into(),
-                    container(plate::readout(&param.to_string()))
-                        .width(readout)
-                        .align_x(iced::alignment::Horizontal::Right)
-                        .into(),
-                ])
-                .spacing(ROW_GAP)
-                .width(Length::Fill)
-                .align_y(iced::alignment::Vertical::Center)
-                .into(),
-            ])
-            .spacing(2.0)
-            .width(Length::Fill),
-        );
-    }
-
     fn param_knob<P: Param>(&mut self, label: &str, param: &P, _setter: &ParamSetter<'_>) {
         self.chrome.note_knob();
         let fraction = param.modulated_normalized_value();
         let ptr = param.as_ptr();
         let readout = param.to_string();
-        self.push(
-            column([
-                plate::line(label, BODY, TEXT).into(),
-                row([
-                    kit::knob(
-                        fraction,
-                        kit::KnobSize::Small,
-                        kit::Track::Ticks,
-                        move |gesture| Message::Knob(knob::Msg { ptr, gesture }),
-                    )
-                    .into(),
-                    container(plate::readout(&readout))
-                        .width(Length::Fixed(READOUT_WIDTH))
-                        .align_x(iced::alignment::Horizontal::Right)
-                        .into(),
-                ])
-                .spacing(ROW_GAP)
-                .width(Length::Fill)
-                .align_y(iced::alignment::Vertical::Center)
-                .into(),
-            ])
-            .spacing(2.0)
-            .width(Length::Fill),
-        );
+        self.push(kit::knob(
+            fraction,
+            readout,
+            label,
+            kit::KnobSize::Small,
+            kit::Track::Ticks,
+            move |gesture| Message::Knob(knob::Msg { ptr, gesture }),
+        ));
     }
 
     fn progress(&mut self, _fraction: f32, _text_value: &str) {
@@ -819,9 +764,8 @@ mod tests {
     use nice_plug::prelude::{GuiContextInner, ParamPtr, PluginApi, PluginState};
 
     use nice_plug::prelude::Param;
-    use nice_plug_iced::iced::Length;
 
-    use crate::editor::SonomoriEditor;
+    use crate::editor::{self, SonomoriEditor};
     use crate::params::SonomoriParams;
     use crate::session::{Shared, Snapshot};
 
@@ -961,23 +905,45 @@ mod tests {
     }
 
     #[test]
-    fn editor_fits_and_sliders_do_not_move_each_other() {
+    fn the_minimum_window_holds_every_panel() {
+        // Upper bound of the loaded screen. The text field allowance is
+        // taller than the widget, so a pass here still fits at 760×960.
+        let line = |size: f32| (size * 1.35).ceil();
+        let gaps = |count: u32| count as f32 * super::COLUMN_GAP;
+        let panel = |body: f32| body + super::kit::SPACE.panel * 2.0;
+        let header = panel(
+            line(super::HEADING)
+                + line(super::BODY)
+                + super::plate::BUTTON_HEIGHT
+                + super::plate::BUTTON_HEIGHT
+                + 36.0
+                + line(super::BODY)
+                + editor::WAVE_HEIGHT
+                + line(super::BODY)
+                + gaps(7),
+        );
+        let grid = panel(4.0 * (line(super::BODY) + editor::LANE_HEIGHT) + gaps(7));
+        // 48 is `KNOB_SMALL.diameter`. The token test locks that footprint.
+        let knob = super::kit::CAPTION_LINE * 2.0 + super::kit::CAPTION_GAP * 2.0 + 48.0;
+        let controls = panel(knob) * 2.0 + super::kit::SPACE.gap;
+        let hint = (12.0_f32 * 1.35 * 2.0).ceil();
+        let readout = panel(super::METER_HEIGHT + hint + gaps(1));
+        let page = super::kit::SPACE.page * 2.0 + super::kit::SPACE.gap * 3.0;
+        let total = page + header + grid + controls + readout;
+        assert!(
+            total <= 960.0,
+            "the panels need {total}px and the window is 960"
+        );
+    }
+
+    #[test]
+    fn editor_fits_and_knobs_do_not_move_each_other() {
         let mut fx = fixture();
         render_editor(&mut fx.editor, &fx.chrome);
         let log = fx.chrome.log.borrow();
-        assert_eq!(log.readouts.len(), 13);
-        assert_eq!(log.knobs, 1, "output is the rotary");
+        assert_eq!(log.knobs, 14);
+        assert_eq!(log.groups, vec![7, 7]);
         assert!(log.hint, "the hint was not built");
-        assert!(
-            log.readouts
-                .iter()
-                .all(|length| *length == Length::Fixed(super::READOUT_WIDTH)),
-            "a readout width follows the current value"
-        );
-        assert!(
-            log.tracks.iter().all(|length| *length == Length::Fill),
-            "a track does not fill the space beside the readout"
-        );
         drop(log);
 
         let floats = [
@@ -1010,13 +976,8 @@ mod tests {
             }
             render_editor(&mut fx.editor, &fx.chrome);
             let log = fx.chrome.log.borrow();
-            assert!(
-                log.readouts
-                    .iter()
-                    .all(|length| *length == Length::Fixed(super::READOUT_WIDTH)),
-                "moving density={density} sound={sound} sync={sync} resized a readout"
-            );
-            assert!(log.tracks.iter().all(|length| *length == Length::Fill));
+            assert_eq!(log.knobs, 14, "density={density} sound={sound} sync={sync}");
+            assert_eq!(log.groups, vec![7, 7]);
         }
         assert_eq!(
             [

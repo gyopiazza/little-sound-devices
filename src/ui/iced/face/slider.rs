@@ -1,12 +1,11 @@
+//! Host side of a parameter drag. A knob calls [`begin`], [`end`],
+//! [`set_snapped`], [`reset`], and [`restore`]. [`apply_slider`] is the same
+//! open and close for a horizontal drag, which the tests still drive.
+
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::ParamPtr;
-use nice_plug_iced::iced::widget::canvas;
-use nice_plug_iced::iced::{self, Rectangle, Renderer, Theme};
 
-use super::scene;
-use crate::ui::{ACCENT, TRACK};
-
-use super::{Chrome, Message, TRACK_HEIGHT};
+use super::Chrome;
 
 const GRANULAR_DRAG: f32 = 0.0015;
 
@@ -19,11 +18,18 @@ pub(super) struct DragMem {
     start_norm: f32,
 }
 
+/// Tests drive these through [`apply_slider`]. A knob calls [`begin`], [`end`],
+/// [`set_snapped`], [`reset`], and [`restore`] on its own, so a non-test build
+/// never constructs a variant.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::ui::iced) enum SliderEvent {
     Down { ptr: ParamPtr, x: f32 },
     Move { ptr: ParamPtr, x: f32, width: f32 },
     Up { ptr: ParamPtr, x: f32, width: f32 },
+    /// Double-click on the old track. Nothing constructs it now. The match
+    /// stays so a reset still closes the host gesture if one arrives.
+    #[allow(dead_code)]
     Reset { ptr: ParamPtr },
     Cancel { ptr: ParamPtr },
 }
@@ -35,140 +41,6 @@ fn drag_norm(origin_norm: f32, origin_x: f32, x: f32, width: f32, shift: bool) -
         (x / width).clamp(0.0, 1.0)
     } else {
         origin_norm
-    }
-}
-
-pub(super) struct Track {
-    pub(super) ptr: ParamPtr,
-    pub(super) fraction: f32,
-}
-
-#[derive(Default)]
-pub(super) struct TrackState {
-    dragging: bool,
-    previous: Option<iced::core::mouse::Click>,
-}
-
-impl canvas::Program<Message, Theme, Renderer> for Track {
-    type State = TrackState;
-
-    fn update(
-        &self,
-        state: &mut TrackState,
-        event: &iced::Event,
-        bounds: Rectangle,
-        cursor: iced::mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        let cursor = cursor.land();
-        match event {
-            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
-                let Some(position) = cursor.position() else {
-                    return None;
-                };
-                if !state.dragging && !bounds.contains(position) {
-                    return None;
-                }
-                let previous = state.previous;
-                let click =
-                    iced::core::mouse::Click::new(position, iced::mouse::Button::Left, previous);
-                state.previous = Some(click);
-                if click.kind() == iced::core::mouse::click::Kind::Double {
-                    state.dragging = false;
-                    return Some(
-                        canvas::Action::publish(Message::Slider(SliderEvent::Reset {
-                            ptr: self.ptr,
-                        }))
-                        .and_capture(),
-                    );
-                }
-                state.dragging = true;
-                Some(
-                    canvas::Action::publish(Message::Slider(SliderEvent::Down {
-                        ptr: self.ptr,
-                        x: position.x - bounds.x,
-                    }))
-                    .and_capture(),
-                )
-            }
-            iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) if state.dragging => {
-                let Some(position) = cursor.position() else {
-                    return None;
-                };
-                Some(
-                    canvas::Action::publish(Message::Slider(SliderEvent::Move {
-                        ptr: self.ptr,
-                        x: position.x - bounds.x,
-                        width: bounds.width,
-                    }))
-                    .and_capture(),
-                )
-            }
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
-                if state.dragging =>
-            {
-                state.dragging = false;
-                let x = cursor
-                    .position()
-                    .map(|position| position.x - bounds.x)
-                    .unwrap_or(0.0);
-                Some(
-                    canvas::Action::publish(Message::Slider(SliderEvent::Up {
-                        ptr: self.ptr,
-                        x,
-                        width: bounds.width,
-                    }))
-                    .and_capture(),
-                )
-            }
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                ..
-            }) if state.dragging => {
-                state.dragging = false;
-                Some(
-                    canvas::Action::publish(Message::Slider(SliderEvent::Cancel { ptr: self.ptr }))
-                        .and_capture(),
-                )
-            }
-            _ => None,
-        }
-    }
-
-    fn draw(
-        &self,
-        _state: &TrackState,
-        _renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let radius = TRACK_HEIGHT * 0.5;
-        scene::quad(
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            bounds.height,
-            radius,
-            TRACK,
-        );
-        let fill_w = (self.fraction.clamp(0.0, 1.0) * bounds.width).max(0.0);
-        if fill_w >= 0.5 {
-            scene::quad(bounds.x, bounds.y, fill_w, bounds.height, radius, ACCENT);
-        }
-        Vec::new()
-    }
-
-    fn mouse_interaction(
-        &self,
-        state: &TrackState,
-        bounds: Rectangle,
-        cursor: iced::mouse::Cursor,
-    ) -> iced::mouse::Interaction {
-        if state.dragging || cursor.is_over(bounds) {
-            iced::mouse::Interaction::ResizingHorizontally
-        } else {
-            iced::mouse::Interaction::default()
-        }
     }
 }
 

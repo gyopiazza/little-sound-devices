@@ -30,6 +30,7 @@ pub(super) fn line(text: &str, size: f32, color: Color) -> El<'static> {
 }
 
 pub(super) fn hint(text: &str, size: f32) -> El<'static> {
+    // Two lines. The editor hint fits in two at the minimum window width.
     widget(
         text,
         size,
@@ -37,20 +38,7 @@ pub(super) fn hint(text: &str, size: f32) -> El<'static> {
         HAlign::Left,
         VAlign::Top,
         None,
-        (size * 1.35 * 3.0).ceil(),
-        Length::Fill,
-    )
-}
-
-pub(super) fn readout(text: &str) -> El<'static> {
-    widget(
-        text,
-        BODY,
-        TEXT,
-        HAlign::Right,
-        VAlign::Middle,
-        None,
-        (BODY * 1.35).ceil(),
+        (size * 1.35 * 2.0).ceil(),
         Length::Fill,
     )
 }
@@ -119,7 +107,6 @@ impl canvas::Program<Message, Theme, Renderer> for Plate {
         let (x, align) = match self.align {
             HAlign::Left => (bounds.x, self.align),
             HAlign::Center => (bounds.x + bounds.width * 0.5, self.align),
-            HAlign::Right => (bounds.x + bounds.width, self.align),
         };
         let y = match self.valign {
             VAlign::Top => bounds.y,

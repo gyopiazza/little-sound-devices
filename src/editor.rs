@@ -34,6 +34,12 @@ fn lane_name(lane: Lane) -> &'static str {
     }
 }
 
+/// Loaded waveform. The empty state is shorter. This is the height that has
+/// to share the window with the knob cards.
+pub(crate) const WAVE_HEIGHT: f32 = 112.0;
+const WAVE_EMPTY_HEIGHT: f32 = 96.0;
+pub(crate) const LANE_HEIGHT: f32 = 22.0;
+
 struct LoadFinished {
     id: u64,
     result: Result<SampleData, String>,
@@ -249,7 +255,7 @@ impl SonomoriEditor {
         self.shared.clone()
     }
 
-    /// Inputs of the waveform, transport, and sliders. The playhead is not one
+    /// Inputs of the waveform, transport, and knobs. The playhead is not one
     /// of them: it moves every step and is drawn on its own.
     pub(crate) fn chrome_key(&mut self) -> u64 {
         let mut hash = self.params.fingerprint();
@@ -295,7 +301,7 @@ impl SonomoriEditor {
         self.prepare();
         self.paint_top(ui, setter);
         self.paint_grid(ui);
-        self.paint_sliders(ui, setter);
+        self.paint_controls(ui, setter);
         self.paint_readout(ui);
         if self.wants_pump() {
             ui.request_repaint();
@@ -335,7 +341,6 @@ impl SonomoriEditor {
 
         ui.heading(crate::Sonomori::NAME);
         ui.label("Import a sound, chop it on transients, and play a generated loop.");
-        ui.space(4.0);
 
         ui.row(|ui| {
             if ui.button("Import", !dialog) {
@@ -415,13 +420,12 @@ impl SonomoriEditor {
         if let Some(loaded) = sample.as_ref() {
             paint_waveform(ui, loaded, slices, &snapshot, &mut self.preview_tx);
         } else {
-            ui.canvas(Breadth::Fill, 110.0, Sense::Hover, |rect, painter, _| {
+            ui.canvas(Breadth::Fill, WAVE_EMPTY_HEIGHT, Sense::Hover, |rect, painter, _| {
                 painter.fill(rect, 4.0, Color::rgb(22, 24, 28));
                 painter.text_centered(rect.center(), "No sound loaded", 14.0, MUTED);
             });
         }
 
-        ui.space(6.0);
         ui.label(&format!("Pattern · {}", snapshot.pattern.beat.label()));
 
         if let Some(path) = queued_load {
@@ -469,7 +473,7 @@ impl SonomoriEditor {
                 ui.label(lane_name(lane));
             });
             ui.animate_lane(shown.steps as u16);
-            ui.canvas(Breadth::Fill, 22.0, Sense::Click, |rect, painter, click| {
+            ui.canvas(Breadth::Fill, LANE_HEIGHT, Sense::Click, |rect, painter, click| {
                 if let Some(pointer) = click
                     && shown.steps > 0
                 {
@@ -488,37 +492,36 @@ impl SonomoriEditor {
         }
     }
 
-    pub(crate) fn paint_sliders(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
-        ui.space(8.0);
+    /// Two cards. The first shapes the groove. The second shapes the sound,
+    /// the clock, and the level.
+    pub(crate) fn paint_controls(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
         let params = &self.params;
-        ui.split_two(|left, right| {
-            left.param_slider("Density", &params.density, setter);
-            left.param_slider("Syncopation", &params.syncopation, setter);
-            left.param_slider("Symmetry", &params.symmetry, setter);
-            left.param_slider("Pattern variation", &params.pattern_var, setter);
-            left.param_slider("Swing", &params.swing, setter);
-            left.param_slider("Bars", &params.bars, setter);
-            left.param_slider("Beat", &params.beat, setter);
-
-            right.param_slider("Sound variation", &params.sound_var, setter);
-            right.param_slider("Decay", &params.decay, setter);
-            right.param_slider("Pitch", &params.pitch, setter);
-            right.param_slider("Tone", &params.tone, setter);
-            right.param_slider("Slice sensitivity", &params.sensitivity, setter);
+        ui.group(|ui| {
+            ui.param_knob("Density", &params.density, setter);
+            ui.param_knob("Syncopation", &params.syncopation, setter);
+            ui.param_knob("Symmetry", &params.symmetry, setter);
+            ui.param_knob("Pattern variation", &params.pattern_var, setter);
+            ui.param_knob("Swing", &params.swing, setter);
+            ui.param_knob("Bars", &params.bars, setter);
+            ui.param_knob("Beat", &params.beat, setter);
+        });
+        ui.group(|ui| {
+            ui.param_knob("Sound variation", &params.sound_var, setter);
+            ui.param_knob("Decay", &params.decay, setter);
+            ui.param_knob("Pitch", &params.pitch, setter);
+            ui.param_knob("Tone", &params.tone, setter);
+            ui.param_knob("Slice sensitivity", &params.sensitivity, setter);
             let tempo_label = if self.shared.standalone.load(Ordering::Relaxed) {
                 "Tempo"
             } else {
                 "Audition tempo"
             };
-            right.param_slider(tempo_label, &params.tempo, setter);
-            // The level is the first rotary. The other parameters stay on
-            // tracks until the rest of the controls move over.
-            right.param_knob("Output", &params.output, setter);
+            ui.param_knob(tempo_label, &params.tempo, setter);
+            ui.param_knob("Output", &params.output, setter);
         });
     }
 
     pub(crate) fn paint_readout(&mut self, ui: &mut impl Surface) {
-        ui.space(6.0);
         let meter = self.shared.meter.load(Ordering::Relaxed);
         let db = if meter > 1.0e-8 {
             20.0 * meter.log10()
@@ -679,7 +682,7 @@ fn paint_waveform(
     ui.animate_wave(sample.len() as u32);
     ui.canvas(
         Breadth::Fill,
-        128.0,
+        WAVE_HEIGHT,
         Sense::Click,
         |rect, painter, click| {
             painter.fill(rect, 4.0, Color::rgb(22, 24, 28));

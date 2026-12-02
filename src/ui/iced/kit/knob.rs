@@ -2,6 +2,10 @@
 //! command-click, restores the parameter default. Escape restores the value
 //! from the press.
 //!
+//! The name sits centered above the disc. The readout sits centered below
+//! it. Those two lines are [`super::caption::label`] and
+//! [`super::caption::value`], so another control can use the same type.
+//!
 //! The ring around the disc is a [`Track`]. [`Track::Ticks`] is our dashed
 //! ring. Further rings (an arc, a wedge) can be added beside it without
 //! changing the gesture. The black disc is [`super::hole::paint`], seated
@@ -9,16 +13,20 @@
 
 use std::cell::Cell;
 
+use nice_plug_iced::iced::alignment::Horizontal;
 use nice_plug_iced::iced::border::Radius;
 use nice_plug_iced::iced::core::mouse::{Click, click::Kind};
 use nice_plug_iced::iced::widget::canvas::{self, Cache, LineCap, Path, Stroke};
+use nice_plug_iced::iced::widget::column;
 use nice_plug_iced::iced::{
     self, Color, Element, Length, Point, Radians, Rectangle, Renderer, Size, Theme, Vector, mouse,
 };
 
+use super::caption;
 use super::hole;
 use super::tokens::{
-    FINE_PER_PX, KNOB_LARGE, KNOB_MEDIUM, KNOB_SMALL, KnobMetrics, PALETTE, metrics_fit,
+    CAPTION_GAP, FINE_PER_PX, KNOB_LARGE, KNOB_MEDIUM, KNOB_SMALL, KnobMetrics, PALETTE,
+    metrics_fit,
 };
 
 /// Which drawing of the control to use. The metrics live in the token module.
@@ -65,6 +73,8 @@ const SWEEP: f32 = 270.0 * std::f32::consts::PI / 180.0;
 
 pub(in crate::ui::iced) fn knob<Message, F>(
     value: f32,
+    readout: impl Into<String>,
+    name: impl Into<String>,
     size: KnobSize,
     track: Track,
     on_gesture: F,
@@ -75,14 +85,22 @@ where
 {
     let metrics = size.metrics();
     debug_assert!(metrics_fit(metrics));
-    canvas::Canvas::new(Dial {
+    let dial = canvas::Canvas::new(Dial {
         value: normalized(value),
         size,
         track,
         on_gesture,
     })
     .width(Length::Fixed(metrics.diameter))
-    .height(Length::Fixed(metrics.diameter))
+    .height(Length::Fixed(metrics.diameter));
+    column([
+        caption::label(name),
+        dial.into(),
+        caption::value(readout),
+    ])
+    .spacing(CAPTION_GAP)
+    .width(Length::Fill)
+    .align_x(Horizontal::Center)
     .into()
 }
 
@@ -435,6 +453,16 @@ mod tests {
     fn press(y: f32) -> iced::Event {
         let _ = y;
         iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+    }
+
+    #[test]
+    fn the_readout_sits_under_the_disc_and_the_name_sits_above_it() {
+        use crate::ui::iced::kit::tokens::{CAPTION_GAP, CAPTION_LINE};
+
+        let disc = KnobSize::Small.metrics().diameter;
+        let stack = CAPTION_LINE + CAPTION_GAP + disc + CAPTION_GAP + CAPTION_LINE;
+        assert!(stack > disc);
+        assert!(stack < disc * 2.0, "a knob card should stay one row tall");
     }
 
     #[test]

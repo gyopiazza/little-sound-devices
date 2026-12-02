@@ -151,16 +151,16 @@ pub trait Surface: Sized {
     fn heading(&mut self, text: &str);
     fn label(&mut self, text: &str);
     fn hint(&mut self, text: &str, size: f32);
-    fn space(&mut self, amount: f32);
     fn button(&mut self, label: &str, enabled: bool) -> bool;
     fn row(&mut self, body: impl FnOnce(&mut Self));
-    fn split_two(&mut self, body: impl FnOnce(&mut Self, &mut Self));
-    fn text_field(&mut self, text: &mut String, hint: &str, width: f32);
-    fn param_slider<P: Param>(&mut self, label: &str, param: &P, setter: &ParamSetter<'_>);
 
-    /// Rotary control for one parameter. The backend draws it and reports the
-    /// normalized value. A gesture still opens and closes on the host, the
-    /// same way [`param_slider`](Self::param_slider) does.
+    /// One card of controls. The backend lays the body in a single row.
+    fn group(&mut self, body: impl FnOnce(&mut Self));
+    fn text_field(&mut self, text: &mut String, hint: &str, width: f32);
+
+    /// Rotary control for one parameter. The name and the readout belong to
+    /// the control. The readout is centered under the dial. A gesture opens
+    /// and closes on the host.
     fn param_knob<P: Param>(&mut self, label: &str, param: &P, setter: &ParamSetter<'_>);
     fn progress(&mut self, fraction: f32, text: &str);
 
