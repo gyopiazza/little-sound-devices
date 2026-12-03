@@ -1,14 +1,14 @@
 //! Deterministic beat generator.
 //!
-//! The same seed and macro settings always rebuild the same pattern. Randomize
-//! only changes the seed, and leaves the library. A library groove is a stored
-//! phrase: the seed still picks the slices and the sound, and the macros thin,
-//! mirror, or repeat that phrase instead of rolling a new one. Groove zero is
+//! The same seed and macro settings always rebuild the same pattern. The seed
+//! sets each lane's pitch, decay, tone, and pan. A library groove is a stored
+//! phrase, and the macros thin, mirror, or repeat that phrase. Groove zero is
 //! the free generator.
 //!
-//! Lane assignment follows the slice, the way Life groups hits that sound
-//! alike. Low prefers a kick-like hit, Mid a snare-like hit, High a hat-like
-//! hit. The seed only chooses among slices that already fit that lane.
+//! Lane assignment follows the slice. Low takes the closest kick, High the
+//! closest hat, Mid the closest snare, and those three stay on a phrase
+//! change. The groove index may move the extra slice, and only among leftovers
+//! that already score close to each other.
 
 use crate::features::{self, MAX_SLICES, Role, RoleScores, SliceInfo};
 use crate::grooves::{self, Groove};
@@ -32,10 +32,10 @@ fn lane_gain(lane: Lane) -> f32 {
 }
 
 /// Lane order is the assignment order: earlier lanes keep the slice they claim.
-const LANE_ROLES: [(Lane, Role, u32); 3] = [
-    (Lane::Low, Role::Kick, 900),
-    (Lane::High, Role::Hat, 901),
-    (Lane::Mid, Role::Snare, 902),
+const LANE_ROLES: [(Lane, Role); 3] = [
+    (Lane::Low, Role::Kick),
+    (Lane::High, Role::Hat),
+    (Lane::Mid, Role::Snare),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,7 +115,7 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
         ..Pattern::default()
     };
 
-    let chosen = pick_slices(slices, params.seed);
+    let chosen = pick_slices(slices, params.groove);
     for lane in Lane::ALL {
         let index = lane.index();
         let lane_pattern = &mut pattern.lanes[index];
@@ -442,7 +442,7 @@ fn step_weight(lane: Lane, place: Place, density: f32, sync: f32) -> f32 {
     }
 }
 
-fn pick_slices(slices: &[SliceInfo], seed: u32) -> [usize; LANES] {
+fn pick_slices(slices: &[SliceInfo], groove: u16) -> [usize; LANES] {
     let count = slices.len().min(MAX_SLICES);
     if count == 0 {
         return [0; LANES];
@@ -453,37 +453,54 @@ fn pick_slices(slices: &[SliceInfo], seed: u32) -> [usize; LANES] {
         scores[index] = features::role_scores(&slices[index]);
     }
 
-    // A shaker or a tone has no kick/snare/hat split. Spread the lanes across
-    // the slices instead of forcing a role onto sounds that all match.
+    // A shaker or a tone has no kick/snare/hat split. Order those by how dark
+    // they are, and let the phrase choose only the extra lane.
     if !features::distinct_roles(&slices[..count]) {
-        return spread_by_index(count, seed);
+        return spread_by_tone(&slices[..count], groove);
     }
 
     let mut used = [false; MAX_SLICES];
     let mut chosen = [0usize; LANES];
-    for (lane, role, salt) in LANE_ROLES {
-        chosen[lane.index()] = claim(count, &mut used, seed, salt, |index| scores[index].of(role));
+    for (lane, role) in LANE_ROLES {
+        let pick = best_unused(count, &used, |index| scores[index].of(role));
+        used[pick] = true;
+        chosen[lane.index()] = pick;
     }
-    chosen[Lane::Extra.index()] = claim(count, &mut used, seed, 903, |index| scores[index].best());
+    let extra = Lane::Extra.index();
+    chosen[extra] = if groove == 0 {
+        best_unused(count, &used, |index| scores[index].best())
+    } else {
+        pick_top(count, &used, u32::from(groove), 903, |index| {
+            scores[index].best()
+        })
+    };
     chosen
 }
 
-fn claim(
-    count: usize,
-    used: &mut [bool; MAX_SLICES],
-    seed: u32,
-    salt: u32,
-    score_of: impl Fn(usize) -> f32,
-) -> usize {
-    let pick = pick_top(count, used, seed, salt, score_of);
-    used[pick] = true;
-    pick
+/// Highest unused score. An equal score keeps the earlier slice.
+fn best_unused(count: usize, used: &[bool; MAX_SLICES], score_of: impl Fn(usize) -> f32) -> usize {
+    let mut best = 0usize;
+    let mut best_score = f32::MIN;
+    let mut found = false;
+    for index in 0..count {
+        if used[index] {
+            continue;
+        }
+        let score = score_of(index);
+        let higher = !found || score > best_score || (score == best_score && index < best);
+        if higher {
+            best = index;
+            best_score = score;
+            found = true;
+        }
+    }
+    best
 }
 
-/// Seeded pick among the best unused slices for one score.
+/// Phrase pick among the best unused slices for one score.
 ///
-/// Candidates have to stay close to the winner, so Randomize can swap two
-/// kicks and cannot put a hat on the low lane.
+/// Candidates have to stay close to the winner, so a new phrase can swap two
+/// leftovers and leaves the kick, snare, and hat where they are.
 fn pick_top(
     count: usize,
     used: &[bool; MAX_SLICES],
@@ -537,25 +554,85 @@ fn pick_top(
     candidates[choice.min(n - 1)]
 }
 
-fn spread_by_index(count: usize, seed: u32) -> [usize; LANES] {
-    let mut chosen = [0usize; LANES];
-    let mut used = [false; MAX_SLICES];
-    for lane in 0..LANES {
-        let start = (hash01(seed, 900, lane as u32) * count as f32) as usize % count;
-        let mut pick = start;
-        for offset in 0..count {
-            let candidate = (start + offset) % count;
-            if !used[candidate] {
-                pick = candidate;
+/// Darkest slice on Low, brightest on High, the middle of what remains on Mid.
+/// Groove zero keeps the next darkest leftover. Any other groove picks among
+/// those leftovers.
+fn spread_by_tone(slices: &[SliceInfo], groove: u16) -> [usize; LANES] {
+    let count = slices.len();
+    let mut ranked = [0usize; MAX_SLICES];
+    for index in 0..count {
+        ranked[index] = index;
+    }
+    for index in 1..count {
+        let mut cursor = index;
+        while cursor > 0 {
+            let current = ranked[cursor];
+            let previous = ranked[cursor - 1];
+            let current_bass = bassiness(&slices[current]);
+            let previous_bass = bassiness(&slices[previous]);
+            let darker = current_bass > previous_bass
+                || (current_bass == previous_bass && current < previous);
+            if !darker {
                 break;
             }
+            ranked.swap(cursor, cursor - 1);
+            cursor -= 1;
         }
-        if count > 1 {
-            used[pick] = true;
-        }
-        chosen[lane] = pick;
     }
+
+    let mut chosen = [ranked[0]; LANES];
+    if count == 1 {
+        return chosen;
+    }
+    let mut used = [false; MAX_SLICES];
+    chosen[Lane::Low.index()] = ranked[0];
+    used[ranked[0]] = true;
+    let bright = ranked[count - 1];
+    chosen[Lane::High.index()] = bright;
+    used[bright] = true;
+
+    let mut rest = [0usize; MAX_SLICES];
+    let mut n = 0usize;
+    for slot in 0..count {
+        let index = ranked[slot];
+        if !used[index] {
+            rest[n] = index;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        chosen[Lane::Mid.index()] = ranked[0];
+        chosen[Lane::Extra.index()] = bright;
+        return chosen;
+    }
+    let mid = rest[(n - 1) / 2];
+    chosen[Lane::Mid.index()] = mid;
+    used[mid] = true;
+
+    let mut leftovers = [0usize; MAX_SLICES];
+    let mut m = 0usize;
+    for slot in 0..n {
+        if !used[rest[slot]] {
+            leftovers[m] = rest[slot];
+            m += 1;
+        }
+    }
+    if m == 0 {
+        chosen[Lane::Extra.index()] = mid;
+        return chosen;
+    }
+    let extra = if groove == 0 || m == 1 {
+        leftovers[0]
+    } else {
+        let choice = (hash01(u32::from(groove), 903, 0) * m as f32) as usize;
+        leftovers[choice.min(m - 1)]
+    };
+    chosen[Lane::Extra.index()] = extra;
     chosen
+}
+
+fn bassiness(slice: &SliceInfo) -> f32 {
+    slice.low_ratio - slice.high_ratio
 }
 
 fn lane_pitch(seed: u32, lane: Lane, global: f32, sound_var: f32) -> f32 {
@@ -670,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn lanes_follow_kick_snare_and_hat() {
+    fn role_lanes_stay_when_the_seed_or_groove_changes() {
         let slices = vec![
             role_slice(0, 0.86, 0.10, 0.04, 0.30, 0.08),
             role_slice(1, 0.80, 0.14, 0.06, 0.28, 0.10),
@@ -680,40 +757,87 @@ mod tests {
             role_slice(5, 0.05, 0.20, 0.75, 0.05, 0.80),
             role_slice(6, 0.22, 0.48, 0.30, 0.20, 0.40),
         ];
-        let mut seen_low = [false; 2];
-        for seed in [1, 7, 40, 200, 999] {
-            let pattern = generate(
-                &slices,
-                &GenParams {
-                    seed,
-                    ..GenParams::default()
-                },
-            );
-            let low = pattern.lanes[LANE_LOW].slice;
-            let mid = pattern.lanes[LANE_MID].slice;
-            let high = pattern.lanes[LANE_HIGH].slice;
-            let extra = pattern.lanes[LANE_EXTRA].slice;
-            assert!(low <= 1, "seed {seed} put slice {low} on Low");
-            assert!(
-                high == 4 || high == 5,
-                "seed {seed} put slice {high} on High"
-            );
-            assert!(
-                mid == 2 || mid == 3 || mid == 6,
-                "seed {seed} put slice {mid} on Mid"
-            );
-            let mut ids = [low, mid, high, extra];
-            ids.sort_unstable();
-            assert!(
-                ids.windows(2).all(|pair| pair[0] != pair[1]),
-                "seed {seed} reused a slice: {ids:?}"
-            );
-            seen_low[low] = true;
+        let mut extras = Vec::new();
+        for groove in 0..=108u16 {
+            let mut groove_extra = None;
+            for seed in [1u32, 7, 40, 200, 999] {
+                let pattern = generate(
+                    &slices,
+                    &GenParams {
+                        seed,
+                        groove,
+                        ..GenParams::default()
+                    },
+                );
+                let low = pattern.lanes[LANE_LOW].slice;
+                let mid = pattern.lanes[LANE_MID].slice;
+                let high = pattern.lanes[LANE_HIGH].slice;
+                let extra = pattern.lanes[LANE_EXTRA].slice;
+                assert_eq!(low, 0, "groove {groove} seed {seed} moved Low");
+                assert_eq!(mid, 2, "groove {groove} seed {seed} moved Mid");
+                assert_eq!(high, 4, "groove {groove} seed {seed} moved High");
+                let mut ids = [low, mid, high, extra];
+                ids.sort_unstable();
+                assert!(
+                    ids.windows(2).all(|pair| pair[0] != pair[1]),
+                    "groove {groove} reused a slice: {ids:?}"
+                );
+                match groove_extra {
+                    None => groove_extra = Some(extra),
+                    Some(previous) => assert_eq!(
+                        extra, previous,
+                        "seed {seed} moved Extra on groove {groove}"
+                    ),
+                }
+            }
+            extras.push(groove_extra.unwrap());
         }
+        let mut unique = extras.clone();
+        unique.sort_unstable();
+        unique.dedup();
         assert!(
-            seen_low[0] && seen_low[1],
-            "seed should be able to swap the two kicks, saw {seen_low:?}"
+            unique.len() > 1,
+            "the phrase never moved Extra, saw {extras:?}"
         );
+    }
+
+    #[test]
+    fn a_tone_keeps_its_order_and_the_phrase_moves_only_extra() {
+        // Bassiness spans 0.05, under the kit threshold, so roles stay off.
+        let slices: Vec<SliceInfo> = (0..6)
+            .map(|index| {
+                let bass = 0.10 - index as f32 * 0.01;
+                role_slice(index, 0.30 + bass, 0.30, 0.30, 0.20, 0.30)
+            })
+            .collect();
+        let mut extras = Vec::new();
+        for groove in 0..=40u16 {
+            for seed in [1u32, 50, 900] {
+                let pattern = generate(
+                    &slices,
+                    &GenParams {
+                        seed,
+                        groove,
+                        ..GenParams::default()
+                    },
+                );
+                assert_eq!(pattern.lanes[LANE_LOW].slice, 0, "groove {groove}");
+                assert_eq!(pattern.lanes[LANE_MID].slice, 2, "groove {groove}");
+                assert_eq!(pattern.lanes[LANE_HIGH].slice, 5, "groove {groove}");
+                if seed == 1 {
+                    extras.push(pattern.lanes[LANE_EXTRA].slice);
+                } else {
+                    assert_eq!(
+                        pattern.lanes[LANE_EXTRA].slice, extras[groove as usize],
+                        "seed {seed} moved Extra on groove {groove}"
+                    );
+                }
+            }
+        }
+        let mut unique = extras.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert!(unique.len() > 1, "the phrase never moved Extra: {extras:?}");
     }
 
     #[test]
@@ -1122,6 +1246,9 @@ mod tests {
             },
         );
         assert_eq!(velocities(&first), velocities(&second));
+        for lane in 0..LANES {
+            assert_eq!(first.lanes[lane].slice, second.lanes[lane].slice);
+        }
         assert_ne!(first.lanes[0].pitch, second.lanes[0].pitch);
     }
 

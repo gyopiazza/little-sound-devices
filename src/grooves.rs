@@ -1,10 +1,11 @@
 //! Built-in phrases, compiled into the plugin.
 //!
-//! Each file is one phrase of four quarters. Eight notes are folded into the
-//! four lanes: the most downbeat-weighted voice goes to Low, the most
-//! backbeat-weighted to Mid, the busiest remaining voice to High, and the
-//! rest to Extra. A meter longer than four quarters reads the phrase again
-//! from the top. A shorter meter stops when the bar ends.
+//! Each file is one phrase of four quarters. Notes that share a kick, or a
+//! backbeat, fold onto that lane, so a beat split across two notes still
+//! plays. Low stays a sparse downbeat part. Mid keeps the backbeat. High
+//! keeps the busiest offbeat voice. Extra keeps the one leftover voice that
+//! lands in the rests. A meter longer than four quarters reads the phrase
+//! again from the top. A shorter meter stops when the bar ends.
 
 use std::sync::OnceLock;
 
@@ -12,6 +13,9 @@ use crate::score::LANES;
 
 pub(crate) const COUNT: usize = 108;
 const QUARTERS: f32 = 4.0;
+/// How far a hit may sit from a quarter and still count as that beat.
+/// Life's nudges land inside this. A sixteenth does not.
+const ANCHOR: f32 = 0.12;
 
 macro_rules! embedded {
     ($($n:literal),+ $(,)?) => {
@@ -108,6 +112,7 @@ fn parse_groove(bytes: &[u8]) -> Result<Groove, String> {
                     hits: Vec::new(),
                     down: 0,
                     back: 0,
+                    off: 0,
                 });
                 voices.last_mut().unwrap()
             }
@@ -116,9 +121,10 @@ fn parse_groove(bytes: &[u8]) -> Result<Groove, String> {
         let quarter = (hit.tick % bar_ticks) as f32 / division as f32;
         if near(quarter, 0.0) || near(quarter, 2.0) {
             voice.down += 1;
-        }
-        if near(quarter, 1.0) || near(quarter, 3.0) {
+        } else if near(quarter, 1.0) || near(quarter, 3.0) {
             voice.back += 1;
+        } else {
+            voice.off += 1;
         }
         voice.hits.push(Hit {
             bar: bar as u8,
@@ -143,49 +149,229 @@ struct Voice {
     hits: Vec<Hit>,
     down: u32,
     back: u32,
+    off: u32,
 }
 
-fn fold_voices(mut voices: Vec<Voice>) -> [Vec<Hit>; LANES] {
+fn fold_voices(voices: Vec<Voice>) -> [Vec<Hit>; LANES] {
     let mut lanes: [Vec<Hit>; LANES] = std::array::from_fn(|_| Vec::new());
-    if voices.is_empty() {
-        return lanes;
-    }
-    lanes[0] = take(&mut voices, |voice| {
-        lean(voice.down, voice.back, voice.hits.len())
-    });
-    if voices.is_empty() {
-        return lanes;
-    }
-    lanes[1] = take(&mut voices, |voice| {
-        lean(voice.back, voice.down, voice.hits.len())
-    });
-    if voices.is_empty() {
-        return lanes;
-    }
-    lanes[2] = take(&mut voices, |voice| voice.hits.len() as i64);
+    let mut rest = Vec::new();
     for voice in voices {
-        lanes[3].extend(voice.hits);
+        if is_back(&voice) {
+            lanes[1].extend(voice.hits);
+        } else if is_kick(&voice) {
+            lanes[0].extend(voice.hits);
+        } else {
+            rest.push(voice);
+        }
+    }
+
+    // No sparse kick: one syncopated part, still short of a hat roll.
+    if lanes[0].is_empty()
+        && let Some(index) = best_syncopated(&rest)
+    {
+        lanes[0] = rest.swap_remove(index).hits;
+    }
+    if !rest.is_empty() {
+        let index = busiest(&rest);
+        lanes[2] = rest.swap_remove(index).hits;
+    }
+    if lanes[0].is_empty() {
+        let mut high = std::mem::take(&mut lanes[2]);
+        lift_anchor(&mut lanes[0], &mut high, &mut rest, true);
+        lanes[2] = high;
+    }
+    if lanes[1].is_empty() {
+        let mut high = std::mem::take(&mut lanes[2]);
+        lift_anchor(&mut lanes[1], &mut high, &mut rest, false);
+        lanes[2] = high;
+    }
+    if !rest.is_empty() {
+        let covered = covered_steps(&lanes);
+        let index = best_complement(&rest, &covered);
+        lanes[3] = rest.swap_remove(index).hits;
     }
     lanes
 }
 
-fn lean(toward: u32, away: u32, total: usize) -> i64 {
-    let total = (total as i64).max(1);
-    toward as i64 * 1000 / total - away as i64 * 250 / total + toward as i64
+/// Half or more of its hits sit on beats 1 and 3, and it stays under three
+/// hits a bar. Several of these merge, so a kick split across two notes holds
+/// together. A sixteenth roll fails the ratio.
+fn is_kick(voice: &Voice) -> bool {
+    let hits = voice.hits.len() as u32;
+    hits > 0 && voice.down > voice.back && voice.down * 2 >= hits && per_bar(voice) <= 2.5
 }
 
-fn take(voices: &mut Vec<Voice>, score: impl Fn(&Voice) -> i64) -> Vec<Hit> {
+/// Backbeats are the body of the part, ghosts included when they do not
+/// outnumber the backbeat. Every such note joins Mid.
+fn is_back(voice: &Voice) -> bool {
+    voice.back > 0 && voice.back >= voice.down && voice.back >= voice.off
+}
+
+fn per_bar(voice: &Voice) -> f32 {
+    let mut seen = [false; 8];
+    let mut bars = 0usize;
+    for hit in &voice.hits {
+        let bar = hit.bar as usize;
+        if bar < seen.len() && !seen[bar] {
+            seen[bar] = true;
+            bars += 1;
+        }
+    }
+    voice.hits.len() as f32 / bars.max(1) as f32
+}
+
+fn pulses(voice: &Voice) -> usize {
+    let mut one = false;
+    let mut three = false;
+    for hit in &voice.hits {
+        if near(hit.quarter, 0.0) {
+            one = true;
+        }
+        if near(hit.quarter, 2.0) {
+            three = true;
+        }
+    }
+    usize::from(one) + usize::from(three)
+}
+
+fn best_syncopated(voices: &[Voice]) -> Option<usize> {
+    let mut best = None;
+    let mut best_key = (0usize, 0u32, i64::MIN, i32::MIN);
+    for (index, voice) in voices.iter().enumerate() {
+        let hits = voice.hits.len() as u32;
+        if hits == 0 || voice.down == 0 || voice.down <= voice.back {
+            continue;
+        }
+        if per_bar(voice) > 4.0 || voice.down * 4 < hits {
+            continue;
+        }
+        let key = (
+            pulses(voice),
+            voice.down,
+            -(hits as i64),
+            -(i32::from(voice.note)),
+        );
+        if best.is_none() || key > best_key {
+            best = Some(index);
+            best_key = key;
+        }
+    }
+    best
+}
+
+fn busiest(voices: &[Voice]) -> usize {
     let mut best = 0;
     let mut best_score = i64::MIN;
     for (index, voice) in voices.iter().enumerate() {
-        let value = score(voice);
-        let better = value > best_score || (value == best_score && voice.note < voices[best].note);
-        if better {
+        let score = voice.off as i64 * 10 + voice.hits.len() as i64;
+        let higher = score > best_score || (score == best_score && voice.note < voices[best].note);
+        if higher {
             best = index;
-            best_score = value;
+            best_score = score;
         }
     }
-    voices.swap_remove(best).hits
+    best
+}
+
+/// Move on-grid hits onto an empty anchor lane. The donor keeps everything
+/// else, so a hat roll does not become the kick.
+fn lift_anchor(dest: &mut Vec<Hit>, high: &mut Vec<Hit>, rest: &mut Vec<Voice>, downbeat: bool) {
+    let lifted = split_anchor(high, downbeat);
+    if !lifted.is_empty() {
+        *dest = lifted;
+        return;
+    }
+    let mut donor = None;
+    let mut donor_hits = 0usize;
+    for (index, voice) in rest.iter().enumerate() {
+        let count = voice
+            .hits
+            .iter()
+            .filter(|hit| on_anchor(hit.quarter, downbeat))
+            .count();
+        if count > donor_hits {
+            donor = Some(index);
+            donor_hits = count;
+        }
+    }
+    let Some(index) = donor else {
+        return;
+    };
+    let mut voice = rest.swap_remove(index);
+    let lifted = split_anchor(&mut voice.hits, downbeat);
+    if lifted.is_empty() {
+        rest.push(voice);
+        return;
+    }
+    if !voice.hits.is_empty() {
+        rest.push(voice);
+    }
+    *dest = lifted;
+}
+
+fn split_anchor(hits: &mut Vec<Hit>, downbeat: bool) -> Vec<Hit> {
+    let mut kept = Vec::new();
+    let mut lifted = Vec::new();
+    for hit in hits.drain(..) {
+        if on_anchor(hit.quarter, downbeat) {
+            lifted.push(hit);
+        } else {
+            kept.push(hit);
+        }
+    }
+    if lifted.is_empty() || kept.is_empty() {
+        hits.extend(lifted);
+        hits.extend(kept);
+        Vec::new()
+    } else {
+        *hits = kept;
+        lifted
+    }
+}
+
+fn on_anchor(quarter: f32, downbeat: bool) -> bool {
+    if downbeat {
+        near(quarter, 0.0) || near(quarter, 2.0)
+    } else {
+        near(quarter, 1.0) || near(quarter, 3.0)
+    }
+}
+
+fn covered_steps(lanes: &[Vec<Hit>; LANES]) -> Vec<(u8, u8)> {
+    let mut steps = Vec::new();
+    for lane in lanes {
+        for hit in lane {
+            let step = slot(hit);
+            if !steps.contains(&step) {
+                steps.push(step);
+            }
+        }
+    }
+    steps
+}
+
+fn best_complement(voices: &[Voice], covered: &[(u8, u8)]) -> usize {
+    let mut best = 0;
+    let mut best_score = i64::MIN;
+    for (index, voice) in voices.iter().enumerate() {
+        let open = voice
+            .hits
+            .iter()
+            .filter(|hit| !covered.contains(&slot(hit)))
+            .count() as i64;
+        let score = open * 1000 - voice.hits.len() as i64;
+        let higher = score > best_score || (score == best_score && voice.note < voices[best].note);
+        if higher {
+            best = index;
+            best_score = score;
+        }
+    }
+    best
+}
+
+fn slot(hit: &Hit) -> (u8, u8) {
+    let step = (hit.quarter * 4.0).round().clamp(0.0, 16.0) as u8 % 16;
+    (hit.bar, step)
 }
 
 fn near(quarter: f32, beat: f32) -> bool {
@@ -193,7 +379,7 @@ fn near(quarter: f32, beat: f32) -> bool {
     if beat == 0.0 {
         distance = distance.min((QUARTERS - quarter).abs());
     }
-    distance <= 0.08
+    distance <= ANCHOR
 }
 
 fn inside(quarter: f32, start: f32, end: f32) -> bool {
@@ -333,6 +519,53 @@ mod tests {
             );
             let notes: usize = groove.lanes.iter().map(|lane| lane.len()).sum();
             assert!(notes > 0, "groove {index} is empty");
+        }
+    }
+
+    #[test]
+    fn low_stays_sparser_than_the_offbeat_lane() {
+        warm();
+        let mut low = 0usize;
+        let mut high = 0usize;
+        let mut extra = 0usize;
+        for index in 1..=COUNT as u16 {
+            let groove = get(index).unwrap();
+            low += groove.lanes[0].len();
+            high += groove.lanes[2].len();
+            extra += groove.lanes[3].len();
+        }
+        assert!(
+            low < high,
+            "low {low} should be the anchor, high {high} the subdivision"
+        );
+        assert!(
+            extra < high,
+            "extra {extra} collected more than one voice (high {high})"
+        );
+    }
+
+    #[test]
+    fn the_kick_lane_does_not_play_a_roll() {
+        warm();
+        for index in 1..=COUNT as u16 {
+            let low = &get(index).unwrap().lanes[0];
+            if low.is_empty() {
+                continue;
+            }
+            let mut seen = [false; 8];
+            let mut bars = 0usize;
+            for hit in low {
+                let bar = hit.bar as usize;
+                if bar < seen.len() && !seen[bar] {
+                    seen[bar] = true;
+                    bars += 1;
+                }
+            }
+            assert!(
+                low.len() <= bars * 4,
+                "groove {index} plays {} kick hits across {bars} bars",
+                low.len()
+            );
         }
     }
 }

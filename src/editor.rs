@@ -10,7 +10,7 @@ use crate::document::{self, PatternDocument};
 use crate::edits::{self, PatternEdits};
 use crate::features::SliceInfo;
 use crate::grooves;
-use crate::params::{ParamValues, SEED_MAX, SEED_MIN, SonomoriParams, set_int};
+use crate::params::{ParamValues, SonomoriParams, set_int};
 use crate::profile::{self, Watch};
 use crate::sample::{IMPORT_EXTENSIONS, MAX_SECONDS, SampleData, formats_phrase};
 use crate::score::{Lane, Pattern};
@@ -357,7 +357,7 @@ impl SonomoriEditor {
                 self.undo_edits = Some(self.edits.clone());
                 self.edits.clear();
                 self.store_edits();
-                randomize(setter, &self.params, &mut self.undo);
+                library_groove(setter, &self.params, &mut self.undo);
             }
             if ui.button("Undo", self.undo.is_some())
                 && let Some(saved) = self.undo.take()
@@ -556,7 +556,7 @@ impl SonomoriEditor {
         let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
         ui.progress(normalized, &format!("{db:.1} dB"));
         ui.hint(
-            "Click a step to cycle its velocity. Library picks a stored groove. Randomize clears edits and builds a free pattern. The Groove knob chooses one, or Free.",
+            "Click a step to cycle its velocity. Library and Randomize pick another stored groove and keep the slices. The Groove knob chooses one, or Free.",
             12.0,
         );
     }
@@ -682,28 +682,6 @@ fn library_groove(
         next = if current >= count { 1 } else { current + 1 };
     }
     set_int(setter, &params.groove, next);
-}
-
-fn randomize(setter: &ParamSetter<'_>, params: &SonomoriParams, undo: &mut Option<GrooveUndo>) {
-    remember(params, undo);
-    let current = params.seed.value();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(1);
-    let span = (SEED_MAX - SEED_MIN + 1) as u128;
-    let mut next = (nanos % span) as i32 + SEED_MIN;
-    if next == current {
-        next = if current >= SEED_MAX {
-            SEED_MIN
-        } else {
-            current + 1
-        };
-    }
-    set_int(setter, &params.seed, next);
-    if params.groove.value() != 0 {
-        set_int(setter, &params.groove, 0);
-    }
 }
 
 fn status_line(shared: &Shared, sample: Option<&SampleData>, slice_count: usize) -> String {
