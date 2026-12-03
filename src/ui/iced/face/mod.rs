@@ -439,6 +439,11 @@ fn on_mods(
         iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
             Some(Message::Mods(mods))
         }
+        // The shell drops its modifier flags here and does not follow with
+        // ModifiersChanged. The slider path reads these flags off chrome.
+        iced::Event::Window(iced::window::Event::Focused | iced::window::Event::Unfocused) => {
+            Some(Message::Mods(iced::keyboard::Modifiers::empty()))
+        }
         _ => None,
     }
 }
@@ -1202,6 +1207,55 @@ mod tests {
             fx.params.density.value(),
             fx.params.density.default_plain_value()
         );
+    }
+
+    #[test]
+    fn a_new_drag_closes_a_knob_left_open() {
+        let fx = fixture();
+        let density = fx.density();
+        let output = fx.output();
+        fx.turn(KnobMsg {
+            ptr: density,
+            gesture: Gesture::Started,
+        });
+        fx.turn(KnobMsg {
+            ptr: density,
+            gesture: Gesture::Changed(0.2),
+        });
+        fx.turn(KnobMsg {
+            ptr: output,
+            gesture: Gesture::Started,
+        });
+        assert_eq!(fx.dummy.begins.load(Ordering::Relaxed), 2);
+        assert_eq!(fx.dummy.ends.load(Ordering::Relaxed), 1);
+        fx.turn(KnobMsg {
+            ptr: output,
+            gesture: Gesture::Changed(0.8),
+        });
+        fx.turn(KnobMsg {
+            ptr: output,
+            gesture: Gesture::Ended,
+        });
+        assert!(fx.chrome.knob_drag.get().is_none());
+        assert_eq!(fx.dummy.ends.load(Ordering::Relaxed), 2);
+        assert!((fx.params.output.modulated_normalized_value() - 0.8).abs() < 0.02);
+    }
+
+    #[test]
+    fn starting_the_same_knob_again_does_not_open_a_second_gesture() {
+        let fx = fixture();
+        let ptr = fx.output();
+        fx.turn(KnobMsg {
+            ptr,
+            gesture: Gesture::Started,
+        });
+        fx.turn(KnobMsg {
+            ptr,
+            gesture: Gesture::Started,
+        });
+        assert_eq!(fx.dummy.begins.load(Ordering::Relaxed), 1);
+        assert_eq!(fx.dummy.ends.load(Ordering::Relaxed), 0);
+        assert!(fx.chrome.knob_drag.get().is_some());
     }
 
     #[test]

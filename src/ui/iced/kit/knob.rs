@@ -2,6 +2,12 @@
 //! command-click, restores the parameter default. Escape restores the value
 //! from the press.
 //!
+//! Command and shift are remembered from modifier events. Switching away
+//! while one is held never delivers the key-up, so focus loss forgets them.
+//! Otherwise every later click is a reset and the dial looks dead. A drag
+//! also ends when the pointer leaves the window, and a press outside the
+//! disc never claims a drag that was left open.
+//!
 //! The name sits centered above the disc. The readout sits centered below
 //! it. Those two lines are [`super::caption::label`] and
 //! [`super::caption::value`], so another control can use the same type.
@@ -198,9 +204,24 @@ where
                 state.command = mods.command();
                 None
             }
+            iced::Event::Window(
+                iced::window::Event::Focused | iced::window::Event::Unfocused,
+            ) => {
+                // The shell clears its modifiers on these and does not send
+                // a matching ModifiersChanged. A command held across the
+                // switch would otherwise stay latched.
+                forget_modifiers(state);
+                finish_drag(state, &self.on_gesture)
+            }
+            iced::Event::Mouse(mouse::Event::CursorLeft) => {
+                finish_drag(state, &self.on_gesture)
+            }
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let position = cursor.position()?;
-                if !state.dragging && !bounds.contains(position) {
+                // A drag that missed its mouse-up still has `dragging` set.
+                // An outside press must not claim it: that dial is later in
+                // the tree and would take the gesture from the one under the pointer.
+                if !bounds.contains(position) {
                     return None;
                 }
                 let click = Click::new(position, mouse::Button::Left, state.previous);
@@ -289,6 +310,24 @@ fn publish<Message>(
     gesture: Gesture,
 ) -> canvas::Action<Message> {
     canvas::Action::publish(on_gesture(gesture)).and_capture()
+}
+
+fn forget_modifiers(state: &mut State) {
+    state.fine = false;
+    state.command = false;
+}
+
+/// Close a drag that the button release will not. Focus loss and leaving
+/// the window both drop the mouse-up.
+fn finish_drag<Message>(
+    state: &mut State,
+    on_gesture: &impl Fn(Gesture) -> Message,
+) -> Option<canvas::Action<Message>> {
+    if !state.dragging {
+        return None;
+    }
+    state.dragging = false;
+    Some(publish(on_gesture, Gesture::Ended))
 }
 
 fn paint(frame: &mut canvas::Frame, value: f32, size: KnobSize, track: Track) {
@@ -591,5 +630,59 @@ mod tests {
         dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
         assert_eq!(seen.borrow().as_slice(), &[Gesture::Reset]);
         assert!(!state.dragging);
+    }
+
+    #[test]
+    fn focus_loss_forgets_command_so_the_next_press_drags() {
+        let seen = RefCell::new(Vec::new());
+        let dial = dial(0.4, &seen);
+        let mut state = State::default();
+        let bounds = bounds();
+        let mods = iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+            iced::keyboard::Modifiers::COMMAND,
+        ));
+        dial.update(&mut state, &mods, bounds, at(30.0, 40.0));
+        assert!(state.command);
+        let blurred = iced::Event::Window(iced::window::Event::Unfocused);
+        dial.update(&mut state, &blurred, bounds, at(30.0, 40.0));
+        assert!(!state.command);
+        assert!(!state.fine);
+        seen.borrow_mut().clear();
+        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        assert_eq!(seen.borrow().as_slice(), &[Gesture::Started]);
+        assert!(state.dragging);
+    }
+
+    #[test]
+    fn leaving_the_window_ends_an_open_drag() {
+        let seen = RefCell::new(Vec::new());
+        let dial = dial(0.4, &seen);
+        let mut state = State::default();
+        let bounds = bounds();
+        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        let left = iced::Event::Mouse(mouse::Event::CursorLeft);
+        dial.update(&mut state, &left, bounds, mouse::Cursor::Unavailable);
+        assert_eq!(seen.borrow().last().copied(), Some(Gesture::Ended));
+        assert!(!state.dragging);
+        seen.borrow_mut().clear();
+        let event = iced::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(30.0, 10.0),
+        });
+        dial.update(&mut state, &event, bounds, at(30.0, 10.0));
+        assert!(seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_press_outside_an_open_drag_does_not_claim_it() {
+        let seen = RefCell::new(Vec::new());
+        let dial = dial(0.4, &seen);
+        let mut state = State::default();
+        let bounds = bounds();
+        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        seen.borrow_mut().clear();
+        let action = dial.update(&mut state, &press(0.0), bounds, at(0.0, 0.0));
+        assert!(action.is_none());
+        assert!(seen.borrow().is_empty());
+        assert!(state.dragging);
     }
 }

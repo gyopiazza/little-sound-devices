@@ -23,11 +23,25 @@ pub(super) struct Drag {
 pub(super) fn apply(gui: &GuiContext, chrome: &Chrome, event: Msg) {
     match event.gesture {
         Gesture::Started => {
+            // A missed mouse-up leaves the previous gesture open. Beginning
+            // again on the same parameter is ignored by the host, and a
+            // different parameter would be nested inside it.
+            let same = chrome
+                .knob_drag
+                .get()
+                .is_some_and(|drag| drag.ptr == event.ptr);
+            if let Some(drag) = chrome.knob_drag.get()
+                && !same
+            {
+                end(gui, drag.ptr);
+            }
             chrome.knob_drag.set(Some(Drag {
                 ptr: event.ptr,
                 start: normalized(event.ptr),
             }));
-            begin(gui, event.ptr);
+            if !same {
+                begin(gui, event.ptr);
+            }
         }
         Gesture::Changed(value) => {
             let Some(drag) = chrome.knob_drag.get() else {
