@@ -6,6 +6,7 @@ use std::sync::Arc;
 use nice_plug::prelude::*;
 use parking_lot::Mutex;
 
+use crate::grooves;
 use crate::json::{self, Cursor};
 use crate::pattern::GenParams;
 use crate::score::{BARS_MAX, BARS_MIN, Beat, SWING_MAX, SWING_MIN};
@@ -40,6 +41,8 @@ pub struct SonomoriParams {
     pub bars: IntParam,
     #[id = "beat"]
     pub beat: IntParam,
+    #[id = "groove"]
+    pub groove: IntParam,
     #[id = "tempo"]
     pub tempo: FloatParam,
     #[id = "output"]
@@ -94,6 +97,28 @@ impl Default for SonomoriParams {
                 Beat::from_index(value).label().to_string()
             }))
             .with_string_to_value(Arc::new(|text| Beat::parse(text).map(Beat::index))),
+            groove: IntParam::new(
+                "Groove",
+                0,
+                IntRange::Linear {
+                    min: 0,
+                    max: grooves::COUNT as i32,
+                },
+            )
+            .with_value_to_string(Arc::new(|value| {
+                if value <= 0 {
+                    "Free".to_string()
+                } else {
+                    value.to_string()
+                }
+            }))
+            .with_string_to_value(Arc::new(|text| {
+                if text.trim().eq_ignore_ascii_case("free") {
+                    Some(0)
+                } else {
+                    text.trim().parse().ok()
+                }
+            })),
             tempo: FloatParam::new(
                 "Audition BPM",
                 DEFAULT_BPM,
@@ -147,6 +172,7 @@ impl SonomoriParams {
         hash = mix_int(hash, &self.pitch);
         hash = mix_int(hash, &self.bars);
         hash = mix_int(hash, &self.beat);
+        hash = mix_int(hash, &self.groove);
         mix_int(hash, &self.seed)
     }
 }
@@ -164,6 +190,7 @@ pub fn gen_params(params: &SonomoriParams) -> GenParams {
         tone: params.tone.value(),
         bars: (params.bars.value() as usize).clamp(BARS_MIN, BARS_MAX),
         beat: Beat::from_index(params.beat.value()),
+        groove: params.groove.value().clamp(0, grooves::COUNT as i32) as u16,
     }
 }
 
@@ -187,6 +214,7 @@ pub struct ParamValues {
     pub tempo: f32,
     pub output: f32,
     pub seed: i32,
+    pub groove: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +244,7 @@ const BEAT: u16 = 1 << 11;
 const TEMPO: u16 = 1 << 12;
 const OUTPUT: u16 = 1 << 13;
 const SEED: u16 = 1 << 14;
+const GROOVE: u16 = 1 << 15;
 const ALL_PARAMS: u16 = DENSITY
     | SYNCOPATION
     | SYMMETRY
@@ -230,7 +259,8 @@ const ALL_PARAMS: u16 = DENSITY
     | BEAT
     | TEMPO
     | OUTPUT
-    | SEED;
+    | SEED
+    | GROOVE;
 
 impl Default for ParamValues {
     fn default() -> Self {
@@ -256,6 +286,7 @@ impl ParamValues {
             tempo: params.tempo.value(),
             output: params.output.value(),
             seed: params.seed.value(),
+            groove: params.groove.value(),
         }
     }
 
@@ -275,6 +306,7 @@ impl ParamValues {
         set_float(setter, &params.tempo, self.tempo);
         set_float(setter, &params.output, self.output);
         set_int(setter, &params.seed, self.seed);
+        set_int(setter, &params.groove, self.groove);
     }
 
     pub(crate) fn write_json(&self) -> String {
@@ -303,6 +335,7 @@ impl ParamValues {
             format!("    \"tempo\": {}", json::format_number(self.tempo)),
             format!("    \"output\": {}", json::format_number(self.output)),
             format!("    \"seed\": {}", self.seed),
+            format!("    \"groove\": {}", self.groove),
         ];
         format!("{{\n{}\n  }}", fields.join(",\n"))
     }
@@ -311,7 +344,8 @@ impl ParamValues {
     pub(crate) fn read(cursor: &mut Cursor<'_>) -> Result<Self, ReadError> {
         cursor.expect(b'{')?;
         let mut values = Self::default();
-        let mut seen = 0u16;
+        // Groove arrived after version 2. A file without it is a free pattern.
+        let mut seen = GROOVE;
         let mut invalid = false;
         cursor.object(|cursor, key| {
             match key {
@@ -378,6 +412,10 @@ impl ParamValues {
                     values.seed = read_i32(cursor, &mut invalid)?;
                     seen |= SEED;
                 }
+                "groove" => {
+                    values.groove = read_i32(cursor, &mut invalid)?;
+                    seen |= GROOVE;
+                }
                 _ => cursor.skip_value()?,
             }
             Ok(())
@@ -408,6 +446,7 @@ impl ParamValues {
         let loud = util::db_to_gain(6.0);
         self.output = finite(self.output).clamp(quiet.min(loud), quiet.max(loud));
         self.seed = self.seed.clamp(SEED_MIN, SEED_MAX);
+        self.groove = self.groove.clamp(0, grooves::COUNT as i32);
     }
 }
 

@@ -884,7 +884,7 @@ mod tests {
             tempo,
             output
         );
-        int!(pitch, bars, seed, beat);
+        int!(pitch, bars, seed, beat, groove);
     }
 
     struct Fixture {
@@ -972,8 +972,8 @@ mod tests {
         let mut fx = fixture();
         render_editor(&mut fx.editor, &fx.chrome);
         let log = fx.chrome.log.borrow();
-        assert_eq!(log.knobs, 14);
-        assert_eq!(log.groups, vec![7, 7]);
+        assert_eq!(log.knobs, 15);
+        assert_eq!(log.groups, vec![8, 7]);
         assert!(log.hint, "the hint was not built");
         drop(log);
 
@@ -992,6 +992,7 @@ mod tests {
             fx.params.bars.value(),
             fx.params.seed.value(),
             fx.params.beat.value(),
+            fx.params.groove.value(),
         ];
         for (density, sound, sync) in [
             (1.0, 1.0, 0.0),
@@ -1007,8 +1008,8 @@ mod tests {
             }
             render_editor(&mut fx.editor, &fx.chrome);
             let log = fx.chrome.log.borrow();
-            assert_eq!(log.knobs, 14, "density={density} sound={sound} sync={sync}");
-            assert_eq!(log.groups, vec![7, 7]);
+            assert_eq!(log.knobs, 15, "density={density} sound={sound} sync={sync}");
+            assert_eq!(log.groups, vec![8, 7]);
         }
         assert_eq!(
             [
@@ -1029,6 +1030,7 @@ mod tests {
                 fx.params.bars.value(),
                 fx.params.seed.value(),
                 fx.params.beat.value(),
+                fx.params.groove.value(),
             ],
             ints
         );

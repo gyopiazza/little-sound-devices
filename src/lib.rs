@@ -3,6 +3,7 @@ mod editor;
 mod edits;
 mod engine;
 mod features;
+mod grooves;
 mod json;
 mod params;
 mod pattern;
@@ -65,6 +66,8 @@ pub struct Sonomori {
 
 impl Default for Sonomori {
     fn default() -> Self {
+        // The phrase table is parsed once, before the audio thread exists.
+        grooves::warm();
         let params = Arc::new(SonomoriParams::default());
         let shared = Shared::new();
         let (preview_tx, preview_rx) = rtrb::RingBuffer::new(32);

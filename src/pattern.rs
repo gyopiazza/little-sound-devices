@@ -1,15 +1,26 @@
 //! Deterministic beat generator.
 //!
 //! The same seed and macro settings always rebuild the same pattern. Randomize
-//! only changes the seed. Density, syncopation, and symmetry reshape that beat
-//! instead of rolling a new one.
+//! only changes the seed, and leaves the library. A library groove is a stored
+//! phrase: the seed still picks the slices and the sound, and the macros thin,
+//! mirror, or repeat that phrase instead of rolling a new one. Groove zero is
+//! the free generator.
 //!
 //! Lane assignment follows the slice, the way Life groups hits that sound
 //! alike. Low prefers a kick-like hit, Mid a snare-like hit, High a hat-like
 //! hit. The seed only chooses among slices that already fit that lane.
 
 use crate::features::{self, MAX_SLICES, Role, RoleScores, SliceInfo};
+use crate::grooves::{self, Groove};
 use crate::score::{BARS_MAX, BARS_MIN, Beat, LANES, Lane, Pattern, Place};
+
+/// A library phrase plays as written at the default macros. Below that, density
+/// drops quiet notes and syncopation drops offbeats. Above it, symmetry copies
+/// the first half of the bar forward and pattern variation nudges velocity.
+const LIBRARY_DENSITY: f32 = 0.62;
+const LIBRARY_SYNC: f32 = 0.1;
+const LIBRARY_SYMMETRY: f32 = 0.55;
+const LIBRARY_VARIATION: f32 = 0.2;
 
 fn lane_gain(lane: Lane) -> f32 {
     match lane {
@@ -40,6 +51,8 @@ pub struct GenParams {
     pub tone: f32,
     pub bars: usize,
     pub beat: Beat,
+    /// Zero builds a free pattern from the seed. Any other value is a phrase.
+    pub groove: u16,
 }
 
 /// Collapse knob noise so the cache misses only when a macro actually moves.
@@ -57,6 +70,7 @@ pub fn cache_key(params: &GenParams) -> GenParams {
         tone: quantize_unit(params.tone),
         bars: params.bars,
         beat: params.beat,
+        groove: params.groove,
     }
 }
 
@@ -78,6 +92,7 @@ impl Default for GenParams {
             tone: 0.78,
             bars: 1,
             beat: Beat::FourFour,
+            groove: 0,
         }
     }
 }
@@ -114,6 +129,19 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
         lane_pattern.decay = lane_decay(params.seed, lane, params.decay, sound_var);
         lane_pattern.tone = lane_tone(params.seed, lane, params.tone, sound_var);
         lane_pattern.pan = lane_pan(params.seed, lane, sound_var);
+    }
+
+    if let Some(groove) = grooves::get(params.groove) {
+        paint_groove(
+            &mut pattern,
+            groove,
+            params.seed,
+            density,
+            sync,
+            symmetry,
+            pattern_var,
+        );
+        return pattern;
     }
 
     for bar in 0..bars {
@@ -176,6 +204,118 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
     }
 
     pattern
+}
+
+fn paint_groove(
+    pattern: &mut Pattern,
+    groove: &Groove,
+    seed: u32,
+    density: f32,
+    sync: f32,
+    symmetry: f32,
+    pattern_var: f32,
+) {
+    let beat = pattern.beat;
+    let steps_per_bar = beat.steps_per_bar().max(1);
+    let bars = pattern.steps / steps_per_bar;
+    let half = steps_per_bar / 2;
+    let midi_bars = groove.bars.max(1);
+    let per_quarter = beat.steps_per_quarter().max(1) as f32;
+
+    for bar in 0..bars {
+        let source_bar = bar % midi_bars;
+        for step in 0..steps_per_bar {
+            let index = bar * steps_per_bar + step;
+            let (start, end) = step_window(step, per_quarter);
+            let place = beat.place(step);
+            for lane in Lane::ALL {
+                let raw = groove.loudest(source_bar, lane.index(), start, end);
+                pattern.lanes[lane.index()].velocity[index] = shape_hit(raw, place, density, sync);
+            }
+        }
+        if symmetry > LIBRARY_SYMMETRY {
+            let amount = ((symmetry - LIBRARY_SYMMETRY) / (1.0 - LIBRARY_SYMMETRY)).clamp(0.0, 1.0);
+            for step in half..steps_per_bar {
+                let index = bar * steps_per_bar + step;
+                let source = bar * steps_per_bar + (step - half);
+                for lane in Lane::ALL {
+                    let lane_index = lane.index();
+                    let copy = symmetry >= 0.999
+                        || hash01(seed, 80 + lane_index as u32, index as u32) < amount;
+                    if copy {
+                        pattern.lanes[lane_index].velocity[index] =
+                            pattern.lanes[lane_index].velocity[source];
+                    }
+                }
+            }
+        }
+    }
+
+    for bar in 1..bars {
+        if pattern_var > 0.001 {
+            continue;
+        }
+        for step in 0..steps_per_bar {
+            for lane in Lane::ALL {
+                let lane_index = lane.index();
+                pattern.lanes[lane_index].velocity[bar * steps_per_bar + step] =
+                    pattern.lanes[lane_index].velocity[step];
+            }
+        }
+    }
+
+    if pattern_var > LIBRARY_VARIATION {
+        let depth = pattern_var - LIBRARY_VARIATION;
+        for index in 0..pattern.steps {
+            for lane in Lane::ALL {
+                let lane_index = lane.index();
+                let velocity = pattern.lanes[lane_index].velocity[index];
+                if velocity <= 0.0 {
+                    continue;
+                }
+                let wobble =
+                    (hash01(seed, 640 + lane_index as u32, index as u32) - 0.5) * depth * 0.35;
+                pattern.lanes[lane_index].velocity[index] = (velocity + wobble).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
+/// Where one step sits inside the four-quarter phrase. Past the phrase, the
+/// window wraps to the start of the same bar.
+fn step_window(step: usize, per_quarter: f32) -> (f32, f32) {
+    let mut start = step as f32 / per_quarter;
+    let mut end = (step + 1) as f32 / per_quarter;
+    if start >= 4.0 {
+        let laps = (start / 4.0).floor();
+        start -= laps * 4.0;
+        end -= laps * 4.0;
+    }
+    (start, end)
+}
+
+fn shape_hit(velocity: f32, place: Place, density: f32, sync: f32) -> f32 {
+    if velocity <= 0.0 {
+        return 0.0;
+    }
+    let floor = if density >= LIBRARY_DENSITY {
+        0.0
+    } else {
+        1.0 - density / LIBRARY_DENSITY
+    };
+    if floor > 0.0 && velocity <= floor {
+        return 0.0;
+    }
+    let offbeat = !(place.downbeat || place.backbeat || place.secondary);
+    let sync_floor = if sync >= LIBRARY_SYNC {
+        0.0
+    } else {
+        (LIBRARY_SYNC - sync) / (LIBRARY_SYNC + 1.0)
+    };
+    if offbeat && sync_floor > 0.0 && velocity <= sync_floor {
+        return 0.0;
+    }
+    velocity
 }
 
 fn write_step(
@@ -935,5 +1075,224 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn velocities(pattern: &Pattern) -> [[f32; crate::score::MAX_STEPS]; LANES] {
+        std::array::from_fn(|lane| pattern.lanes[lane].velocity)
+    }
+
+    fn phrase(groove: u16, beat: Beat, bars: usize) -> Pattern {
+        generate(
+            &dummy_slices(4),
+            &GenParams {
+                groove,
+                beat,
+                bars,
+                ..GenParams::default()
+            },
+        )
+    }
+
+    #[test]
+    fn library_pivots_are_the_default_macros() {
+        let defaults = GenParams::default();
+        assert_eq!(defaults.density, LIBRARY_DENSITY);
+        assert_eq!(defaults.syncopation, LIBRARY_SYNC);
+        assert_eq!(defaults.symmetry, LIBRARY_SYMMETRY);
+        assert_eq!(defaults.pattern_var, LIBRARY_VARIATION);
+        assert_eq!(defaults.groove, 0);
+    }
+
+    #[test]
+    fn the_seed_does_not_rewrite_a_library_phrase() {
+        let slices = dummy_slices(6);
+        let first = generate(
+            &slices,
+            &GenParams {
+                groove: 1,
+                ..GenParams::default()
+            },
+        );
+        let second = generate(
+            &slices,
+            &GenParams {
+                groove: 1,
+                seed: 99,
+                ..GenParams::default()
+            },
+        );
+        assert_eq!(velocities(&first), velocities(&second));
+        assert_ne!(first.lanes[0].pitch, second.lanes[0].pitch);
+    }
+
+    #[test]
+    fn a_library_phrase_is_not_the_free_pattern() {
+        let slices = dummy_slices(6);
+        let free = generate(&slices, &GenParams::default());
+        let library = generate(
+            &slices,
+            &GenParams {
+                groove: 1,
+                ..GenParams::default()
+            },
+        );
+        assert_ne!(velocities(&free), velocities(&library));
+    }
+
+    #[test]
+    fn shorter_meters_keep_the_start_of_the_phrase() {
+        let four = phrase(1, Beat::FourFour, 1);
+        let two = phrase(1, Beat::TwoFour, 1);
+        let three = phrase(1, Beat::ThreeFour, 1);
+        for lane in 0..LANES {
+            for step in 0..8 {
+                assert_eq!(
+                    two.lanes[lane].velocity[step], four.lanes[lane].velocity[step],
+                    "2/4 lane {lane} step {step}"
+                );
+            }
+            for step in 0..12 {
+                assert_eq!(
+                    three.lanes[lane].velocity[step], four.lanes[lane].velocity[step],
+                    "3/4 lane {lane} step {step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn longer_meters_read_the_phrase_from_the_top() {
+        let four = phrase(1, Beat::FourFour, 1);
+        let five = phrase(1, Beat::FiveFour, 1);
+        let nine = phrase(1, Beat::NineEight, 1);
+        let twelve = phrase(1, Beat::TwelveEight, 1);
+        for lane in 0..LANES {
+            for step in 0..16 {
+                assert_eq!(
+                    five.lanes[lane].velocity[step], four.lanes[lane].velocity[step],
+                    "5/4 lane {lane} step {step}"
+                );
+            }
+            for step in 0..4 {
+                assert_eq!(
+                    five.lanes[lane].velocity[16 + step],
+                    four.lanes[lane].velocity[step],
+                    "5/4 wrap lane {lane} step {step}"
+                );
+            }
+            assert_eq!(
+                nine.lanes[lane].velocity[8], nine.lanes[lane].velocity[0],
+                "9/8 wrap lane {lane}"
+            );
+            for step in 0..4 {
+                assert_eq!(
+                    twelve.lanes[lane].velocity[8 + step],
+                    twelve.lanes[lane].velocity[step],
+                    "12/8 wrap lane {lane} step {step}"
+                );
+            }
+        }
+        assert_eq!(five.steps, 20);
+        assert_eq!(nine.steps, 9);
+        assert_eq!(twelve.steps, 12);
+    }
+
+    #[test]
+    fn library_macros_still_move_every_meter() {
+        let mut sparse = 0;
+        let mut dense = 0;
+        for beat in Beat::ALL {
+            let mut sync_changed = false;
+            for groove in 1..=8u16 {
+                sparse += active_hits(&generate(
+                    &dummy_slices(4),
+                    &GenParams {
+                        groove,
+                        beat,
+                        density: 0.05,
+                        syncopation: 0.0,
+                        symmetry: 0.0,
+                        pattern_var: 0.0,
+                        ..GenParams::default()
+                    },
+                ));
+                dense += active_hits(&generate(
+                    &dummy_slices(4),
+                    &GenParams {
+                        groove,
+                        beat,
+                        density: 0.95,
+                        syncopation: 0.0,
+                        symmetry: 0.0,
+                        pattern_var: 0.0,
+                        ..GenParams::default()
+                    },
+                ));
+                let straight = phrase_with(groove, beat, -1.0, 0.2);
+                let pushed = phrase_with(groove, beat, 1.0, 0.2);
+                if velocities(&straight) != velocities(&pushed) {
+                    sync_changed = true;
+                }
+                let mirrored = generate(
+                    &dummy_slices(4),
+                    &GenParams {
+                        groove,
+                        beat,
+                        symmetry: 1.0,
+                        pattern_var: 0.0,
+                        ..GenParams::default()
+                    },
+                );
+                let per_bar = beat.steps_per_bar();
+                let half = per_bar / 2;
+                for lane in 0..LANES {
+                    for step in half..per_bar {
+                        assert_eq!(
+                            mirrored.lanes[lane].velocity[step],
+                            mirrored.lanes[lane].velocity[step - half],
+                            "{} groove {groove} lane {lane} step {step}",
+                            beat.label()
+                        );
+                    }
+                }
+                let repeated = generate(
+                    &dummy_slices(4),
+                    &GenParams {
+                        groove,
+                        beat,
+                        bars: 2,
+                        pattern_var: 0.0,
+                        symmetry: 0.4,
+                        ..GenParams::default()
+                    },
+                );
+                for lane in 0..LANES {
+                    for step in 0..per_bar {
+                        assert_eq!(
+                            repeated.lanes[lane].velocity[step],
+                            repeated.lanes[lane].velocity[per_bar + step],
+                            "{} repeat groove {groove} lane {lane} step {step}",
+                            beat.label()
+                        );
+                    }
+                }
+            }
+            assert!(sync_changed, "{} ignores syncopation", beat.label());
+        }
+        assert!(dense > sparse, "library density {dense} vs {sparse}");
+    }
+
+    fn phrase_with(groove: u16, beat: Beat, syncopation: f32, pattern_var: f32) -> Pattern {
+        generate(
+            &dummy_slices(4),
+            &GenParams {
+                groove,
+                beat,
+                syncopation,
+                pattern_var,
+                symmetry: 0.0,
+                ..GenParams::default()
+            },
+        )
     }
 }

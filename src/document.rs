@@ -3,7 +3,8 @@
 //! Version 1 is the grid alone. Version 2 adds a params object. The lane
 //! arrays are the pattern. Beat and bars live with the other parameters, and
 //! the lanes have to match them. Loading a version 1 file leaves the knobs
-//! where they are, apart from beat and bars.
+//! where they are, apart from beat and bars. `groove` is optional: a file
+//! written before the phrase library loads as Free.
 
 use crate::json::{self, Cursor};
 use crate::params::{ParamValues, ReadError};
@@ -250,6 +251,18 @@ mod tests {
         close(values.tempo, 88.0);
         close(values.output, 0.5);
         assert_eq!(values.seed, 77);
+        assert_eq!(values.groove, 0);
+    }
+
+    #[test]
+    fn a_file_without_a_groove_stays_free() {
+        let pattern = Pattern::default();
+        let text = to_json(&pattern, &ParamValues::default())
+            .unwrap()
+            .replace(",\n    \"groove\": 0", "");
+        assert!(!text.contains("groove"), "{text}");
+        let loaded = from_json(&text).unwrap();
+        assert_eq!(loaded.params.unwrap().groove, 0);
     }
 
     #[test]

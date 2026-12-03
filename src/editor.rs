@@ -9,6 +9,7 @@ use nice_plug::prelude::*;
 use crate::document::{self, PatternDocument};
 use crate::edits::{self, PatternEdits};
 use crate::features::SliceInfo;
+use crate::grooves;
 use crate::params::{ParamValues, SEED_MAX, SEED_MIN, SonomoriParams, set_int};
 use crate::profile::{self, Watch};
 use crate::sample::{IMPORT_EXTENSIONS, MAX_SECONDS, SampleData, formats_phrase};
@@ -58,7 +59,7 @@ pub struct SonomoriEditor {
     preview_tx: rtrb::Producer<u32>,
     snapshot: triple_buffer::Output<Snapshot>,
     path_input: String,
-    undo_seed: Option<i32>,
+    undo: Option<GrooveUndo>,
     undo_edits: Option<PatternEdits>,
     edits: PatternEdits,
     edits_src: String,
@@ -96,7 +97,7 @@ impl SonomoriEditor {
             preview_tx,
             snapshot,
             path_input,
-            undo_seed: None,
+            undo: None,
             undo_edits: None,
             edits: PatternEdits::default(),
             edits_src: String::new(),
@@ -263,7 +264,7 @@ impl SonomoriEditor {
         hash = mix(hash, self.shared.audition.load(Ordering::Relaxed) as u64);
         hash = mix(hash, self.import_open as u64);
         hash = mix(hash, self.pattern_open as u64);
-        hash = mix(hash, self.undo_seed.is_some() as u64);
+        hash = mix(hash, self.undo.is_some() as u64);
         hash = mix_str(hash, &self.pattern_note);
         hash = mix_str(hash, &self.path_input);
         let loaded = self.shared.sample.load();
@@ -323,7 +324,7 @@ impl SonomoriEditor {
             }
             self.edits.lock_pattern(&file.pattern);
             self.store_edits();
-            self.undo_seed = None;
+            self.undo = None;
             self.undo_edits = None;
         }
 
@@ -346,20 +347,27 @@ impl SonomoriEditor {
             if ui.button("Import", !dialog) {
                 request_import = true;
             }
+            if ui.button("Library", true) {
+                self.undo_edits = Some(self.edits.clone());
+                self.edits.clear();
+                self.store_edits();
+                library_groove(setter, &self.params, &mut self.undo);
+            }
             if ui.button("Randomize", true) {
                 self.undo_edits = Some(self.edits.clone());
                 self.edits.clear();
                 self.store_edits();
-                randomize(setter, &self.params, &mut self.undo_seed);
+                randomize(setter, &self.params, &mut self.undo);
             }
-            if ui.button("Undo", self.undo_seed.is_some())
-                && let Some(seed) = self.undo_seed.take()
+            if ui.button("Undo", self.undo.is_some())
+                && let Some(saved) = self.undo.take()
             {
                 if let Some(edits) = self.undo_edits.take() {
                     self.edits = edits;
                     self.store_edits();
                 }
-                set_int(setter, &self.params.seed, seed);
+                set_int(setter, &self.params.seed, saved.seed);
+                set_int(setter, &self.params.groove, saved.groove);
             }
             if ui.button("Save", !dialog) {
                 match document::to_json(&self.shown_pattern(), &ParamValues::capture(&self.params))
@@ -371,7 +379,13 @@ impl SonomoriEditor {
             if ui.button("Load", !dialog) {
                 request_pattern_load = true;
             }
-            ui.label(&format!("Seed {}", self.params.seed.value()));
+            let groove = self.params.groove.value();
+            let readout = if groove <= 0 {
+                format!("Seed {}", self.params.seed.value())
+            } else {
+                format!("Groove {groove}")
+            };
+            ui.label(&readout);
             if !self.pattern_note.is_empty() {
                 ui.label(&self.pattern_note);
             }
@@ -507,6 +521,7 @@ impl SonomoriEditor {
     pub(crate) fn paint_controls(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
         let params = &self.params;
         ui.group(|ui| {
+            ui.param_knob("Groove", &params.groove, setter);
             ui.param_knob("Density", &params.density, setter);
             ui.param_knob("Syncopation", &params.syncopation, setter);
             ui.param_knob("Symmetry", &params.symmetry, setter);
@@ -541,7 +556,7 @@ impl SonomoriEditor {
         let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
         ui.progress(normalized, &format!("{db:.1} dB"));
         ui.hint(
-            "Click a step to cycle its velocity from off to full. Save and Load write the pattern and the parameter values as JSON. Randomize clears those edits and picks a new groove. Macros reshape steps you have not edited.",
+            "Click a step to cycle its velocity. Library picks a stored groove. Randomize clears edits and builds a free pattern. The Groove knob chooses one, or Free.",
             12.0,
         );
     }
@@ -638,9 +653,40 @@ fn mix_status(hash: u64, status: &LoadStatus) -> u64 {
     }
 }
 
-fn randomize(setter: &ParamSetter<'_>, params: &SonomoriParams, undo_seed: &mut Option<i32>) {
+struct GrooveUndo {
+    seed: i32,
+    groove: i32,
+}
+
+fn remember(params: &SonomoriParams, undo: &mut Option<GrooveUndo>) {
+    *undo = Some(GrooveUndo {
+        seed: params.seed.value(),
+        groove: params.groove.value(),
+    });
+}
+
+fn library_groove(
+    setter: &ParamSetter<'_>,
+    params: &SonomoriParams,
+    undo: &mut Option<GrooveUndo>,
+) {
+    remember(params, undo);
+    let count = grooves::COUNT as i32;
+    let current = params.groove.value();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(1);
+    let mut next = (nanos % count as u128) as i32 + 1;
+    if next == current {
+        next = if current >= count { 1 } else { current + 1 };
+    }
+    set_int(setter, &params.groove, next);
+}
+
+fn randomize(setter: &ParamSetter<'_>, params: &SonomoriParams, undo: &mut Option<GrooveUndo>) {
+    remember(params, undo);
     let current = params.seed.value();
-    *undo_seed = Some(current);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
@@ -655,6 +701,9 @@ fn randomize(setter: &ParamSetter<'_>, params: &SonomoriParams, undo_seed: &mut 
         };
     }
     set_int(setter, &params.seed, next);
+    if params.groove.value() != 0 {
+        set_int(setter, &params.groove, 0);
+    }
 }
 
 fn status_line(shared: &Shared, sample: Option<&SampleData>, slice_count: usize) -> String {
