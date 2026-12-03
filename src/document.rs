@@ -274,7 +274,7 @@ mod tests {
             .unwrap()
             .replace("\"density\": 0.2", "\"density\": 4");
         let loaded = from_json(&text).unwrap();
-        close(loaded.params.unwrap().density, 1.0);
+        close(loaded.params.unwrap().density, 0.5);
     }
 
     #[test]

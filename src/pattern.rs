@@ -14,13 +14,46 @@ use crate::features::{self, MAX_SLICES, Role, RoleScores, SliceInfo};
 use crate::grooves::{self, Groove};
 use crate::score::{BARS_MAX, BARS_MIN, Beat, LANES, Lane, Pattern, Place};
 
-/// A library phrase plays as written at the default macros. Below that, density
-/// drops quiet notes and syncopation drops offbeats. Above it, symmetry copies
-/// the first half of the bar forward and pattern variation nudges velocity.
+/// A library phrase plays as written at the default macros. Density below that
+/// brings the notes back in lane order, kick and backbeat first, and above it
+/// adds notes on steps the file left empty. Syncopation below its default drops
+/// offbeats; above it, empty offbeats fill in. Symmetry above its default copies
+/// the first half forward, and below it a matching hit in the second half drops
+/// out. Pattern variation still nudges velocity.
 const LIBRARY_DENSITY: f32 = 0.62;
 const LIBRARY_SYNC: f32 = 0.1;
 const LIBRARY_SYMMETRY: f32 = 0.55;
 const LIBRARY_VARIATION: f32 = 0.2;
+
+/// The host knobs run −0.5..=0.5, with 0 at the phrase. The generator still
+/// speaks the ranges these pivots sit in, so a centered knob is this default.
+pub(crate) fn density_macro(knob: f32) -> f32 {
+    pivot(knob, 0.0, LIBRARY_DENSITY, 1.0)
+}
+
+pub(crate) fn sync_macro(knob: f32) -> f32 {
+    pivot(knob, -1.0, LIBRARY_SYNC, 1.0)
+}
+
+pub(crate) fn symmetry_macro(knob: f32) -> f32 {
+    pivot(knob, 0.0, LIBRARY_SYMMETRY, 1.0)
+}
+
+fn pivot(knob: f32, low: f32, mid: f32, high: f32) -> f32 {
+    let knob = if knob.is_finite() {
+        knob.clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    if knob == 0.0 {
+        return mid;
+    }
+    if knob > 0.0 {
+        mid + (knob / 0.5) * (high - mid)
+    } else {
+        mid + (knob / 0.5) * (mid - low)
+    }
+}
 
 fn lane_gain(lane: Lane) -> f32 {
     match lane {
@@ -82,9 +115,9 @@ impl Default for GenParams {
     fn default() -> Self {
         Self {
             seed: 1,
-            density: 0.62,
-            syncopation: 0.1,
-            symmetry: 0.55,
+            density: LIBRARY_DENSITY,
+            syncopation: LIBRARY_SYNC,
+            symmetry: LIBRARY_SYMMETRY,
             sound_var: 0.25,
             pattern_var: 0.2,
             decay: 0.55,
@@ -135,6 +168,7 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
         paint_groove(
             &mut pattern,
             groove,
+            params.groove as u32,
             params.seed,
             density,
             sync,
@@ -182,6 +216,7 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
                         density,
                         sync,
                         pattern_var,
+                        1.0,
                     );
                 }
             }
@@ -209,6 +244,7 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
 fn paint_groove(
     pattern: &mut Pattern,
     groove: &Groove,
+    fill_seed: u32,
     seed: u32,
     density: f32,
     sync: f32,
@@ -221,6 +257,10 @@ fn paint_groove(
     let half = steps_per_bar / 2;
     let midi_bars = groove.bars.max(1);
     let per_quarter = beat.steps_per_quarter().max(1) as f32;
+    // The free kick and snare weights are not zero at the pivot. Scaling by
+    // the distance above it keeps a centered knob from inventing notes.
+    let headroom = rise(density, LIBRARY_DENSITY, 1.0);
+    let sync_push = rise(sync, LIBRARY_SYNC, 1.0);
 
     for bar in 0..bars {
         let source_bar = bar % midi_bars;
@@ -230,7 +270,39 @@ fn paint_groove(
             let place = beat.place(step);
             for lane in Lane::ALL {
                 let raw = groove.loudest(source_bar, lane.index(), start, end);
-                pattern.lanes[lane.index()].velocity[index] = shape_hit(raw, place, density, sync);
+                let mut velocity = shape_hit(raw, place, density, sync, lane, start);
+                let offbeat = is_offbeat(place);
+                // A low sync has already taken the offbeats out. Density must
+                // not put them back.
+                if velocity <= 0.0 && headroom > 0.0 && !(offbeat && sync < LIBRARY_SYNC) {
+                    velocity = hit(
+                        fill_seed,
+                        lane,
+                        beat,
+                        bar,
+                        step,
+                        steps_per_bar,
+                        density,
+                        sync,
+                        0.0,
+                        headroom,
+                    );
+                }
+                if velocity <= 0.0 && sync_push > 0.0 && offbeat {
+                    velocity = hit(
+                        fill_seed,
+                        lane,
+                        beat,
+                        bar,
+                        step,
+                        steps_per_bar,
+                        LIBRARY_DENSITY,
+                        sync,
+                        0.0,
+                        sync_push,
+                    );
+                }
+                pattern.lanes[lane.index()].velocity[index] = velocity;
             }
         }
         if symmetry > LIBRARY_SYMMETRY {
@@ -245,6 +317,23 @@ fn paint_groove(
                     if copy {
                         pattern.lanes[lane_index].velocity[index] =
                             pattern.lanes[lane_index].velocity[source];
+                    }
+                }
+            }
+        } else if symmetry < LIBRARY_SYMMETRY {
+            let amount = ((LIBRARY_SYMMETRY - symmetry) / LIBRARY_SYMMETRY).clamp(0.0, 1.0);
+            for step in half..steps_per_bar {
+                let index = bar * steps_per_bar + step;
+                let source = bar * steps_per_bar + (step - half);
+                for lane in Lane::ALL {
+                    let lane_index = lane.index();
+                    let right = pattern.lanes[lane_index].velocity[index];
+                    let left = pattern.lanes[lane_index].velocity[source];
+                    if right <= 0.0 || (right - left).abs() > 1.0e-4 {
+                        continue;
+                    }
+                    if hash01(fill_seed, 900 + lane_index as u32, index as u32) < amount {
+                        pattern.lanes[lane_index].velocity[index] = 0.0;
                     }
                 }
             }
@@ -294,19 +383,30 @@ fn step_window(step: usize, per_quarter: f32) -> (f32, f32) {
     (start, end)
 }
 
-fn shape_hit(velocity: f32, place: Place, density: f32, sync: f32) -> f32 {
-    if velocity <= 0.0 {
-        return 0.0;
-    }
-    let floor = if density >= LIBRARY_DENSITY {
+fn rise(value: f32, pivot: f32, high: f32) -> f32 {
+    if value <= pivot || high <= pivot {
         0.0
     } else {
-        1.0 - density / LIBRARY_DENSITY
-    };
-    if floor > 0.0 && velocity <= floor {
+        ((value - pivot) / (high - pivot)).min(1.0)
+    }
+}
+
+fn is_offbeat(place: Place) -> bool {
+    !(place.downbeat || place.backbeat || place.secondary)
+}
+
+fn shape_hit(
+    velocity: f32,
+    place: Place,
+    density: f32,
+    sync: f32,
+    lane: Lane,
+    quarter: f32,
+) -> f32 {
+    if velocity <= 0.0 || density <= opens_at(lane, quarter, velocity) {
         return 0.0;
     }
-    let offbeat = !(place.downbeat || place.backbeat || place.secondary);
+    let offbeat = is_offbeat(place);
     let sync_floor = if sync >= LIBRARY_SYNC {
         0.0
     } else {
@@ -316,6 +416,23 @@ fn shape_hit(velocity: f32, place: Place, density: f32, sync: f32) -> f32 {
         return 0.0;
     }
     velocity
+}
+
+/// Density at which this note joins the phrase.
+///
+/// The end of every band sits under the default, so the default still plays
+/// the file. A note later in the bar joins later, which spreads a
+/// flat-velocity lane across the knob instead of opening it at one value.
+fn opens_at(lane: Lane, quarter: f32, velocity: f32) -> f32 {
+    let (start, end) = match lane {
+        Lane::Low => (0.02, 0.30),
+        Lane::Mid => (0.06, 0.36),
+        Lane::High => (0.16, 0.58),
+        Lane::Extra => (0.22, 0.58),
+    };
+    let fraction = (quarter / 4.0).clamp(0.0, 1.0);
+    let along = (fraction * 0.96 + (1.0 - velocity) * 0.04).clamp(0.0, 1.0);
+    start + along * (end - start)
 }
 
 fn write_step(
@@ -341,6 +458,7 @@ fn write_step(
             density,
             sync,
             pattern_var,
+            1.0,
         );
     }
 }
@@ -355,10 +473,11 @@ fn hit(
     density: f32,
     sync: f32,
     pattern_var: f32,
+    scale: f32,
 ) -> f32 {
     let lane_index = lane.index() as u32;
     let place = beat.place(step);
-    let weight = step_weight(lane, place, density, sync);
+    let weight = step_weight(lane, place, density, sync) * scale;
     let at = (bar * steps_per_bar + step) as u32;
     let jitter = (hash01(seed, 200 + lane_index, at) - 0.5) * pattern_var * 0.45;
     let probability = (weight + jitter).clamp(0.0, 0.98);
@@ -1246,6 +1365,16 @@ mod tests {
             },
         );
         assert_eq!(velocities(&first), velocities(&second));
+        let grown = GenParams {
+            groove: 1,
+            density: 1.0,
+            syncopation: 1.0,
+            symmetry: 0.0,
+            ..GenParams::default()
+        };
+        let grown_seed = generate(&slices, &grown);
+        let grown_other = generate(&slices, &GenParams { seed: 99, ..grown });
+        assert_eq!(velocities(&grown_seed), velocities(&grown_other));
         for lane in 0..LANES {
             assert_eq!(first.lanes[lane].slice, second.lanes[lane].slice);
         }
@@ -1325,6 +1454,66 @@ mod tests {
     }
 
     #[test]
+    fn library_density_opens_the_phrase_gradually() {
+        let slices = dummy_slices(6);
+        for groove in [1u16, 2, 50, 108] {
+            let mut counts = Vec::new();
+            for step in 0..=20 {
+                let density = step as f32 / 20.0;
+                let count = active_hits(&generate(
+                    &slices,
+                    &GenParams {
+                        groove,
+                        density,
+                        symmetry: LIBRARY_SYMMETRY,
+                        pattern_var: 0.0,
+                        ..GenParams::default()
+                    },
+                ));
+                counts.push(count);
+            }
+            let full = *counts.last().unwrap();
+            let pivot = (LIBRARY_DENSITY * 20.0).round() as usize;
+            let at_phrase = counts[pivot];
+            assert_eq!(
+                counts[0], 0,
+                "groove {groove} plays at density 0: {counts:?}"
+            );
+            assert!(
+                at_phrase >= 4,
+                "groove {groove} phrase has {at_phrase} notes: {counts:?}"
+            );
+            assert!(
+                full > at_phrase,
+                "groove {groove} adds nothing above the phrase: {counts:?}"
+            );
+            let mut grow = 0usize;
+            for window in counts[pivot..].windows(2) {
+                grow = grow.max(window[1] - window[0]);
+            }
+            let added = full - at_phrase;
+            assert!(
+                grow * 2 <= added,
+                "groove {groove} added {grow} of {added} in one step: {counts:?}"
+            );
+            let mut thin = 0usize;
+            for window in counts[..=pivot].windows(2) {
+                thin = thin.max(window[1] - window[0]);
+            }
+            assert!(
+                thin * 2 <= at_phrase,
+                "groove {groove} jumped by {thin} of {at_phrase}: {counts:?}"
+            );
+            for window in counts.windows(2) {
+                assert!(
+                    window[1] >= window[0],
+                    "groove {groove} thinned as density rose: {counts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn library_macros_still_move_every_meter() {
         let mut sparse = 0;
         let mut dense = 0;
@@ -1337,8 +1526,8 @@ mod tests {
                         groove,
                         beat,
                         density: 0.05,
-                        syncopation: 0.0,
-                        symmetry: 0.0,
+                        syncopation: LIBRARY_SYNC,
+                        symmetry: LIBRARY_SYMMETRY,
                         pattern_var: 0.0,
                         ..GenParams::default()
                     },
@@ -1349,8 +1538,8 @@ mod tests {
                         groove,
                         beat,
                         density: 0.95,
-                        syncopation: 0.0,
-                        symmetry: 0.0,
+                        syncopation: LIBRARY_SYNC,
+                        symmetry: LIBRARY_SYMMETRY,
                         pattern_var: 0.0,
                         ..GenParams::default()
                     },
@@ -1417,9 +1606,157 @@ mod tests {
                 beat,
                 syncopation,
                 pattern_var,
-                symmetry: 0.0,
                 ..GenParams::default()
             },
         )
+    }
+
+    #[test]
+    fn macro_knobs_meet_at_the_phrase() {
+        assert_eq!(density_macro(0.0), LIBRARY_DENSITY);
+        assert_eq!(density_macro(-0.5), 0.0);
+        assert_eq!(density_macro(0.5), 1.0);
+        assert_eq!(sync_macro(0.0), LIBRARY_SYNC);
+        assert_eq!(sync_macro(-0.5), -1.0);
+        assert_eq!(sync_macro(0.5), 1.0);
+        assert_eq!(symmetry_macro(0.0), LIBRARY_SYMMETRY);
+        assert_eq!(symmetry_macro(-0.5), 0.0);
+        assert_eq!(symmetry_macro(0.5), 1.0);
+    }
+
+    #[test]
+    fn density_above_the_phrase_keeps_every_written_note() {
+        let slices = dummy_slices(6);
+        for groove in [1u16, 2, 50, 108] {
+            let phrase = generate(
+                &slices,
+                &GenParams {
+                    groove,
+                    pattern_var: 0.0,
+                    ..GenParams::default()
+                },
+            );
+            let dense = generate(
+                &slices,
+                &GenParams {
+                    groove,
+                    density: 1.0,
+                    pattern_var: 0.0,
+                    ..GenParams::default()
+                },
+            );
+            let mut added = 0;
+            for lane in 0..LANES {
+                for step in 0..phrase.steps {
+                    let before = phrase.lanes[lane].velocity[step];
+                    let after = dense.lanes[lane].velocity[step];
+                    if before > 0.0 {
+                        assert_eq!(
+                            after, before,
+                            "groove {groove} lane {lane} step {step} dropped a phrase note"
+                        );
+                    } else if after > 0.0 {
+                        added += 1;
+                    }
+                }
+            }
+            assert!(added > 0, "groove {groove} added nothing above the phrase");
+        }
+    }
+
+    #[test]
+    fn syncopation_above_the_phrase_adds_offbeats() {
+        let slices = dummy_slices(4);
+        let mut added = 0;
+        for groove in 1..=grooves::COUNT as u16 {
+            let base = generate(
+                &slices,
+                &GenParams {
+                    groove,
+                    pattern_var: 0.0,
+                    ..GenParams::default()
+                },
+            );
+            let pushed = generate(
+                &slices,
+                &GenParams {
+                    groove,
+                    syncopation: 1.0,
+                    pattern_var: 0.0,
+                    ..GenParams::default()
+                },
+            );
+            let beat = Beat::FourFour;
+            for lane in 0..LANES {
+                for step in 0..base.steps {
+                    let before = base.lanes[lane].velocity[step];
+                    let after = pushed.lanes[lane].velocity[step];
+                    if before > 0.0 {
+                        assert_eq!(after, before, "groove {groove} lane {lane} step {step}");
+                    } else if after > 0.0 {
+                        assert!(
+                            is_offbeat(beat.place(step)),
+                            "groove {groove} lane {lane} step {step} is not an offbeat"
+                        );
+                        added += 1;
+                    }
+                }
+            }
+        }
+        assert!(added > 0, "syncopation added no offbeats");
+    }
+
+    #[test]
+    fn symmetry_below_the_phrase_opens_the_second_half() {
+        let slices = dummy_slices(4);
+        let mut opened = 0;
+        for groove in 1..=grooves::COUNT as u16 {
+            let base = generate(
+                &slices,
+                &GenParams {
+                    groove,
+                    pattern_var: 0.0,
+                    ..GenParams::default()
+                },
+            );
+            let broken = generate(
+                &slices,
+                &GenParams {
+                    groove,
+                    symmetry: 0.0,
+                    pattern_var: 0.0,
+                    ..GenParams::default()
+                },
+            );
+            let half = base.beat.steps_per_bar() / 2;
+            for lane in 0..LANES {
+                for step in 0..half {
+                    assert_eq!(
+                        broken.lanes[lane].velocity[step], base.lanes[lane].velocity[step],
+                        "groove {groove} lane {lane} step {step} rewrote the first half"
+                    );
+                }
+                for step in half..base.steps {
+                    let before = base.lanes[lane].velocity[step];
+                    let after = broken.lanes[lane].velocity[step];
+                    let left = base.lanes[lane].velocity[step - half];
+                    if before > 0.0 && (before - left).abs() <= 1.0e-4 && after == 0.0 {
+                        opened += 1;
+                    } else if before > 0.0 && (before - left).abs() > 1.0e-4 {
+                        assert_eq!(
+                            after, before,
+                            "groove {groove} lane {lane} step {step} dropped a hit that already differed"
+                        );
+                    }
+                    if before == 0.0 {
+                        assert_eq!(after, 0.0, "groove {groove} filled a rest");
+                    }
+                }
+            }
+        }
+        assert!(
+            opened > 0,
+            "negative symmetry left every matching hit in place"
+        );
     }
 }

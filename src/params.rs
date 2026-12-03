@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 
 use crate::grooves;
 use crate::json::{self, Cursor};
-use crate::pattern::GenParams;
+use crate::pattern::{self, GenParams};
 use crate::score::{BARS_MAX, BARS_MIN, Beat, SWING_MAX, SWING_MIN};
 use crate::session::DEFAULT_BPM;
 
@@ -62,9 +62,9 @@ impl Default for SonomoriParams {
     fn default() -> Self {
         let groove = GenParams::default();
         Self {
-            density: percent_param("Density", groove.density),
-            syncopation: bipolar_param("Syncopation", groove.syncopation),
-            symmetry: percent_param("Symmetry", groove.symmetry),
+            density: macro_param("Density"),
+            syncopation: macro_param("Syncopation"),
+            symmetry: macro_param("Symmetry"),
             pattern_var: percent_param("Pattern Variation", groove.pattern_var),
             sound_var: percent_param("Sound Variation", groove.sound_var),
             swing: ratio_param("Swing", SWING_MIN, SWING_MIN, SWING_MAX),
@@ -180,9 +180,9 @@ impl SonomoriParams {
 pub fn gen_params(params: &SonomoriParams) -> GenParams {
     GenParams {
         seed: params.seed.value().max(0) as u32,
-        density: params.density.value(),
-        syncopation: params.syncopation.value(),
-        symmetry: params.symmetry.value(),
+        density: pattern::density_macro(params.density.value()),
+        syncopation: pattern::sync_macro(params.syncopation.value()),
+        symmetry: pattern::symmetry_macro(params.symmetry.value()),
         sound_var: params.sound_var.value(),
         pattern_var: params.pattern_var.value(),
         decay: params.decay.value(),
@@ -431,9 +431,9 @@ impl ParamValues {
     /// Keep the musical ranges the sliders already enforce. Bars stay raw so
     /// the pattern file can reject a bar count the grid cannot play.
     fn clamp_knobs(&mut self) {
-        self.density = unit(self.density);
-        self.syncopation = finite(self.syncopation).clamp(-1.0, 1.0);
-        self.symmetry = unit(self.symmetry);
+        self.density = macro_unit(self.density);
+        self.syncopation = macro_unit(self.syncopation);
+        self.symmetry = macro_unit(self.symmetry);
         self.pattern_var = unit(self.pattern_var);
         self.sound_var = unit(self.sound_var);
         self.swing = finite(self.swing).clamp(SWING_MIN, SWING_MAX);
@@ -464,6 +464,10 @@ fn unit(value: f32) -> f32 {
     finite(value).clamp(0.0, 1.0)
 }
 
+fn macro_unit(value: f32) -> f32 {
+    finite(value).clamp(MACRO_MIN, MACRO_MAX)
+}
+
 fn finite(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
@@ -480,18 +484,30 @@ pub(crate) fn set_float(setter: &ParamSetter<'_>, param: &FloatParam, value: f32
     setter.end_set_parameter(param);
 }
 
-fn bipolar_param(name: &'static str, default: f32) -> FloatParam {
+const MACRO_MIN: f32 = -0.5;
+const MACRO_MAX: f32 = 0.5;
+
+fn macro_param(name: &'static str) -> FloatParam {
     FloatParam::new(
         name,
-        default,
+        0.0,
         FloatRange::Linear {
-            min: -1.0,
-            max: 1.0,
+            min: MACRO_MIN,
+            max: MACRO_MAX,
         },
     )
     .with_step_size(RATIO_STEP)
-    .with_value_to_string(Arc::new(|value| format!("{:+.0}", value * 100.0)))
+    .with_value_to_string(Arc::new(format_macro))
     .with_string_to_value(Arc::new(|text| parse_ratio(text, true)))
+}
+
+fn format_macro(value: f32) -> String {
+    let percent = (value * 100.0).round();
+    if percent == 0.0 {
+        "0%".to_string()
+    } else {
+        format!("{percent:+.0}%")
+    }
 }
 
 fn percent_param(name: &'static str, default: f32) -> FloatParam {
@@ -544,7 +560,12 @@ mod tests {
 
     #[test]
     fn host_defaults_are_the_groove_defaults() {
-        assert_eq!(gen_params(&SonomoriParams::default()), GenParams::default());
+        let params = SonomoriParams::default();
+        assert_eq!(params.density.value(), 0.0);
+        assert_eq!(params.syncopation.value(), 0.0);
+        assert_eq!(params.symmetry.value(), 0.0);
+        assert_eq!(params.density.to_string(), "0%");
+        assert_eq!(gen_params(&params), GenParams::default());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::document::{self, PatternDocument};
 use crate::edits::{self, PatternEdits};
 use crate::features::SliceInfo;
 use crate::grooves;
-use crate::params::{ParamValues, SonomoriParams, set_int};
+use crate::params::{ParamValues, SonomoriParams, set_float, set_int};
 use crate::profile::{self, Watch};
 use crate::sample::{IMPORT_EXTENSIONS, MAX_SECONDS, SampleData, formats_phrase};
 use crate::score::{Lane, Pattern};
@@ -60,6 +60,10 @@ pub struct SonomoriEditor {
     snapshot: triple_buffer::Output<Snapshot>,
     path_input: String,
     undo: Option<GrooveUndo>,
+    /// Groove the macros were last centered for. A later change, including a
+    /// drag of the Groove knob, puts density, syncopation, and symmetry back
+    /// at zero.
+    held_groove: i32,
     undo_edits: Option<PatternEdits>,
     edits: PatternEdits,
     edits_src: String,
@@ -90,6 +94,7 @@ impl SonomoriEditor {
         let (import_tx, import_rx) = mpsc::channel();
         let (pattern_tx, pattern_rx) = mpsc::channel();
         let path_input = params.sample_path.lock().clone();
+        let held_groove = params.groove.value();
         Self {
             gui: None,
             params,
@@ -98,6 +103,7 @@ impl SonomoriEditor {
             snapshot,
             path_input,
             undo: None,
+            held_groove,
             undo_edits: None,
             edits: PatternEdits::default(),
             edits_src: String::new(),
@@ -326,6 +332,9 @@ impl SonomoriEditor {
             self.store_edits();
             self.undo = None;
             self.undo_edits = None;
+            self.held_groove = self.params.groove.value();
+        } else {
+            self.settle_groove(setter);
         }
 
         let sample = self.shared.sample.load_full();
@@ -351,13 +360,13 @@ impl SonomoriEditor {
                 self.undo_edits = Some(self.edits.clone());
                 self.edits.clear();
                 self.store_edits();
-                library_groove(setter, &self.params, &mut self.undo);
+                library_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
             }
             if ui.button("Randomize", true) {
                 self.undo_edits = Some(self.edits.clone());
                 self.edits.clear();
                 self.store_edits();
-                library_groove(setter, &self.params, &mut self.undo);
+                library_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
             }
             if ui.button("Undo", self.undo.is_some())
                 && let Some(saved) = self.undo.take()
@@ -368,6 +377,10 @@ impl SonomoriEditor {
                 }
                 set_int(setter, &self.params.seed, saved.seed);
                 set_int(setter, &self.params.groove, saved.groove);
+                set_float(setter, &self.params.density, saved.density);
+                set_float(setter, &self.params.syncopation, saved.syncopation);
+                set_float(setter, &self.params.symmetry, saved.symmetry);
+                self.held_groove = saved.groove;
             }
             if ui.button("Save", !dialog) {
                 match document::to_json(&self.shown_pattern(), &ParamValues::capture(&self.params))
@@ -519,6 +532,7 @@ impl SonomoriEditor {
     /// Two cards. The first shapes the groove. The second shapes the sound,
     /// the clock, and the level.
     pub(crate) fn paint_controls(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
+        self.settle_groove(setter);
         let params = &self.params;
         ui.group(|ui| {
             ui.param_knob("Groove", &params.groove, setter);
@@ -656,19 +670,58 @@ fn mix_status(hash: u64, status: &LoadStatus) -> u64 {
 struct GrooveUndo {
     seed: i32,
     groove: i32,
+    density: f32,
+    syncopation: f32,
+    symmetry: f32,
 }
 
 fn remember(params: &SonomoriParams, undo: &mut Option<GrooveUndo>) {
     *undo = Some(GrooveUndo {
         seed: params.seed.value(),
         groove: params.groove.value(),
+        density: params.density.value(),
+        syncopation: params.syncopation.value(),
+        symmetry: params.symmetry.value(),
     });
+}
+
+fn macros_centered(params: &SonomoriParams) -> bool {
+    params.density.value() == 0.0
+        && params.syncopation.value() == 0.0
+        && params.symmetry.value() == 0.0
+}
+
+fn center_macros(setter: &ParamSetter<'_>, params: &SonomoriParams) {
+    set_float(setter, &params.density, 0.0);
+    set_float(setter, &params.syncopation, 0.0);
+    set_float(setter, &params.symmetry, 0.0);
+}
+
+impl SonomoriEditor {
+    /// A groove change from the knob or the host puts the three macros back
+    /// at zero. Library and Undo update `held_groove` themselves, so a change
+    /// they just made does not get stashed twice.
+    fn settle_groove(&mut self, setter: &ParamSetter<'_>) {
+        let groove = self.params.groove.value();
+        if groove == self.held_groove {
+            return;
+        }
+        if !macros_centered(&self.params) {
+            remember(&self.params, &mut self.undo);
+            if let Some(saved) = self.undo.as_mut() {
+                saved.groove = self.held_groove;
+            }
+            center_macros(setter, &self.params);
+        }
+        self.held_groove = groove;
+    }
 }
 
 fn library_groove(
     setter: &ParamSetter<'_>,
     params: &SonomoriParams,
     undo: &mut Option<GrooveUndo>,
+    held: &mut i32,
 ) {
     remember(params, undo);
     let count = grooves::COUNT as i32;
@@ -682,6 +735,8 @@ fn library_groove(
         next = if current >= count { 1 } else { current + 1 };
     }
     set_int(setter, &params.groove, next);
+    center_macros(setter, params);
+    *held = next;
 }
 
 fn status_line(shared: &Shared, sample: Option<&SampleData>, slice_count: usize) -> String {

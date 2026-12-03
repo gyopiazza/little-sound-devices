@@ -995,11 +995,11 @@ mod tests {
             fx.params.groove.value(),
         ];
         for (density, sound, sync) in [
-            (1.0, 1.0, 0.0),
-            (1.0, 0.25, -0.04),
-            (0.62, 0.25, 0.5),
-            (0.09, 1.0, 1.0),
-            (0.62, 0.25, -1.0),
+            (0.4, 1.0, 0.0),
+            (0.5, 0.25, -0.04),
+            (0.0, 0.25, 0.4),
+            (-0.2, 1.0, 0.5),
+            (-0.5, 0.25, -0.5),
         ] {
             unsafe {
                 fx.params.density._internal_set_plain_value(density);
@@ -1052,8 +1052,8 @@ mod tests {
             "the drag left density at {density}"
         );
         assert!(
-            (density - 0.2).abs() < 0.08,
-            "a click at 20% set density to {density}"
+            (density - (-0.3)).abs() < 0.08,
+            "a click at 20% of the travel set density to {density}"
         );
         assert_eq!(fx.params.symmetry.value(), others);
         assert_eq!(fx.params.seed.value(), 1);
@@ -1103,7 +1103,7 @@ mod tests {
     #[test]
     fn command_click_resets_and_closes_the_gesture() {
         let fx = fixture();
-        unsafe { fx.params.density._internal_set_plain_value(1.0) };
+        unsafe { fx.params.density._internal_set_plain_value(0.4) };
         fx.chrome.command.set(true);
         let ptr = fx.density();
         fx.slide(SliderEvent::Down { ptr, x: 10.0 });
