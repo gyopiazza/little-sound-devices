@@ -47,7 +47,8 @@ const SLICE_GAP: f32 = 4.0;
 /// Card inset from the top and bottom of the well, in points. Y is not scaled.
 const SLICE_PAD_Y: f32 = 6.0;
 /// Corner radius of a slice card, in points. The quad radius is not scaled.
-const SLICE_RADIUS: f32 = 8.0;
+/// The canvas uses this to tell a slice card from the well behind it.
+pub(crate) const SLICE_RADIUS: f32 = 8.0;
 /// Distance between waveform strokes, in the virtual width. A 1px stroke at
 /// this pitch stays a stroke. The 512 peak columns would otherwise merge.
 const WAVE_PITCH: f32 = 4.0;

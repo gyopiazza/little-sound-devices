@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::{self, Rectangle, Renderer, Theme};
@@ -184,7 +185,22 @@ pub(super) struct Marks {
 pub(super) struct MarksState {
     armed: bool,
     fingerprint: Cell<u64>,
+    /// Slice card under the pointer. The page is not rebuilt for this.
+    hover: Option<usize>,
+    /// Click flash. It eases from above the hover lift down to the hover lift.
+    flash: Option<Flash>,
 }
+
+struct Flash {
+    card: usize,
+    started: Instant,
+}
+
+/// How far a hovered slice card moves toward white.
+const HOVER_LIFT: f32 = 0.10;
+/// Where a click starts. Brighter than [`HOVER_LIFT`], then it eases back.
+const PRESS_LIFT: f32 = 0.24;
+const FLASH_DURATION: Duration = Duration::from_millis(180);
 
 pub(super) fn marks_canvas(
     marks: Vec<Mark>,
@@ -219,6 +235,21 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
         };
         let cursor = cursor.land();
         match event {
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => {
+                let hover = card_at(&self.marks, self.virtual_w, bounds, cursor);
+                if state.hover == hover {
+                    return None;
+                }
+                state.hover = hover;
+                Some(canvas::Action::request_redraw())
+            }
+            iced::Event::Mouse(iced::mouse::Event::CursorLeft) => {
+                if state.hover.is_none() {
+                    return None;
+                }
+                state.hover = None;
+                Some(canvas::Action::request_redraw())
+            }
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
                 let inside = cursor
                     .position()
@@ -228,7 +259,14 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
                     return None;
                 }
                 state.armed = true;
-                Some(canvas::Action::capture())
+                if let Some(card) = card_at(&self.marks, self.virtual_w, bounds, cursor) {
+                    state.hover = Some(card);
+                    state.flash = Some(Flash {
+                        card,
+                        started: Instant::now(),
+                    });
+                }
+                Some(canvas::Action::request_redraw().and_capture())
             }
             iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
                 if state.armed =>
@@ -240,6 +278,18 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
                 let x = unscale_x(self.virtual_w, bounds.width, position.x - bounds.x);
                 let y = position.y - bounds.y;
                 Some(canvas::Action::publish(Message::Canvas { id, x, y }).and_capture())
+            }
+            iced::Event::Window(iced::window::Event::RedrawRequested(_)) => {
+                let Some(flash) = &state.flash else {
+                    return None;
+                };
+                if flash.started.elapsed() >= FLASH_DURATION {
+                    state.flash = None;
+                    return None;
+                }
+                // NextFrame, not a timed request. The shell drops a timed
+                // request when nothing else is already drawing.
+                Some(canvas::Action::request_redraw())
             }
             _ => None,
         }
@@ -264,17 +314,24 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
         // Waveform and lanes are opened with `animate_*`. They stay in the
         // quad batch. A retained texture and a cached mesh were both slower
         // on this window: the texture raised CPU, and the mesh dropped frames.
+        let now = Instant::now();
         if self.live.is_some() {
-            record_marks(&self.marks, self.virtual_w, bounds);
+            record_marks(&self.marks, self.virtual_w, bounds, state, now);
             if let Some(live) = &self.live {
                 super::motion::record(bounds, live);
             }
             return Vec::new();
         }
-        record_marks(&self.marks, self.virtual_w, bounds);
+        record_marks(&self.marks, self.virtual_w, bounds, state, now);
         // Stopped canvases keep the highlight from the last structural wake.
         if let Some(overlay) = &self.overlay {
-            record_marks(std::slice::from_ref(overlay), self.virtual_w, bounds);
+            record_marks(
+                std::slice::from_ref(overlay),
+                self.virtual_w,
+                bounds,
+                state,
+                now,
+            );
         }
         Vec::new()
     }
@@ -352,7 +409,72 @@ fn hash_mark(mut hash: u64, mark: &Mark) -> u64 {
     }
 }
 
-fn record_marks(marks: &[Mark], virtual_w: f32, bounds: Rectangle) {
+fn is_slice_card(radius: f32) -> bool {
+    (radius - crate::editor::SLICE_RADIUS).abs() < 0.01
+}
+
+fn card_at(
+    marks: &[Mark],
+    virtual_w: f32,
+    bounds: Rectangle,
+    cursor: iced::mouse::Cursor,
+) -> Option<usize> {
+    let position = cursor.position()?;
+    if !bounds.contains(position) {
+        return None;
+    }
+    let x = unscale_x(virtual_w, bounds.width, position.x - bounds.x);
+    let y = position.y - bounds.y;
+    let mut index = 0usize;
+    for mark in marks {
+        let Mark::Fill {
+            x: left,
+            y: top,
+            w,
+            h,
+            radius,
+            ..
+        } = mark
+        else {
+            continue;
+        };
+        if !is_slice_card(*radius) {
+            continue;
+        }
+        if x >= *left && x <= *left + *w && y >= *top && y <= *top + *h {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn cell_lift(card: usize, hover: Option<usize>, flash: Option<&Flash>, now: Instant) -> f32 {
+    let elapsed = flash.and_then(|flash| {
+        (flash.card == card).then(|| now.saturating_duration_since(flash.started))
+    });
+    cell_lift_at(hover == Some(card), elapsed)
+}
+
+fn cell_lift_at(hovered: bool, flash_elapsed: Option<Duration>) -> f32 {
+    let Some(elapsed) = flash_elapsed else {
+        return if hovered { HOVER_LIFT } else { 0.0 };
+    };
+    let t = (elapsed.as_secs_f32() / FLASH_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+    // Ease out so the flash spends its time settling on the hover color.
+    let eased = 1.0 - (1.0 - t) * (1.0 - t);
+    let target = if hovered { HOVER_LIFT } else { 0.0 };
+    PRESS_LIFT + (target - PRESS_LIFT) * eased
+}
+
+fn record_marks(
+    marks: &[Mark],
+    virtual_w: f32,
+    bounds: Rectangle,
+    state: &MarksState,
+    now: Instant,
+) {
+    let mut card = 0usize;
     for mark in marks {
         match mark {
             Mark::Fill {
@@ -363,9 +485,17 @@ fn record_marks(marks: &[Mark], virtual_w: f32, bounds: Rectangle) {
                 radius,
                 color,
             } => {
+                let mut color = *color;
+                if is_slice_card(*radius) {
+                    let lift = cell_lift(card, state.hover, state.flash.as_ref(), now);
+                    if lift > 0.0 {
+                        color = color.lift(lift);
+                    }
+                    card += 1;
+                }
                 let x = bounds.x + scale_x(virtual_w, bounds.width, *x);
                 let w = scale_x(virtual_w, bounds.width, *w);
-                scene::quad(x, bounds.y + *y, w, *h, *radius, *color);
+                scene::quad(x, bounds.y + *y, w, *h, *radius, color);
             }
             Mark::Lines {
                 width,
@@ -422,5 +552,77 @@ fn record_stroke(x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
             0.0,
             color,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FLASH_DURATION, HOVER_LIFT, PRESS_LIFT, card_at, cell_lift_at};
+    use crate::editor::SLICE_RADIUS;
+    use crate::ui::Color;
+
+    use super::Mark;
+
+    #[test]
+    fn a_click_starts_brighter_than_hover_and_settles_on_it() {
+        assert!((cell_lift_at(true, Some(std::time::Duration::ZERO)) - PRESS_LIFT).abs() < 1.0e-4);
+        assert!(PRESS_LIFT > HOVER_LIFT);
+        let mid = cell_lift_at(true, Some(FLASH_DURATION / 2));
+        assert!(mid < PRESS_LIFT && mid > HOVER_LIFT);
+        let end = cell_lift_at(true, Some(FLASH_DURATION));
+        assert!((end - HOVER_LIFT).abs() < 1.0e-4);
+        assert_eq!(cell_lift_at(true, None), HOVER_LIFT);
+        assert_eq!(cell_lift_at(false, None), 0.0);
+        assert!((cell_lift_at(false, Some(FLASH_DURATION)) - 0.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn the_pointer_hits_a_slice_card_and_misses_the_well() {
+        let marks = vec![
+            Mark::Fill {
+                x: 0.0,
+                y: 0.0,
+                w: 200.0,
+                h: 112.0,
+                radius: 4.0,
+                color: Color::rgb(22, 24, 28),
+            },
+            Mark::Fill {
+                x: 4.0,
+                y: 6.0,
+                w: 90.0,
+                h: 100.0,
+                radius: SLICE_RADIUS,
+                color: Color::rgb(42, 41, 46),
+            },
+            Mark::Fill {
+                x: 102.0,
+                y: 6.0,
+                w: 90.0,
+                h: 100.0,
+                radius: SLICE_RADIUS,
+                color: Color::rgb(96, 170, 236),
+            },
+        ];
+        let bounds = nice_plug_iced::iced::Rectangle {
+            x: 10.0,
+            y: 20.0,
+            width: 200.0,
+            height: 112.0,
+        };
+        let at = |x: f32, y: f32| {
+            card_at(
+                &marks,
+                200.0,
+                bounds,
+                nice_plug_iced::iced::mouse::Cursor::Available(nice_plug_iced::iced::Point::new(
+                    x, y,
+                )),
+            )
+        };
+        assert_eq!(at(20.0, 40.0), Some(0));
+        assert_eq!(at(130.0, 40.0), Some(1));
+        assert_eq!(at(109.0, 40.0), None);
+        assert_eq!(at(10.0, 20.0), None);
     }
 }

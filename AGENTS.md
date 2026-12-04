@@ -27,7 +27,7 @@ Steady motion is Core Animation, in `src/ui/iced/face/overlay.rs`. The layers ar
 
 `TICK` is `1.0 / 8.0`. That rate follows a step and stayed inside the budget. Eight commits a second, with a preinstalled linear action, is what the display composites between updates. There is no `SONOMORI_OVERLAY_HZ`. One `CATransaction` per tick. An empty commit still walks the layer tree, so the transaction opens on the first real change.
 
-- Slice lines and lane lines glide on `position`. A loop wrap snaps, so a line does not travel backwards across the wave.
+- Slice playheads glide on `position`. A loop wrap snaps, so a line does not travel backwards across the wave. A pattern lane has no traveling line. The current step is the lit cell, and that cell steps.
 - The output bar glides `position` and `bounds` together. The bar grows from the left; animating only one of those steps the left edge. The actions are installed once. Building a new implicit animation from the presentation layer on every tick is the cost this avoids, and it also restarts the glide from the wrong value.
 - Lane cells and the decibel bitmap step. The bitmap is a cached `CGImage` on a plain layer, refreshed at most every 200 ms. A live text layer redraws its typesetter on commits even when the string is unchanged.
 - `layer.frame()` does not return the frame last sent. Compare against the slot.

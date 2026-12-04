@@ -82,6 +82,7 @@ fn record_lane(bounds: Rectangle, shared: &Shared, steps: u16) {
     let step = (cursor.floor() as u16).min(steps - 1);
     let cell_x = cell * step as f32 + 1.0;
     let cell_w = (cell - 2.0).max(1.0);
+    // The playhead is the lit cell. A line traveling the row is not drawn.
     scene::live_quad(
         bounds.x + cell_x + 1.0,
         bounds.y + 1.0,
@@ -89,15 +90,6 @@ fn record_lane(bounds: Rectangle, shared: &Shared, steps: u16) {
         (bounds.height - 2.0).max(1.0),
         1.0,
         Color::rgba(255, 255, 255, 70),
-    );
-    let line_x = (cursor / steps_f * width).clamp(1.0, width - 1.0);
-    scene::live_quad(
-        bounds.x + line_x - 1.0,
-        bounds.y,
-        2.0,
-        bounds.height,
-        0.0,
-        Color::rgb(255, 255, 255),
     );
 }
 

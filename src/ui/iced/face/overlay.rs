@@ -174,7 +174,6 @@ mod mac {
         root: Retained<CALayer>,
         cursors: [Retained<CALayer>; LANES],
         lane_fill: Vec<Retained<CALayer>>,
-        lane_line: Vec<Retained<CALayer>>,
         meter_bar: Retained<CALayer>,
         meter_text: Retained<CALayer>,
         timer: Option<Retained<NSTimer>>,
@@ -194,7 +193,6 @@ mod mac {
         root_at: Option<CGRect>,
         cursor_at: [Option<CGRect>; LANES],
         lane_fill_at: Vec<Option<CGRect>>,
-        lane_line_at: Vec<Option<CGRect>>,
         meter_bar_at: Option<CGRect>,
         meter_text_at: Option<CGRect>,
     }
@@ -394,7 +392,6 @@ mod mac {
                 root,
                 cursors,
                 lane_fill: Vec::new(),
-                lane_line: Vec::new(),
                 meter_bar,
                 meter_text,
                 timer: None,
@@ -408,7 +405,6 @@ mod mac {
                 root_at: None,
                 cursor_at: [None; LANES],
                 lane_fill_at: Vec::new(),
-                lane_line_at: Vec::new(),
                 meter_bar_at: None,
                 meter_text_at: None,
             })
@@ -465,11 +461,6 @@ mod mac {
                     &mut self.batch,
                     &self.lane_fill[index],
                     &mut self.lane_fill_at[index],
-                );
-                conceal(
-                    &mut self.batch,
-                    &self.lane_line[index],
-                    &mut self.lane_line_at[index],
                 );
             }
             conceal(&mut self.batch, &self.meter_bar, &mut self.meter_bar_at);
@@ -538,35 +529,24 @@ mod mac {
             let cursor = f32::from_bits(self.shared.cursor.load(Ordering::Relaxed));
             let scale = self.scale;
             for index in 0..self.lane_fill.len() {
-                let frames = self
+                let frame = self
                     .geom
                     .lanes
                     .get(index)
                     .copied()
-                    .and_then(|mark| lane_frames(mark, playing, cursor, scale));
-                if let Some((fill, line)) = frames {
+                    .and_then(|mark| lane_frame(mark, playing, cursor, scale));
+                if let Some(frame) = frame {
                     place(
                         &mut self.batch,
                         &self.lane_fill[index],
                         &mut self.lane_fill_at[index],
-                        fill,
-                    );
-                    place_glide(
-                        &mut self.batch,
-                        &self.lane_line[index],
-                        &mut self.lane_line_at[index],
-                        line,
+                        frame,
                     );
                 } else {
                     conceal(
                         &mut self.batch,
                         &self.lane_fill[index],
                         &mut self.lane_fill_at[index],
-                    );
-                    conceal(
-                        &mut self.batch,
-                        &self.lane_line[index],
-                        &mut self.lane_line_at[index],
                     );
                 }
             }
@@ -581,16 +561,9 @@ mod mac {
                 paint(&fill, Color::rgba(255, 255, 255, 70));
                 fill.setCornerRadius(1.0);
                 fill.setHidden(true);
-                let line = CALayer::new();
-                paint(&line, Color::rgb(255, 255, 255));
-                install_glide(&line);
-                line.setHidden(true);
                 self.root.addSublayer(&fill);
-                self.root.addSublayer(&line);
                 self.lane_fill.push(fill);
-                self.lane_line.push(line);
                 self.lane_fill_at.push(None);
-                self.lane_line_at.push(None);
             }
             // Lane rows are added after the meter. Put the readout back on top.
             self.root.addSublayer(&self.meter_bar);
@@ -736,12 +709,7 @@ mod mac {
         Some(rect(scale, x - 1.0, bounds.y, 2.0, bounds.h))
     }
 
-    fn lane_frames(
-        mark: LaneMark,
-        playing: bool,
-        cursor: f32,
-        scale: f64,
-    ) -> Option<(CGRect, CGRect)> {
+    fn lane_frame(mark: LaneMark, playing: bool, cursor: f32, scale: f64) -> Option<CGRect> {
         let bounds = mark.bounds;
         if !playing || bounds.w < 1.0 || cursor < 0.0 {
             return None;
@@ -753,16 +721,13 @@ mod mac {
         let step = (cursor.floor() as u16).min(steps - 1);
         let cell_x = cell * step as f32 + 1.0;
         let cell_w = (cell - 2.0).max(1.0);
-        let fill = rect(
+        Some(rect(
             scale,
             bounds.x + cell_x + 1.0,
             bounds.y + 1.0,
             (cell_w - 2.0).max(1.0),
             (bounds.h - 2.0).max(1.0),
-        );
-        let line_x = (cursor / steps_f * bounds.w).clamp(1.0, bounds.w - 1.0);
-        let line = rect(scale, bounds.x + line_x - 1.0, bounds.y, 2.0, bounds.h);
-        Some((fill, line))
+        ))
     }
 
     /// Show the decibel bitmap. Each tenth is typeset once and reused, so a

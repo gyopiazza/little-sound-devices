@@ -29,6 +29,19 @@ impl Color {
             a: (self.a as f32 * factor + 0.5) as u8,
         }
     }
+
+    /// Move the ink toward white. `amount` is 0 for this color and 1 for white.
+    #[inline(always)]
+    pub fn lift(self, amount: f32) -> Self {
+        let t = amount.clamp(0.0, 1.0);
+        let channel = |value: u8| (value as f32 + (255.0 - value as f32) * t + 0.5) as u8;
+        Self {
+            r: channel(self.r),
+            g: channel(self.g),
+            b: channel(self.b),
+            a: self.a,
+        }
+    }
 }
 
 pub const ACCENT: Color = Color::rgb(86, 196, 184);
@@ -176,5 +189,13 @@ mod tests {
         let color = Color::rgb(232, 168, 74).fade(0.28);
         assert_eq!((color.r, color.g, color.b), (232, 168, 74));
         assert!(color.a < 255);
+    }
+
+    #[test]
+    fn lift_moves_toward_white_and_keeps_the_alpha() {
+        let color = Color::rgba(42, 41, 46, 200).lift(0.5);
+        assert_eq!((color.r, color.g, color.b), (149, 148, 151));
+        assert_eq!(color.a, 200);
+        assert_eq!(Color::rgb(10, 20, 30).lift(0.0), Color::rgb(10, 20, 30));
     }
 }
