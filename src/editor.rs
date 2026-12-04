@@ -41,6 +41,24 @@ pub(crate) const WAVE_HEIGHT: f32 = 112.0;
 const WAVE_EMPTY_HEIGHT: f32 = 96.0;
 pub(crate) const LANE_HEIGHT: f32 = 22.0;
 
+/// Space between slice cards, in the fill canvas's virtual width. X is scaled
+/// to the laid-out width, so this lands at about three points.
+const SLICE_GAP: f32 = 4.0;
+/// Card inset from the top and bottom of the well, in points. Y is not scaled.
+const SLICE_PAD_Y: f32 = 6.0;
+/// Corner radius of a slice card, in points. The quad radius is not scaled.
+const SLICE_RADIUS: f32 = 8.0;
+/// Distance between waveform strokes, in the virtual width. A 1px stroke at
+/// this pitch stays a stroke. The 512 peak columns would otherwise merge.
+const WAVE_PITCH: f32 = 4.0;
+/// Half-height of the loudest stroke, as a fraction of the card height.
+const WAVE_REACH: f32 = 0.36;
+
+const WAVE_WELL: Color = Color::rgb(22, 24, 28);
+const WAVE_CARD: Color = Color::rgb(42, 41, 46);
+const WAVE_INK: Color = Color::rgb(186, 188, 194);
+const WAVE_INK_ON: Color = Color::rgb(255, 255, 255);
+
 struct LoadFinished {
     id: u64,
     result: Result<SampleData, String>,
@@ -452,7 +470,7 @@ impl SonomoriEditor {
                 WAVE_EMPTY_HEIGHT,
                 Sense::Hover,
                 |rect, painter, _| {
-                    painter.fill(rect, 4.0, Color::rgb(22, 24, 28));
+                    painter.fill(rect, 4.0, WAVE_WELL);
                     painter.text_centered(rect.center(), "No sound loaded", 14.0, MUTED);
                 },
             );
@@ -777,12 +795,63 @@ fn paint_waveform(
         WAVE_HEIGHT,
         Sense::Click,
         |rect, painter, click| {
-            painter.fill(rect, 4.0, Color::rgb(22, 24, 28));
+            painter.fill(rect, 4.0, WAVE_WELL);
             if sample.len() > 0 && rect.width() >= 2.0 {
                 paint_waveform_contents(painter, rect, sample, slices, snapshot, click, preview_tx);
             }
         },
     );
+}
+
+struct WaveCard {
+    rect: Rect,
+    lane: Option<Lane>,
+}
+
+/// One rounded card per slice. The gap is shared by neighbors, and the first
+/// and last cards also inset from the well so the outer margin matches.
+fn wave_cards(bounds: Rect, slices: &[SliceInfo], pattern: &Pattern, frames: f32) -> Vec<WaveCard> {
+    let count = slices.len();
+    let mut cards = Vec::with_capacity(count);
+    if frames <= 0.0 || count == 0 {
+        return cards;
+    }
+    let top = bounds.top() + SLICE_PAD_Y;
+    let height = (bounds.height() - SLICE_PAD_Y * 2.0).max(1.0);
+    for (index, slice) in slices.iter().enumerate() {
+        let left = bounds.left() + bounds.width() * slice.start as f32 / frames;
+        let right = bounds.left() + bounds.width() * slice.end as f32 / frames;
+        let inset_l = if index == 0 {
+            SLICE_GAP
+        } else {
+            SLICE_GAP * 0.5
+        };
+        let inset_r = if index + 1 == count {
+            SLICE_GAP
+        } else {
+            SLICE_GAP * 0.5
+        };
+        let span = right - left;
+        let (x0, x1) = if right - inset_r - (left + inset_l) >= 1.0 {
+            (left + inset_l, right - inset_r)
+        } else if span >= 1.0 {
+            (left, right)
+        } else {
+            continue;
+        };
+        cards.push(WaveCard {
+            rect: Rect::from_min_size(Point { x: x0, y: top }, x1 - x0, height),
+            lane: lane_on_slice(slice, pattern),
+        });
+    }
+    cards
+}
+
+fn lane_on_slice(slice: &SliceInfo, pattern: &Pattern) -> Option<Lane> {
+    Lane::ALL.into_iter().find(|lane| {
+        let played = pattern.lanes[lane.index()];
+        played.end > played.start && played.start < slice.end && slice.start < played.end
+    })
 }
 
 fn paint_waveform_contents(
@@ -795,59 +864,12 @@ fn paint_waveform_contents(
     preview_tx: &mut rtrb::Producer<u32>,
 ) {
     let frames = sample.len() as f32;
-    for lane in Lane::ALL {
-        let played = &snapshot.pattern.lanes[lane.index()];
-        if played.end <= played.start {
-            continue;
-        }
-        let start_x = rect.left() + rect.width() * played.start as f32 / frames;
-        let end_x = rect.left() + rect.width() * played.end as f32 / frames;
-        let region = Rect::from_min_max(
-            Point {
-                x: start_x,
-                y: rect.top(),
-            },
-            Point {
-                x: end_x.max(start_x + 1.0),
-                y: rect.bottom(),
-            },
-        );
-        painter.fill(region, 0.0, lane_color(lane).fade(0.28));
+    let cards = wave_cards(rect, slices, &snapshot.pattern, frames);
+    for card in &cards {
+        let color = card.lane.map(lane_color).unwrap_or(WAVE_CARD);
+        painter.fill(card.rect, SLICE_RADIUS, color);
     }
-
-    let mid_y = rect.center().y;
-    let scale = rect.height() * 0.46 / sample.display_peak;
-    let columns = sample.peaks.len().max(1);
-    let stroke = Color::rgb(210, 214, 220);
-    for (index, peak) in sample.peaks.iter().enumerate() {
-        let x = rect.left() + rect.width() * index as f32 / columns as f32;
-        painter.line(
-            Point {
-                x,
-                y: mid_y - peak.max * scale,
-            },
-            Point {
-                x,
-                y: mid_y - peak.min * scale,
-            },
-            1.0,
-            stroke,
-        );
-    }
-
-    let mark = Color::rgba(255, 255, 255, 40);
-    for slice in slices {
-        let x = rect.left() + rect.width() * slice.start as f32 / frames;
-        painter.line(
-            Point { x, y: rect.top() },
-            Point {
-                x,
-                y: rect.bottom(),
-            },
-            1.0,
-            mark,
-        );
-    }
+    paint_wave_strokes(painter, rect, sample, &cards);
 
     if let Some(pointer) = click {
         let position = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 0.999);
@@ -859,6 +881,93 @@ fn paint_waveform_contents(
             let _ = preview_tx.push(index as u32);
         }
     }
+}
+
+fn paint_wave_strokes(
+    painter: &mut impl Painter,
+    rect: Rect,
+    sample: &SampleData,
+    cards: &[WaveCard],
+) {
+    let card_h = (rect.height() - SLICE_PAD_Y * 2.0).max(1.0);
+    let scale = card_h * WAVE_REACH / sample.display_peak.max(0.001);
+    let mid_y = rect.center().y;
+    let columns = sample.peaks.len().max(1);
+    let end = rect.left() + rect.width();
+    let mut covered = vec![false; cards.len()];
+    let mut x = rect.left() + WAVE_PITCH * 0.5;
+    while x < end {
+        if cards.is_empty() {
+            if x >= rect.left() + SLICE_GAP && x <= end - SLICE_GAP {
+                emit_stroke(painter, rect, sample, x, scale, mid_y, columns, false);
+            }
+        } else if let Some(index) = card_at(cards, x) {
+            covered[index] = true;
+            emit_stroke(
+                painter,
+                rect,
+                sample,
+                x,
+                scale,
+                mid_y,
+                columns,
+                cards[index].lane.is_some(),
+            );
+        }
+        x += WAVE_PITCH;
+    }
+    // A short slice can sit between two grid lines. One stroke keeps it visible.
+    for (index, card) in cards.iter().enumerate() {
+        if covered[index] {
+            continue;
+        }
+        let left = card.rect.left() + 1.0;
+        let right = card.rect.left() + card.rect.width() - 1.0;
+        if right - left < 0.5 {
+            continue;
+        }
+        emit_stroke(
+            painter,
+            rect,
+            sample,
+            (left + right) * 0.5,
+            scale,
+            mid_y,
+            columns,
+            card.lane.is_some(),
+        );
+    }
+}
+
+fn card_at(cards: &[WaveCard], x: f32) -> Option<usize> {
+    cards.iter().position(|card| {
+        let left = card.rect.left();
+        let right = left + card.rect.width();
+        x >= left + 1.0 && x <= right - 1.0
+    })
+}
+
+fn emit_stroke(
+    painter: &mut impl Painter,
+    rect: Rect,
+    sample: &SampleData,
+    x: f32,
+    scale: f32,
+    mid_y: f32,
+    columns: usize,
+    on: bool,
+) {
+    let t = ((x - rect.left()) / rect.width()).clamp(0.0, 0.999);
+    let index = ((t * columns as f32) as usize).min(columns - 1);
+    let peak = sample.peaks[index];
+    let amp = peak.max.abs().max(peak.min.abs());
+    let half = (amp * scale).max(1.5);
+    painter.line(
+        Point { x, y: mid_y - half },
+        Point { x, y: mid_y + half },
+        1.0,
+        if on { WAVE_INK_ON } else { WAVE_INK },
+    );
 }
 
 fn step_index(x: f32, rect: Rect, steps: usize) -> usize {
@@ -955,5 +1064,121 @@ mod tests {
         assert_eq!(super::step_index(10.0, rect, 16), 1);
         assert_eq!(super::step_index(159.0, rect, 16), 15);
         assert_eq!(super::step_index(-4.0, rect, 16), 0);
+    }
+
+    #[test]
+    fn slice_cards_are_rounded_separated_and_colored_by_lane() {
+        let rect =
+            crate::ui::Rect::from_min_size(crate::ui::Point { x: 0.0, y: 0.0 }, 200.0, 112.0);
+        let slices = vec![slice_at(0, 100), slice_at(100, 200)];
+        let mut snapshot = Snapshot::default();
+        snapshot.pattern.lanes[crate::score::LANE_HIGH].start = 100;
+        snapshot.pattern.lanes[crate::score::LANE_HIGH].end = 200;
+        let sample = sample_with(
+            200,
+            vec![
+                crate::sample::WaveformPeak {
+                    min: -1.0,
+                    max: 1.0
+                };
+                8
+            ],
+        );
+        let (mut tx, _rx) = rtrb::RingBuffer::new(2);
+        let mut ink = Ink::default();
+        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, &snapshot, None, &mut tx);
+
+        assert_eq!(ink.fills.len(), 2);
+        let (first, second) = (&ink.fills[0], &ink.fills[1]);
+        assert_eq!(first.1, super::SLICE_RADIUS);
+        assert_eq!(second.1, super::SLICE_RADIUS);
+        assert_eq!(first.2, super::WAVE_CARD);
+        assert_eq!(second.2, super::lane_color(crate::score::Lane::High));
+        let gap = second.0.left() - (first.0.left() + first.0.width());
+        assert!(
+            (gap - super::SLICE_GAP).abs() < 0.01,
+            "gap between cards was {gap}"
+        );
+        assert!((first.0.top() - super::SLICE_PAD_Y).abs() < 0.01);
+
+        let card_h = 112.0 - super::SLICE_PAD_Y * 2.0;
+        let reach = card_h * super::WAVE_REACH;
+        assert!(!ink.lines.is_empty());
+        for (from, to, width, color) in &ink.lines {
+            assert_eq!(*width, 1.0);
+            assert!((from.x - to.x).abs() < 0.01);
+            let height = (to.y - from.y).abs();
+            assert!(
+                (height - reach * 2.0).abs() < 0.01,
+                "stroke height {height}"
+            );
+            let in_gap = from.x > first.0.left() + first.0.width() && from.x < second.0.left();
+            assert!(!in_gap, "stroke at {} sits in the gap", from.x);
+            let on_second =
+                from.x >= second.0.left() && from.x <= second.0.left() + second.0.width();
+            if on_second {
+                assert_eq!(*color, super::WAVE_INK_ON);
+            } else {
+                assert_eq!(*color, super::WAVE_INK);
+            }
+        }
+    }
+
+    fn slice_at(start: usize, end: usize) -> crate::features::SliceInfo {
+        crate::features::SliceInfo {
+            start,
+            end,
+            brightness: 0.0,
+            punch: 0.0,
+            norm_gain: 1.0,
+            low_ratio: 0.0,
+            mid_ratio: 0.0,
+            high_ratio: 0.0,
+            seconds: 0.0,
+            attack: 0.0,
+        }
+    }
+
+    fn sample_with(
+        frames: usize,
+        peaks: Vec<crate::sample::WaveformPeak>,
+    ) -> crate::sample::SampleData {
+        crate::sample::SampleData {
+            name: String::new(),
+            path: String::new(),
+            sample_rate: 48_000.0,
+            left: vec![0.0; frames],
+            right: vec![0.0; frames],
+            peaks,
+            display_peak: 1.0,
+            buckets: Vec::new(),
+            generation: 0,
+            trimmed: false,
+            seconds: 1.0,
+        }
+    }
+
+    #[derive(Default)]
+    struct Ink {
+        fills: Vec<(crate::ui::Rect, f32, crate::ui::Color)>,
+        lines: Vec<(crate::ui::Point, crate::ui::Point, f32, crate::ui::Color)>,
+    }
+
+    impl crate::ui::Painter for Ink {
+        fn fill(&mut self, rect: crate::ui::Rect, radius: f32, color: crate::ui::Color) {
+            self.fills.push((rect, radius, color));
+        }
+
+        fn line(
+            &mut self,
+            from: crate::ui::Point,
+            to: crate::ui::Point,
+            width: f32,
+            color: crate::ui::Color,
+        ) {
+            self.lines.push((from, to, width, color));
+        }
+
+        fn text_centered(&mut self, _: crate::ui::Point, _: &str, _: f32, _: crate::ui::Color) {}
     }
 }

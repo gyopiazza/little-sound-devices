@@ -204,18 +204,14 @@ where
                 state.command = mods.command();
                 None
             }
-            iced::Event::Window(
-                iced::window::Event::Focused | iced::window::Event::Unfocused,
-            ) => {
+            iced::Event::Window(iced::window::Event::Focused | iced::window::Event::Unfocused) => {
                 // The shell clears its modifiers on these and does not send
                 // a matching ModifiersChanged. A command held across the
                 // switch would otherwise stay latched.
                 forget_modifiers(state);
                 finish_drag(state, &self.on_gesture)
             }
-            iced::Event::Mouse(mouse::Event::CursorLeft) => {
-                finish_drag(state, &self.on_gesture)
-            }
+            iced::Event::Mouse(mouse::Event::CursorLeft) => finish_drag(state, &self.on_gesture),
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let position = cursor.position()?;
                 // A drag that missed its mouse-up still has `dragging` set.

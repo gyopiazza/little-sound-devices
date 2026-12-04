@@ -51,16 +51,6 @@ pub struct Rect {
 
 impl Rect {
     #[inline(always)]
-    pub fn from_min_max(min: Point, max: Point) -> Self {
-        Self {
-            min_x: min.x,
-            min_y: min.y,
-            max_x: max.x,
-            max_y: max.y,
-        }
-    }
-
-    #[inline(always)]
     pub fn from_min_size(min: Point, width: f32, height: f32) -> Self {
         Self {
             min_x: min.x,
@@ -78,11 +68,6 @@ impl Rect {
     #[inline(always)]
     pub fn top(self) -> f32 {
         self.min_y
-    }
-
-    #[inline(always)]
-    pub fn bottom(self) -> f32 {
-        self.max_y
     }
 
     #[inline(always)]
