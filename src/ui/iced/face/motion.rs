@@ -18,7 +18,7 @@ use crate::session::{METER_ACTIVE, Shared};
 use crate::ui::{ACCENT, Color, TRACK};
 
 use super::scene::{self, HAlign, VAlign};
-use super::{BODY, Message, TEXT};
+use super::{METER_TEXT, Message, TEXT};
 
 /// Sample position is below this when the lane is silent.
 const SILENT: f32 = 0.0;
@@ -161,7 +161,7 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
             state.tenth.set(tenth);
             *state.label.borrow_mut() = format!("{:.1} dB", tenth as f32 / 10.0);
         }
-        scene::quad(bounds.x, bounds.y, bounds.width, bounds.height, 4.0, TRACK);
+        scene::quad(bounds.x, bounds.y, bounds.width, bounds.height, 3.0, TRACK);
         // The moving bar is a layer. Baking one here would sit under it.
         if super::overlay::ready() && hot {
             return Vec::new();
@@ -169,13 +169,13 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
         let fraction = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
         let bar_w = fraction * bounds.width;
         if bar_w >= 0.5 {
-            scene::quad(bounds.x, bounds.y, bar_w, bounds.height, 4.0, ACCENT);
+            scene::quad(bounds.x, bounds.y, bar_w, bounds.height, 3.0, ACCENT);
         }
         scene::live_text(
             bounds.x + bounds.width * 0.5,
             bounds.y + bounds.height * 0.5,
             bounds.width,
-            BODY,
+            METER_TEXT,
             TEXT,
             HAlign::Center,
             VAlign::Middle,

@@ -23,7 +23,7 @@ use crate::score::{BARS_MAX, BARS_MIN, Beat, LANES, Lane, Pattern, Place};
 const LIBRARY_DENSITY: f32 = 0.62;
 const LIBRARY_SYNC: f32 = 0.1;
 const LIBRARY_SYMMETRY: f32 = 0.55;
-const LIBRARY_VARIATION: f32 = 0.2;
+const LIBRARY_VARIATION: f32 = 0.0;
 
 /// The host knobs run −0.5..=0.5, with 0 at the phrase. The generator still
 /// speaks the ranges these pivots sit in, so a centered knob is this default.
@@ -119,7 +119,7 @@ impl Default for GenParams {
             syncopation: LIBRARY_SYNC,
             symmetry: LIBRARY_SYMMETRY,
             sound_var: 0.25,
-            pattern_var: 0.2,
+            pattern_var: LIBRARY_VARIATION,
             decay: 0.55,
             pitch: 0.0,
             tone: 0.78,
@@ -353,18 +353,64 @@ fn paint_groove(
         }
     }
 
-    if pattern_var > LIBRARY_VARIATION {
-        let depth = pattern_var - LIBRARY_VARIATION;
-        for index in 0..pattern.steps {
-            for lane in Lane::ALL {
-                let lane_index = lane.index();
-                let velocity = pattern.lanes[lane_index].velocity[index];
-                if velocity <= 0.0 {
-                    continue;
+    if pattern_var > 0.001 {
+        let depth = pattern_var.clamp(0.0, 1.0);
+        let base = pattern.lanes;
+        for bar in 0..bars {
+            for step in 0..steps_per_bar {
+                let index = bar * steps_per_bar + step;
+                let place = beat.place(step);
+                let in_tail = bar > 0 || step >= half;
+                for lane in Lane::ALL {
+                    let lane_index = lane.index();
+                    let velocity = base[lane_index].velocity[index];
+                    let anchor = (lane == Lane::Low && place.downbeat)
+                        || (lane == Lane::Mid && place.backbeat);
+                    if velocity > 0.0 {
+                        // Non-anchor hits can shift by one step or drop out as variation rises.
+                        if !anchor
+                            && hash01(fill_seed, 740 + lane_index as u32, index as u32)
+                                < depth * 0.35
+                        {
+                            pattern.lanes[lane_index].velocity[index] = 0.0;
+                            let forward =
+                                hash01(fill_seed, 760 + lane_index as u32, index as u32) < 0.5;
+                            let shifted = if forward {
+                                (step + 1 < steps_per_bar).then(|| index + 1)
+                            } else {
+                                (step > 0).then(|| index - 1)
+                            };
+                            if let Some(target) = shifted
+                                && pattern.lanes[lane_index].velocity[target] <= 0.0
+                            {
+                                pattern.lanes[lane_index].velocity[target] =
+                                    (velocity * 0.85).clamp(0.25, 1.0);
+                            }
+                            continue;
+                        }
+                        let wobble =
+                            (hash01(fill_seed, 640 + lane_index as u32, index as u32) - 0.5)
+                                * depth
+                                * 0.45;
+                        pattern.lanes[lane_index].velocity[index] =
+                            (velocity + wobble).clamp(0.2, 1.0);
+                    } else {
+                        // Add ghost notes and fills on empty steps, stronger in bar 2 and bar tails.
+                        let chance = match lane {
+                            Lane::Low => if in_tail { 0.12 } else { 0.06 },
+                            Lane::Mid => if in_tail { 0.24 } else { 0.14 },
+                            Lane::High | Lane::Extra => if in_tail { 0.32 } else { 0.18 },
+                        };
+                        if hash01(fill_seed, 700 + lane_index as u32, index as u32)
+                            < depth * chance
+                        {
+                            let ghost = 0.35
+                                + 0.55
+                                    * hash01(fill_seed, 720 + lane_index as u32, index as u32);
+                            pattern.lanes[lane_index].velocity[index] = ghost;
+                        }
+                    }
                 }
-                let wobble =
-                    (hash01(seed, 640 + lane_index as u32, index as u32) - 0.5) * depth * 0.35;
-                pattern.lanes[lane_index].velocity[index] = (velocity + wobble).clamp(0.0, 1.0);
             }
         }
     }
@@ -1759,6 +1805,43 @@ mod tests {
         assert!(
             opened > 0,
             "negative symmetry left every matching hit in place"
+        );
+    }
+
+    #[test]
+    fn variation_mutates_library_grooves() {
+        let slices = dummy_slices(6);
+        let mut changed_steps = 0;
+        for groove in 1..=8u16 {
+            let base = generate(
+                &slices,
+                &GenParams {
+                    groove,
+                    pattern_var: LIBRARY_VARIATION,
+                    ..GenParams::default()
+                },
+            );
+            let varied = generate(
+                &slices,
+                &GenParams {
+                    groove,
+                    pattern_var: 1.0,
+                    ..GenParams::default()
+                },
+            );
+            for lane in 0..LANES {
+                for step in 0..base.steps {
+                    let was_hit = base.lanes[lane].velocity[step] > 0.0;
+                    let is_hit = varied.lanes[lane].velocity[step] > 0.0;
+                    if was_hit != is_hit {
+                        changed_steps += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            changed_steps > 0,
+            "high variation left every library groove's hit positions unchanged"
         );
     }
 }

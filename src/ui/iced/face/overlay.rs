@@ -106,8 +106,8 @@ mod mac {
     use crate::session::METER_ACTIVE;
     use crate::ui::{ACCENT, Color};
 
-    /// Matches the iced body size used for the readout.
-    const READOUT: f64 = 13.0;
+    /// Matches the compact meter readout size.
+    const READOUT: f64 = 11.0;
     /// Above the Metal sublayer wgpu inserts at z 0.
     const ABOVE_METAL: f64 = 8.0;
     /// Playhead commits per second. Eight is enough to follow a step and was
@@ -367,7 +367,7 @@ mod mac {
 
             let meter_bar = CALayer::new();
             paint(&meter_bar, ACCENT);
-            meter_bar.setCornerRadius(4.0);
+            meter_bar.setCornerRadius(3.0);
             meter_bar.setMasksToBounds(true);
             // Width and center glide together, same tick as the playhead lines.
             install_meter_glide(&meter_bar);
@@ -757,8 +757,8 @@ mod mac {
     }
 
     fn readout_image(label: &str, scale: f64) -> Option<CFRetained<CGImage>> {
-        let points_w = 148.0;
-        let points_h = 18.0;
+        let points_w = 120.0;
+        let points_h = 14.0;
         let text = CATextLayer::layer();
         text.setFontSize(READOUT);
         text.setAlignmentMode(unsafe { kCAAlignmentCenter });

@@ -225,7 +225,7 @@ fn paint(renderer: &mut Renderer, bounds: Rectangle) {
     // The outer quad is the inside stroke composited over the fill. A
     // transparent stroke pixel has to show the fill, not the window, so the
     // gradient runs from the stroke color to the fill color. The inner quad
-    // then covers everything except that 2 px ring.
+    // then covers everything except that 1 px ring.
     renderer.fill_quad(
         rounded(bounds, RADII.panel),
         Background::Gradient(iced::Gradient::Linear(panel_shell())),

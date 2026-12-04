@@ -43,8 +43,8 @@ pub(super) struct Radii {
 
 pub(super) const RADII: Radii = Radii { panel: 5.0 };
 
-/// Inside stroke of a panel, in pixels. Figma stroke weight, aligned inside.
-pub(super) const PANEL_STROKE: f32 = 2.0;
+/// Inside stroke of a panel, in pixels.
+pub(super) const PANEL_STROKE: f32 = 1.0;
 
 /// Where the panel stroke has faded out, as a fraction of the card height.
 ///

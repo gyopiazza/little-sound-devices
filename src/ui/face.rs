@@ -206,7 +206,6 @@ pub trait Surface: Sized {
         Self: 'a;
 
     fn status_right(&mut self, text: &str);
-    fn card_header(&mut self, title: &str, meta: &str);
     fn lane_tag(&mut self, color: Color, name: &str);
     fn button(&mut self, button: Button<'_>) -> bool;
     fn row(&mut self, body: impl FnOnce(&mut Self));
@@ -217,6 +216,10 @@ pub trait Surface: Sized {
     /// One bento card with a top-left `title` and optional top-right `meta`.
     /// Takes `portion` of its parent row's width and fills the row height.
     fn bento_card(&mut self, portion: u16, title: &str, meta: &str, body: impl FnOnce(&mut Self));
+
+    /// Groups bento cards inside a single row slot so their combined width
+    /// aligns with a card of the same `portion` in another row.
+    fn bento_group(&mut self, portion: u16, body: impl FnOnce(&mut Self));
 
     /// One horizontal row of knobs inside a bento card.
     fn knob_row(&mut self, body: impl FnOnce(&mut Self));

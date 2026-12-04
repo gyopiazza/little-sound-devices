@@ -10,9 +10,9 @@ use crate::document::{self, PatternDocument};
 use crate::edits::{self, PatternEdits};
 use crate::features::SliceInfo;
 use crate::grooves;
-use crate::params::{ParamValues, SonomoriParams, set_float, set_int};
+use crate::params::{ParamValues, SEED_MAX, SEED_MIN, SonomoriParams, set_float, set_int};
 use crate::profile::{self, Watch};
-use crate::sample::{IMPORT_EXTENSIONS, MAX_SECONDS, SampleData};
+use crate::sample::{IMPORT_EXTENSIONS, SampleData};
 use crate::score::{Lane, Pattern};
 use crate::session::{LoadStatus, Shared, Snapshot};
 use crate::ui::{Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface, TRACK};
@@ -361,17 +361,11 @@ impl SonomoriEditor {
             if ui.button(Button::rect("Import").enabled(!dialog)) {
                 request_import = true;
             }
-            if ui.button(Button::rect("Library")) {
-                self.undo_edits = Some(self.edits.clone());
-                self.edits.clear();
-                self.store_edits();
-                library_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
-            }
             if ui.button(Button::rect("Randomize")) {
                 self.undo_edits = Some(self.edits.clone());
                 self.edits.clear();
                 self.store_edits();
-                library_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
+                randomize_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
             }
             if ui.button(Button::rect("Undo").enabled(self.undo.is_some()))
                 && let Some(saved) = self.undo.take()
@@ -397,7 +391,14 @@ impl SonomoriEditor {
             if ui.button(Button::rect("Load").enabled(!dialog)) {
                 request_pattern_load = true;
             }
-            let status = if !self.pattern_note.is_empty() {
+            let load_note = match &*self.shared.status.lock() {
+                LoadStatus::Loading { name } => Some(format!("Loading {name}...")),
+                LoadStatus::Failed { message } => Some(message.clone()),
+                LoadStatus::Idle => None,
+            };
+            let status = if let Some(note) = load_note {
+                note
+            } else if !self.pattern_note.is_empty() {
                 self.pattern_note.clone()
             } else if snapshot.clock.host_playing {
                 format!("Host · {:.1} BPM", snapshot.clock.bpm)
@@ -436,9 +437,6 @@ impl SonomoriEditor {
             .as_ref()
             .map(|loaded| loaded.slices(self.params.sensitivity.value()))
             .unwrap_or(&[]);
-
-        let (title, meta) = waveform_header(&self.shared, sample.as_deref(), slices.len());
-        ui.card_header(&title, &meta);
 
         if let Some(loaded) = sample.as_ref() {
             paint_waveform(ui, loaded, slices, &snapshot, &mut self.preview_tx);
@@ -527,7 +525,7 @@ impl SonomoriEditor {
         });
 
         ui.bento_row(|ui| {
-            ui.bento_card(8, "Sound", "", |ui| {
+            ui.bento_card(5, "Sound", "", |ui| {
                 ui.knob_row(|ui| {
                     ui.param_knob("Pitch", &params.pitch, setter);
                     ui.param_knob("Decay", &params.decay, setter);
@@ -535,21 +533,21 @@ impl SonomoriEditor {
                     ui.param_knob("Variation", &params.sound_var, setter);
                 });
             });
-            ui.bento_card(3, "Slice", "", |ui| {
-                ui.param_knob("Sensitivity", &params.sensitivity, setter);
-            });
-            ui.bento_card(3, "Output", "", |ui| {
-                ui.param_knob("Gain", &params.output, setter);
-            });
-            ui.bento_card(4, "Level", "", |ui| {
-                let meter = self.shared.meter.load(Ordering::Relaxed);
-                let db = if meter > 1.0e-8 {
-                    20.0 * meter.log10()
-                } else {
-                    -80.0
-                };
-                let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-                ui.progress(normalized, &format!("{db:.1} dB"));
+            ui.bento_group(4, |ui| {
+                ui.bento_card(1, "Slice", "", |ui| {
+                    ui.param_knob("Sensitivity", &params.sensitivity, setter);
+                });
+                ui.bento_card(1, "Output", "", |ui| {
+                    ui.param_knob("Gain", &params.output, setter);
+                    let meter = self.shared.meter.load(Ordering::Relaxed);
+                    let db = if meter > 1.0e-8 {
+                        20.0 * meter.log10()
+                    } else {
+                        -80.0
+                    };
+                    let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+                    ui.progress(normalized, &format!("{db:.1} dB"));
+                });
             });
         });
     }
@@ -696,19 +694,34 @@ impl SonomoriEditor {
     }
 }
 
-fn library_groove(
+fn randomize_groove(
     setter: &ParamSetter<'_>,
     params: &SonomoriParams,
     undo: &mut Option<GrooveUndo>,
     held: &mut i32,
 ) {
     remember(params, undo);
-    let count = grooves::COUNT as i32;
-    let current = params.groove.value();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(1);
+    let current = params.groove.value();
+    if current <= 0 {
+        let span = (SEED_MAX - SEED_MIN + 1) as u128;
+        let current_seed = params.seed.value();
+        let mixed = nanos ^ ((current_seed as u128).wrapping_mul(0x9e37_79b9));
+        let mut next = SEED_MIN + (mixed % span) as i32;
+        if next == current_seed {
+            next = if current_seed >= SEED_MAX {
+                SEED_MIN
+            } else {
+                current_seed + 1
+            };
+        }
+        set_int(setter, &params.seed, next);
+        return;
+    }
+    let count = grooves::COUNT as i32;
     let mut next = (nanos % count as u128) as i32 + 1;
     if next == current {
         next = if current >= count { 1 } else { current + 1 };
@@ -716,32 +729,6 @@ fn library_groove(
     set_int(setter, &params.groove, next);
     center_macros(setter, params);
     *held = next;
-}
-
-fn waveform_header(
-    shared: &Shared,
-    sample: Option<&SampleData>,
-    slice_count: usize,
-) -> (String, String) {
-    let status = shared.status.lock();
-    match &*status {
-        LoadStatus::Loading { name } => (format!("Loading {name}..."), String::new()),
-        LoadStatus::Failed { message } => (message.clone(), String::new()),
-        LoadStatus::Idle => match sample {
-            Some(loaded) => {
-                let trimmed = if loaded.trimmed {
-                    format!(" · first {MAX_SECONDS:.0}s")
-                } else {
-                    String::new()
-                };
-                (
-                    loaded.name.clone(),
-                    format!("{slice_count} slices · {:.1}s{trimmed}", loaded.seconds),
-                )
-            }
-            None => ("Waveform".to_string(), String::new()),
-        },
-    }
 }
 
 fn paint_waveform(

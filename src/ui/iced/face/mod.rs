@@ -46,7 +46,8 @@ use slider::{DragMem, SliderEvent, apply_slider};
 const COLUMN_GAP: f32 = 5.0;
 const ROW_GAP: f32 = 8.0;
 const LANE_TAG_WIDTH: f32 = 60.0;
-const METER_HEIGHT: f32 = 20.0;
+const METER_HEIGHT: f32 = 14.0;
+const METER_TEXT: f32 = 11.0;
 /// Fill-width canvases are painted in this width. A click is mapped back by
 /// the same ratio the frame uses to place marks.
 const VIRTUAL_WIDTH: f32 = 1000.0;
@@ -603,10 +604,6 @@ impl Surface for Face<'_> {
         self.push(plate::right(text_value, CARD_META, MUTED_TEXT));
     }
 
-    fn card_header(&mut self, title: &str, meta: &str) {
-        self.push(plate::header(title, meta, CARD_TITLE, CARD_META));
-    }
-
     fn lane_tag(&mut self, color: Color, name: &str) {
         self.push(plate::lane_tag(color, name, LANE_TAG_WIDTH, BODY));
     }
@@ -701,6 +698,21 @@ impl Surface for Face<'_> {
             Length::FillPortion(portion),
             Length::Fill,
         ));
+    }
+
+    fn bento_group(&mut self, portion: u16, body: impl FnOnce(&mut Self)) {
+        let mut nested = Face {
+            chrome: self.chrome,
+            shared: self.shared.clone(),
+            children: Vec::new(),
+        };
+        body(&mut nested);
+        self.push(
+            row(nested.children)
+                .spacing(kit::SPACE.gap)
+                .width(Length::FillPortion(portion))
+                .height(Length::Fill),
+        );
     }
 
     fn knob_row(&mut self, body: impl FnOnce(&mut Self)) {
@@ -1005,14 +1017,20 @@ mod tests {
         let gaps = |count: u32| count as f32 * super::COLUMN_GAP;
         let panel = |body: f32| body + super::kit::SPACE.panel * 2.0;
         let toolbar = panel(super::kit::BUTTON_ROUND_SIZE);
-        let wave = panel(line(super::CARD_TITLE) + super::COLUMN_GAP + editor::WAVE_HEIGHT);
+        let wave = panel(editor::WAVE_HEIGHT);
         let grid = panel(4.0 * editor::LANE_HEIGHT + gaps(3));
         // 48 is `KNOB_SMALL.diameter`. The token test locks that footprint.
         let knob = super::kit::CAPTION_LINE * 2.0 + super::kit::CAPTION_GAP * 2.0 + 48.0;
         let knob_card = panel(line(super::CARD_TITLE) + super::COLUMN_GAP + knob);
-        let meter_card = panel(line(super::CARD_TITLE) + super::COLUMN_GAP + super::METER_HEIGHT);
+        let output_card = panel(
+            line(super::CARD_TITLE)
+                + super::COLUMN_GAP
+                + knob
+                + super::COLUMN_GAP
+                + super::METER_HEIGHT,
+        );
         let bento_row_1 = knob_card;
-        let bento_row_2 = knob_card.max(meter_card);
+        let bento_row_2 = knob_card.max(output_card);
         let page = super::kit::SPACE.page * 2.0 + super::kit::SPACE.gap * 4.0;
         let total = page + toolbar + wave + grid + bento_row_1 + bento_row_2;
         let limit = crate::MIN_WINDOW_SIZE.height;
@@ -1033,7 +1051,6 @@ mod tests {
             log.buttons,
             vec![
                 super::ButtonShape::Round,
-                super::ButtonShape::Rect,
                 super::ButtonShape::Rect,
                 super::ButtonShape::Rect,
                 super::ButtonShape::Rect,
