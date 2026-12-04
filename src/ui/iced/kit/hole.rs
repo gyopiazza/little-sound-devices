@@ -1,11 +1,13 @@
-//! The black disc a knob sits in. Figma component `Hole`.
+//! The black well a knob or button sits in. Figma component `Hole`.
 //!
-//! [`paint`] is the reusable piece. A knob calls it into its own canvas, so
-//! the disc, the face, and the dashes share one pass and one hit target.
-//! The disc does not know about parameters, faces, or tick rings.
+//! [`paint`] draws a circular hole and [`paint_rounded_rect`] draws its
+//! rounded-rectangle counterpart. Both share the same drop shadow, top lip,
+//! black well, and bottom inner light so knobs and buttons belong to one
+//! surface.
 
+use nice_plug_iced::iced::border::Radius;
 use nice_plug_iced::iced::widget::canvas::{self, Path};
-use nice_plug_iced::iced::{Color, Point};
+use nice_plug_iced::iced::{Color, Point, Rectangle, Size};
 
 use super::tokens::{
     FIGMA_HOLE, FIGMA_HOLE_LIGHT_OFFSET_Y, FIGMA_HOLE_LIGHT_SPREAD, FIGMA_LIP_OFFSET_Y,
@@ -24,6 +26,84 @@ pub(super) fn paint(frame: &mut canvas::Frame, center: Point, diameter: f32) {
     paint_lip(frame, center, hole_r, scale);
     frame.fill(&Path::circle(center, hole_r), PALETTE.knob_hole);
     paint_inner_light(frame, center, hole_r, scale);
+}
+
+/// Draws a rounded-rectangle hole with the same shadow, lip, well, and bottom
+/// inner light as [`paint`]. `scale` is `reference_extent / FIGMA_HOLE`.
+pub(super) fn paint_rounded_rect(
+    frame: &mut canvas::Frame,
+    rect: Rectangle,
+    radius: f32,
+    scale: f32,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 || scale <= 0.0 {
+        return;
+    }
+    let radius = radius.clamp(0.0, rect.width.min(rect.height) * 0.5);
+    paint_rect_shadow(frame, rect, radius, scale);
+    paint_rect_lip(frame, rect, radius, scale);
+    let band = rect_light_band(rect.height, radius, scale);
+    if band > 0.0 {
+        // Fill the well in the inner-light color, then cover everything above
+        // the bottom band in black. Shrinking the bottom corner radii by `band`
+        // keeps the cover tangent to the vertical sides and leaves a clean
+        // bottom highlight that tapers around the lower corners.
+        frame.fill(
+            &Path::rounded_rectangle(rect.position(), rect.size(), Radius::new(radius)),
+            PALETTE.knob_hole_light,
+        );
+        let cover_radius = Radius {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: (radius - band).max(0.0),
+            bottom_left: (radius - band).max(0.0),
+        };
+        frame.fill(
+            &Path::rounded_rectangle(
+                rect.position(),
+                Size::new(rect.width, (rect.height - band).max(0.0)),
+                cover_radius,
+            ),
+            PALETTE.knob_hole,
+        );
+    } else {
+        frame.fill(
+            &Path::rounded_rectangle(rect.position(), rect.size(), Radius::new(radius)),
+            PALETTE.knob_hole,
+        );
+    }
+}
+
+fn rect_light_band(height: f32, radius: f32, scale: f32) -> f32 {
+    let raw = (-FIGMA_HOLE_LIGHT_OFFSET_Y - FIGMA_HOLE_LIGHT_SPREAD) * scale;
+    raw.max(0.0).min(radius).min(height * 0.5)
+}
+
+fn paint_rect_shadow(frame: &mut canvas::Frame, rect: Rectangle, radius: f32, scale: f32) {
+    let offset_y = FIGMA_SHADOW_OFFSET_Y * scale;
+    let blur = FIGMA_SHADOW_BLUR * scale;
+    for (t, alpha) in [(0.0, 0.2), (0.5, 0.1), (1.0, 0.05)] {
+        let pad = blur * t;
+        frame.fill(
+            &Path::rounded_rectangle(
+                Point::new(rect.x - pad, rect.y + offset_y - pad),
+                Size::new(rect.width + pad * 2.0, rect.height + pad * 2.0),
+                Radius::new(radius + pad),
+            ),
+            Color {
+                a: alpha,
+                ..PALETTE.knob_shadow
+            },
+        );
+    }
+}
+
+fn paint_rect_lip(frame: &mut canvas::Frame, rect: Rectangle, radius: f32, scale: f32) {
+    let origin = Point::new(rect.x, rect.y + FIGMA_LIP_OFFSET_Y * scale);
+    frame.fill(
+        &Path::rounded_rectangle(origin, rect.size(), Radius::new(radius)),
+        PALETTE.knob_hole_lip,
+    );
 }
 
 fn paint_shadow(frame: &mut canvas::Frame, center: Point, hole_r: f32, scale: f32) {
@@ -181,7 +261,7 @@ fn polar(center: Point, radius: f32, angle: f32) -> Point {
 mod tests {
     use nice_plug_iced::iced::Point;
 
-    use super::{hole_light, in_hole_light};
+    use super::{hole_light, in_hole_light, rect_light_band};
     use crate::ui::iced::kit::tokens::{
         FIGMA_HOLE, FIGMA_LIP_OFFSET_Y, FIGMA_SHADOW_BLUR, FIGMA_SHADOW_OFFSET_Y,
     };
@@ -205,5 +285,25 @@ mod tests {
         assert!(in_hole_light(Point::new(0.0, hole_r - 1.0), hole_r, 1.0));
         assert!(!in_hole_light(Point::new(0.0, 1.0 - hole_r), hole_r, 1.0));
         assert!(!in_hole_light(Point::new(0.0, 0.0), hole_r, 1.0));
+    }
+
+    #[test]
+    fn the_rect_inner_light_matches_the_hole_band_and_stays_inside_the_corner() {
+        let radius = 9.0_f32;
+        let height = 30.0_f32;
+        let scale = height / FIGMA_HOLE;
+        let band = rect_light_band(height, radius, scale);
+        assert!(band > 0.0 && band < radius);
+        // Bottom-right inner corner arc stays within the outer corner circle.
+        let r_in = radius - band;
+        for step in 0..=16 {
+            let theta = std::f32::consts::FRAC_PI_2 * (step as f32 / 16.0);
+            let dx = band + r_in * theta.cos();
+            let dy = r_in * theta.sin();
+            assert!(
+                dx * dx + dy * dy <= radius * radius + 1.0e-4,
+                "inner arc stepped outside at step {step}"
+            );
+        }
     }
 }

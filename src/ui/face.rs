@@ -124,6 +124,64 @@ pub enum Sense {
     Click,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonShape {
+    Round,
+    Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Play,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonContent<'a> {
+    Text(&'a str),
+    Icon(Icon),
+    #[allow(dead_code)]
+    IconText(Icon, &'a str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Button<'a> {
+    pub shape: ButtonShape,
+    pub content: ButtonContent<'a>,
+    pub enabled: bool,
+    pub active: bool,
+}
+
+impl<'a> Button<'a> {
+    pub const fn rect(label: &'a str) -> Self {
+        Self {
+            shape: ButtonShape::Rect,
+            content: ButtonContent::Text(label),
+            enabled: true,
+            active: false,
+        }
+    }
+
+    pub const fn round_icon(icon: Icon) -> Self {
+        Self {
+            shape: ButtonShape::Round,
+            content: ButtonContent::Icon(icon),
+            enabled: true,
+            active: false,
+        }
+    }
+
+    pub const fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub const fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+}
+
 /// Bulk paint into one allocated rectangle. Methods are static dispatch.
 pub trait Painter {
     fn fill(&mut self, rect: Rect, radius: f32, color: Color);
@@ -149,12 +207,11 @@ pub trait Surface: Sized {
     fn heading(&mut self, text: &str);
     fn label(&mut self, text: &str);
     fn hint(&mut self, text: &str, size: f32);
-    fn button(&mut self, label: &str, enabled: bool) -> bool;
+    fn button(&mut self, button: Button<'_>) -> bool;
     fn row(&mut self, body: impl FnOnce(&mut Self));
 
     /// One card of controls. The backend lays the body in a single row.
     fn group(&mut self, body: impl FnOnce(&mut Self));
-    fn text_field(&mut self, text: &mut String, hint: &str, width: f32);
 
     /// Rotary control for one parameter. The name and the readout belong to
     /// the control. The readout is centered under the dial. A gesture opens

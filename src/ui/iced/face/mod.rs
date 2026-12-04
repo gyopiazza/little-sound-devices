@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use nice_plug::prelude::{Param, ParamSetter};
-use nice_plug_iced::iced::widget::{button, column, container, lazy, row, text_input};
+use nice_plug_iced::iced::widget::{column, container, lazy, row};
 use nice_plug_iced::iced::{
     self, Element, Length, PollSubNotifier, Renderer, Subscription, Task, Theme,
 };
@@ -25,7 +25,9 @@ use nice_plug_iced::{IcedNiceContext, PersistentState};
 
 use crate::editor::SonomoriEditor;
 use crate::session::Shared;
-use crate::ui::{Breadth, Color, Point, Rect, Sense, Surface};
+use crate::ui::{
+    Breadth, Button, ButtonContent, ButtonShape, Color, Icon, Point, Rect, Sense, Surface,
+};
 
 use super::kit;
 
@@ -39,7 +41,6 @@ mod slider;
 
 use marks::{Mark, MarkPainter, marks_canvas};
 use motion::{Live, Meter};
-use plate::BUTTON_HEIGHT;
 use slider::{DragMem, SliderEvent, apply_slider};
 
 const COLUMN_GAP: f32 = 6.0;
@@ -52,8 +53,6 @@ const BODY: f32 = 13.0;
 const HEADING: f32 = 20.0;
 
 const TEXT: Color = Color::rgb(232, 232, 236);
-const BUTTON: Color = Color::rgb(46, 48, 54);
-const BUTTON_OFF: Color = Color::rgb(36, 38, 42);
 
 type El<'a> = Element<'a, Message, Theme, Renderer>;
 
@@ -93,8 +92,6 @@ pub(super) struct Screen {
 }
 
 struct Chrome {
-    path: RefCell<String>,
-    path_seen: RefCell<String>,
     pressed: Cell<Option<u32>>,
     canvas: Cell<Option<(u32, f32, f32)>>,
     drag: Cell<Option<DragMem>>,
@@ -118,7 +115,6 @@ struct Chrome {
 #[derive(Clone, Debug)]
 pub(super) enum Message {
     Press(u32),
-    Path(String),
     Poll,
     Resized,
     Mods(iced::keyboard::Modifiers),
@@ -140,6 +136,7 @@ struct LayoutLog {
     knobs: u32,
     /// How many controls each card held, in paint order.
     groups: Vec<u32>,
+    buttons: Vec<ButtonShape>,
     hint: bool,
 }
 
@@ -169,7 +166,6 @@ impl Screen {
     pub(super) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Press(id) => self.chrome.pressed.set(Some(id)),
-            Message::Path(value) => *self.chrome.path.borrow_mut() = value,
             Message::Poll => {}
             Message::Resized => self.ctx.sync_window_size(),
             Message::Mods(mods) => {
@@ -198,12 +194,10 @@ impl Screen {
             let mut editor = self.editor.borrow_mut();
             editor.prepare();
             let base = editor.chrome_key();
-            let path_changed = self.chrome.path_differs(editor.path_input());
             let pump = editor.wants_pump();
             drop(editor);
-            let pending = path_changed
-                || self.chrome.pressed.get().is_some()
-                || self.chrome.canvas.get().is_some();
+            let pending =
+                self.chrome.pressed.get().is_some() || self.chrome.canvas.get().is_some();
             let key = if pending {
                 self.chrome.bump(base)
             } else {
@@ -451,8 +445,6 @@ fn on_mods(
 impl Chrome {
     fn new() -> Self {
         Self {
-            path: RefCell::new(String::new()),
-            path_seen: RefCell::new(String::new()),
             pressed: Cell::new(None),
             canvas: Cell::new(None),
             drag: Cell::new(None),
@@ -490,10 +482,6 @@ impl Chrome {
     fn end_input(&self) {
         self.pressed.set(None);
         self.canvas.set(None);
-    }
-
-    fn path_differs(&self, path: &str) -> bool {
-        *self.path.borrow() != path
     }
 
     fn bump(&self, base: u64) -> u64 {
@@ -544,6 +532,15 @@ impl Chrome {
         let _ = knobs;
     }
 
+    fn note_button(&self, shape: ButtonShape) {
+        #[cfg(test)]
+        {
+            self.log.borrow_mut().buttons.push(shape);
+        }
+        #[cfg(not(test))]
+        let _ = shape;
+    }
+
     fn note_hint(&self) {
         #[cfg(test)]
         {
@@ -557,6 +554,7 @@ impl LayoutLog {
     fn clear(&mut self) {
         self.knobs = 0;
         self.groups.clear();
+        self.buttons.clear();
         self.hint = false;
     }
 }
@@ -592,18 +590,31 @@ impl Surface for Face<'_> {
         self.push(plate::hint(text_value, size));
     }
 
-    fn button(&mut self, label: &str, enabled: bool) -> bool {
+    fn button(&mut self, spec: Button<'_>) -> bool {
         let id = self.chrome.alloc();
-        let pressed = enabled && self.chrome.pressed.get() == Some(id);
-        let mut widget = button(plate::button_face(label, enabled))
-            .width(Length::Fixed(plate::button_width(label)))
-            .height(Length::Fixed(BUTTON_HEIGHT))
-            .padding(0.0)
-            .style(|_theme, _status| button_look());
-        if enabled {
-            widget = widget.on_press(Message::Press(id));
+        let pressed = spec.enabled && self.chrome.pressed.get() == Some(id);
+        if pressed {
+            self.chrome.wants_frame.set(true);
         }
-        self.push(widget);
+        self.chrome.note_button(spec.shape);
+        let content = match spec.content {
+            ButtonContent::Text(label) => kit::ButtonContent::Text(label.to_owned()),
+            ButtonContent::Icon(icon) => kit::ButtonContent::Icon(map_icon(icon)),
+            ButtonContent::IconText(icon, label) => {
+                kit::ButtonContent::IconText(map_icon(icon), label.to_owned())
+            }
+        };
+        let shape = match spec.shape {
+            ButtonShape::Round => kit::ButtonShape::Round,
+            ButtonShape::Rect => kit::ButtonShape::Rect,
+        };
+        self.push(kit::button(
+            content,
+            shape,
+            spec.enabled,
+            spec.active,
+            move || Message::Press(id),
+        ));
         pressed
     }
 
@@ -636,26 +647,6 @@ impl Surface for Face<'_> {
                 .width(Length::Fill)
                 .align_y(iced::alignment::Vertical::Center),
         ));
-    }
-
-    fn text_field(&mut self, value: &mut String, hint: &str, width: f32) {
-        let shown = {
-            let mut edit = self.chrome.path.borrow_mut();
-            let mut seen = self.chrome.path_seen.borrow_mut();
-            if value != &*seen {
-                edit.clone_from(value);
-                seen.clone_from(value);
-            } else if *edit != *value {
-                value.clone_from(&edit);
-                seen.clone_from(value);
-            }
-            edit.clone()
-        };
-        self.push(
-            text_input(hint, &shown)
-                .on_input(Message::Path)
-                .width(Length::Fixed(width)),
-        );
     }
 
     fn param_knob<P: Param>(&mut self, label: &str, param: &P, _setter: &ParamSetter<'_>) {
@@ -758,12 +749,10 @@ impl Face<'_> {
     }
 }
 
-fn button_look() -> iced::widget::button::Style {
-    // The face is a quad in the frame batch. A style background would be a second one.
-    iced::widget::button::Style {
-        background: None,
-        text_color: ink(TEXT),
-        ..iced::widget::button::Style::default()
+fn map_icon(icon: Icon) -> kit::Icon {
+    match icon {
+        Icon::Play => kit::Icon::Play,
+        Icon::Stop => kit::Icon::Stop,
     }
 }
 
@@ -942,21 +931,19 @@ mod tests {
 
     #[test]
     fn the_minimum_window_holds_every_panel() {
-        // Upper bound of the loaded screen. The text field allowance is
-        // taller than the widget, so a pass here still fits at 760×960.
+        // Upper bound of the loaded screen at 760×960.
         let line = |size: f32| (size * 1.35).ceil();
         let gaps = |count: u32| count as f32 * super::COLUMN_GAP;
         let panel = |body: f32| body + super::kit::SPACE.panel * 2.0;
         let header = panel(
             line(super::HEADING)
                 + line(super::BODY)
-                + super::plate::BUTTON_HEIGHT
-                + super::plate::BUTTON_HEIGHT
-                + 36.0
+                + super::kit::BUTTON_RECT_HEIGHT
+                + super::kit::BUTTON_ROUND_SIZE
                 + line(super::BODY)
                 + editor::WAVE_HEIGHT
                 + line(super::BODY)
-                + gaps(7),
+                + gaps(6),
         );
         let grid = panel(4.0 * (line(super::BODY) + editor::LANE_HEIGHT) + gaps(7));
         // 48 is `KNOB_SMALL.diameter`. The token test locks that footprint.
@@ -979,6 +966,18 @@ mod tests {
         let log = fx.chrome.log.borrow();
         assert_eq!(log.knobs, 15);
         assert_eq!(log.groups, vec![8, 7]);
+        assert_eq!(
+            log.buttons,
+            vec![
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Round,
+            ]
+        );
         assert!(log.hint, "the hint was not built");
         drop(log);
 

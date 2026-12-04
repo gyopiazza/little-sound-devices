@@ -1,7 +1,7 @@
 //! Numbers and colors shared by the chrome widgets.
 //!
 //! A new control reads these instead of picking its own hex. The face still
-//! draws its own headings, buttons, and the meter.
+//! draws its own headings and the meter.
 //!
 //! Panel and knob colors are the Figma components `Panel` (`1:8`) and `Knob`
 //! (`1:60`). Floats are the paint values from the file, straight sRGB. The
@@ -244,11 +244,39 @@ pub(super) const fn metrics_fit(metrics: KnobMetrics) -> bool {
         && metrics.travel > 0.0
 }
 
+/// Geometry of the kit button. Shares the small knob's 3 px black bezel and
+/// 1.5 px diagonal face bevel.
+pub(super) const BUTTON_RING: f32 = 3.0;
+pub(super) const BUTTON_FACE_STROKE: f32 = KNOB_SMALL.face_stroke;
+/// Clear margin around a button's hole so its drop shadow and top lip never clip.
+pub(super) const BUTTON_SHADOW_PAD: f32 = 2.0;
+/// Outer hole diameter of the round button.
+pub(super) const BUTTON_ROUND_HOLE: f32 = 38.0;
+/// Outer hole height of the rectangular button.
+pub(super) const BUTTON_RECT_HOLE_HEIGHT: f32 = 30.0;
+/// Corner radius of the rectangular button's hole. The face radius shrinks by
+/// [`BUTTON_RING`] so both shapes stay concentric.
+pub(super) const BUTTON_RECT_RADIUS: f32 = 9.0;
+pub(super) const BUTTON_TEXT_SIZE: f32 = 12.5;
+pub(super) const BUTTON_ICON_SIZE: f32 = 13.0;
+pub(super) const BUTTON_ICON_GAP: f32 = 6.0;
+pub(super) const BUTTON_PAD_X: f32 = 10.0;
+
+/// Widget footprints, including [`BUTTON_SHADOW_PAD`].
+#[cfg(test)]
+pub(in crate::ui::iced) const BUTTON_ROUND_SIZE: f32 =
+    BUTTON_ROUND_HOLE + BUTTON_SHADOW_PAD * 2.0;
+#[cfg(test)]
+pub(in crate::ui::iced) const BUTTON_RECT_HEIGHT: f32 =
+    BUTTON_RECT_HOLE_HEIGHT + BUTTON_SHADOW_PAD * 2.0;
+
 #[cfg(test)]
 mod tests {
     use super::{
-        FIGMA_FACE, FIGMA_FACE_STROKE, FIGMA_HOLE, FIGMA_INDICATOR_DISTANCE,
-        FIGMA_INDICATOR_LENGTH, FIGMA_INDICATOR_THICKNESS, FIGMA_RING_GAP, KNOB_LARGE, KNOB_MEDIUM,
+        BUTTON_FACE_STROKE, BUTTON_RECT_HOLE_HEIGHT, BUTTON_RECT_RADIUS, BUTTON_RING,
+        BUTTON_ROUND_HOLE, BUTTON_SHADOW_PAD, FIGMA_FACE, FIGMA_FACE_STROKE, FIGMA_HOLE,
+        FIGMA_INDICATOR_DISTANCE, FIGMA_INDICATOR_LENGTH, FIGMA_INDICATOR_THICKNESS,
+        FIGMA_RING_GAP, FIGMA_SHADOW_BLUR, FIGMA_SHADOW_OFFSET_Y, KNOB_LARGE, KNOB_MEDIUM,
         KNOB_SMALL, metrics_fit,
     };
 
@@ -299,5 +327,22 @@ mod tests {
             assert!(metrics.tick_gap > 0.0);
             assert!(metrics_fit(metrics));
         }
+    }
+
+    #[test]
+    fn button_metrics_match_the_knob_ring_and_clear_its_shadow() {
+        let knob_ring = (KNOB_SMALL.hole - KNOB_SMALL.face) * 0.5;
+        assert!((BUTTON_RING - knob_ring).abs() < 1.0e-3);
+        assert_eq!(BUTTON_FACE_STROKE, KNOB_SMALL.face_stroke);
+        for hole in [BUTTON_ROUND_HOLE, BUTTON_RECT_HOLE_HEIGHT] {
+            let scale = hole / FIGMA_HOLE;
+            let overhang = (FIGMA_SHADOW_OFFSET_Y + FIGMA_SHADOW_BLUR) * scale;
+            assert!(
+                BUTTON_SHADOW_PAD > overhang,
+                "shadow overhang {overhang} clips pad {BUTTON_SHADOW_PAD}"
+            );
+            assert!(hole > BUTTON_RING * 2.0);
+        }
+        assert!(BUTTON_RECT_RADIUS > BUTTON_RING);
     }
 }

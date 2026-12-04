@@ -15,7 +15,7 @@ use crate::profile::{self, Watch};
 use crate::sample::{IMPORT_EXTENSIONS, MAX_SECONDS, SampleData, formats_phrase};
 use crate::score::{Lane, Pattern};
 use crate::session::{LoadStatus, Shared, Snapshot};
-use crate::ui::{Breadth, Color, MUTED, Painter, Point, Rect, Sense, Surface, TRACK};
+use crate::ui::{Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface, TRACK};
 
 pub(crate) fn lane_color(lane: Lane) -> Color {
     match lane {
@@ -77,7 +77,6 @@ pub struct SonomoriEditor {
     shared: Shared,
     preview_tx: rtrb::Producer<u32>,
     snapshot: triple_buffer::Output<Snapshot>,
-    path_input: String,
     undo: Option<GrooveUndo>,
     /// Groove the macros were last centered for. A later change, including a
     /// drag of the Groove knob, puts density, syncopation, and symmetry back
@@ -112,7 +111,6 @@ impl SonomoriEditor {
         let (load_tx, load_rx) = mpsc::channel();
         let (import_tx, import_rx) = mpsc::channel();
         let (pattern_tx, pattern_rx) = mpsc::channel();
-        let path_input = params.sample_path.lock().clone();
         let held_groove = params.groove.value();
         Self {
             gui: None,
@@ -120,7 +118,6 @@ impl SonomoriEditor {
             shared,
             preview_tx,
             snapshot,
-            path_input,
             undo: None,
             held_groove,
             undo_edits: None,
@@ -170,7 +167,6 @@ impl SonomoriEditor {
             match finished.result {
                 Ok(data) => {
                     *self.params.sample_path.lock() = data.path.clone();
-                    self.path_input = data.path.clone();
                     self.shared.store_sample(data);
                     if self.profile.finish(finished.id, true) {
                         self.shared.audition.store(true, Ordering::Relaxed);
@@ -273,10 +269,6 @@ impl SonomoriEditor {
         self.poll_pattern();
     }
 
-    pub(crate) fn path_input(&self) -> &str {
-        &self.path_input
-    }
-
     pub(crate) fn shared(&self) -> Shared {
         self.shared.clone()
     }
@@ -291,7 +283,6 @@ impl SonomoriEditor {
         hash = mix(hash, self.pattern_open as u64);
         hash = mix(hash, self.undo.is_some() as u64);
         hash = mix_str(hash, &self.pattern_note);
-        hash = mix_str(hash, &self.path_input);
         let loaded = self.shared.sample.load();
         hash = mix(
             hash,
@@ -358,7 +349,6 @@ impl SonomoriEditor {
 
         let sample = self.shared.sample.load_full();
         let snapshot = *self.snapshot.read();
-        let mut queued_load = None;
         let mut request_import = false;
         let mut save_json = None;
         let mut request_pattern_load = false;
@@ -372,22 +362,22 @@ impl SonomoriEditor {
         ui.label("Import a sound, chop it on transients, and play a generated loop.");
 
         ui.row(|ui| {
-            if ui.button("Import", !dialog) {
+            if ui.button(Button::rect("Import").enabled(!dialog)) {
                 request_import = true;
             }
-            if ui.button("Library", true) {
+            if ui.button(Button::rect("Library")) {
                 self.undo_edits = Some(self.edits.clone());
                 self.edits.clear();
                 self.store_edits();
                 library_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
             }
-            if ui.button("Randomize", true) {
+            if ui.button(Button::rect("Randomize")) {
                 self.undo_edits = Some(self.edits.clone());
                 self.edits.clear();
                 self.store_edits();
                 library_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
             }
-            if ui.button("Undo", self.undo.is_some())
+            if ui.button(Button::rect("Undo").enabled(self.undo.is_some()))
                 && let Some(saved) = self.undo.take()
             {
                 if let Some(edits) = self.undo_edits.take() {
@@ -401,14 +391,14 @@ impl SonomoriEditor {
                 set_float(setter, &self.params.symmetry, saved.symmetry);
                 self.held_groove = saved.groove;
             }
-            if ui.button("Save", !dialog) {
+            if ui.button(Button::rect("Save").enabled(!dialog)) {
                 match document::to_json(&self.shown_pattern(), &ParamValues::capture(&self.params))
                 {
                     Ok(json) => save_json = Some(json),
                     Err(error) => self.pattern_note = error.message().to_string(),
                 }
             }
-            if ui.button("Load", !dialog) {
+            if ui.button(Button::rect("Load").enabled(!dialog)) {
                 request_pattern_load = true;
             }
             let groove = self.params.groove.value();
@@ -426,14 +416,8 @@ impl SonomoriEditor {
         ui.row(|ui| {
             let standalone = self.shared.standalone.load(Ordering::Relaxed);
             let audition = self.shared.audition.load(Ordering::Relaxed);
-            let label = if audition {
-                "Stop"
-            } else if standalone {
-                "Play"
-            } else {
-                "Audition"
-            };
-            if ui.button(label, true) {
+            let icon = if audition { Icon::Stop } else { Icon::Play };
+            if ui.button(Button::round_icon(icon).active(audition)) {
                 self.shared.audition.store(!audition, Ordering::Relaxed);
             }
             if snapshot.clock.host_playing {
@@ -448,16 +432,6 @@ impl SonomoriEditor {
                 ui.label("Press Play to start the loop.");
             } else {
                 ui.label("Press play in the DAW, or Audition while it is stopped.");
-            }
-        });
-
-        ui.row(|ui| {
-            ui.text_field(&mut self.path_input, "or paste a file path", 360.0);
-            if ui.button("Load path", true) {
-                let path = PathBuf::from(self.path_input.trim());
-                if !path.as_os_str().is_empty() {
-                    queued_load = Some(path);
-                }
             }
         });
 
@@ -479,9 +453,6 @@ impl SonomoriEditor {
 
         ui.label(&format!("Pattern · {}", snapshot.pattern.beat.label()));
 
-        if let Some(path) = queued_load {
-            self.begin_load(path);
-        }
         if request_import {
             self.import_open = true;
             ui.request_repaint();
