@@ -29,10 +29,12 @@ use super::{El, Message, ink};
 pub(super) enum HAlign {
     Left,
     Center,
+    Right,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum VAlign {
+    #[allow(dead_code)]
     Top,
     Middle,
 }
@@ -243,6 +245,7 @@ fn hash_texts(texts: &[TextStamp]) -> u64 {
             match stamp.align_x {
                 HAlign::Left => 1,
                 HAlign::Center => 2,
+                HAlign::Right => 3,
             },
         );
         hash = super::mix(
@@ -296,6 +299,14 @@ fn paint_text(frame: &mut canvas::Frame, origin_x: f32, origin_y: f32, stamp: &T
         ),
         (HAlign::Center, VAlign::Middle) => (
             iced::widget::text::Alignment::Center,
+            iced::alignment::Vertical::Center,
+        ),
+        (HAlign::Right, VAlign::Top) => (
+            iced::widget::text::Alignment::Right,
+            iced::alignment::Vertical::Top,
+        ),
+        (HAlign::Right, VAlign::Middle) => (
+            iced::widget::text::Alignment::Right,
             iced::alignment::Vertical::Center,
         ),
     };

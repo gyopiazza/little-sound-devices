@@ -16,8 +16,8 @@ mod tokens;
 
 pub(super) use button::{ButtonContent, ButtonShape, Icon, button};
 pub(super) use knob::{Gesture, KnobSize, Track, knob};
-pub(super) use panel::panel;
+pub(super) use panel::{panel, panel_sized};
 /// The fit test reads these. The controls already use them inside the kit.
 #[cfg(test)]
-pub(super) use tokens::{BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, CAPTION_GAP, CAPTION_LINE};
+pub(super) use tokens::{BUTTON_ROUND_SIZE, CAPTION_GAP, CAPTION_LINE};
 pub(super) use tokens::{PALETTE, SPACE};

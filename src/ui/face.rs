@@ -114,6 +114,7 @@ impl Rect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Breadth {
+    #[allow(dead_code)]
     Fixed(f32),
     Fill,
 }
@@ -204,14 +205,21 @@ pub trait Surface: Sized {
     where
         Self: 'a;
 
-    fn heading(&mut self, text: &str);
-    fn label(&mut self, text: &str);
-    fn hint(&mut self, text: &str, size: f32);
+    fn status_right(&mut self, text: &str);
+    fn card_header(&mut self, title: &str, meta: &str);
+    fn lane_tag(&mut self, color: Color, name: &str);
     fn button(&mut self, button: Button<'_>) -> bool;
     fn row(&mut self, body: impl FnOnce(&mut Self));
 
-    /// One card of controls. The backend lays the body in a single row.
-    fn group(&mut self, body: impl FnOnce(&mut Self));
+    /// One horizontal row of bento tiles, filling its share of the grid height.
+    fn bento_row(&mut self, body: impl FnOnce(&mut Self));
+
+    /// One bento card with a top-left `title` and optional top-right `meta`.
+    /// Takes `portion` of its parent row's width and fills the row height.
+    fn bento_card(&mut self, portion: u16, title: &str, meta: &str, body: impl FnOnce(&mut Self));
+
+    /// One horizontal row of knobs inside a bento card.
+    fn knob_row(&mut self, body: impl FnOnce(&mut Self));
 
     /// Rotary control for one parameter. The name and the readout belong to
     /// the control. The readout is centered under the dial. A gesture opens

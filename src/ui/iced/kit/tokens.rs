@@ -21,8 +21,8 @@ pub(in crate::ui::iced) struct Space {
 }
 
 pub(in crate::ui::iced) const SPACE: Space = Space {
-    page: 8.0,
-    gap: 8.0,
+    page: 1.0,
+    gap: 1.0,
     panel: 10.0,
     control: 4.0,
 };
@@ -41,7 +41,7 @@ pub(super) struct Radii {
     pub panel: f32,
 }
 
-pub(super) const RADII: Radii = Radii { panel: 10.0 };
+pub(super) const RADII: Radii = Radii { panel: 5.0 };
 
 /// Inside stroke of a panel, in pixels. Figma stroke weight, aligned inside.
 pub(super) const PANEL_STROKE: f32 = 2.0;

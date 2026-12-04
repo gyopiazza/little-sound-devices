@@ -31,9 +31,9 @@ use session::{BeatCursor, Clock, LoadStatus, METER_ACTIVE, Shared, Snapshot, bea
 use slice::sensitivity_bucket;
 
 pub(crate) const WINDOW_SIZE: nice_plug::editor::dpi::LogicalSize<f32> =
-    nice_plug::editor::dpi::LogicalSize::new(960.0, 960.0);
+    nice_plug::editor::dpi::LogicalSize::new(960.0, 660.0);
 pub(crate) const MIN_WINDOW_SIZE: nice_plug::editor::dpi::LogicalSize<f32> =
-    nice_plug::editor::dpi::LogicalSize::new(760.0, 960.0);
+    nice_plug::editor::dpi::LogicalSize::new(760.0, 660.0);
 const DEFAULT_SAMPLE_RATE: f32 = 44_100.0;
 const RESIZE_HINT: ResizeHint = ResizeHint::resizable().with_min_logical_size(MIN_WINDOW_SIZE);
 

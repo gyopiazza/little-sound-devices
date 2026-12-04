@@ -43,16 +43,19 @@ use marks::{Mark, MarkPainter, marks_canvas};
 use motion::{Live, Meter};
 use slider::{DragMem, SliderEvent, apply_slider};
 
-const COLUMN_GAP: f32 = 6.0;
+const COLUMN_GAP: f32 = 5.0;
 const ROW_GAP: f32 = 8.0;
-const METER_HEIGHT: f32 = 16.0;
+const LANE_TAG_WIDTH: f32 = 60.0;
+const METER_HEIGHT: f32 = 20.0;
 /// Fill-width canvases are painted in this width. A click is mapped back by
 /// the same ratio the frame uses to place marks.
 const VIRTUAL_WIDTH: f32 = 1000.0;
 const BODY: f32 = 13.0;
-const HEADING: f32 = 20.0;
+const CARD_TITLE: f32 = 13.0;
+const CARD_META: f32 = 12.0;
 
 const TEXT: Color = Color::rgb(232, 232, 236);
+const MUTED_TEXT: Color = Color::rgb(140, 144, 150);
 
 type El<'a> = Element<'a, Message, Theme, Renderer>;
 
@@ -134,10 +137,9 @@ pub(super) enum Message {
 #[derive(Default)]
 struct LayoutLog {
     knobs: u32,
-    /// How many controls each card held, in paint order.
+    /// How many knobs each bento card held, in paint order.
     groups: Vec<u32>,
     buttons: Vec<ButtonShape>,
-    hint: bool,
 }
 
 impl Screen {
@@ -211,22 +213,26 @@ impl Screen {
             self.repaint.notify();
         }
 
-        // Playback does not reach this function. `lazy` keeps the waveform and
-        // the knobs when a structural wake does rebuild the tree.
+        // Playback does not reach this function. `lazy` keeps the toolbar,
+        // waveform, and bento controls when a structural wake rebuilds the tree.
         let top = lazy(key, |_| self.rebuild_top());
         let controls = lazy(key, |_| self.rebuild_controls());
         let pattern = self.with_editor(|editor, face| editor.paint_grid(face));
-        let readout = self.with_editor(|editor, face| editor.paint_readout(face));
 
-        // Header, pattern, two knob cards, and the meter. The kit draws the
+        // Toolbar, waveform, lanes, and bento control grid. The kit draws the
         // fill, the corner, and the top line. Playback still skips this
         // function, so the cards are not rebuilt on a playhead step.
         let root = container(
             column([
-                kit::panel(top),
+                container(top)
+                    .width(Length::Fill)
+                    .height(Length::Shrink)
+                    .into(),
                 kit::panel(column(pattern).spacing(COLUMN_GAP).width(Length::Fill)),
-                controls.into(),
-                kit::panel(column(readout).spacing(COLUMN_GAP).width(Length::Fill)),
+                container(controls)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
             ])
             .spacing(kit::SPACE.gap)
             .padding(kit::SPACE.page)
@@ -248,14 +254,20 @@ impl Screen {
         let mut editor = self.editor.borrow_mut();
         let shared = editor.shared();
         let gui = editor.gui();
-        let mut face = Face {
+        let mut toolbar = Face {
+            chrome: &self.chrome,
+            shared: shared.clone(),
+            children: Vec::new(),
+        };
+        let mut wave = Face {
             chrome: &self.chrome,
             shared,
             children: Vec::new(),
         };
         if let Some(gui) = gui {
             let setter = gui.param_setter();
-            editor.paint_top(&mut face, &setter);
+            editor.paint_toolbar(&mut toolbar, &setter);
+            editor.paint_waveform_section(&mut wave);
         }
         drop(editor);
         // The lane grid paints during `view`, before this lazy rebuild. Leave
@@ -264,7 +276,13 @@ impl Screen {
         if self.chrome.wants_frame.get() {
             self.repaint.notify();
         }
-        face.into_column()
+        column([
+            kit::panel(toolbar.into_column()),
+            kit::panel(wave.into_column()),
+        ])
+        .spacing(kit::SPACE.gap)
+        .width(Length::Fill)
+        .into()
     }
 
     fn rebuild_controls(&self) -> El<'static> {
@@ -284,6 +302,7 @@ impl Screen {
         column(face.children)
             .spacing(kit::SPACE.gap)
             .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 
@@ -516,6 +535,17 @@ impl Chrome {
         id
     }
 
+    fn knob_count(&self) -> u32 {
+        #[cfg(test)]
+        {
+            self.log.borrow().knobs
+        }
+        #[cfg(not(test))]
+        {
+            0
+        }
+    }
+
     fn note_knob(&self) {
         #[cfg(test)]
         {
@@ -540,13 +570,6 @@ impl Chrome {
         #[cfg(not(test))]
         let _ = shape;
     }
-
-    fn note_hint(&self) {
-        #[cfg(test)]
-        {
-            self.log.borrow_mut().hint = true;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -555,7 +578,6 @@ impl LayoutLog {
         self.knobs = 0;
         self.groups.clear();
         self.buttons.clear();
-        self.hint = false;
     }
 }
 
@@ -577,17 +599,16 @@ impl Surface for Face<'_> {
     where
         Self: 'a;
 
-    fn heading(&mut self, text_value: &str) {
-        self.push(plate::line(text_value, HEADING, TEXT));
+    fn status_right(&mut self, text_value: &str) {
+        self.push(plate::right(text_value, CARD_META, MUTED_TEXT));
     }
 
-    fn label(&mut self, text_value: &str) {
-        self.push(plate::line(text_value, BODY, TEXT));
+    fn card_header(&mut self, title: &str, meta: &str) {
+        self.push(plate::header(title, meta, CARD_TITLE, CARD_META));
     }
 
-    fn hint(&mut self, text_value: &str, size: f32) {
-        self.chrome.note_hint();
-        self.push(plate::hint(text_value, size));
+    fn lane_tag(&mut self, color: Color, name: &str) {
+        self.push(plate::lane_tag(color, name, LANE_TAG_WIDTH, BODY));
     }
 
     fn button(&mut self, spec: Button<'_>) -> bool {
@@ -633,20 +654,68 @@ impl Surface for Face<'_> {
         );
     }
 
-    fn group(&mut self, body: impl FnOnce(&mut Self)) {
+    fn bento_row(&mut self, body: impl FnOnce(&mut Self)) {
         let mut nested = Face {
             chrome: self.chrome,
             shared: self.shared.clone(),
             children: Vec::new(),
         };
         body(&mut nested);
-        self.chrome.note_group(nested.children.len() as u32);
-        self.push(kit::panel(
+        self.push(
+            row(nested.children)
+                .spacing(kit::SPACE.gap)
+                .width(Length::Fill)
+                .height(Length::FillPortion(1)),
+        );
+    }
+
+    fn bento_card(&mut self, portion: u16, title: &str, meta: &str, body: impl FnOnce(&mut Self)) {
+        let before = self.chrome.knob_count();
+        let mut nested = Face {
+            chrome: self.chrome,
+            shared: self.shared.clone(),
+            children: Vec::new(),
+        };
+        body(&mut nested);
+        let knobs = self.chrome.knob_count().saturating_sub(before);
+        if knobs > 0 {
+            self.chrome.note_group(knobs);
+        }
+        let header = plate::header(title, meta, CARD_TITLE, CARD_META);
+        let center = container(
+            column(nested.children)
+                .spacing(COLUMN_GAP)
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill);
+        let content = column([header, center.into()])
+            .spacing(COLUMN_GAP)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        self.push(kit::panel_sized(
+            content,
+            Length::FillPortion(portion),
+            Length::Fill,
+        ));
+    }
+
+    fn knob_row(&mut self, body: impl FnOnce(&mut Self)) {
+        let mut nested = Face {
+            chrome: self.chrome,
+            shared: self.shared.clone(),
+            children: Vec::new(),
+        };
+        body(&mut nested);
+        self.push(
             row(nested.children)
                 .spacing(kit::SPACE.control)
                 .width(Length::Fill)
                 .align_y(iced::alignment::Vertical::Center),
-        ));
+        );
     }
 
     fn param_knob<P: Param>(&mut self, label: &str, param: &P, _setter: &ParamSetter<'_>) {
@@ -931,31 +1000,25 @@ mod tests {
 
     #[test]
     fn the_minimum_window_holds_every_panel() {
-        // Upper bound of the loaded screen at 760×960.
+        // Upper bound of the loaded screen at the minimum window height.
         let line = |size: f32| (size * 1.35).ceil();
         let gaps = |count: u32| count as f32 * super::COLUMN_GAP;
         let panel = |body: f32| body + super::kit::SPACE.panel * 2.0;
-        let header = panel(
-            line(super::HEADING)
-                + line(super::BODY)
-                + super::kit::BUTTON_RECT_HEIGHT
-                + super::kit::BUTTON_ROUND_SIZE
-                + line(super::BODY)
-                + editor::WAVE_HEIGHT
-                + line(super::BODY)
-                + gaps(6),
-        );
-        let grid = panel(4.0 * (line(super::BODY) + editor::LANE_HEIGHT) + gaps(7));
+        let toolbar = panel(super::kit::BUTTON_ROUND_SIZE);
+        let wave = panel(line(super::CARD_TITLE) + super::COLUMN_GAP + editor::WAVE_HEIGHT);
+        let grid = panel(4.0 * editor::LANE_HEIGHT + gaps(3));
         // 48 is `KNOB_SMALL.diameter`. The token test locks that footprint.
         let knob = super::kit::CAPTION_LINE * 2.0 + super::kit::CAPTION_GAP * 2.0 + 48.0;
-        let controls = panel(knob) * 2.0 + super::kit::SPACE.gap;
-        let hint = (12.0_f32 * 1.35 * 2.0).ceil();
-        let readout = panel(super::METER_HEIGHT + hint + gaps(1));
-        let page = super::kit::SPACE.page * 2.0 + super::kit::SPACE.gap * 3.0;
-        let total = page + header + grid + controls + readout;
+        let knob_card = panel(line(super::CARD_TITLE) + super::COLUMN_GAP + knob);
+        let meter_card = panel(line(super::CARD_TITLE) + super::COLUMN_GAP + super::METER_HEIGHT);
+        let bento_row_1 = knob_card;
+        let bento_row_2 = knob_card.max(meter_card);
+        let page = super::kit::SPACE.page * 2.0 + super::kit::SPACE.gap * 4.0;
+        let total = page + toolbar + wave + grid + bento_row_1 + bento_row_2;
+        let limit = crate::MIN_WINDOW_SIZE.height;
         assert!(
-            total <= 960.0,
-            "the panels need {total}px and the window is 960"
+            total <= limit,
+            "the panels need {total}px and the minimum window height is {limit}"
         );
     }
 
@@ -965,20 +1028,19 @@ mod tests {
         render_editor(&mut fx.editor, &fx.chrome);
         let log = fx.chrome.log.borrow();
         assert_eq!(log.knobs, 15);
-        assert_eq!(log.groups, vec![8, 7]);
+        assert_eq!(log.groups, vec![5, 4, 4, 1, 1]);
         assert_eq!(
             log.buttons,
             vec![
-                super::ButtonShape::Rect,
-                super::ButtonShape::Rect,
-                super::ButtonShape::Rect,
-                super::ButtonShape::Rect,
-                super::ButtonShape::Rect,
-                super::ButtonShape::Rect,
                 super::ButtonShape::Round,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
+                super::ButtonShape::Rect,
             ]
         );
-        assert!(log.hint, "the hint was not built");
         drop(log);
 
         let floats = [
@@ -1013,7 +1075,7 @@ mod tests {
             render_editor(&mut fx.editor, &fx.chrome);
             let log = fx.chrome.log.borrow();
             assert_eq!(log.knobs, 15, "density={density} sound={sound} sync={sync}");
-            assert_eq!(log.groups, vec![8, 7]);
+            assert_eq!(log.groups, vec![5, 4, 4, 1, 1]);
         }
         assert_eq!(
             [

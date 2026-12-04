@@ -12,7 +12,7 @@ use crate::features::SliceInfo;
 use crate::grooves;
 use crate::params::{ParamValues, SonomoriParams, set_float, set_int};
 use crate::profile::{self, Watch};
-use crate::sample::{IMPORT_EXTENSIONS, MAX_SECONDS, SampleData, formats_phrase};
+use crate::sample::{IMPORT_EXTENSIONS, MAX_SECONDS, SampleData};
 use crate::score::{Lane, Pattern};
 use crate::session::{LoadStatus, Shared, Snapshot};
 use crate::ui::{Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface, TRACK};
@@ -35,11 +35,10 @@ fn lane_name(lane: Lane) -> &'static str {
     }
 }
 
-/// Loaded waveform. The empty state is shorter. This is the height that has
-/// to share the window with the knob cards.
-pub(crate) const WAVE_HEIGHT: f32 = 112.0;
-const WAVE_EMPTY_HEIGHT: f32 = 96.0;
-pub(crate) const LANE_HEIGHT: f32 = 22.0;
+/// Waveform canvas height, shared by the loaded and empty states so loading a
+/// sound does not shift the bento cards underneath it.
+pub(crate) const WAVE_HEIGHT: f32 = 120.0;
+pub(crate) const LANE_HEIGHT: f32 = 26.0;
 
 /// Space between slice cards, in the fill canvas's virtual width. X is scaled
 /// to the laid-out width, so this lands at about three points.
@@ -316,16 +315,16 @@ impl SonomoriEditor {
     #[allow(dead_code)]
     pub(crate) fn show(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
         self.prepare();
-        self.paint_top(ui, setter);
+        self.paint_toolbar(ui, setter);
+        self.paint_waveform_section(ui);
         self.paint_grid(ui);
         self.paint_controls(ui, setter);
-        self.paint_readout(ui);
         if self.wants_pump() {
             ui.request_repaint();
         }
     }
 
-    pub(crate) fn paint_top(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
+    pub(crate) fn paint_toolbar(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
         if let Some(file) = self.pending_load.take() {
             if let Some(values) = file.params {
                 values.apply(&self.params, setter);
@@ -347,21 +346,18 @@ impl SonomoriEditor {
             self.settle_groove(setter);
         }
 
-        let sample = self.shared.sample.load_full();
         let snapshot = *self.snapshot.read();
         let mut request_import = false;
         let mut save_json = None;
         let mut request_pattern_load = false;
         let dialog = self.import_open || self.pattern_open;
-        let slices = sample
-            .as_ref()
-            .map(|loaded| loaded.slices(self.params.sensitivity.value()))
-            .unwrap_or(&[]);
-
-        ui.heading(crate::Sonomori::NAME);
-        ui.label("Import a sound, chop it on transients, and play a generated loop.");
 
         ui.row(|ui| {
+            let audition = self.shared.audition.load(Ordering::Relaxed);
+            let icon = if audition { Icon::Stop } else { Icon::Play };
+            if ui.button(Button::round_icon(icon).active(audition)) {
+                self.shared.audition.store(!audition, Ordering::Relaxed);
+            }
             if ui.button(Button::rect("Import").enabled(!dialog)) {
                 request_import = true;
             }
@@ -401,57 +397,15 @@ impl SonomoriEditor {
             if ui.button(Button::rect("Load").enabled(!dialog)) {
                 request_pattern_load = true;
             }
-            let groove = self.params.groove.value();
-            let readout = if groove <= 0 {
-                format!("Seed {}", self.params.seed.value())
+            let status = if !self.pattern_note.is_empty() {
+                self.pattern_note.clone()
+            } else if snapshot.clock.host_playing {
+                format!("Host · {:.1} BPM", snapshot.clock.bpm)
             } else {
-                format!("Groove {groove}")
+                crate::Sonomori::NAME.to_string()
             };
-            ui.label(&readout);
-            if !self.pattern_note.is_empty() {
-                ui.label(&self.pattern_note);
-            }
+            ui.status_right(&status);
         });
-
-        ui.row(|ui| {
-            let standalone = self.shared.standalone.load(Ordering::Relaxed);
-            let audition = self.shared.audition.load(Ordering::Relaxed);
-            let icon = if audition { Icon::Stop } else { Icon::Play };
-            if ui.button(Button::round_icon(icon).active(audition)) {
-                self.shared.audition.store(!audition, Ordering::Relaxed);
-            }
-            if snapshot.clock.host_playing {
-                ui.label(&format!("Host is playing at {:.1} BPM", snapshot.clock.bpm));
-            } else if audition {
-                ui.label(&format!(
-                    "{} at {:.1} BPM",
-                    if standalone { "Playing" } else { "Audition" },
-                    snapshot.clock.bpm
-                ));
-            } else if standalone {
-                ui.label("Press Play to start the loop.");
-            } else {
-                ui.label("Press play in the DAW, or Audition while it is stopped.");
-            }
-        });
-
-        ui.label(&status_line(&self.shared, sample.as_deref(), slices.len()));
-
-        if let Some(loaded) = sample.as_ref() {
-            paint_waveform(ui, loaded, slices, &snapshot, &mut self.preview_tx);
-        } else {
-            ui.canvas(
-                Breadth::Fill,
-                WAVE_EMPTY_HEIGHT,
-                Sense::Hover,
-                |rect, painter, _| {
-                    painter.fill(rect, 4.0, WAVE_WELL);
-                    painter.text_centered(rect.center(), "No sound loaded", 14.0, MUTED);
-                },
-            );
-        }
-
-        ui.label(&format!("Pattern · {}", snapshot.pattern.beat.label()));
 
         if request_import {
             self.import_open = true;
@@ -475,6 +429,32 @@ impl SonomoriEditor {
         }
     }
 
+    pub(crate) fn paint_waveform_section(&mut self, ui: &mut impl Surface) {
+        let sample = self.shared.sample.load_full();
+        let snapshot = *self.snapshot.read();
+        let slices = sample
+            .as_ref()
+            .map(|loaded| loaded.slices(self.params.sensitivity.value()))
+            .unwrap_or(&[]);
+
+        let (title, meta) = waveform_header(&self.shared, sample.as_deref(), slices.len());
+        ui.card_header(&title, &meta);
+
+        if let Some(loaded) = sample.as_ref() {
+            paint_waveform(ui, loaded, slices, &snapshot, &mut self.preview_tx);
+        } else {
+            ui.canvas(
+                Breadth::Fill,
+                WAVE_HEIGHT,
+                Sense::Hover,
+                |rect, painter, _| {
+                    painter.fill(rect, 4.0, WAVE_WELL);
+                    painter.text_centered(rect.center(), "No sound loaded", 14.0, MUTED);
+                },
+            );
+        }
+    }
+
     pub(crate) fn paint_grid(&mut self, ui: &mut impl Surface) {
         let mut shown = self.shown_pattern();
         let playhead = self.snapshot.read().playhead;
@@ -483,35 +463,26 @@ impl SonomoriEditor {
         for lane in Lane::ALL {
             let lane_index = lane.index();
             ui.row(|ui| {
-                let color = lane_color(lane);
+                ui.lane_tag(lane_color(lane), lane_name(lane));
+                ui.animate_lane(shown.steps as u16);
                 ui.canvas(
-                    Breadth::Fixed(10.0),
-                    10.0,
-                    Sense::Hover,
-                    |swatch, painter, _| {
-                        painter.fill(swatch, 2.0, color);
+                    Breadth::Fill,
+                    LANE_HEIGHT,
+                    Sense::Click,
+                    |rect, painter, click| {
+                        if let Some(pointer) = click
+                            && shown.steps > 0
+                        {
+                            let step = step_index(pointer.x, rect, shown.steps);
+                            let next = edits::next_velocity(shown.lanes[lane_index].velocity[step]);
+                            edits.set(lane_index, step, next);
+                            shown.lanes[lane_index].velocity[step] = next;
+                            changed = true;
+                        }
+                        paint_lane(painter, rect, &shown, lane, playhead);
                     },
                 );
-                ui.label(lane_name(lane));
             });
-            ui.animate_lane(shown.steps as u16);
-            ui.canvas(
-                Breadth::Fill,
-                LANE_HEIGHT,
-                Sense::Click,
-                |rect, painter, click| {
-                    if let Some(pointer) = click
-                        && shown.steps > 0
-                    {
-                        let step = step_index(pointer.x, rect, shown.steps);
-                        let next = edits::next_velocity(shown.lanes[lane_index].velocity[step]);
-                        edits.set(lane_index, step, next);
-                        shown.lanes[lane_index].velocity[step] = next;
-                        changed = true;
-                    }
-                    paint_lane(painter, rect, &shown, lane, playhead);
-                },
-            );
         }
         if changed {
             self.edits = edits;
@@ -519,50 +490,68 @@ impl SonomoriEditor {
         }
     }
 
-    /// Two cards. The first shapes the groove. The second shapes the sound,
-    /// the clock, and the level.
+    /// Bento grid of logical parameter groups and the output level meter.
     pub(crate) fn paint_controls(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
         self.settle_groove(setter);
         let params = &self.params;
-        ui.group(|ui| {
-            ui.param_knob("Groove", &params.groove, setter);
-            ui.param_knob("Density", &params.density, setter);
-            ui.param_knob("Syncopation", &params.syncopation, setter);
-            ui.param_knob("Symmetry", &params.symmetry, setter);
-            ui.param_knob("Pattern variation", &params.pattern_var, setter);
-            ui.param_knob("Swing", &params.swing, setter);
-            ui.param_knob("Bars", &params.bars, setter);
-            ui.param_knob("Beat", &params.beat, setter);
-        });
-        ui.group(|ui| {
-            ui.param_knob("Sound variation", &params.sound_var, setter);
-            ui.param_knob("Decay", &params.decay, setter);
-            ui.param_knob("Pitch", &params.pitch, setter);
-            ui.param_knob("Tone", &params.tone, setter);
-            ui.param_knob("Slice sensitivity", &params.sensitivity, setter);
-            let tempo_label = if self.shared.standalone.load(Ordering::Relaxed) {
-                "Tempo"
-            } else {
-                "Audition tempo"
-            };
-            ui.param_knob(tempo_label, &params.tempo, setter);
-            ui.param_knob("Output", &params.output, setter);
-        });
-    }
-
-    pub(crate) fn paint_readout(&mut self, ui: &mut impl Surface) {
-        let meter = self.shared.meter.load(Ordering::Relaxed);
-        let db = if meter > 1.0e-8 {
-            20.0 * meter.log10()
+        let groove = params.groove.value();
+        let groove_meta = if groove <= 0 {
+            format!("Seed {}", params.seed.value())
         } else {
-            -80.0
+            format!("#{groove}")
         };
-        let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        ui.progress(normalized, &format!("{db:.1} dB"));
-        ui.hint(
-            "Click a step to cycle its velocity. Library and Randomize pick another stored groove and keep the slices. The Groove knob chooses one, or Free.",
-            12.0,
-        );
+        let tempo_label = if self.shared.standalone.load(Ordering::Relaxed) {
+            "Tempo"
+        } else {
+            "Audition"
+        };
+
+        ui.bento_row(|ui| {
+            ui.bento_card(5, "Groove", &groove_meta, |ui| {
+                ui.knob_row(|ui| {
+                    ui.param_knob("Groove", &params.groove, setter);
+                    ui.param_knob("Density", &params.density, setter);
+                    ui.param_knob("Syncopation", &params.syncopation, setter);
+                    ui.param_knob("Symmetry", &params.symmetry, setter);
+                    ui.param_knob("Variation", &params.pattern_var, setter);
+                });
+            });
+            ui.bento_card(4, "Timing", "", |ui| {
+                ui.knob_row(|ui| {
+                    ui.param_knob(tempo_label, &params.tempo, setter);
+                    ui.param_knob("Beat", &params.beat, setter);
+                    ui.param_knob("Bars", &params.bars, setter);
+                    ui.param_knob("Swing", &params.swing, setter);
+                });
+            });
+        });
+
+        ui.bento_row(|ui| {
+            ui.bento_card(8, "Sound", "", |ui| {
+                ui.knob_row(|ui| {
+                    ui.param_knob("Pitch", &params.pitch, setter);
+                    ui.param_knob("Decay", &params.decay, setter);
+                    ui.param_knob("Tone", &params.tone, setter);
+                    ui.param_knob("Variation", &params.sound_var, setter);
+                });
+            });
+            ui.bento_card(3, "Slice", "", |ui| {
+                ui.param_knob("Sensitivity", &params.sensitivity, setter);
+            });
+            ui.bento_card(3, "Output", "", |ui| {
+                ui.param_knob("Gain", &params.output, setter);
+            });
+            ui.bento_card(4, "Level", "", |ui| {
+                let meter = self.shared.meter.load(Ordering::Relaxed);
+                let db = if meter > 1.0e-8 {
+                    20.0 * meter.log10()
+                } else {
+                    -80.0
+                };
+                let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+                ui.progress(normalized, &format!("{db:.1} dB"));
+            });
+        });
     }
 }
 
@@ -729,27 +718,28 @@ fn library_groove(
     *held = next;
 }
 
-fn status_line(shared: &Shared, sample: Option<&SampleData>, slice_count: usize) -> String {
+fn waveform_header(
+    shared: &Shared,
+    sample: Option<&SampleData>,
+    slice_count: usize,
+) -> (String, String) {
     let status = shared.status.lock();
     match &*status {
-        LoadStatus::Loading { name } => format!("Loading {name}..."),
-        LoadStatus::Failed { message } => message.clone(),
+        LoadStatus::Loading { name } => (format!("Loading {name}..."), String::new()),
+        LoadStatus::Failed { message } => (message.clone(), String::new()),
         LoadStatus::Idle => match sample {
             Some(loaded) => {
                 let trimmed = if loaded.trimmed {
-                    format!("  ·  using the first {MAX_SECONDS:.0} seconds")
+                    format!(" · first {MAX_SECONDS:.0}s")
                 } else {
                     String::new()
                 };
-                format!(
-                    "{}  ·  {} slices  ·  {:.1}s{trimmed}",
-                    loaded.name, slice_count, loaded.seconds
+                (
+                    loaded.name.clone(),
+                    format!("{slice_count} slices · {:.1}s{trimmed}", loaded.seconds),
                 )
             }
-            None => format!(
-                "Import a {} file. Longer files use the first {MAX_SECONDS:.0} seconds.",
-                formats_phrase()
-            ),
+            None => ("Waveform".to_string(), String::new()),
         },
     }
 }

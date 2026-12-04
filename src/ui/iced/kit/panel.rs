@@ -28,6 +28,24 @@ where
     Panel::new(content).into()
 }
 
+/// Wraps `content` in a panel with explicit width and height sizing for bento tiles.
+pub(in crate::ui::iced) fn panel_sized<'a, Message>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+    width: Length,
+    height: Length,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+{
+    Panel {
+        content: content.into(),
+        width,
+        height,
+        padding: Padding::new(SPACE.panel),
+    }
+    .into()
+}
+
 struct Panel<'a, Message> {
     content: Element<'a, Message, Theme, Renderer>,
     width: Length,

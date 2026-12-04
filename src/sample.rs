@@ -17,18 +17,6 @@ pub const MAX_SECONDS: f32 = 30.0;
 pub const IMPORT_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "aac", "m4a"];
 const WAVEFORM_COLUMNS: usize = 512;
 
-pub fn formats_phrase() -> String {
-    let names: Vec<String> = IMPORT_EXTENSIONS
-        .iter()
-        .map(|extension| extension.to_uppercase())
-        .collect();
-    match names.as_slice() {
-        [only] => only.clone(),
-        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
-        [] => String::new(),
-    }
-}
-
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug)]
