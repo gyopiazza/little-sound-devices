@@ -1,7 +1,13 @@
-//! Energy-flux transient detection.
+//! Energy-flux transient detection, with the hit placement Life uses.
 //!
-//! The file is scanned once. Each sensitivity bucket reuses that flux curve and
-//! only changes the peak threshold, the minimum gap, and the longest slice.
+//! Ghidra 12.2 decompiled `cWaveSplicer::processAudio` at `0x1004abf38` in the
+//! arm64 slice of Life 1.3.4. A hit is kept only when it clears the one before
+//! it, and its sample index then walks backward at most 10 ms to a zero
+//! crossing. The fast/slow envelope that produces Life's transient value is
+//! configured on the splicer object, not in this function, so the flux curve
+//! stays ours. The file is scanned once. Each sensitivity bucket reuses that
+//! curve and only changes the peak threshold, the minimum gap, and the longest
+//! slice.
 
 use crate::features::{MAX_SLICES, MIN_SLICE_SAMPLES};
 
@@ -68,6 +74,7 @@ pub fn analyze(mono: &[f32], sample_rate: f32) -> OnsetAnalysis {
 /// Slice boundaries as half-open sample ranges `[start, end)`.
 pub fn slices_for_sensitivity(
     analysis: &OnsetAnalysis,
+    mono: &[f32],
     frame_count: usize,
     sample_rate: f32,
     sensitivity: f32,
@@ -77,6 +84,7 @@ pub fn slices_for_sensitivity(
     }
 
     let mut spans = onset_spans(analysis, frame_count, sample_rate, sensitivity);
+    snap_starts_to_zero_cross(&mut spans, mono, sample_rate);
     // Life throws away the silence around a hit. A quiet tail would otherwise
     // dilute the band energies that decide which lane a slice belongs to.
     // Splitting a long gap can also leave spans that contain no hit at all.
@@ -119,20 +127,32 @@ fn onset_spans(
 
     for index in 2..frames.saturating_sub(1) {
         let is_peak = flux[index] >= flux[index - 1] && flux[index] >= flux[index + 1];
-        if !is_peak || index as isize - last_frame < min_gap_frames as isize {
+        if !is_peak {
             continue;
         }
         let left = index.saturating_sub(local);
         let right = (index + local).min(frames);
         let mean = (prefix[right] - prefix[left]) / (right - left) as f32;
         let threshold = (mean * multiplier).max(floor);
-        if flux[index] > threshold {
-            onsets.push(Onset {
-                sample: index * hop,
-                score: flux[index],
-            });
-            last_frame = index as isize;
+        if flux[index] <= threshold {
+            continue;
         }
+        // Inside the gap, the louder hit replaces the one already kept.
+        if index as isize - last_frame < min_gap_frames as isize {
+            if let Some(last) = onsets.last_mut() {
+                if last.sample != 0 && flux[index] > last.score {
+                    last.sample = index * hop;
+                    last.score = flux[index];
+                    last_frame = index as isize;
+                }
+            }
+            continue;
+        }
+        onsets.push(Onset {
+            sample: index * hop,
+            score: flux[index],
+        });
+        last_frame = index as isize;
     }
 
     if onsets.len() > MAX_SLICES {
@@ -163,6 +183,43 @@ fn onset_spans(
     merge_until(&mut spans, MAX_SLICES);
     drop_tiny(&mut spans, (0.03 * sample_rate) as usize, frame_count);
     spans
+}
+
+/// Walk each hit start backward at most 10 ms to a sign change. The previous
+/// span ends where this one now starts, so the slices stay adjacent.
+fn snap_starts_to_zero_cross(spans: &mut [(usize, usize)], mono: &[f32], sample_rate: f32) {
+    if mono.len() < 2 || sample_rate <= 0.0 {
+        return;
+    }
+    let back = ((0.010 * sample_rate) as usize).max(1);
+    for index in 0..spans.len() {
+        let start = spans[index].0;
+        let end = spans[index].1;
+        if start == 0 || start >= mono.len() {
+            continue;
+        }
+        let snapped = zero_cross_at_or_before(mono, start.min(mono.len() - 1), back);
+        if snapped < start && end.saturating_sub(snapped) >= MIN_SLICE_SAMPLES {
+            spans[index].0 = snapped;
+            if index > 0 {
+                spans[index - 1].1 = snapped;
+            }
+        }
+    }
+}
+
+fn zero_cross_at_or_before(mono: &[f32], sample: usize, back: usize) -> usize {
+    let mut index = sample;
+    let stop = sample.saturating_sub(back);
+    while index > stop {
+        let here = mono[index];
+        let previous = mono[index - 1];
+        if (here > 0.0 && previous < 0.0) || (here < 0.0 && previous > 0.0) {
+            return index;
+        }
+        index -= 1;
+    }
+    sample
 }
 
 fn trim_silence(
@@ -361,7 +418,7 @@ mod tests {
         let sample_rate = 44_100.0;
         let mono = click_train(sample_rate, &[20.0, 280.0, 540.0, 860.0], 1.0);
         let analysis = analyze(&mono, sample_rate);
-        let slices = slices_for_sensitivity(&analysis, mono.len(), sample_rate, 0.55);
+        let slices = slices_for_sensitivity(&analysis, &mono, mono.len(), sample_rate, 0.55);
         assert!(
             slices.len() >= 4,
             "expected at least 4 slices, got {}",
@@ -390,7 +447,7 @@ mod tests {
         let sample_rate = 44_100.0;
         let mono = click_train(sample_rate, &[80.0], 0.9);
         let analysis = analyze(&mono, sample_rate);
-        let slices = slices_for_sensitivity(&analysis, mono.len(), sample_rate, 0.5);
+        let slices = slices_for_sensitivity(&analysis, &mono, mono.len(), sample_rate, 0.5);
         assert!(!slices.is_empty());
         let end = slices.last().unwrap().1;
         assert!(
@@ -408,8 +465,8 @@ mod tests {
             *slot += sample;
         }
         let analysis = analyze(&mono, sample_rate);
-        let low = slices_for_sensitivity(&analysis, mono.len(), sample_rate, 0.05);
-        let high = slices_for_sensitivity(&analysis, mono.len(), sample_rate, 0.95);
+        let low = slices_for_sensitivity(&analysis, &mono, mono.len(), sample_rate, 0.05);
+        let high = slices_for_sensitivity(&analysis, &mono, mono.len(), sample_rate, 0.95);
         assert!(
             high.len() > low.len(),
             "high {} should be > low {}",
@@ -426,7 +483,7 @@ mod tests {
             .map(|index| (index as f32 * 0.02).sin() * 0.4)
             .collect();
         let analysis = analyze(&mono, sample_rate);
-        let slices = slices_for_sensitivity(&analysis, mono.len(), sample_rate, 0.4);
+        let slices = slices_for_sensitivity(&analysis, &mono, mono.len(), sample_rate, 0.4);
         assert!(slices.len() >= 2);
         assert_eq!(slices.last().unwrap().1, mono.len());
     }

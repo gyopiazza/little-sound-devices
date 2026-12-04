@@ -839,6 +839,7 @@ mod tests {
                     mid_ratio: 0.35,
                     high_ratio: brightness,
                     seconds: 0.12,
+                    attack: 0.12,
                 }
             })
             .collect()
@@ -862,6 +863,7 @@ mod tests {
             mid_ratio: mid,
             high_ratio: high,
             seconds,
+            attack: seconds,
         }
     }
 

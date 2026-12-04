@@ -83,6 +83,9 @@ pub struct SliceInfo {
     /// Share of energy above ~4.5 kHz. Hats live here.
     pub high_ratio: f32,
     pub seconds: f32,
+    /// Time from the slice start until the level falls through half of the
+    /// attack peak. The slice span is the gap to the next onset; this is the hit.
+    pub attack: f32,
 }
 
 pub fn measure(
@@ -156,7 +159,39 @@ pub fn measure(
         mid_ratio,
         high_ratio,
         seconds: span as f32 / rate,
+        attack: half_amp_seconds(left, right, start, end, rate),
     }
+}
+
+/// Samples from `start` until the absolute level drops under half the peak
+/// inside the first 80 ms. A hit that never falls keeps that window.
+fn half_amp_seconds(left: &[f32], right: &[f32], start: usize, end: usize, rate: f32) -> f32 {
+    let window = ((0.080 * rate) as usize).max(8);
+    let limit = end.min(start.saturating_add(window));
+    if limit <= start + 1 {
+        return (end.saturating_sub(start) as f32) / rate;
+    }
+    let mut peak = 0.0f32;
+    let mut peak_at = start;
+    for index in start..limit {
+        let level = mid(left[index], right[index]).abs();
+        if level > peak {
+            peak = level;
+            peak_at = index;
+        }
+    }
+    if peak < 1.0e-5 {
+        return (limit - start) as f32 / rate;
+    }
+    let half = peak * 0.5;
+    let mut fell = limit;
+    for index in peak_at..limit {
+        if mid(left[index], right[index]).abs() < half {
+            fell = index;
+            break;
+        }
+    }
+    (fell - start) as f32 / rate
 }
 
 fn one_pole_coef(hz: f32, sample_rate: f32) -> f32 {
@@ -169,9 +204,10 @@ pub fn role_scores(slice: &SliceInfo) -> RoleScores {
     let mid = slice.mid_ratio;
     let high = slice.high_ratio;
     let punch = (slice.punch / 5.0).clamp(0.2, 1.0);
-    let body = length_fit(slice.seconds, 0.08, 0.85);
-    let snap = length_fit(slice.seconds, 0.04, 0.45);
-    let tick = length_fit(slice.seconds, 0.012, 0.14);
+    let hit = slice.attack.min(slice.seconds);
+    let body = length_fit(hit, 0.08, 0.85);
+    let snap = length_fit(hit, 0.04, 0.45);
+    let tick = length_fit(hit, 0.012, 0.14);
 
     let kick = low * (0.55 + 0.45 * punch) * (0.4 + 0.6 * body) * (1.0 - high * 0.8);
     let snare = (0.65 * mid + 0.35 * high * mid)
@@ -186,6 +222,27 @@ pub fn role_scores(slice: &SliceInfo) -> RoleScores {
         kick: kick.max(0.0),
         snare: snare.max(0.0),
         hat: hat.max(0.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_has_a_shorter_attack_than_a_held_tone() {
+        let rate = 48_000.0;
+        let mut click = vec![0.0f32; 4800];
+        click[10] = 1.0;
+        click[11] = 0.4;
+        let mut tone = vec![0.0f32; 4800];
+        for (index, sample) in tone.iter_mut().enumerate().take(2000) {
+            *sample = if index % 2 == 0 { 0.8 } else { -0.8 };
+        }
+        let click = measure(&click, &click, 0, click.len(), rate);
+        let tone = measure(&tone, &tone, 0, tone.len(), rate);
+        assert!(click.attack < 0.005, "click attack {}", click.attack);
+        assert!(tone.attack > 0.02, "tone attack {}", tone.attack);
     }
 }
 

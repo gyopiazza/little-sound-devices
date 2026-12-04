@@ -185,7 +185,8 @@ impl SampleData {
         let mut buckets = Vec::with_capacity(SENSITIVITY_BUCKETS);
         for bucket in 0..SENSITIVITY_BUCKETS {
             let sensitivity = slice::bucket_sensitivity(bucket);
-            let spans = slice::slices_for_sensitivity(&analysis, frames, sample_rate, sensitivity);
+            let spans =
+                slice::slices_for_sensitivity(&analysis, &mono, frames, sample_rate, sensitivity);
             let infos = spans
                 .into_iter()
                 .map(|(start, end)| features::measure(&left, &right, start, end, sample_rate))
