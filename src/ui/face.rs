@@ -137,6 +137,15 @@ pub enum Icon {
     Stop,
 }
 
+/// Glyph on a slice card's hover badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeIcon {
+    /// Take the slice out of the pick.
+    Exclude,
+    /// Put an excluded slice back.
+    Restore,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonContent<'a> {
     Text(&'a str),
@@ -194,6 +203,12 @@ pub trait Painter {
     fn highlight(&mut self, rect: Rect, radius: f32, color: Color) {
         self.fill(rect, radius, color);
     }
+
+    /// Button that shows while the pointer is over slice card `card`, counted
+    /// in paint order. `hit` is the clickable area: X in canvas units, Y in
+    /// points. The glyph is drawn at a fixed point size centered on `hit`, so
+    /// it stays round when the canvas X is scaled. The default draws nothing.
+    fn badge(&mut self, _card: usize, _hit: Rect, _icon: BadgeIcon) {}
 }
 
 /// What the editor can draw. A UI library implements this once.

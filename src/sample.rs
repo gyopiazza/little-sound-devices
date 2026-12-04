@@ -15,7 +15,9 @@ use crate::slice::{self, SENSITIVITY_BUCKETS};
 
 pub const MAX_SECONDS: f32 = 30.0;
 pub const IMPORT_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "aac", "m4a"];
-const WAVEFORM_COLUMNS: usize = 512;
+/// Peak columns across the whole file. Each waveform stroke reads every column
+/// under its pitch, so this only has to stay finer than the stroke grid.
+const WAVEFORM_COLUMNS: usize = 1024;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 

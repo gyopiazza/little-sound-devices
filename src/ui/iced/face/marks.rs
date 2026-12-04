@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::{self, Rectangle, Renderer, Theme};
 
-use crate::ui::{Color, Painter, Point, Rect};
+use crate::ui::{BadgeIcon, Color, Painter, Point, Rect};
 
 use super::motion::Live;
 use super::scene::{self, HAlign, VAlign};
@@ -48,6 +48,16 @@ pub(super) enum Mark {
         size: f32,
         color: Color,
         text: String,
+    },
+    /// Hover button on slice card `card`. Hidden unless that card is hovered.
+    /// `x` and `w` are in the virtual width, `y` and `h` in points.
+    Badge {
+        card: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        icon: BadgeIcon,
     },
 }
 
@@ -169,6 +179,18 @@ impl Painter for MarkPainter {
             color,
         });
     }
+
+    fn badge(&mut self, card: usize, hit: Rect, icon: BadgeIcon) {
+        self.flush_lines();
+        self.marks.push(Mark::Badge {
+            card,
+            x: hit.left(),
+            y: hit.top(),
+            w: hit.width(),
+            h: hit.height(),
+            icon,
+        });
+    }
 }
 
 pub(super) struct Marks {
@@ -187,6 +209,8 @@ pub(super) struct MarksState {
     fingerprint: Cell<u64>,
     /// Slice card under the pointer. The page is not rebuilt for this.
     hover: Option<usize>,
+    /// The pointer is on the hovered card's badge.
+    on_badge: bool,
     /// Click flash. It eases from above the hover lift down to the hover lift.
     flash: Option<Flash>,
 }
@@ -201,6 +225,14 @@ const HOVER_LIFT: f32 = 0.10;
 /// Where a click starts. Brighter than [`HOVER_LIFT`], then it eases back.
 const PRESS_LIFT: f32 = 0.24;
 const FLASH_DURATION: Duration = Duration::from_millis(180);
+
+/// Badge disc diameter, in points. It does not scale with the canvas X.
+const BADGE_SIZE: f32 = 15.0;
+const BADGE_GLYPH: f32 = 13.0;
+const BADGE_FILL: Color = Color::rgba(14, 15, 18, 210);
+const BADGE_FILL_HOT: Color = Color::rgba(236, 236, 240, 245);
+const BADGE_INK: Color = Color::rgb(220, 222, 228);
+const BADGE_INK_HOT: Color = Color::rgb(18, 19, 22);
 
 pub(super) fn marks_canvas(
     marks: Vec<Mark>,
@@ -234,13 +266,16 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
             return None;
         };
         let cursor = cursor.land();
+        let content = content_bounds(bounds, self.live.as_ref());
         match event {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => {
-                let hover = card_at(&self.marks, self.virtual_w, bounds, cursor);
-                if state.hover == hover {
+                let (hover, on_badge) =
+                    pointer_target(&self.marks, self.virtual_w, content, cursor, state.hover);
+                if state.hover == hover && state.on_badge == on_badge {
                     return None;
                 }
                 state.hover = hover;
+                state.on_badge = on_badge;
                 Some(canvas::Action::request_redraw())
             }
             iced::Event::Mouse(iced::mouse::Event::CursorLeft) => {
@@ -248,6 +283,7 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
                     return None;
                 }
                 state.hover = None;
+                state.on_badge = false;
                 Some(canvas::Action::request_redraw())
             }
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
@@ -259,8 +295,14 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
                     return None;
                 }
                 state.armed = true;
-                if let Some(card) = card_at(&self.marks, self.virtual_w, bounds, cursor) {
-                    state.hover = Some(card);
+                let (hover, on_badge) =
+                    pointer_target(&self.marks, self.virtual_w, content, cursor, state.hover);
+                state.hover = hover;
+                state.on_badge = on_badge;
+                // A badge press is not a preview, so the card does not flash.
+                if let Some(card) = hover
+                    && !on_badge
+                {
                     state.flash = Some(Flash {
                         card,
                         started: Instant::now(),
@@ -275,8 +317,8 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
                 let Some(position) = cursor.position() else {
                     return Some(canvas::Action::capture());
                 };
-                let x = unscale_x(self.virtual_w, bounds.width, position.x - bounds.x);
-                let y = position.y - bounds.y;
+                let x = unscale_x(self.virtual_w, content.width, position.x - content.x);
+                let y = position.y - content.y;
                 Some(canvas::Action::publish(Message::Canvas { id, x, y }).and_capture())
             }
             iced::Event::Window(iced::window::Event::RedrawRequested(_)) => {
@@ -315,20 +357,22 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
         // quad batch. A retained texture and a cached mesh were both slower
         // on this window: the texture raised CPU, and the mesh dropped frames.
         let now = Instant::now();
+        let content = content_bounds(bounds, self.live.as_ref());
         if self.live.is_some() {
-            record_marks(&self.marks, self.virtual_w, bounds, state, now);
+            record_marks(&self.marks, self.virtual_w, bounds, content, state, now);
             if let Some(live) = &self.live {
-                super::motion::record(bounds, live);
+                super::motion::record(content, live);
             }
             return Vec::new();
         }
-        record_marks(&self.marks, self.virtual_w, bounds, state, now);
+        record_marks(&self.marks, self.virtual_w, bounds, content, state, now);
         // Stopped canvases keep the highlight from the last structural wake.
         if let Some(overlay) = &self.overlay {
             record_marks(
                 std::slice::from_ref(overlay),
                 self.virtual_w,
                 bounds,
+                content,
                 state,
                 now,
             );
@@ -406,6 +450,22 @@ fn hash_mark(mut hash: u64, mark: &Mark) -> u64 {
             }
             hash
         }
+        Mark::Badge {
+            card,
+            x,
+            y,
+            w,
+            h,
+            icon,
+        } => {
+            hash = mix(hash, 4);
+            hash = mix(hash, *card as u64);
+            hash = mix(hash, x.to_bits() as u64);
+            hash = mix(hash, y.to_bits() as u64);
+            hash = mix(hash, w.to_bits() as u64);
+            hash = mix(hash, h.to_bits() as u64);
+            mix(hash, *icon as u64)
+        }
     }
 }
 
@@ -449,6 +509,51 @@ fn card_at(
     None
 }
 
+/// Badge hit area of slice card `card`, in virtual X and points.
+fn badge_of(marks: &[Mark], card: usize) -> Option<(f32, f32, f32, f32)> {
+    marks.iter().find_map(|mark| match mark {
+        Mark::Badge {
+            card: owner,
+            x,
+            y,
+            w,
+            h,
+            ..
+        } if *owner == card => Some((*x, *y, *w, *h)),
+        _ => None,
+    })
+}
+
+/// Card under the pointer and whether the pointer is on its badge. A badge
+/// centered on a narrow card hangs past its edges; while the pointer stays on
+/// it, the card that showed it keeps the hover.
+fn pointer_target(
+    marks: &[Mark],
+    virtual_w: f32,
+    bounds: Rectangle,
+    cursor: iced::mouse::Cursor,
+    current: Option<usize>,
+) -> (Option<usize>, bool) {
+    let on = |card: usize| {
+        let Some(position) = cursor.position() else {
+            return false;
+        };
+        let Some((left, top, w, h)) = badge_of(marks, card) else {
+            return false;
+        };
+        let x = unscale_x(virtual_w, bounds.width, position.x - bounds.x);
+        let y = position.y - bounds.y;
+        x >= left && x <= left + w && y >= top && y <= top + h
+    };
+    if let Some(card) = current
+        && on(card)
+    {
+        return (Some(card), true);
+    }
+    let hover = card_at(marks, virtual_w, bounds, cursor);
+    (hover, hover.is_some_and(on))
+}
+
 fn cell_lift(card: usize, hover: Option<usize>, flash: Option<&Flash>, now: Instant) -> f32 {
     let elapsed = flash.and_then(|flash| {
         (flash.card == card).then(|| now.saturating_duration_since(flash.started))
@@ -467,10 +572,27 @@ fn cell_lift_at(hovered: bool, flash_elapsed: Option<Duration>) -> f32 {
     PRESS_LIFT + (target - PRESS_LIFT) * eased
 }
 
+/// Waveform cards and strokes sit inside a uniform point inset from all four
+/// edges of the well. The well background itself still spans `bounds`.
+fn content_bounds(bounds: Rectangle, live: Option<&Live>) -> Rectangle {
+    if matches!(live, Some(Live::Wave { .. })) {
+        let pad = crate::editor::WAVE_PAD;
+        Rectangle {
+            x: bounds.x + pad,
+            y: bounds.y,
+            width: (bounds.width - pad * 2.0).max(1.0),
+            height: bounds.height,
+        }
+    } else {
+        bounds
+    }
+}
+
 fn record_marks(
     marks: &[Mark],
     virtual_w: f32,
     bounds: Rectangle,
+    content: Rectangle,
     state: &MarksState,
     now: Instant,
 ) {
@@ -486,6 +608,9 @@ fn record_marks(
                 color,
             } => {
                 let mut color = *color;
+                let well = !is_slice_card(*radius)
+                    && x.abs() < 0.01
+                    && (*w - virtual_w).abs() < 0.01;
                 if is_slice_card(*radius) {
                     let lift = cell_lift(card, state.hover, state.flash.as_ref(), now);
                     if lift > 0.0 {
@@ -493,9 +618,10 @@ fn record_marks(
                     }
                     card += 1;
                 }
-                let x = bounds.x + scale_x(virtual_w, bounds.width, *x);
-                let w = scale_x(virtual_w, bounds.width, *w);
-                scene::quad(x, bounds.y + *y, w, *h, *radius, color);
+                let target = if well { bounds } else { content };
+                let x = target.x + scale_x(virtual_w, target.width, *x);
+                let w = scale_x(virtual_w, target.width, *w);
+                scene::quad(x, target.y + *y, w, *h, *radius, color);
             }
             Mark::Lines {
                 width,
@@ -503,10 +629,10 @@ fn record_marks(
                 segments,
             } => {
                 for segment in segments {
-                    let x1 = bounds.x + scale_x(virtual_w, bounds.width, segment[0]);
-                    let y1 = bounds.y + segment[1];
-                    let x2 = bounds.x + scale_x(virtual_w, bounds.width, segment[2]);
-                    let y2 = bounds.y + segment[3];
+                    let x1 = content.x + scale_x(virtual_w, content.width, segment[0]);
+                    let y1 = content.y + segment[1];
+                    let x2 = content.x + scale_x(virtual_w, content.width, segment[2]);
+                    let y2 = content.y + segment[3];
                     record_stroke(x1, y1, x2, y2, *width, *color);
                 }
             }
@@ -518,9 +644,9 @@ fn record_marks(
                 text,
             } => {
                 scene::text(
-                    bounds.x + scale_x(virtual_w, bounds.width, *x),
-                    bounds.y + *y,
-                    bounds.width,
+                    content.x + scale_x(virtual_w, content.width, *x),
+                    content.y + *y,
+                    content.width,
                     *size,
                     *color,
                     HAlign::Center,
@@ -529,6 +655,46 @@ fn record_marks(
                     text,
                 );
             }
+            Mark::Badge {
+                card: owner,
+                x,
+                y,
+                w,
+                h,
+                icon,
+            } => {
+                if state.hover != Some(*owner) {
+                    continue;
+                }
+                let cx = content.x + scale_x(virtual_w, content.width, *x + *w * 0.5);
+                let cy = content.y + *y + *h * 0.5;
+                let (fill, ink) = if state.on_badge {
+                    (BADGE_FILL_HOT, BADGE_INK_HOT)
+                } else {
+                    (BADGE_FILL, BADGE_INK)
+                };
+                let half = BADGE_SIZE * 0.5;
+                scene::quad(cx - half, cy - half, BADGE_SIZE, BADGE_SIZE, half, fill);
+                record_badge_glyph(cx, cy, *icon, ink);
+            }
+        }
+    }
+}
+
+/// The cross is the plus turned: neither is a font glyph, so both share one
+/// stroke weight and stay centered on the disc.
+fn record_badge_glyph(cx: f32, cy: f32, icon: BadgeIcon, ink: Color) {
+    let arm = BADGE_GLYPH * 0.30;
+    let weight = 1.5;
+    match icon {
+        BadgeIcon::Restore => {
+            scene::quad(cx - arm, cy - weight * 0.5, arm * 2.0, weight, 0.5, ink);
+            scene::quad(cx - weight * 0.5, cy - arm, weight, arm * 2.0, 0.5, ink);
+        }
+        BadgeIcon::Exclude => {
+            let reach = (arm - weight * 0.25) * std::f32::consts::FRAC_1_SQRT_2;
+            scene::stroke(cx - reach, cy - reach, cx + reach, cy + reach, weight, ink);
+            scene::stroke(cx - reach, cy + reach, cx + reach, cy - reach, weight, ink);
         }
     }
 }
@@ -557,9 +723,9 @@ fn record_stroke(x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FLASH_DURATION, HOVER_LIFT, PRESS_LIFT, card_at, cell_lift_at};
+    use super::{FLASH_DURATION, HOVER_LIFT, PRESS_LIFT, card_at, cell_lift_at, pointer_target};
     use crate::editor::SLICE_RADIUS;
-    use crate::ui::Color;
+    use crate::ui::{BadgeIcon, Color};
 
     use super::Mark;
 
@@ -624,5 +790,67 @@ mod tests {
         assert_eq!(at(130.0, 40.0), Some(1));
         assert_eq!(at(109.0, 40.0), None);
         assert_eq!(at(10.0, 20.0), None);
+    }
+
+    #[test]
+    fn hovering_a_badge_marks_it_hot_and_keeps_narrow_card_hover() {
+        let marks = vec![
+            Mark::Fill {
+                x: 4.0,
+                y: 6.0,
+                w: 8.0,
+                h: 100.0,
+                radius: SLICE_RADIUS,
+                color: Color::rgb(42, 41, 46),
+            },
+            Mark::Fill {
+                x: 14.0,
+                y: 6.0,
+                w: 90.0,
+                h: 100.0,
+                radius: SLICE_RADIUS,
+                color: Color::rgb(96, 170, 236),
+            },
+            Mark::Badge {
+                card: 0,
+                x: -2.0,
+                y: 9.0,
+                w: 20.0,
+                h: 20.0,
+                icon: BadgeIcon::Exclude,
+            },
+            Mark::Badge {
+                card: 1,
+                x: 81.0,
+                y: 9.0,
+                w: 20.0,
+                h: 20.0,
+                icon: BadgeIcon::Exclude,
+            },
+        ];
+        let bounds = nice_plug_iced::iced::Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 112.0,
+        };
+        let target = |x: f32, y: f32, current: Option<usize>| {
+            pointer_target(
+                &marks,
+                200.0,
+                bounds,
+                nice_plug_iced::iced::mouse::Cursor::Available(nice_plug_iced::iced::Point::new(
+                    x, y,
+                )),
+                current,
+            )
+        };
+        assert_eq!(target(50.0, 50.0, None), (Some(1), false));
+        assert_eq!(target(90.0, 15.0, Some(1)), (Some(1), true));
+        // Overhanging part of card 0's badge sits over card 1; while card 0 is
+        // already hovered, the pointer stays on card 0's badge.
+        assert_eq!(target(16.0, 15.0, Some(0)), (Some(0), true));
+        // Without prior hover on card 0, card 1 owns that point.
+        assert_eq!(target(16.0, 15.0, None), (Some(1), false));
     }
 }

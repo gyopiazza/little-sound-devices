@@ -130,7 +130,15 @@ impl Default for GenParams {
     }
 }
 
+#[cfg(test)]
 pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
+    generate_excluding(slices, params, 0)
+}
+
+/// `excluded` has bit `i` set for each slice the user took out of the pick.
+/// Lanes choose among the rest exactly as they would if those slices were
+/// never found. When every slice is out, the mask is ignored.
+pub fn generate_excluding(slices: &[SliceInfo], params: &GenParams, excluded: u64) -> Pattern {
     let bars = params.bars.clamp(BARS_MIN, BARS_MAX);
     let beat = params.beat;
     let steps_per_bar = beat.steps_per_bar().max(1);
@@ -148,7 +156,7 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
         ..Pattern::default()
     };
 
-    let chosen = pick_slices(slices, params.groove);
+    let chosen = pick_allowed(slices, params.groove, excluded);
     for lane in Lane::ALL {
         let index = lane.index();
         let lane_pattern = &mut pattern.lanes[index];
@@ -607,6 +615,26 @@ fn step_weight(lane: Lane, place: Place, density: f32, sync: f32) -> f32 {
     }
 }
 
+/// Pick from the slices left after `excluded`, then map back to the full list.
+fn pick_allowed(slices: &[SliceInfo], groove: u16, excluded: u64) -> [usize; LANES] {
+    let count = slices.len().min(MAX_SLICES);
+    let excluded = excluded & crate::excluded::pickable(count);
+    if excluded == 0 || excluded == crate::excluded::pickable(count) {
+        return pick_slices(slices, groove);
+    }
+    let mut kept = [slices[0]; MAX_SLICES];
+    let mut origin = [0usize; MAX_SLICES];
+    let mut n = 0usize;
+    for index in 0..count {
+        if excluded & (1 << index) == 0 {
+            kept[n] = slices[index];
+            origin[n] = index;
+            n += 1;
+        }
+    }
+    pick_slices(&kept[..n], groove).map(|index| origin[index])
+}
+
 fn pick_slices(slices: &[SliceInfo], groove: u16) -> [usize; LANES] {
     let count = slices.len().min(MAX_SLICES);
     if count == 0 {
@@ -966,6 +994,35 @@ mod tests {
             unique.len() > 1,
             "the phrase never moved Extra, saw {extras:?}"
         );
+    }
+
+    #[test]
+    fn an_excluded_slice_hands_its_lane_to_another_and_comes_back() {
+        let slices = vec![
+            role_slice(0, 0.86, 0.10, 0.04, 0.30, 0.08),
+            role_slice(1, 0.80, 0.14, 0.06, 0.28, 0.10),
+            role_slice(2, 0.12, 0.55, 0.33, 0.16, 0.45),
+            role_slice(3, 0.08, 0.50, 0.42, 0.14, 0.50),
+            role_slice(4, 0.04, 0.16, 0.80, 0.04, 0.85),
+            role_slice(5, 0.05, 0.20, 0.75, 0.05, 0.80),
+            role_slice(6, 0.22, 0.48, 0.30, 0.20, 0.40),
+        ];
+        let params = GenParams::default();
+        let free = generate(&slices, &params);
+        assert_eq!(free.lanes[LANE_LOW].slice, 0);
+
+        let without_kick = generate_excluding(&slices, &params, 1 << 0);
+        let low = without_kick.lanes[LANE_LOW].slice;
+        assert_eq!(low, 1, "the next darkest slice takes Low");
+        assert_eq!(without_kick.lanes[LANE_LOW].start, slices[1].start);
+        for lane in &without_kick.lanes {
+            assert_ne!(lane.slice, 0, "an excluded slice was still picked");
+        }
+
+        // Restoring is the same as never excluding.
+        assert_eq!(generate_excluding(&slices, &params, 0), free);
+        // A mask over every slice is ignored rather than leaving lanes empty.
+        assert_eq!(generate_excluding(&slices, &params, u64::MAX), free);
     }
 
     #[test]

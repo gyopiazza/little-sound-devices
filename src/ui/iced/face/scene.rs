@@ -60,10 +60,22 @@ struct TextStamp {
     text: String,
 }
 
+struct StrokeStamp {
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    width: f32,
+    color: Color,
+}
+
 struct Buffer {
     quads: Vec<QuadStamp>,
     /// Playhead and waveform cursors. A later layer, painted above the batch.
     live_quads: Vec<QuadStamp>,
+    /// Antialiased diagonal strokes (such as the hover exclude badge). Empty
+    /// outside hover so playback pays nothing for them.
+    strokes: Vec<StrokeStamp>,
     texts: Vec<TextStamp>,
     /// The meter readout. Kept out of `texts` so a moving level does not
     /// prepare every other label again.
@@ -81,6 +93,7 @@ thread_local! {
     static SCENE: RefCell<Buffer> = RefCell::new(Buffer {
         quads: Vec::with_capacity(128),
         live_quads: Vec::with_capacity(16),
+        strokes: Vec::with_capacity(4),
         texts: Vec::with_capacity(64),
         live_text: Vec::with_capacity(2),
     });
@@ -99,6 +112,20 @@ pub(super) fn quad(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
 /// A quad that must paint above the retained waveform and lane pictures.
 pub(super) fn live_quad(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
     push_quad(QuadSlot::Live, x, y, w, h, radius, color);
+}
+
+/// One antialiased line segment painted above the quad batch.
+pub(super) fn stroke(x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
+    SCENE.with(|scene| {
+        scene.borrow_mut().strokes.push(StrokeStamp {
+            x1,
+            y1,
+            x2,
+            y2,
+            width,
+            color,
+        });
+    });
 }
 
 enum QuadSlot {
@@ -223,6 +250,7 @@ fn begin() {
         let mut scene = scene.borrow_mut();
         scene.quads.clear();
         scene.live_quads.clear();
+        scene.strokes.clear();
         scene.texts.clear();
         scene.live_text.clear();
     });
@@ -335,6 +363,7 @@ fn flush(renderer: &mut Renderer, bounds: Rectangle) {
             }
         });
         paint_labels(renderer, bounds, origin_x, origin_y);
+        paint_strokes(renderer, bounds, origin_x, origin_y);
     });
     // The playhead is a later layer so it paints above the waveform quads.
     let has_live = SCENE.with(|scene| !scene.borrow().live_quads.is_empty());
@@ -384,6 +413,34 @@ fn paint_labels(renderer: &mut Renderer, bounds: Rectangle, origin_x: f32, origi
     if live_hash != super::MARK_HASH {
         renderer.draw_geometry(live);
     }
+}
+
+fn paint_strokes(renderer: &mut Renderer, bounds: Rectangle, origin_x: f32, origin_y: f32) {
+    let has_strokes = SCENE.with(|scene| !scene.borrow().strokes.is_empty());
+    if !has_strokes {
+        return;
+    }
+    let size = Size::new(bounds.width.max(1.0), bounds.height.max(1.0));
+    let mut frame = canvas::Frame::new(renderer, size);
+    SCENE.with(|scene| {
+        let scene = scene.borrow();
+        for stamp in &scene.strokes {
+            let path = canvas::Path::line(
+                Point::new(stamp.x1 - origin_x, stamp.y1 - origin_y),
+                Point::new(stamp.x2 - origin_x, stamp.y2 - origin_y),
+            );
+            frame.stroke(
+                &path,
+                canvas::Stroke {
+                    style: canvas::stroke::Style::Solid(ink(stamp.color)),
+                    width: stamp.width,
+                    line_cap: canvas::LineCap::Round,
+                    ..canvas::Stroke::default()
+                },
+            );
+        }
+    });
+    renderer.draw_geometry(frame.into_geometry());
 }
 
 fn note_text(stored: &Cell<u64>, hash: u64, cache: &Cache) {

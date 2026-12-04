@@ -56,6 +56,9 @@ pub struct SonomoriParams {
     /// Click overrides. Empty means the generated groove plays as written.
     #[persist = "pattern_edits"]
     pub pattern_edits: Mutex<String>,
+    /// Slices taken out of the pick, by start frame. See `crate::excluded`.
+    #[persist = "excluded_slices"]
+    pub excluded_slices: Mutex<String>,
 }
 
 impl Default for SonomoriParams {
@@ -149,6 +152,7 @@ impl Default for SonomoriParams {
             ),
             sample_path: Mutex::new(String::new()),
             pattern_edits: Mutex::new(String::new()),
+            excluded_slices: Mutex::new(String::new()),
         }
     }
 }

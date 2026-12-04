@@ -69,7 +69,7 @@ impl RoleScores {
 }
 
 /// What the generator knows about one slice. Playback only sees the span copied onto the lane.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct SliceInfo {
     pub start: usize,
     pub end: usize,

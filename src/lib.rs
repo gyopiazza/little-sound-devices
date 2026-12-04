@@ -2,6 +2,7 @@ mod document;
 mod editor;
 mod edits;
 mod engine;
+mod excluded;
 mod features;
 mod grooves;
 mod json;
@@ -24,6 +25,7 @@ use nice_plug::prelude::*;
 use editor::SonomoriEditor;
 use edits::PatternEdits;
 use engine::{Audio, Engine, Preview};
+use excluded::Excluded;
 use params::{SonomoriParams, gen_params};
 use pattern::{GenParams, cache_key};
 use score::{MAX_STEPS, Pattern, cursor_f32, step_at, step_cursor};
@@ -53,7 +55,11 @@ pub struct Sonomori {
     edits: PatternEdits,
     pattern_edit_src: String,
     rebuild_playing: bool,
-    pattern_key: Option<(Option<u64>, usize, GenParams)>,
+    pattern_key: Option<(Option<u64>, usize, GenParams, u64)>,
+    excluded: Excluded,
+    excluded_src: String,
+    /// Bumps when `excluded` changes, so the pattern key sees it.
+    excluded_serial: u64,
     beats: BeatCursor,
     attempted_path: String,
     /// Bumps when the pattern is rebuilt, so the editor can wake without a
@@ -89,6 +95,9 @@ impl Default for Sonomori {
             pattern_edit_src: String::new(),
             rebuild_playing: false,
             pattern_key: None,
+            excluded: Excluded::default(),
+            excluded_src: String::new(),
+            excluded_serial: 0,
             beats: BeatCursor::default(),
             attempted_path: String::new(),
             pattern_serial: 0,
@@ -110,6 +119,19 @@ impl Sonomori {
         drop(guard);
         self.edits = PatternEdits::from_persist(&self.pattern_edit_src).unwrap_or_default();
         self.rebuild_playing = true;
+    }
+
+    fn poll_excluded(&mut self) {
+        let Some(guard) = self.params.excluded_slices.try_lock() else {
+            return;
+        };
+        if *guard == self.excluded_src {
+            return;
+        }
+        self.excluded_src.clone_from(&guard);
+        drop(guard);
+        self.excluded = Excluded::from_persist(&self.excluded_src);
+        self.excluded_serial = self.excluded_serial.wrapping_add(1);
     }
 
     fn maybe_load_persisted(&mut self) {
@@ -215,15 +237,22 @@ impl Plugin for Sonomori {
         }
 
         self.poll_edits();
+        self.poll_excluded();
         let sensitivity = self.params.sensitivity.value();
         let generation = sample.map(|loaded| loaded.generation);
         let settings = cache_key(&gen_params(&self.params));
-        let key = (generation, sensitivity_bucket(sensitivity), settings);
+        let key = (
+            generation,
+            sensitivity_bucket(sensitivity),
+            settings,
+            self.excluded_serial,
+        );
         if self.pattern_key != Some(key) {
             let slices = sample
                 .map(|loaded| loaded.slices(sensitivity))
                 .unwrap_or(&[]);
-            self.generated = pattern::generate(slices, &settings);
+            let excluded = self.excluded.mask(slices);
+            self.generated = pattern::generate_excluding(slices, &settings, excluded);
             self.pattern_key = Some(key);
             self.rebuild_playing = true;
         }

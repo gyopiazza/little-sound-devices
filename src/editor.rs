@@ -8,6 +8,7 @@ use nice_plug::prelude::*;
 
 use crate::document::{self, PatternDocument};
 use crate::edits::{self, PatternEdits};
+use crate::excluded::Excluded;
 use crate::features::SliceInfo;
 use crate::grooves;
 use crate::params::{ParamValues, SEED_MAX, SEED_MIN, SonomoriParams, set_float, set_int};
@@ -15,7 +16,9 @@ use crate::profile::{self, Watch};
 use crate::sample::{IMPORT_EXTENSIONS, SampleData};
 use crate::score::{Lane, Pattern};
 use crate::session::{LoadStatus, Shared, Snapshot};
-use crate::ui::{Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface, TRACK};
+use crate::ui::{
+    BadgeIcon, Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface, TRACK,
+};
 
 pub(crate) fn lane_color(lane: Lane) -> Color {
     match lane {
@@ -41,23 +44,34 @@ pub(crate) const WAVE_HEIGHT: f32 = 120.0;
 pub(crate) const LANE_HEIGHT: f32 = 26.0;
 
 /// Space between slice cards, in the fill canvas's virtual width. X is scaled
-/// to the laid-out width, so this lands at about three points.
-const SLICE_GAP: f32 = 4.0;
-/// Card inset from the top and bottom of the well, in points. Y is not scaled.
-const SLICE_PAD_Y: f32 = 6.0;
+/// to the laid-out width, so this lands a little under two points.
+const SLICE_GAP: f32 = 2.0;
+/// Inset of the waveform content from every edge of the well, in points.
+/// Top and bottom are applied here; left and right are applied in points by
+/// the waveform canvas so all four sides match at any window width.
+pub(crate) const WAVE_PAD: f32 = 6.0;
 /// Corner radius of a slice card, in points. The quad radius is not scaled.
 /// The canvas uses this to tell a slice card from the well behind it.
 pub(crate) const SLICE_RADIUS: f32 = 8.0;
 /// Distance between waveform strokes, in the virtual width. A 1px stroke at
-/// this pitch stays a stroke. The 512 peak columns would otherwise merge.
-const WAVE_PITCH: f32 = 4.0;
+/// this pitch still leaves a visible gap, so the strokes do not merge.
+const WAVE_PITCH: f32 = 2.5;
 /// Half-height of the loudest stroke, as a fraction of the card height.
 const WAVE_REACH: f32 = 0.36;
+/// Shortest stroke, in points, so silence still reads as a line of dots.
+const WAVE_MIN_STROKE: f32 = 3.0;
+/// Side of a slice card's badge hit area: canvas units across, points down.
+const BADGE_HIT: f32 = 20.0;
+/// Badge inset from the card's top and right edges.
+const BADGE_INSET: f32 = 3.0;
 
 const WAVE_WELL: Color = Color::rgb(22, 24, 28);
 const WAVE_CARD: Color = Color::rgb(42, 41, 46);
+/// An excluded slice keeps its outline but recedes into the well.
+const WAVE_CARD_OFF: Color = Color::rgb(29, 30, 34);
 const WAVE_INK: Color = Color::rgb(186, 188, 194);
 const WAVE_INK_ON: Color = Color::rgb(255, 255, 255);
+const WAVE_INK_OFF: Color = Color::rgb(78, 80, 86);
 
 struct LoadFinished {
     id: u64,
@@ -84,6 +98,8 @@ pub struct SonomoriEditor {
     undo_edits: Option<PatternEdits>,
     edits: PatternEdits,
     edits_src: String,
+    excluded: Excluded,
+    excluded_src: String,
     load_tx: Sender<LoadFinished>,
     load_rx: Receiver<LoadFinished>,
     next_load_id: u64,
@@ -122,6 +138,8 @@ impl SonomoriEditor {
             undo_edits: None,
             edits: PatternEdits::default(),
             edits_src: String::new(),
+            excluded: Excluded::default(),
+            excluded_src: String::new(),
             load_tx,
             load_rx,
             next_load_id: 1,
@@ -167,6 +185,9 @@ impl SonomoriEditor {
                 Ok(data) => {
                     *self.params.sample_path.lock() = data.path.clone();
                     self.shared.store_sample(data);
+                    // Exclusions name start frames of the old sound.
+                    self.excluded.clear();
+                    self.store_excluded();
                     if self.profile.finish(finished.id, true) {
                         self.shared.audition.store(true, Ordering::Relaxed);
                     }
@@ -254,6 +275,24 @@ impl SonomoriEditor {
         self.edits_src = text;
     }
 
+    fn sync_excluded(&mut self) {
+        let Some(guard) = self.params.excluded_slices.try_lock() else {
+            return;
+        };
+        if *guard == self.excluded_src {
+            return;
+        }
+        self.excluded_src.clone_from(&guard);
+        drop(guard);
+        self.excluded = Excluded::from_persist(&self.excluded_src);
+    }
+
+    fn store_excluded(&mut self) {
+        let text = self.excluded.to_persist();
+        *self.params.excluded_slices.lock() = text.clone();
+        self.excluded_src = text;
+    }
+
     fn shown_pattern(&mut self) -> Pattern {
         let mut shown = self.snapshot.read().pattern;
         self.edits.apply(&mut shown);
@@ -265,6 +304,7 @@ impl SonomoriEditor {
         self.poll_loads();
         self.poll_import();
         self.sync_edits();
+        self.sync_excluded();
         self.poll_pattern();
     }
 
@@ -282,6 +322,7 @@ impl SonomoriEditor {
         hash = mix(hash, self.pattern_open as u64);
         hash = mix(hash, self.undo.is_some() as u64);
         hash = mix_str(hash, &self.pattern_note);
+        hash = mix_str(hash, &self.excluded_src);
         let loaded = self.shared.sample.load();
         hash = mix(
             hash,
@@ -439,7 +480,14 @@ impl SonomoriEditor {
             .unwrap_or(&[]);
 
         if let Some(loaded) = sample.as_ref() {
-            paint_waveform(ui, loaded, slices, &snapshot, &mut self.preview_tx);
+            let excluded = self.excluded.mask(slices);
+            let toggled =
+                paint_waveform(ui, loaded, slices, excluded, &snapshot, &mut self.preview_tx);
+            if let Some(slice) = toggled.and_then(|index| slices.get(index)) {
+                self.excluded.toggle(slice.start);
+                self.store_excluded();
+                ui.request_repaint();
+            }
         } else {
             ui.canvas(
                 Breadth::Fill,
@@ -731,13 +779,22 @@ fn randomize_groove(
     *held = next;
 }
 
+/// Slice under a click, and whether the click landed on that card's badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaveClick {
+    Preview(usize),
+    Toggle(usize),
+}
+
+/// Paints the waveform and returns the slice whose badge was clicked.
 fn paint_waveform(
     ui: &mut impl Surface,
     sample: &SampleData,
     slices: &[SliceInfo],
+    excluded: u64,
     snapshot: &Snapshot,
     preview_tx: &mut rtrb::Producer<u32>,
-) {
+) -> Option<usize> {
     ui.animate_wave(sample.len() as u32);
     ui.canvas(
         Breadth::Fill,
@@ -745,38 +802,52 @@ fn paint_waveform(
         Sense::Click,
         |rect, painter, click| {
             painter.fill(rect, 4.0, WAVE_WELL);
-            if sample.len() > 0 && rect.width() >= 2.0 {
-                paint_waveform_contents(painter, rect, sample, slices, snapshot, click, preview_tx);
+            if sample.len() == 0 || rect.width() < 2.0 {
+                return None;
+            }
+            match paint_waveform_contents(painter, rect, sample, slices, excluded, snapshot, click)
+            {
+                Some(WaveClick::Preview(index)) => {
+                    let _ = preview_tx.push(index as u32);
+                    None
+                }
+                Some(WaveClick::Toggle(index)) => Some(index),
+                None => None,
             }
         },
-    );
+    )
 }
 
 struct WaveCard {
     rect: Rect,
+    /// Index into the slice list. A slice too narrow to draw has no card.
+    slice: usize,
     lane: Option<Lane>,
+    excluded: bool,
 }
 
-/// One rounded card per slice. The gap is shared by neighbors, and the first
-/// and last cards also inset from the well so the outer margin matches.
-fn wave_cards(bounds: Rect, slices: &[SliceInfo], pattern: &Pattern, frames: f32) -> Vec<WaveCard> {
+/// One rounded card per slice. The gap is shared by neighbors; outer padding
+/// around the well is applied in points by the waveform canvas.
+fn wave_cards(
+    bounds: Rect,
+    slices: &[SliceInfo],
+    excluded: u64,
+    pattern: &Pattern,
+    frames: f32,
+) -> Vec<WaveCard> {
     let count = slices.len();
     let mut cards = Vec::with_capacity(count);
     if frames <= 0.0 || count == 0 {
         return cards;
     }
-    let top = bounds.top() + SLICE_PAD_Y;
-    let height = (bounds.height() - SLICE_PAD_Y * 2.0).max(1.0);
+    let top = bounds.top() + WAVE_PAD;
+    let height = (bounds.height() - WAVE_PAD * 2.0).max(1.0);
     for (index, slice) in slices.iter().enumerate() {
         let left = bounds.left() + bounds.width() * slice.start as f32 / frames;
         let right = bounds.left() + bounds.width() * slice.end as f32 / frames;
-        let inset_l = if index == 0 {
-            SLICE_GAP
-        } else {
-            SLICE_GAP * 0.5
-        };
+        let inset_l = if index == 0 { 0.0 } else { SLICE_GAP * 0.5 };
         let inset_r = if index + 1 == count {
-            SLICE_GAP
+            0.0
         } else {
             SLICE_GAP * 0.5
         };
@@ -788,9 +859,18 @@ fn wave_cards(bounds: Rect, slices: &[SliceInfo], pattern: &Pattern, frames: f32
         } else {
             continue;
         };
+        let out = index < 64 && excluded & (1 << index) != 0;
         cards.push(WaveCard {
             rect: Rect::from_min_size(Point { x: x0, y: top }, x1 - x0, height),
-            lane: lane_on_slice(slice, pattern),
+            slice: index,
+            // An excluded slice can still be on a lane for the one frame
+            // before the audio thread rebuilds the pattern.
+            lane: if out {
+                None
+            } else {
+                lane_on_slice(slice, pattern)
+            },
+            excluded: out,
         });
     }
     cards
@@ -803,32 +883,112 @@ fn lane_on_slice(slice: &SliceInfo, pattern: &Pattern) -> Option<Lane> {
     })
 }
 
+/// Clickable area of a card's badge: X in canvas units, Y in points. It sits
+/// in the top-right corner, or centered on a card too narrow for the corner.
+fn badge_hit(card: Rect) -> Rect {
+    let width = card.width();
+    let x = if width >= BADGE_HIT + BADGE_INSET * 2.0 {
+        card.left() + width - BADGE_INSET - BADGE_HIT
+    } else {
+        card.left() + (width - BADGE_HIT) * 0.5
+    };
+    Rect::from_min_size(
+        Point {
+            x,
+            y: card.top() + BADGE_INSET,
+        },
+        BADGE_HIT,
+        BADGE_HIT,
+    )
+}
+
+fn contains(rect: Rect, point: Point) -> bool {
+    point.x >= rect.left()
+        && point.x <= rect.left() + rect.width()
+        && point.y >= rect.top()
+        && point.y <= rect.top() + rect.height()
+}
+
+/// Badge for each card, or `None` where clicking would do nothing: past the
+/// slices the generator reads, or on the last slice still in the pick.
+fn card_badge(card: &WaveCard, pickable: usize, kept: u32) -> Option<BadgeIcon> {
+    if card.slice >= pickable {
+        return None;
+    }
+    if card.excluded {
+        Some(BadgeIcon::Restore)
+    } else if kept > 1 {
+        Some(BadgeIcon::Exclude)
+    } else {
+        None
+    }
+}
+
 fn paint_waveform_contents(
     painter: &mut impl Painter,
     rect: Rect,
     sample: &SampleData,
     slices: &[SliceInfo],
+    excluded: u64,
     snapshot: &Snapshot,
     click: Option<Point>,
-    preview_tx: &mut rtrb::Producer<u32>,
-) {
+) -> Option<WaveClick> {
     let frames = sample.len() as f32;
-    let cards = wave_cards(rect, slices, &snapshot.pattern, frames);
+    let pickable = slices.len().min(crate::features::MAX_SLICES);
+    let mut excluded = excluded & crate::excluded::pickable(pickable);
+    let mut kept = pickable as u32 - excluded.count_ones();
+    let mut cards = wave_cards(rect, slices, excluded, &snapshot.pattern, frames);
+
+    let action = click.and_then(|pointer| {
+        // The card under the pointer wins, so a centered badge that hangs over a
+        // neighbor does not take that neighbor's click.
+        let under = cards.iter().position(|card| contains(card.rect, pointer));
+        let badge = under
+            .into_iter()
+            .chain(0..cards.len())
+            .find(|&index| {
+                card_badge(&cards[index], pickable, kept).is_some()
+                    && contains(badge_hit(cards[index].rect), pointer)
+            });
+        if let Some(index) = badge {
+            let slice = cards[index].slice;
+            excluded ^= 1 << slice;
+            kept = pickable as u32 - excluded.count_ones();
+            cards = wave_cards(rect, slices, excluded, &snapshot.pattern, frames);
+            return Some(WaveClick::Toggle(slice));
+        }
+        let position = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 0.999);
+        let frame = (position * frames) as usize;
+        slices
+            .iter()
+            .position(|slice| frame >= slice.start && frame < slice.end)
+            .map(WaveClick::Preview)
+    });
+
     for card in &cards {
-        let color = card.lane.map(lane_color).unwrap_or(WAVE_CARD);
+        let color = if card.excluded {
+            WAVE_CARD_OFF
+        } else {
+            card.lane.map(lane_color).unwrap_or(WAVE_CARD)
+        };
         painter.fill(card.rect, SLICE_RADIUS, color);
     }
     paint_wave_strokes(painter, rect, sample, &cards);
-
-    if let Some(pointer) = click {
-        let position = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 0.999);
-        let frame = (position * frames) as usize;
-        if let Some(index) = slices
-            .iter()
-            .position(|slice| frame >= slice.start && frame < slice.end)
-        {
-            let _ = preview_tx.push(index as u32);
+    for (index, card) in cards.iter().enumerate() {
+        if let Some(icon) = card_badge(card, pickable, kept) {
+            painter.badge(index, badge_hit(card.rect), icon);
         }
+    }
+    action
+}
+
+fn stroke_ink(card: &WaveCard) -> Color {
+    if card.excluded {
+        WAVE_INK_OFF
+    } else if card.lane.is_some() {
+        WAVE_INK_ON
+    } else {
+        WAVE_INK
     }
 }
 
@@ -838,30 +998,22 @@ fn paint_wave_strokes(
     sample: &SampleData,
     cards: &[WaveCard],
 ) {
-    let card_h = (rect.height() - SLICE_PAD_Y * 2.0).max(1.0);
-    let scale = card_h * WAVE_REACH / sample.display_peak.max(0.001);
-    let mid_y = rect.center().y;
-    let columns = sample.peaks.len().max(1);
+    let card_h = (rect.height() - WAVE_PAD * 2.0).max(1.0);
+    let wave = Wave {
+        rect,
+        sample,
+        scale: card_h * WAVE_REACH / sample.display_peak.max(0.001),
+        mid_y: rect.center().y,
+    };
     let end = rect.left() + rect.width();
     let mut covered = vec![false; cards.len()];
     let mut x = rect.left() + WAVE_PITCH * 0.5;
     while x < end {
         if cards.is_empty() {
-            if x >= rect.left() + SLICE_GAP && x <= end - SLICE_GAP {
-                emit_stroke(painter, rect, sample, x, scale, mid_y, columns, false);
-            }
+            wave.stroke(painter, x, WAVE_PITCH, WAVE_INK);
         } else if let Some(index) = card_at(cards, x) {
             covered[index] = true;
-            emit_stroke(
-                painter,
-                rect,
-                sample,
-                x,
-                scale,
-                mid_y,
-                columns,
-                cards[index].lane.is_some(),
-            );
+            wave.stroke(painter, x, WAVE_PITCH, stroke_ink(&cards[index]));
         }
         x += WAVE_PITCH;
     }
@@ -875,16 +1027,7 @@ fn paint_wave_strokes(
         if right - left < 0.5 {
             continue;
         }
-        emit_stroke(
-            painter,
-            rect,
-            sample,
-            (left + right) * 0.5,
-            scale,
-            mid_y,
-            columns,
-            card.lane.is_some(),
-        );
+        wave.stroke(painter, (left + right) * 0.5, right - left, stroke_ink(card));
     }
 }
 
@@ -896,27 +1039,45 @@ fn card_at(cards: &[WaveCard], x: f32) -> Option<usize> {
     })
 }
 
-fn emit_stroke(
-    painter: &mut impl Painter,
+struct Wave<'a> {
     rect: Rect,
-    sample: &SampleData,
-    x: f32,
+    sample: &'a SampleData,
     scale: f32,
     mid_y: f32,
-    columns: usize,
-    on: bool,
-) {
-    let t = ((x - rect.left()) / rect.width()).clamp(0.0, 0.999);
-    let index = ((t * columns as f32) as usize).min(columns - 1);
-    let peak = sample.peaks[index];
-    let amp = peak.max.abs().max(peak.min.abs());
-    let half = (amp * scale).max(1.5);
-    painter.line(
-        Point { x, y: mid_y - half },
-        Point { x, y: mid_y + half },
-        1.0,
-        if on { WAVE_INK_ON } else { WAVE_INK },
-    );
+}
+
+impl Wave<'_> {
+    /// One vertical stroke at `x`. It reads every peak column under `span`,
+    /// so a transient between two strokes still lands on one of them, and it
+    /// keeps the positive and negative excursions apart.
+    fn stroke(&self, painter: &mut impl Painter, x: f32, span: f32, color: Color) {
+        let (high, low) = self.peak_under(x, span);
+        let mut top = self.mid_y - high.max(0.0) * self.scale;
+        let mut bottom = self.mid_y - low.min(0.0) * self.scale;
+        if bottom - top < WAVE_MIN_STROKE {
+            let center = (top + bottom) * 0.5;
+            top = center - WAVE_MIN_STROKE * 0.5;
+            bottom = center + WAVE_MIN_STROKE * 0.5;
+        }
+        painter.line(Point { x, y: top }, Point { x, y: bottom }, 1.0, color);
+    }
+
+    fn peak_under(&self, x: f32, span: f32) -> (f32, f32) {
+        let peaks = &self.sample.peaks;
+        if peaks.is_empty() {
+            return (0.0, 0.0);
+        }
+        let columns = peaks.len() as f32;
+        let to_column = |at: f32| (at - self.rect.left()) / self.rect.width() * columns;
+        let half = span.max(0.0) * 0.5;
+        let first = (to_column(x - half).floor().max(0.0) as usize).min(peaks.len() - 1);
+        let last = (to_column(x + half).ceil() as usize).clamp(first + 1, peaks.len());
+        peaks[first..last]
+            .iter()
+            .fold((0.0f32, 0.0f32), |(high, low), peak| {
+                (high.max(peak.max), low.min(peak.min))
+            })
+    }
 }
 
 fn step_index(x: f32, rect: Rect, steps: usize) -> usize {
@@ -1033,9 +1194,8 @@ mod tests {
                 8
             ],
         );
-        let (mut tx, _rx) = rtrb::RingBuffer::new(2);
         let mut ink = Ink::default();
-        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, &snapshot, None, &mut tx);
+        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, 0, &snapshot, None);
 
         assert_eq!(ink.fills.len(), 2);
         let (first, second) = (&ink.fills[0], &ink.fills[1]);
@@ -1048,9 +1208,11 @@ mod tests {
             (gap - super::SLICE_GAP).abs() < 0.01,
             "gap between cards was {gap}"
         );
-        assert!((first.0.top() - super::SLICE_PAD_Y).abs() < 0.01);
+        assert!((first.0.top() - super::WAVE_PAD).abs() < 0.01);
+        assert!(first.0.left().abs() < 0.01);
+        assert!((second.0.left() + second.0.width() - rect.width()).abs() < 0.01);
 
-        let card_h = 112.0 - super::SLICE_PAD_Y * 2.0;
+        let card_h = 112.0 - super::WAVE_PAD * 2.0;
         let reach = card_h * super::WAVE_REACH;
         assert!(!ink.lines.is_empty());
         for (from, to, width, color) in &ink.lines {
@@ -1071,6 +1233,131 @@ mod tests {
                 assert_eq!(*color, super::WAVE_INK);
             }
         }
+        assert_eq!(ink.badges.len(), 2);
+        assert!(
+            ink.badges
+                .iter()
+                .all(|badge| badge.2 == crate::ui::BadgeIcon::Exclude)
+        );
+    }
+
+    fn three_slices() -> (
+        crate::ui::Rect,
+        Vec<crate::features::SliceInfo>,
+        crate::sample::SampleData,
+    ) {
+        let rect =
+            crate::ui::Rect::from_min_size(crate::ui::Point { x: 0.0, y: 0.0 }, 300.0, 112.0);
+        let slices = vec![slice_at(0, 100), slice_at(100, 200), slice_at(200, 300)];
+        let peaks = vec![
+            crate::sample::WaveformPeak {
+                min: -0.5,
+                max: 0.5
+            };
+            64
+        ];
+        (rect, slices, sample_with(300, peaks))
+    }
+
+    #[test]
+    fn the_badge_toggles_and_the_card_previews() {
+        let (rect, slices, sample) = three_slices();
+        let snapshot = Snapshot::default();
+        let mut ink = Ink::default();
+        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, 0, &snapshot, None);
+        let (card, hit, _) = ink.badges[1];
+        assert_eq!(card, 1);
+        let on_badge = crate::ui::Point {
+            x: hit.center().x,
+            y: hit.center().y,
+        };
+        let clicked = super::paint_waveform_contents(
+            &mut Ink::default(),
+            rect,
+            &sample,
+            &slices,
+            0,
+            &snapshot,
+            Some(on_badge),
+        );
+        assert_eq!(clicked, Some(super::WaveClick::Toggle(1)));
+        let low_on_card = crate::ui::Point {
+            x: hit.center().x,
+            y: 100.0,
+        };
+        let clicked = super::paint_waveform_contents(
+            &mut Ink::default(),
+            rect,
+            &sample,
+            &slices,
+            0,
+            &snapshot,
+            Some(low_on_card),
+        );
+        assert_eq!(clicked, Some(super::WaveClick::Preview(1)));
+    }
+
+    #[test]
+    fn an_excluded_card_dims_and_offers_restore() {
+        let (rect, slices, sample) = three_slices();
+        let mut snapshot = Snapshot::default();
+        // A stale pattern still names slice 1 on a lane. Exclusion wins.
+        snapshot.pattern.lanes[crate::score::LANE_LOW].start = 100;
+        snapshot.pattern.lanes[crate::score::LANE_LOW].end = 200;
+        let mut ink = Ink::default();
+        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, 0b010, &snapshot, None);
+        assert_eq!(ink.fills[1].2, super::WAVE_CARD_OFF);
+        assert_eq!(ink.badges[1].2, crate::ui::BadgeIcon::Restore);
+        assert_eq!(ink.badges[0].2, crate::ui::BadgeIcon::Exclude);
+        let middle = ink.fills[1].0;
+        for (from, _, _, color) in &ink.lines {
+            if from.x > middle.left() && from.x < middle.left() + middle.width() {
+                assert_eq!(*color, super::WAVE_INK_OFF);
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_slice_in_the_pick_has_no_exclude_badge() {
+        let (rect, slices, sample) = three_slices();
+        let snapshot = Snapshot::default();
+        let mut ink = Ink::default();
+        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, 0b011, &snapshot, None);
+        let icons: Vec<_> = ink.badges.iter().map(|badge| (badge.0, badge.2)).collect();
+        assert_eq!(
+            icons,
+            vec![
+                (0, crate::ui::BadgeIcon::Restore),
+                (1, crate::ui::BadgeIcon::Restore),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stroke_keeps_a_transient_between_grid_lines_and_its_polarity() {
+        let (rect, _, mut sample) = three_slices();
+        sample.peaks = vec![crate::sample::WaveformPeak { min: 0.0, max: 0.0 }; 300];
+        // One loud, lopsided column that a single-column read would miss.
+        sample.peaks[151] = crate::sample::WaveformPeak {
+            min: -0.25,
+            max: 1.0,
+        };
+        let wave = super::Wave {
+            rect,
+            sample: &sample,
+            scale: 10.0,
+            mid_y: 50.0,
+        };
+        let mut ink = Ink::default();
+        wave.stroke(&mut ink, 150.0, 2.5, super::WAVE_INK);
+        let (from, to, _, _) = ink.lines[0];
+        assert!((from.y - 40.0).abs() < 1.0e-3, "top {}", from.y);
+        assert!((to.y - 52.5).abs() < 1.0e-3, "bottom {}", to.y);
+
+        let mut quiet = Ink::default();
+        wave.stroke(&mut quiet, 20.0, 2.5, super::WAVE_INK);
+        let (from, to, _, _) = quiet.lines[0];
+        assert!((to.y - from.y - super::WAVE_MIN_STROKE).abs() < 1.0e-3);
     }
 
     fn slice_at(start: usize, end: usize) -> crate::features::SliceInfo {
@@ -1111,6 +1398,7 @@ mod tests {
     struct Ink {
         fills: Vec<(crate::ui::Rect, f32, crate::ui::Color)>,
         lines: Vec<(crate::ui::Point, crate::ui::Point, f32, crate::ui::Color)>,
+        badges: Vec<(usize, crate::ui::Rect, crate::ui::BadgeIcon)>,
     }
 
     impl crate::ui::Painter for Ink {
@@ -1129,5 +1417,9 @@ mod tests {
         }
 
         fn text_centered(&mut self, _: crate::ui::Point, _: &str, _: f32, _: crate::ui::Color) {}
+
+        fn badge(&mut self, card: usize, hit: crate::ui::Rect, icon: crate::ui::BadgeIcon) {
+            self.badges.push((card, hit, icon));
+        }
     }
 }
