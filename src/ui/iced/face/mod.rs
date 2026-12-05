@@ -966,10 +966,11 @@ mod tests {
             decay,
             tone,
             sensitivity,
+            slice_position,
             tempo,
             output
         );
-        int!(pitch, bars, seed, beat, groove);
+        int!(pitch, slice_shift, bars, seed, beat, groove);
     }
 
     struct Fixture {
@@ -1055,8 +1056,8 @@ mod tests {
         let mut fx = fixture();
         render_editor(&mut fx.editor, &fx.chrome);
         let log = fx.chrome.log.borrow();
-        assert_eq!(log.knobs, 15);
-        assert_eq!(log.groups, vec![5, 4, 4, 1, 1]);
+        assert_eq!(log.knobs, 17);
+        assert_eq!(log.groups, vec![5, 4, 4, 3, 1]);
         assert_eq!(
             log.buttons,
             vec![
@@ -1077,11 +1078,13 @@ mod tests {
             fx.params.decay.value(),
             fx.params.tone.value(),
             fx.params.sensitivity.value(),
+            fx.params.slice_position.value(),
             fx.params.tempo.value(),
             fx.params.output.value(),
         ];
         let ints = [
             fx.params.pitch.value(),
+            fx.params.slice_shift.value(),
             fx.params.bars.value(),
             fx.params.seed.value(),
             fx.params.beat.value(),
@@ -1101,8 +1104,8 @@ mod tests {
             }
             render_editor(&mut fx.editor, &fx.chrome);
             let log = fx.chrome.log.borrow();
-            assert_eq!(log.knobs, 15, "density={density} sound={sound} sync={sync}");
-            assert_eq!(log.groups, vec![5, 4, 4, 1, 1]);
+            assert_eq!(log.knobs, 17, "density={density} sound={sound} sync={sync}");
+            assert_eq!(log.groups, vec![5, 4, 4, 3, 1]);
         }
         assert_eq!(
             [
@@ -1112,6 +1115,7 @@ mod tests {
                 fx.params.decay.value(),
                 fx.params.tone.value(),
                 fx.params.sensitivity.value(),
+                fx.params.slice_position.value(),
                 fx.params.tempo.value(),
                 fx.params.output.value(),
             ],
@@ -1120,6 +1124,7 @@ mod tests {
         assert_eq!(
             [
                 fx.params.pitch.value(),
+                fx.params.slice_shift.value(),
                 fx.params.bars.value(),
                 fx.params.seed.value(),
                 fx.params.beat.value(),

@@ -593,7 +593,7 @@ impl SonomoriEditor {
         });
 
         ui.bento_row(|ui| {
-            ui.bento_card(5, "Sound", "", |ui| {
+            ui.bento_card(4, "Sound", "", |ui| {
                 ui.knob_row(|ui| {
                     ui.param_knob("Pitch", &params.pitch, setter);
                     ui.param_knob("Decay", &params.decay, setter);
@@ -601,11 +601,15 @@ impl SonomoriEditor {
                     ui.param_knob("Variation", &params.sound_var, setter);
                 });
             });
-            ui.bento_group(4, |ui| {
-                ui.bento_card(1, "Slice", "", |ui| {
-                    ui.param_knob("Sensitivity", &params.sensitivity, setter);
+            ui.bento_group(5, |ui| {
+                ui.bento_card(3, "Slice", "", |ui| {
+                    ui.knob_row(|ui| {
+                        ui.param_knob("Sensitivity", &params.sensitivity, setter);
+                        ui.param_knob("Position", &params.slice_position, setter);
+                        ui.param_knob("Shift", &params.slice_shift, setter);
+                    });
                 });
-                ui.bento_card(1, "Output", "", |ui| {
+                ui.bento_card(2, "Output", "", |ui| {
                     ui.param_knob("Gain", &params.output, setter);
                     let meter = self.shared.meter.load(Ordering::Relaxed);
                     let db = if meter > 1.0e-8 {

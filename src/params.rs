@@ -14,6 +14,7 @@ use crate::session::DEFAULT_BPM;
 
 pub const SEED_MIN: i32 = 1;
 pub const SEED_MAX: i32 = 999_999;
+pub const SLICE_SHIFT_MAX: i32 = 16;
 
 #[derive(Params)]
 pub struct SonomoriParams {
@@ -37,6 +38,10 @@ pub struct SonomoriParams {
     pub tone: FloatParam,
     #[id = "sensitivity"]
     pub sensitivity: FloatParam,
+    #[id = "slice_position"]
+    pub slice_position: FloatParam,
+    #[id = "slice_shift"]
+    pub slice_shift: IntParam,
     #[id = "bars"]
     pub bars: IntParam,
     #[id = "beat"]
@@ -80,6 +85,15 @@ impl Default for SonomoriParams {
             .with_unit(" st"),
             tone: percent_param("Tone", groove.tone),
             sensitivity: percent_param("Sensitivity", 0.45),
+            slice_position: macro_param("Slice Position"),
+            slice_shift: IntParam::new(
+                "Slice Shift",
+                0,
+                IntRange::Linear {
+                    min: 0,
+                    max: SLICE_SHIFT_MAX,
+                },
+            ),
             bars: IntParam::new(
                 "Bars",
                 groove.bars as i32,
@@ -171,9 +185,11 @@ impl SonomoriParams {
         hash = mix_float(hash, &self.decay);
         hash = mix_float(hash, &self.tone);
         hash = mix_float(hash, &self.sensitivity);
+        hash = mix_float(hash, &self.slice_position);
         hash = mix_float(hash, &self.tempo);
         hash = mix_float(hash, &self.output);
         hash = mix_int(hash, &self.pitch);
+        hash = mix_int(hash, &self.slice_shift);
         hash = mix_int(hash, &self.bars);
         hash = mix_int(hash, &self.beat);
         hash = mix_int(hash, &self.groove);
@@ -192,6 +208,8 @@ pub fn gen_params(params: &SonomoriParams) -> GenParams {
         decay: params.decay.value(),
         pitch: params.pitch.value() as f32,
         tone: params.tone.value(),
+        slice_position: params.slice_position.value(),
+        slice_shift: params.slice_shift.value().clamp(0, SLICE_SHIFT_MAX) as u16,
         bars: (params.bars.value() as usize).clamp(BARS_MIN, BARS_MAX),
         beat: Beat::from_index(params.beat.value()),
         groove: params.groove.value().clamp(0, grooves::COUNT as i32) as u16,
@@ -213,6 +231,8 @@ pub struct ParamValues {
     pub pitch: i32,
     pub tone: f32,
     pub sensitivity: f32,
+    pub slice_position: f32,
+    pub slice_shift: i32,
     pub bars: i32,
     pub beat: Beat,
     pub tempo: f32,
@@ -233,23 +253,25 @@ impl From<json::Error> for ReadError {
     }
 }
 
-const DENSITY: u16 = 1 << 0;
-const SYNCOPATION: u16 = 1 << 1;
-const SYMMETRY: u16 = 1 << 2;
-const PATTERN_VAR: u16 = 1 << 3;
-const SOUND_VAR: u16 = 1 << 4;
-const SWING: u16 = 1 << 5;
-const DECAY: u16 = 1 << 6;
-const PITCH: u16 = 1 << 7;
-const TONE: u16 = 1 << 8;
-const SENSITIVITY: u16 = 1 << 9;
-const BARS: u16 = 1 << 10;
-const BEAT: u16 = 1 << 11;
-const TEMPO: u16 = 1 << 12;
-const OUTPUT: u16 = 1 << 13;
-const SEED: u16 = 1 << 14;
-const GROOVE: u16 = 1 << 15;
-const ALL_PARAMS: u16 = DENSITY
+const DENSITY: u32 = 1 << 0;
+const SYNCOPATION: u32 = 1 << 1;
+const SYMMETRY: u32 = 1 << 2;
+const PATTERN_VAR: u32 = 1 << 3;
+const SOUND_VAR: u32 = 1 << 4;
+const SWING: u32 = 1 << 5;
+const DECAY: u32 = 1 << 6;
+const PITCH: u32 = 1 << 7;
+const TONE: u32 = 1 << 8;
+const SENSITIVITY: u32 = 1 << 9;
+const BARS: u32 = 1 << 10;
+const BEAT: u32 = 1 << 11;
+const TEMPO: u32 = 1 << 12;
+const OUTPUT: u32 = 1 << 13;
+const SEED: u32 = 1 << 14;
+const GROOVE: u32 = 1 << 15;
+const SLICE_POSITION: u32 = 1 << 16;
+const SLICE_SHIFT: u32 = 1 << 17;
+const ALL_PARAMS: u32 = DENSITY
     | SYNCOPATION
     | SYMMETRY
     | PATTERN_VAR
@@ -264,7 +286,9 @@ const ALL_PARAMS: u16 = DENSITY
     | TEMPO
     | OUTPUT
     | SEED
-    | GROOVE;
+    | GROOVE
+    | SLICE_POSITION
+    | SLICE_SHIFT;
 
 impl Default for ParamValues {
     fn default() -> Self {
@@ -285,6 +309,8 @@ impl ParamValues {
             pitch: params.pitch.value(),
             tone: params.tone.value(),
             sensitivity: params.sensitivity.value(),
+            slice_position: params.slice_position.value(),
+            slice_shift: params.slice_shift.value(),
             bars: params.bars.value(),
             beat: Beat::from_index(params.beat.value()),
             tempo: params.tempo.value(),
@@ -305,6 +331,8 @@ impl ParamValues {
         set_int(setter, &params.pitch, self.pitch);
         set_float(setter, &params.tone, self.tone);
         set_float(setter, &params.sensitivity, self.sensitivity);
+        set_float(setter, &params.slice_position, self.slice_position);
+        set_int(setter, &params.slice_shift, self.slice_shift);
         set_int(setter, &params.bars, self.bars);
         set_int(setter, &params.beat, self.beat.index());
         set_float(setter, &params.tempo, self.tempo);
@@ -334,6 +362,11 @@ impl ParamValues {
                 "    \"sensitivity\": {}",
                 json::format_number(self.sensitivity)
             ),
+            format!(
+                "    \"slice_position\": {}",
+                json::format_number(self.slice_position)
+            ),
+            format!("    \"slice_shift\": {}", self.slice_shift),
             format!("    \"bars\": {}", self.bars),
             format!("    \"beat\": \"{}\"", self.beat.label()),
             format!("    \"tempo\": {}", json::format_number(self.tempo)),
@@ -348,8 +381,8 @@ impl ParamValues {
     pub(crate) fn read(cursor: &mut Cursor<'_>) -> Result<Self, ReadError> {
         cursor.expect(b'{')?;
         let mut values = Self::default();
-        // Groove arrived after version 2. A file without it is a free pattern.
-        let mut seen = GROOVE;
+        // Groove and slice picking controls arrived after version 2.
+        let mut seen = GROOVE | SLICE_POSITION | SLICE_SHIFT;
         let mut invalid = false;
         cursor.object(|cursor, key| {
             match key {
@@ -392,6 +425,14 @@ impl ParamValues {
                 "sensitivity" => {
                     values.sensitivity = cursor.number()?;
                     seen |= SENSITIVITY;
+                }
+                "slice_position" => {
+                    values.slice_position = cursor.number()?;
+                    seen |= SLICE_POSITION;
+                }
+                "slice_shift" => {
+                    values.slice_shift = read_i32(cursor, &mut invalid)?;
+                    seen |= SLICE_SHIFT;
                 }
                 "bars" => {
                     values.bars = read_i32(cursor, &mut invalid)?;
@@ -445,6 +486,8 @@ impl ParamValues {
         self.pitch = self.pitch.clamp(-12, 12);
         self.tone = unit(self.tone);
         self.sensitivity = unit(self.sensitivity);
+        self.slice_position = macro_unit(self.slice_position);
+        self.slice_shift = self.slice_shift.clamp(0, SLICE_SHIFT_MAX);
         self.tempo = finite(self.tempo).clamp(40.0, 240.0);
         let quiet = util::db_to_gain(-24.0);
         let loud = util::db_to_gain(6.0);

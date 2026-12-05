@@ -82,6 +82,8 @@ pub struct GenParams {
     pub decay: f32,
     pub pitch: f32,
     pub tone: f32,
+    pub slice_position: f32,
+    pub slice_shift: u16,
     pub bars: usize,
     pub beat: Beat,
     /// Zero builds a free pattern from the seed. Any other value is a phrase.
@@ -101,6 +103,8 @@ pub fn cache_key(params: &GenParams) -> GenParams {
         decay: quantize_unit(params.decay),
         pitch: quantize_unit(params.pitch),
         tone: quantize_unit(params.tone),
+        slice_position: quantize_unit(params.slice_position),
+        slice_shift: params.slice_shift,
         bars: params.bars,
         beat: params.beat,
         groove: params.groove,
@@ -123,6 +127,8 @@ impl Default for GenParams {
             decay: 0.55,
             pitch: 0.0,
             tone: 0.78,
+            slice_position: 0.0,
+            slice_shift: 0,
             bars: 1,
             beat: Beat::FourFour,
             groove: 0,
@@ -156,7 +162,13 @@ pub fn generate_excluding(slices: &[SliceInfo], params: &GenParams, excluded: u6
         ..Pattern::default()
     };
 
-    let chosen = pick_allowed(slices, params.groove, excluded);
+    let chosen = pick_allowed(
+        slices,
+        params.groove,
+        params.slice_position,
+        params.slice_shift,
+        excluded,
+    );
     for lane in Lane::ALL {
         let index = lane.index();
         let lane_pattern = &mut pattern.lanes[index];
@@ -616,11 +628,17 @@ fn step_weight(lane: Lane, place: Place, density: f32, sync: f32) -> f32 {
 }
 
 /// Pick from the slices left after `excluded`, then map back to the full list.
-fn pick_allowed(slices: &[SliceInfo], groove: u16, excluded: u64) -> [usize; LANES] {
+fn pick_allowed(
+    slices: &[SliceInfo],
+    groove: u16,
+    slice_position: f32,
+    slice_shift: u16,
+    excluded: u64,
+) -> [usize; LANES] {
     let count = slices.len().min(MAX_SLICES);
     let excluded = excluded & crate::excluded::pickable(count);
     if excluded == 0 || excluded == crate::excluded::pickable(count) {
-        return pick_slices(slices, groove);
+        return pick_slices(slices, groove, slice_position, slice_shift);
     }
     let mut kept = [slices[0]; MAX_SLICES];
     let mut origin = [0usize; MAX_SLICES];
@@ -632,10 +650,15 @@ fn pick_allowed(slices: &[SliceInfo], groove: u16, excluded: u64) -> [usize; LAN
             n += 1;
         }
     }
-    pick_slices(&kept[..n], groove).map(|index| origin[index])
+    pick_slices(&kept[..n], groove, slice_position, slice_shift).map(|index| origin[index])
 }
 
-fn pick_slices(slices: &[SliceInfo], groove: u16) -> [usize; LANES] {
+fn pick_slices(
+    slices: &[SliceInfo],
+    groove: u16,
+    slice_position: f32,
+    slice_shift: u16,
+) -> [usize; LANES] {
     let count = slices.len().min(MAX_SLICES);
     if count == 0 {
         return [0; LANES];
@@ -649,25 +672,126 @@ fn pick_slices(slices: &[SliceInfo], groove: u16) -> [usize; LANES] {
     // A shaker or a tone has no kick/snare/hat split. Order those by how dark
     // they are, and let the phrase choose only the extra lane.
     if !features::distinct_roles(&slices[..count]) {
-        return spread_by_tone(&slices[..count], groove);
+        return spread_by_tone(&slices[..count], groove, slice_position, slice_shift);
     }
 
+    let weights = position_weights(&slices[..count], slice_position);
     let mut used = [false; MAX_SLICES];
     let mut chosen = [0usize; LANES];
+
+    if slice_shift == 0 {
+        for (lane, role) in LANE_ROLES {
+            let pick = best_unused(count, &used, |index| scores[index].of(role) * weights[index]);
+            used[pick] = true;
+            chosen[lane.index()] = pick;
+        }
+        let extra = Lane::Extra.index();
+        chosen[extra] = if groove == 0 {
+            best_unused(count, &used, |index| scores[index].best() * weights[index])
+        } else {
+            pick_top(count, &used, u32::from(groove), 903, |index| {
+                scores[index].best() * weights[index]
+            })
+        };
+        return chosen;
+    }
+
+    let max_pool = count.div_ceil(2).clamp(4, 8);
     for (lane, role) in LANE_ROLES {
-        let pick = best_unused(count, &used, |index| scores[index].of(role));
+        let pick = pick_shifted(count, &used, slice_shift, lane.index(), max_pool, |index| {
+            scores[index].of(role) * weights[index]
+        });
         used[pick] = true;
         chosen[lane.index()] = pick;
     }
     let extra = Lane::Extra.index();
-    chosen[extra] = if groove == 0 {
-        best_unused(count, &used, |index| scores[index].best())
-    } else {
-        pick_top(count, &used, u32::from(groove), 903, |index| {
-            scores[index].best()
-        })
-    };
+    chosen[extra] = pick_shifted(count, &used, slice_shift, extra, max_pool, |index| {
+        scores[index].best() * weights[index]
+    });
     chosen
+}
+
+/// Timeline bias for each slice. Neutral (`position == 0`) returns all `1.0`s.
+/// Negative favors the start of the sample; positive favors the end.
+fn position_weights(slices: &[SliceInfo], position: f32) -> [f32; MAX_SLICES] {
+    let mut weights = [1.0f32; MAX_SLICES];
+    let position = if position.is_finite() {
+        position.clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let count = slices.len().min(MAX_SLICES);
+    if position == 0.0 || count <= 1 {
+        return weights;
+    }
+
+    let mut first = usize::MAX;
+    let mut last = 0usize;
+    for slice in &slices[..count] {
+        first = first.min(slice.start);
+        last = last.max(slice.end);
+    }
+    let span = last.saturating_sub(first);
+    let strength = (position.abs() * 2.0).clamp(0.0, 1.0);
+
+    for (index, slice) in slices[..count].iter().enumerate() {
+        let t = if span > 0 {
+            let mid = slice.start.saturating_add(slice.end) / 2;
+            (mid.saturating_sub(first) as f32 / span as f32).clamp(0.0, 1.0)
+        } else {
+            index as f32 / (count - 1) as f32
+        };
+        let closeness = if position < 0.0 { 1.0 - t } else { t };
+        weights[index] = (1.0 - strength) + strength * (0.05 + 0.95 * closeness * closeness);
+    }
+    weights
+}
+
+/// Deterministic alternate pick from the top unused candidates for a lane.
+fn pick_shifted(
+    count: usize,
+    used: &[bool; MAX_SLICES],
+    shift: u16,
+    lane_index: usize,
+    max_pool: usize,
+    score_of: impl Fn(usize) -> f32,
+) -> usize {
+    let mut ranked = [0usize; MAX_SLICES];
+    let mut rem = 0usize;
+    for index in 0..count {
+        if !used[index] {
+            ranked[rem] = index;
+            rem += 1;
+        }
+    }
+    if rem == 0 {
+        return 0;
+    }
+    for index in 1..rem {
+        let mut cursor = index;
+        while cursor > 0 {
+            let current = ranked[cursor];
+            let previous = ranked[cursor - 1];
+            let current_score = score_of(current);
+            let previous_score = score_of(previous);
+            let higher = current_score > previous_score
+                || (current_score == previous_score && current < previous);
+            if !higher {
+                break;
+            }
+            ranked.swap(cursor, cursor - 1);
+            cursor -= 1;
+        }
+    }
+
+    let pool = rem.min(max_pool).max(1);
+    let rank = if lane_index == 0 {
+        (shift as usize) % pool
+    } else {
+        let h = hash01(u32::from(shift), 911 + lane_index as u32, count as u32);
+        ((h * pool as f32) as usize).min(pool - 1)
+    };
+    ranked[rank]
 }
 
 /// Highest unused score. An equal score keeps the earlier slice.
@@ -749,14 +873,57 @@ fn pick_top(
 
 /// Darkest slice on Low, brightest on High, the middle of what remains on Mid.
 /// Groove zero keeps the next darkest leftover. Any other groove picks among
-/// those leftovers.
-fn spread_by_tone(slices: &[SliceInfo], groove: u16) -> [usize; LANES] {
-    let count = slices.len();
+/// those leftovers. Non-zero `slice_position` narrows the pool toward the start
+/// or end of the file, and non-zero `slice_shift` steps through alternate sets.
+fn spread_by_tone(
+    slices: &[SliceInfo],
+    groove: u16,
+    slice_position: f32,
+    slice_shift: u16,
+) -> [usize; LANES] {
+    let count = slices.len().min(MAX_SLICES);
     let mut ranked = [0usize; MAX_SLICES];
-    for index in 0..count {
-        ranked[index] = index;
+    let mut active = count;
+
+    let pos = if slice_position.is_finite() {
+        slice_position.clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    if pos != 0.0 && count > LANES {
+        let weights = position_weights(slices, pos);
+        for index in 0..count {
+            ranked[index] = index;
+        }
+        for index in 1..count {
+            let mut cursor = index;
+            while cursor > 0 {
+                let current = ranked[cursor];
+                let previous = ranked[cursor - 1];
+                let higher = weights[current] > weights[previous]
+                    || (weights[current] == weights[previous]
+                        && if pos < 0.0 {
+                            current < previous
+                        } else {
+                            current > previous
+                        });
+                if !higher {
+                    break;
+                }
+                ranked.swap(cursor, cursor - 1);
+                cursor -= 1;
+            }
+        }
+        let strength = (pos.abs() * 2.0).clamp(0.0, 1.0);
+        let drop = ((count - LANES) as f32 * strength * 0.75).round() as usize;
+        active = count.saturating_sub(drop).clamp(LANES, count);
+    } else {
+        for index in 0..count {
+            ranked[index] = index;
+        }
     }
-    for index in 1..count {
+
+    for index in 1..active {
         let mut cursor = index;
         while cursor > 0 {
             let current = ranked[cursor];
@@ -774,19 +941,80 @@ fn spread_by_tone(slices: &[SliceInfo], groove: u16) -> [usize; LANES] {
     }
 
     let mut chosen = [ranked[0]; LANES];
-    if count == 1 {
+    if active == 1 {
         return chosen;
     }
     let mut used = [false; MAX_SLICES];
+    if slice_shift > 0 {
+        let low_pool = active.div_ceil(2).max(1);
+        let low = ranked[(slice_shift as usize) % low_pool];
+        chosen[Lane::Low.index()] = low;
+        used[low] = true;
+
+        let mut bright_candidates = [0usize; MAX_SLICES];
+        let mut bn = 0usize;
+        for slot in (0..active).rev() {
+            let index = ranked[slot];
+            if !used[index] {
+                bright_candidates[bn] = index;
+                bn += 1;
+            }
+        }
+        let high_pool = bn.min(active.div_ceil(2).max(1)).max(1);
+        let h_pick = ((hash01(u32::from(slice_shift), 912, active as u32) * high_pool as f32)
+            as usize)
+            .min(high_pool - 1);
+        let bright = bright_candidates[h_pick];
+        chosen[Lane::High.index()] = bright;
+        used[bright] = true;
+
+        let mut rest = [0usize; MAX_SLICES];
+        let mut n = 0usize;
+        for slot in 0..active {
+            let index = ranked[slot];
+            if !used[index] {
+                rest[n] = index;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            chosen[Lane::Mid.index()] = low;
+            chosen[Lane::Extra.index()] = bright;
+            return chosen;
+        }
+        let m_pick = ((hash01(u32::from(slice_shift), 913, active as u32) * n as f32) as usize)
+            .min(n - 1);
+        let mid = rest[m_pick];
+        chosen[Lane::Mid.index()] = mid;
+        used[mid] = true;
+
+        let mut leftovers = [0usize; MAX_SLICES];
+        let mut m = 0usize;
+        for slot in 0..n {
+            if !used[rest[slot]] {
+                leftovers[m] = rest[slot];
+                m += 1;
+            }
+        }
+        if m == 0 {
+            chosen[Lane::Extra.index()] = mid;
+            return chosen;
+        }
+        let e_pick = ((hash01(u32::from(slice_shift), 914, active as u32) * m as f32) as usize)
+            .min(m - 1);
+        chosen[Lane::Extra.index()] = leftovers[e_pick];
+        return chosen;
+    }
+
     chosen[Lane::Low.index()] = ranked[0];
     used[ranked[0]] = true;
-    let bright = ranked[count - 1];
+    let bright = ranked[active - 1];
     chosen[Lane::High.index()] = bright;
     used[bright] = true;
 
     let mut rest = [0usize; MAX_SLICES];
     let mut n = 0usize;
-    for slot in 0..count {
+    for slot in 0..active {
         let index = ranked[slot];
         if !used[index] {
             rest[n] = index;
@@ -1900,5 +2128,140 @@ mod tests {
             changed_steps > 0,
             "high variation left every library groove's hit positions unchanged"
         );
+    }
+
+    #[test]
+    fn slice_position_pulls_picks_toward_start_or_end() {
+        // Two identical kits: indices 0..4 at the start, indices 8..12 at the end.
+        let mut slices = Vec::new();
+        for i in 0..12 {
+            let role = i % 4;
+            let (low, mid, high, brightness) = match role {
+                0 => (0.85, 0.12, 0.03, 0.10),
+                1 => (0.10, 0.72, 0.18, 0.45),
+                2 => (0.04, 0.16, 0.80, 0.90),
+                _ => (0.30, 0.45, 0.25, 0.40),
+            };
+            slices.push(SliceInfo {
+                start: i * 10_000,
+                end: (i + 1) * 10_000,
+                brightness,
+                punch: 3.5,
+                norm_gain: 1.0,
+                low_ratio: low,
+                mid_ratio: mid,
+                high_ratio: high,
+                seconds: 0.22,
+                attack: 0.04,
+            });
+        }
+
+        let early = generate(
+            &slices,
+            &GenParams {
+                slice_position: -0.5,
+                ..GenParams::default()
+            },
+        );
+        let late = generate(
+            &slices,
+            &GenParams {
+                slice_position: 0.5,
+                ..GenParams::default()
+            },
+        );
+        let early_sum: usize = early.lanes.iter().map(|l| l.slice).sum();
+        let late_sum: usize = late.lanes.iter().map(|l| l.slice).sum();
+        assert!(
+            early_sum < late_sum,
+            "early picks {early_sum} should sit earlier than late picks {late_sum}"
+        );
+    }
+
+    #[test]
+    fn slice_shift_picks_distinct_kits_and_zero_matches_default() {
+        let slices = dummy_slices(12);
+        let base = generate(&slices, &GenParams::default());
+        let explicit_default = generate(
+            &slices,
+            &GenParams {
+                slice_position: 0.0,
+                slice_shift: 0,
+                ..GenParams::default()
+            },
+        );
+        assert_eq!(base, explicit_default);
+
+        let base_picks: [usize; LANES] = std::array::from_fn(|i| base.lanes[i].slice);
+        let mut distinct = std::collections::HashSet::new();
+        distinct.insert(base_picks);
+        for shift in 1..=16u16 {
+            let shifted = generate(
+                &slices,
+                &GenParams {
+                    slice_shift: shift,
+                    ..GenParams::default()
+                },
+            );
+            let picks: [usize; LANES] = std::array::from_fn(|i| shifted.lanes[i].slice);
+            // All 4 lanes should pick distinct slices when 12 slices are available.
+            let unique_lanes: std::collections::HashSet<usize> = picks.into_iter().collect();
+            assert_eq!(unique_lanes.len(), LANES, "shift {shift} reused a slice: {picks:?}");
+            distinct.insert(picks);
+        }
+        assert!(
+            distinct.len() >= 8,
+            "expected varied kits across shifts, only got {}",
+            distinct.len()
+        );
+    }
+
+    #[test]
+    fn uniform_sound_responds_to_slice_position_and_shift() {
+        // Uniform slices (no distinct roles -> spread_by_tone path).
+        let slices: Vec<SliceInfo> = (0..12)
+            .map(|i| SliceInfo {
+                start: i * 10_000,
+                end: (i + 1) * 10_000,
+                brightness: 0.30 + (i % 4) as f32 * 0.01,
+                punch: 1.5,
+                norm_gain: 1.0,
+                low_ratio: 0.34 + (i % 4) as f32 * 0.01,
+                mid_ratio: 0.33,
+                high_ratio: 0.33 - (i % 4) as f32 * 0.01,
+                seconds: 0.25,
+                attack: 0.08,
+            })
+            .collect();
+
+        let early = generate(
+            &slices,
+            &GenParams {
+                slice_position: -0.5,
+                ..GenParams::default()
+            },
+        );
+        let late = generate(
+            &slices,
+            &GenParams {
+                slice_position: 0.5,
+                ..GenParams::default()
+            },
+        );
+        let early_sum: usize = early.lanes.iter().map(|l| l.slice).sum();
+        let late_sum: usize = late.lanes.iter().map(|l| l.slice).sum();
+        assert!(early_sum < late_sum, "early {early_sum} vs late {late_sum}");
+
+        let base = generate(&slices, &GenParams::default());
+        let shifted = generate(
+            &slices,
+            &GenParams {
+                slice_shift: 1,
+                ..GenParams::default()
+            },
+        );
+        let base_picks: [usize; LANES] = std::array::from_fn(|i| base.lanes[i].slice);
+        let shifted_picks: [usize; LANES] = std::array::from_fn(|i| shifted.lanes[i].slice);
+        assert_ne!(base_picks, shifted_picks);
     }
 }

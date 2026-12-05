@@ -222,6 +222,8 @@ mod tests {
         params.pitch = -7;
         params.tone = 0.3;
         params.sensitivity = 0.9;
+        params.slice_position = -0.3;
+        params.slice_shift = 5;
         params.bars = 1;
         params.beat = Beat::FourFour;
         params.tempo = 88.0;
@@ -248,6 +250,8 @@ mod tests {
         assert_eq!(values.pitch, -7);
         close(values.tone, 0.3);
         close(values.sensitivity, 0.9);
+        close(values.slice_position, -0.3);
+        assert_eq!(values.slice_shift, 5);
         close(values.tempo, 88.0);
         close(values.output, 0.5);
         assert_eq!(values.seed, 77);
@@ -263,6 +267,21 @@ mod tests {
         assert!(!text.contains("groove"), "{text}");
         let loaded = from_json(&text).unwrap();
         assert_eq!(loaded.params.unwrap().groove, 0);
+    }
+
+    #[test]
+    fn a_file_without_slice_controls_keeps_their_defaults() {
+        let pattern = Pattern::default();
+        let text = to_json(&pattern, &ParamValues::default())
+            .unwrap()
+            .replace(",\n    \"slice_position\": 0", "")
+            .replace(",\n    \"slice_shift\": 0", "");
+        assert!(!text.contains("slice_position"), "{text}");
+        assert!(!text.contains("slice_shift"), "{text}");
+        let loaded = from_json(&text).unwrap();
+        let values = loaded.params.unwrap();
+        close(values.slice_position, 0.0);
+        assert_eq!(values.slice_shift, 0);
     }
 
     #[test]
