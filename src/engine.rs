@@ -94,7 +94,7 @@ pub struct Audio<'a> {
     pub right: &'a [f32],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preview {
     pub start: usize,
     pub end: usize,

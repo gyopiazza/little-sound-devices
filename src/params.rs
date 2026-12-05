@@ -64,6 +64,9 @@ pub struct SonomoriParams {
     /// Slices taken out of the pick, by start frame. See `crate::excluded`.
     #[persist = "excluded_slices"]
     pub excluded_slices: Mutex<String>,
+    /// Slices locked to a lane, by frame range. See `crate::locked`.
+    #[persist = "locked_slices"]
+    pub locked_slices: Mutex<String>,
 }
 
 impl Default for SonomoriParams {
@@ -167,6 +170,7 @@ impl Default for SonomoriParams {
             sample_path: Mutex::new(String::new()),
             pattern_edits: Mutex::new(String::new()),
             excluded_slices: Mutex::new(String::new()),
+            locked_slices: Mutex::new(String::new()),
         }
     }
 }

@@ -6,6 +6,7 @@ mod excluded;
 mod features;
 mod grooves;
 mod json;
+mod locked;
 mod params;
 mod pattern;
 mod profile;
@@ -26,6 +27,7 @@ use editor::SonomoriEditor;
 use edits::PatternEdits;
 use engine::{Audio, Engine, Preview};
 use excluded::Excluded;
+use locked::Locked;
 use params::{SonomoriParams, gen_params};
 use pattern::{GenParams, cache_key};
 use score::{MAX_STEPS, Pattern, cursor_f32, step_at, step_cursor};
@@ -45,7 +47,7 @@ pub struct Sonomori {
     editor_state: Arc<ui::EditorState>,
     repaint_notifier: ui::Repaint,
     initial_editor: Option<SonomoriEditor>,
-    preview_rx: rtrb::Consumer<u32>,
+    preview_rx: rtrb::Consumer<Preview>,
     snapshot_tx: triple_buffer::Input<Snapshot>,
     engine: Engine,
     /// Groove from the seed, before click overrides.
@@ -55,11 +57,15 @@ pub struct Sonomori {
     edits: PatternEdits,
     pattern_edit_src: String,
     rebuild_playing: bool,
-    pattern_key: Option<(Option<u64>, usize, GenParams, u64)>,
+    pattern_key: Option<(Option<u64>, usize, GenParams, u64, u64)>,
     excluded: Excluded,
     excluded_src: String,
     /// Bumps when `excluded` changes, so the pattern key sees it.
     excluded_serial: u64,
+    locked: Locked,
+    locked_src: String,
+    /// Bumps when `locked` changes, so the pattern key sees it.
+    locked_serial: u64,
     beats: BeatCursor,
     attempted_path: String,
     /// Bumps when the pattern is rebuilt, so the editor can wake without a
@@ -98,6 +104,9 @@ impl Default for Sonomori {
             excluded: Excluded::default(),
             excluded_src: String::new(),
             excluded_serial: 0,
+            locked: Locked::default(),
+            locked_src: String::new(),
+            locked_serial: 0,
             beats: BeatCursor::default(),
             attempted_path: String::new(),
             pattern_serial: 0,
@@ -132,6 +141,19 @@ impl Sonomori {
         drop(guard);
         self.excluded = Excluded::from_persist(&self.excluded_src);
         self.excluded_serial = self.excluded_serial.wrapping_add(1);
+    }
+
+    fn poll_locked(&mut self) {
+        let Some(guard) = self.params.locked_slices.try_lock() else {
+            return;
+        };
+        if *guard == self.locked_src {
+            return;
+        }
+        self.locked_src.clone_from(&guard);
+        drop(guard);
+        self.locked = Locked::from_persist(&self.locked_src);
+        self.locked_serial = self.locked_serial.wrapping_add(1);
     }
 
     fn maybe_load_persisted(&mut self) {
@@ -231,13 +253,14 @@ impl Plugin for Sonomori {
             None => None,
         };
 
-        let mut preview_index = None;
-        while let Ok(index) = self.preview_rx.pop() {
-            preview_index = Some(index as usize);
+        let mut pending_preview = None;
+        while let Ok(preview) = self.preview_rx.pop() {
+            pending_preview = Some(preview);
         }
 
         self.poll_edits();
         self.poll_excluded();
+        self.poll_locked();
         let sensitivity = self.params.sensitivity.value();
         let generation = sample.map(|loaded| loaded.generation);
         let settings = cache_key(&gen_params(&self.params));
@@ -246,13 +269,15 @@ impl Plugin for Sonomori {
             sensitivity_bucket(sensitivity),
             settings,
             self.excluded_serial,
+            self.locked_serial,
         );
         if self.pattern_key != Some(key) {
             let slices = sample
                 .map(|loaded| loaded.slices(sensitivity))
                 .unwrap_or(&[]);
             let excluded = self.excluded.mask(slices);
-            self.generated = pattern::generate_excluding(slices, &settings, excluded);
+            self.generated =
+                pattern::generate_with_locks(slices, &settings, excluded, &self.locked);
             self.pattern_key = Some(key);
             self.rebuild_playing = true;
         }
@@ -296,15 +321,6 @@ impl Plugin for Sonomori {
         let channels = buffer.channels();
         let beats_per_sample = beats_from_samples(1.0, bpm, sample_rate as f64);
         let outputs = buffer.as_slice();
-        let preview = preview_index.and_then(|index| {
-            let slice = sample?.slices(sensitivity).get(index)?;
-            Some(Preview {
-                start: slice.start,
-                end: slice.end,
-                norm_gain: slice.norm_gain,
-            })
-        });
-        let pending_preview = preview;
         let audio = sample.map(|loaded| Audio {
             sample_rate: loaded.sample_rate,
             left: &loaded.left,

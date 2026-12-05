@@ -209,8 +209,8 @@ pub(super) struct MarksState {
     fingerprint: Cell<u64>,
     /// Slice card under the pointer. The page is not rebuilt for this.
     hover: Option<usize>,
-    /// The pointer is on the hovered card's badge.
-    on_badge: bool,
+    /// Index in `marks` of the badge under the pointer, if any.
+    hot_badge: Option<usize>,
     /// Click flash. It eases from above the hover lift down to the hover lift.
     flash: Option<Flash>,
 }
@@ -226,8 +226,9 @@ const HOVER_LIFT: f32 = 0.10;
 const PRESS_LIFT: f32 = 0.24;
 const FLASH_DURATION: Duration = Duration::from_millis(180);
 
-/// Badge disc diameter, in points. It does not scale with the canvas X.
-const BADGE_SIZE: f32 = 15.0;
+/// Badge disc diameter, in points. Even integer so `cx - half` stays on the
+/// pixel grid and the circular quad and vector glyph share one exact center.
+const BADGE_SIZE: f32 = 16.0;
 const BADGE_GLYPH: f32 = 13.0;
 const BADGE_FILL: Color = Color::rgba(14, 15, 18, 210);
 const BADGE_FILL_HOT: Color = Color::rgba(236, 236, 240, 245);
@@ -269,21 +270,21 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
         let content = content_bounds(bounds, self.live.as_ref());
         match event {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => {
-                let (hover, on_badge) =
+                let (hover, hot_badge) =
                     pointer_target(&self.marks, self.virtual_w, content, cursor, state.hover);
-                if state.hover == hover && state.on_badge == on_badge {
+                if state.hover == hover && state.hot_badge == hot_badge {
                     return None;
                 }
                 state.hover = hover;
-                state.on_badge = on_badge;
+                state.hot_badge = hot_badge;
                 Some(canvas::Action::request_redraw())
             }
             iced::Event::Mouse(iced::mouse::Event::CursorLeft) => {
-                if state.hover.is_none() {
+                if state.hover.is_none() && state.hot_badge.is_none() {
                     return None;
                 }
                 state.hover = None;
-                state.on_badge = false;
+                state.hot_badge = None;
                 Some(canvas::Action::request_redraw())
             }
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
@@ -295,13 +296,13 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
                     return None;
                 }
                 state.armed = true;
-                let (hover, on_badge) =
+                let (hover, hot_badge) =
                     pointer_target(&self.marks, self.virtual_w, content, cursor, state.hover);
                 state.hover = hover;
-                state.on_badge = on_badge;
+                state.hot_badge = hot_badge;
                 // A badge press is not a preview, so the card does not flash.
                 if let Some(card) = hover
-                    && !on_badge
+                    && hot_badge.is_none()
                 {
                     state.flash = Some(Flash {
                         card,
@@ -510,9 +511,18 @@ fn card_at(
     None
 }
 
-/// Badge hit area of slice card `card`, in virtual X and points.
-fn badge_of(marks: &[Mark], card: usize) -> Option<(f32, f32, f32, f32)> {
-    marks.iter().find_map(|mark| match mark {
+/// Badge mark index on slice card `card` that contains the cursor, if any.
+fn badge_at(
+    marks: &[Mark],
+    card: usize,
+    virtual_w: f32,
+    bounds: Rectangle,
+    cursor: iced::mouse::Cursor,
+) -> Option<usize> {
+    let position = cursor.position()?;
+    let px = unscale_x(virtual_w, bounds.width, position.x - bounds.x);
+    let py = position.y - bounds.y;
+    marks.iter().enumerate().find_map(|(index, mark)| match mark {
         Mark::Badge {
             card: owner,
             x,
@@ -520,39 +530,31 @@ fn badge_of(marks: &[Mark], card: usize) -> Option<(f32, f32, f32, f32)> {
             w,
             h,
             ..
-        } if *owner == card => Some((*x, *y, *w, *h)),
+        } if *owner == card && px >= *x && px <= *x + *w && py >= *y && py <= *y + *h => {
+            Some(index)
+        }
         _ => None,
     })
 }
 
-/// Card under the pointer and whether the pointer is on its badge. A badge
-/// centered on a narrow card hangs past its edges; while the pointer stays on
-/// it, the card that showed it keeps the hover.
+/// Card under the pointer and the mark index of any badge under the pointer.
+/// A badge centered on a narrow card hangs past its edges; while the pointer
+/// stays on it, the card that showed it keeps the hover.
 fn pointer_target(
     marks: &[Mark],
     virtual_w: f32,
     bounds: Rectangle,
     cursor: iced::mouse::Cursor,
     current: Option<usize>,
-) -> (Option<usize>, bool) {
-    let on = |card: usize| {
-        let Some(position) = cursor.position() else {
-            return false;
-        };
-        let Some((left, top, w, h)) = badge_of(marks, card) else {
-            return false;
-        };
-        let x = unscale_x(virtual_w, bounds.width, position.x - bounds.x);
-        let y = position.y - bounds.y;
-        x >= left && x <= left + w && y >= top && y <= top + h
-    };
+) -> (Option<usize>, Option<usize>) {
     if let Some(card) = current
-        && on(card)
+        && let Some(badge) = badge_at(marks, card, virtual_w, bounds, cursor)
     {
-        return (Some(card), true);
+        return (Some(card), Some(badge));
     }
     let hover = card_at(marks, virtual_w, bounds, cursor);
-    (hover, hover.is_some_and(on))
+    let badge = hover.and_then(|card| badge_at(marks, card, virtual_w, bounds, cursor));
+    (hover, badge)
 }
 
 fn cell_lift(card: usize, hover: Option<usize>, flash: Option<&Flash>, now: Instant) -> f32 {
@@ -598,7 +600,7 @@ fn record_marks(
     now: Instant,
 ) {
     let mut card = 0usize;
-    for mark in marks {
+    for (mark_index, mark) in marks.iter().enumerate() {
         match mark {
             Mark::Fill {
                 x,
@@ -665,12 +667,15 @@ fn record_marks(
                 h,
                 icon,
             } => {
-                if state.hover != Some(*owner) {
+                // Locked badges stay visible even when not hovered so the user
+                // can see at a glance which slices are pinned.
+                let visible = *icon == BadgeIcon::Lock || state.hover == Some(*owner);
+                if !visible {
                     continue;
                 }
-                let cx = content.x + scale_x(virtual_w, content.width, *x + *w * 0.5);
-                let cy = content.y + *y + *h * 0.5;
-                let (fill, ink) = if state.on_badge {
+                let cx = (content.x + scale_x(virtual_w, content.width, *x + *w * 0.5)).round();
+                let cy = (content.y + *y + *h * 0.5).round();
+                let (fill, ink) = if state.hot_badge == Some(mark_index) {
                     (BADGE_FILL_HOT, BADGE_INK_HOT)
                 } else {
                     (BADGE_FILL, BADGE_INK)
@@ -683,22 +688,15 @@ fn record_marks(
     }
 }
 
-/// The cross is the plus turned: neither is a font glyph, so both share one
-/// stroke weight and stay centered on the disc.
+/// Paints a Phosphor badge glyph centered on the circular badge disc.
 fn record_badge_glyph(cx: f32, cy: f32, icon: BadgeIcon, ink: Color) {
-    let arm = BADGE_GLYPH * 0.30;
-    let weight = 1.5;
-    match icon {
-        BadgeIcon::Restore => {
-            scene::quad(cx - arm, cy - weight * 0.5, arm * 2.0, weight, 0.5, ink);
-            scene::quad(cx - weight * 0.5, cy - arm, weight, arm * 2.0, 0.5, ink);
-        }
-        BadgeIcon::Exclude => {
-            let reach = (arm - weight * 0.25) * std::f32::consts::FRAC_1_SQRT_2;
-            scene::stroke(cx - reach, cy - reach, cx + reach, cy + reach, weight, ink);
-            scene::stroke(cx - reach, cy + reach, cx + reach, cy - reach, weight, ink);
-        }
-    }
+    let glyph = match icon {
+        BadgeIcon::Exclude => super::kit::Icon::Exclude,
+        BadgeIcon::Restore => super::kit::Icon::Restore,
+        BadgeIcon::Lock => super::kit::Icon::Lock,
+        BadgeIcon::Unlock => super::kit::Icon::Unlock,
+    };
+    scene::icon(cx, cy, BADGE_GLYPH * 0.86, glyph, ink);
 }
 
 fn record_stroke(x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
@@ -897,12 +895,12 @@ mod tests {
                 current,
             )
         };
-        assert_eq!(target(50.0, 50.0, None), (Some(1), false));
-        assert_eq!(target(90.0, 15.0, Some(1)), (Some(1), true));
+        assert_eq!(target(50.0, 50.0, None), (Some(1), None));
+        assert_eq!(target(90.0, 15.0, Some(1)), (Some(1), Some(3)));
         // Overhanging part of card 0's badge sits over card 1; while card 0 is
         // already hovered, the pointer stays on card 0's badge.
-        assert_eq!(target(16.0, 15.0, Some(0)), (Some(0), true));
+        assert_eq!(target(16.0, 15.0, Some(0)), (Some(0), Some(2)));
         // Without prior hover on card 0, card 1 owns that point.
-        assert_eq!(target(16.0, 15.0, None), (Some(1), false));
+        assert_eq!(target(16.0, 15.0, None), (Some(1), None));
     }
 }

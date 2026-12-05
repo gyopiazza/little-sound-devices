@@ -151,15 +151,24 @@ pub enum ButtonShape {
 pub enum Icon {
     Play,
     Stop,
+    Import,
+    Randomize,
+    Undo,
+    Save,
+    Load,
 }
 
-/// Glyph on a slice card's hover badge.
+/// Glyph on a slice card's badge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadgeIcon {
     /// Take the slice out of the pick.
     Exclude,
     /// Put an excluded slice back.
     Restore,
+    /// Slice is locked; clicking unlocks it.
+    Lock,
+    /// Selected slice is unlocked; clicking locks it.
+    Unlock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,10 +188,20 @@ pub struct Button<'a> {
 }
 
 impl<'a> Button<'a> {
+    #[allow(dead_code)]
     pub const fn rect(label: &'a str) -> Self {
         Self {
             shape: ButtonShape::Rect,
             content: ButtonContent::Text(label),
+            enabled: true,
+            active: false,
+        }
+    }
+
+    pub const fn rect_icon_text(icon: Icon, label: &'a str) -> Self {
+        Self {
+            shape: ButtonShape::Rect,
+            content: ButtonContent::IconText(icon, label),
             enabled: true,
             active: false,
         }

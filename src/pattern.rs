@@ -144,7 +144,19 @@ pub fn generate(slices: &[SliceInfo], params: &GenParams) -> Pattern {
 /// `excluded` has bit `i` set for each slice the user took out of the pick.
 /// Lanes choose among the rest exactly as they would if those slices were
 /// never found. When every slice is out, the mask is ignored.
+#[cfg(test)]
 pub fn generate_excluding(slices: &[SliceInfo], params: &GenParams, excluded: u64) -> Pattern {
+    generate_with_locks(slices, params, excluded, &crate::locked::Locked::default())
+}
+
+/// Generates a pattern while pinning any locked lanes to their exact frame
+/// range and avoiding overlapping slices when picking for unlocked lanes.
+pub fn generate_with_locks(
+    slices: &[SliceInfo],
+    params: &GenParams,
+    excluded: u64,
+    locked: &crate::locked::Locked,
+) -> Pattern {
     let bars = params.bars.clamp(BARS_MIN, BARS_MAX);
     let beat = params.beat;
     let steps_per_bar = beat.steps_per_bar().max(1);
@@ -162,21 +174,39 @@ pub fn generate_excluding(slices: &[SliceInfo], params: &GenParams, excluded: u6
         ..Pattern::default()
     };
 
+    let all_pickable = crate::excluded::pickable(slices.len());
+    let combined = excluded | locked.overlap_mask(slices);
+    let pick_excluded = if (combined & all_pickable) == all_pickable {
+        excluded
+    } else {
+        combined
+    };
+
     let chosen = pick_allowed(
         slices,
         params.groove,
         params.slice_position,
         params.slice_shift,
-        excluded,
+        pick_excluded,
     );
     for lane in Lane::ALL {
         let index = lane.index();
         let lane_pattern = &mut pattern.lanes[index];
-        let slice = slices.get(chosen[index]);
-        lane_pattern.slice = chosen[index];
-        lane_pattern.start = slice.map(|slice| slice.start).unwrap_or(0);
-        lane_pattern.end = slice.map(|slice| slice.end).unwrap_or(0);
-        lane_pattern.norm_gain = slice.map(|slice| slice.norm_gain).unwrap_or(1.0);
+        if let Some(lock) = locked.get(lane) {
+            lane_pattern.slice = slices
+                .iter()
+                .position(|s| s.start == lock.start && s.end == lock.end)
+                .unwrap_or(0);
+            lane_pattern.start = lock.start;
+            lane_pattern.end = lock.end;
+            lane_pattern.norm_gain = lock.norm_gain;
+        } else {
+            let slice = slices.get(chosen[index]);
+            lane_pattern.slice = chosen[index];
+            lane_pattern.start = slice.map(|slice| slice.start).unwrap_or(0);
+            lane_pattern.end = slice.map(|slice| slice.end).unwrap_or(0);
+            lane_pattern.norm_gain = slice.map(|slice| slice.norm_gain).unwrap_or(1.0);
+        }
         lane_pattern.gain = lane_gain(lane);
         lane_pattern.pitch = lane_pitch(params.seed, lane, params.pitch, sound_var);
         lane_pattern.decay = lane_decay(params.seed, lane, params.decay, sound_var);
@@ -1251,6 +1281,60 @@ mod tests {
         assert_eq!(generate_excluding(&slices, &params, 0), free);
         // A mask over every slice is ignored rather than leaving lanes empty.
         assert_eq!(generate_excluding(&slices, &params, u64::MAX), free);
+    }
+
+    #[test]
+    fn a_locked_slice_survives_position_shift_and_sensitivity_changes() {
+        let slices = vec![
+            role_slice(0, 0.86, 0.10, 0.04, 0.30, 0.08),
+            role_slice(1, 0.80, 0.14, 0.06, 0.28, 0.10),
+            role_slice(2, 0.12, 0.55, 0.33, 0.16, 0.45),
+            role_slice(3, 0.08, 0.50, 0.42, 0.14, 0.50),
+            role_slice(4, 0.04, 0.16, 0.80, 0.04, 0.85),
+            role_slice(5, 0.05, 0.20, 0.75, 0.05, 0.80),
+            role_slice(6, 0.22, 0.48, 0.30, 0.20, 0.40),
+        ];
+        let base = GenParams::default();
+        let initial = generate(&slices, &base);
+        let pinned = crate::locked::LockedSlice {
+            start: initial.lanes[LANE_LOW].start,
+            end: initial.lanes[LANE_LOW].end,
+            norm_gain: initial.lanes[LANE_LOW].norm_gain,
+        };
+        let mut locked = crate::locked::Locked::default();
+        locked.lock(Lane::Low, pinned);
+
+        // Altering Position and Shift must not move the locked lane.
+        let moved = GenParams {
+            slice_position: 1.0,
+            slice_shift: 5,
+            ..base
+        };
+        let with_lock = generate_with_locks(&slices, &moved, 0, &locked);
+        assert_eq!(with_lock.lanes[LANE_LOW].start, pinned.start);
+        assert_eq!(with_lock.lanes[LANE_LOW].end, pinned.end);
+        // No unlocked lane should steal the locked slice.
+        for lane in [LANE_MID, LANE_HIGH, LANE_EXTRA] {
+            assert!(
+                !pinned.overlaps(with_lock.lanes[lane].start, with_lock.lanes[lane].end),
+                "unlocked lane {lane} overlapped locked Low slice"
+            );
+        }
+
+        // Altering Sensitivity (a different slice list without slice 0) still keeps Low pinned.
+        let resliced = &slices[2..];
+        let after_sensitivity = generate_with_locks(resliced, &moved, 0, &locked);
+        assert_eq!(after_sensitivity.lanes[LANE_LOW].start, pinned.start);
+        assert_eq!(after_sensitivity.lanes[LANE_LOW].end, pinned.end);
+
+        // Unlocking lets the algorithm select another slice as normal.
+        locked.unlock(Lane::Low);
+        let unlocked = generate_with_locks(resliced, &moved, 0, &locked);
+        assert_ne!(unlocked.lanes[LANE_LOW].start, pinned.start);
+        assert_eq!(
+            unlocked.lanes[LANE_LOW].start,
+            generate(resliced, &moved).lanes[LANE_LOW].start
+        );
     }
 
     #[test]

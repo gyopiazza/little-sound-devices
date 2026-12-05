@@ -11,6 +11,8 @@
 
 use std::cell::Cell;
 
+use nice_plug_iced::iced::advanced::graphics::text::Paragraph;
+use nice_plug_iced::iced::advanced::text::{self, Paragraph as _};
 use nice_plug_iced::iced::alignment::Vertical;
 use nice_plug_iced::iced::border::Radius;
 use nice_plug_iced::iced::widget::canvas::{self, Cache, LineCap, LineJoin, Path, Stroke};
@@ -20,6 +22,7 @@ use nice_plug_iced::iced::{
 };
 
 use super::hole;
+use super::icon::{self, Icon};
 use super::tokens::{
     BUTTON_FACE_STROKE, BUTTON_ICON_GAP, BUTTON_ICON_SIZE, BUTTON_PAD_X, BUTTON_RECT_HOLE_HEIGHT,
     BUTTON_RECT_RADIUS, BUTTON_RING, BUTTON_ROUND_HOLE, BUTTON_SHADOW_PAD, BUTTON_TEXT_SIZE,
@@ -31,13 +34,6 @@ use super::tokens::{
 pub(in crate::ui::iced) enum ButtonShape {
     Round,
     Rect,
-}
-
-/// Vector glyph centered inside a button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui::iced) enum Icon {
-    Play,
-    Stop,
 }
 
 /// What sits on the button face: text, an icon, or both side by side.
@@ -115,15 +111,29 @@ pub(super) fn widget_size(content: &ButtonContent, shape: ButtonShape) -> Size {
 fn content_width(content: &ButtonContent) -> f32 {
     match content {
         ButtonContent::Icon(_) => BUTTON_ICON_SIZE,
-        ButtonContent::Text(label) => estimate_text_width(label),
+        ButtonContent::Text(label) => measure_text_width(label),
         ButtonContent::IconText(_, label) => {
-            BUTTON_ICON_SIZE + BUTTON_ICON_GAP + estimate_text_width(label)
+            BUTTON_ICON_SIZE + BUTTON_ICON_GAP + measure_text_width(label)
         }
     }
 }
 
-fn estimate_text_width(label: &str) -> f32 {
-    label.chars().count() as f32 * BUTTON_TEXT_SIZE * 0.62
+fn measure_text_width(label: &str) -> f32 {
+    if label.is_empty() {
+        return 0.0;
+    }
+    let paragraph = Paragraph::with_text(text::Text {
+        content: label,
+        bounds: Size::INFINITE,
+        size: Pixels(BUTTON_TEXT_SIZE),
+        line_height: LineHeight::Relative(1.2),
+        font: iced::Font::default(),
+        align_x: Alignment::Left,
+        align_y: Vertical::Center,
+        shaping: Shaping::Basic,
+        wrapping: text::Wrapping::None,
+    });
+    paragraph.min_width()
 }
 
 struct Button<F> {
@@ -244,11 +254,7 @@ where
         let pressed = self.enabled && state.pressed;
         let key = PaintKey {
             shape: self.shape as u8,
-            icon: match self.content.icon() {
-                None => 0,
-                Some(Icon::Play) => 1,
-                Some(Icon::Stop) => 2,
-            },
+            icon: self.content.icon().map_or(0, |icon| icon as u8),
             text_hash: hash_opt_str(self.content.text()),
             enabled: self.enabled,
             active: self.active,
@@ -394,7 +400,7 @@ fn paint(
             paint_text(frame, label, center, max_text_w, Alignment::Center, color);
         }
         ButtonContent::IconText(icon, label) => {
-            let text_w = estimate_text_width(label);
+            let text_w = measure_text_width(label);
             let total_w = BUTTON_ICON_SIZE + BUTTON_ICON_GAP + text_w;
             let start_x = center.x - total_w * 0.5;
             let icon_center = Point::new(start_x + BUTTON_ICON_SIZE * 0.5, center.y);
@@ -517,32 +523,8 @@ fn paint_icon(
     color: Color,
     glow: bool,
 ) {
-    let path = match icon {
-        Icon::Play => {
-            let h = size;
-            let w = size * 0.84;
-            // Shift slightly right so the triangle's center of mass sits on `center`.
-            let left = center.x - w * 0.38;
-            let right = center.x + w * 0.62;
-            let top = center.y - h * 0.5;
-            let bottom = center.y + h * 0.5;
-            Path::new(|builder| {
-                builder.move_to(Point::new(left, top));
-                builder.line_to(Point::new(right, center.y));
-                builder.line_to(Point::new(left, bottom));
-                builder.close();
-            })
-        }
-        Icon::Stop => {
-            let side = size * 0.76;
-            let half = side * 0.5;
-            Path::rounded_rectangle(
-                Point::new(center.x - half, center.y - half),
-                Size::new(side, side),
-                Radius::new(2.0),
-            )
-        }
-    };
+    // Phosphor icons sit inside a 256×256 box with ~12% optical margin.
+    let path = icon::path(icon, center, size * 1.18);
     if glow {
         frame.fill(
             &Path::circle(center, size * 0.85),

@@ -8,9 +8,11 @@ use nice_plug::prelude::*;
 
 use crate::document::{self, PatternDocument};
 use crate::edits::{self, PatternEdits};
+use crate::engine::Preview;
 use crate::excluded::Excluded;
 use crate::features::SliceInfo;
 use crate::grooves;
+use crate::locked::{Locked, LockedSlice, effective_slices};
 use crate::params::{ParamValues, SEED_MAX, SEED_MIN, SonomoriParams, set_float, set_int};
 use crate::profile::{self, Watch};
 use crate::sample::{IMPORT_EXTENSIONS, SampleData};
@@ -104,7 +106,7 @@ pub struct SonomoriEditor {
     gui: Option<GuiContext>,
     params: Arc<SonomoriParams>,
     shared: Shared,
-    preview_tx: rtrb::Producer<u32>,
+    preview_tx: rtrb::Producer<Preview>,
     snapshot: triple_buffer::Output<Snapshot>,
     undo: Option<GrooveUndo>,
     /// Groove the macros were last centered for. A later change, including a
@@ -116,6 +118,8 @@ pub struct SonomoriEditor {
     edits_src: String,
     excluded: Excluded,
     excluded_src: String,
+    locked: Locked,
+    locked_src: String,
     load_tx: Sender<LoadFinished>,
     load_rx: Receiver<LoadFinished>,
     next_load_id: u64,
@@ -136,7 +140,7 @@ impl SonomoriEditor {
     pub(crate) fn new(
         params: Arc<SonomoriParams>,
         shared: Shared,
-        preview_tx: rtrb::Producer<u32>,
+        preview_tx: rtrb::Producer<Preview>,
         snapshot: triple_buffer::Output<Snapshot>,
     ) -> Self {
         let (load_tx, load_rx) = mpsc::channel();
@@ -156,6 +160,8 @@ impl SonomoriEditor {
             edits_src: String::new(),
             excluded: Excluded::default(),
             excluded_src: String::new(),
+            locked: Locked::default(),
+            locked_src: String::new(),
             load_tx,
             load_rx,
             next_load_id: 1,
@@ -201,9 +207,11 @@ impl SonomoriEditor {
                 Ok(data) => {
                     *self.params.sample_path.lock() = data.path.clone();
                     self.shared.store_sample(data);
-                    // Exclusions name start frames of the old sound.
+                    // Exclusions and locks name frame ranges of the old sound.
                     self.excluded.clear();
                     self.store_excluded();
+                    self.locked.clear();
+                    self.store_locked();
                     if self.profile.finish(finished.id, true) {
                         self.shared.audition.store(true, Ordering::Relaxed);
                     }
@@ -309,6 +317,24 @@ impl SonomoriEditor {
         self.excluded_src = text;
     }
 
+    fn sync_locked(&mut self) {
+        let Some(guard) = self.params.locked_slices.try_lock() else {
+            return;
+        };
+        if *guard == self.locked_src {
+            return;
+        }
+        self.locked_src.clone_from(&guard);
+        drop(guard);
+        self.locked = Locked::from_persist(&self.locked_src);
+    }
+
+    fn store_locked(&mut self) {
+        let text = self.locked.to_persist();
+        *self.params.locked_slices.lock() = text.clone();
+        self.locked_src = text;
+    }
+
     fn shown_pattern(&mut self) -> Pattern {
         let mut shown = self.snapshot.read().pattern;
         self.edits.apply(&mut shown);
@@ -321,6 +347,7 @@ impl SonomoriEditor {
         self.poll_import();
         self.sync_edits();
         self.sync_excluded();
+        self.sync_locked();
         self.poll_pattern();
     }
 
@@ -339,6 +366,7 @@ impl SonomoriEditor {
         hash = mix(hash, self.undo.is_some() as u64);
         hash = mix_str(hash, &self.pattern_note);
         hash = mix_str(hash, &self.excluded_src);
+        hash = mix_str(hash, &self.locked_src);
         let loaded = self.shared.sample.load();
         hash = mix(
             hash,
@@ -415,16 +443,16 @@ impl SonomoriEditor {
             if ui.button(Button::round_icon(icon).active(audition)) {
                 self.shared.audition.store(!audition, Ordering::Relaxed);
             }
-            if ui.button(Button::rect("Import").enabled(!dialog)) {
+            if ui.button(Button::rect_icon_text(Icon::Import, "Import").enabled(!dialog)) {
                 request_import = true;
             }
-            if ui.button(Button::rect("Randomize")) {
+            if ui.button(Button::rect_icon_text(Icon::Randomize, "Randomize")) {
                 self.undo_edits = Some(self.edits.clone());
                 self.edits.clear();
                 self.store_edits();
                 randomize_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
             }
-            if ui.button(Button::rect("Undo").enabled(self.undo.is_some()))
+            if ui.button(Button::rect_icon_text(Icon::Undo, "Undo").enabled(self.undo.is_some()))
                 && let Some(saved) = self.undo.take()
             {
                 if let Some(edits) = self.undo_edits.take() {
@@ -438,14 +466,14 @@ impl SonomoriEditor {
                 set_float(setter, &self.params.symmetry, saved.symmetry);
                 self.held_groove = saved.groove;
             }
-            if ui.button(Button::rect("Save").enabled(!dialog)) {
+            if ui.button(Button::rect_icon_text(Icon::Save, "Save").enabled(!dialog)) {
                 match document::to_json(&self.shown_pattern(), &ParamValues::capture(&self.params))
                 {
                     Ok(json) => save_json = Some(json),
                     Err(error) => self.pattern_note = error.message().to_string(),
                 }
             }
-            if ui.button(Button::rect("Load").enabled(!dialog)) {
+            if ui.button(Button::rect_icon_text(Icon::Load, "Load").enabled(!dialog)) {
                 request_pattern_load = true;
             }
             let load_note = match &*self.shared.status.lock() {
@@ -500,13 +528,26 @@ impl SonomoriEditor {
             .unwrap_or(&[]);
 
         if let Some(loaded) = sample.as_ref() {
-            let excluded = self.excluded.mask(slices);
-            let toggled =
-                paint_waveform(ui, loaded, slices, excluded, &snapshot, &mut self.preview_tx);
-            if let Some(slice) = toggled.and_then(|index| slices.get(index)) {
-                self.excluded.toggle(slice.start);
-                self.store_excluded();
-                ui.request_repaint();
+            match paint_waveform(
+                ui,
+                loaded,
+                slices,
+                &self.excluded,
+                &self.locked,
+                &snapshot,
+                &mut self.preview_tx,
+            ) {
+                Some(WaveClick::ToggleExclude(start)) => {
+                    self.excluded.toggle(start);
+                    self.store_excluded();
+                    ui.request_repaint();
+                }
+                Some(WaveClick::ToggleLock(lane, slice)) => {
+                    self.locked.toggle(lane, slice);
+                    self.store_locked();
+                    ui.request_repaint();
+                }
+                Some(WaveClick::Preview(_)) | None => {}
             }
         } else {
             ui.canvas(
@@ -803,22 +844,24 @@ fn randomize_groove(
     *held = next;
 }
 
-/// Slice under a click, and whether the click landed on that card's badge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Action triggered by clicking on the waveform canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum WaveClick {
-    Preview(usize),
-    Toggle(usize),
+    Preview(Preview),
+    ToggleExclude(usize),
+    ToggleLock(Lane, LockedSlice),
 }
 
-/// Paints the waveform and returns the slice whose badge was clicked.
+/// Paints the waveform and returns any badge toggle action.
 fn paint_waveform(
     ui: &mut impl Surface,
     sample: &SampleData,
     slices: &[SliceInfo],
-    excluded: u64,
+    excluded: &Excluded,
+    locked: &Locked,
     snapshot: &Snapshot,
-    preview_tx: &mut rtrb::Producer<u32>,
-) -> Option<usize> {
+    preview_tx: &mut rtrb::Producer<Preview>,
+) -> Option<WaveClick> {
     ui.animate_wave(sample.len() as u32);
     ui.canvas(
         Breadth::Fill,
@@ -829,14 +872,14 @@ fn paint_waveform(
             if sample.len() == 0 || rect.width() < 2.0 {
                 return None;
             }
-            match paint_waveform_contents(painter, rect, sample, slices, excluded, snapshot, click)
-            {
-                Some(WaveClick::Preview(index)) => {
-                    let _ = preview_tx.push(index as u32);
+            match paint_waveform_contents(
+                painter, rect, sample, slices, excluded, locked, snapshot, click,
+            ) {
+                Some(WaveClick::Preview(preview)) => {
+                    let _ = preview_tx.push(preview);
                     None
                 }
-                Some(WaveClick::Toggle(index)) => Some(index),
-                None => None,
+                other => other,
             }
         },
     )
@@ -844,10 +887,14 @@ fn paint_waveform(
 
 struct WaveCard {
     rect: Rect,
-    /// Index into the slice list. A slice too narrow to draw has no card.
-    slice: usize,
+    start: usize,
+    end: usize,
+    norm_gain: f32,
+    /// Original index in the sensitivity bucket, if this card matches one.
+    bucket_index: Option<usize>,
     lane: Option<Lane>,
     excluded: bool,
+    locked: bool,
 }
 
 /// One rounded card per slice. The gap is shared by neighbors; outer padding
@@ -855,7 +902,9 @@ struct WaveCard {
 fn wave_cards(
     bounds: Rect,
     slices: &[SliceInfo],
-    excluded: u64,
+    bucket: &[SliceInfo],
+    excluded: &Excluded,
+    locked: &Locked,
     pattern: &Pattern,
     frames: f32,
 ) -> Vec<WaveCard> {
@@ -883,18 +932,28 @@ fn wave_cards(
         } else {
             continue;
         };
-        let out = index < 64 && excluded & (1 << index) != 0;
+        let locked_lane = locked.lane_at(slice.start, slice.end);
+        let bucket_index = bucket
+            .iter()
+            .position(|b| b.start == slice.start && b.end == slice.end);
+        let out = locked_lane.is_none()
+            && bucket_index.is_some_and(|i| i < crate::features::MAX_SLICES)
+            && excluded.contains(slice.start);
         cards.push(WaveCard {
             rect: Rect::from_min_size(Point { x: x0, y: top }, x1 - x0, height),
-            slice: index,
+            start: slice.start,
+            end: slice.end,
+            norm_gain: slice.norm_gain,
+            bucket_index,
             // An excluded slice can still be on a lane for the one frame
             // before the audio thread rebuilds the pattern.
             lane: if out {
                 None
             } else {
-                lane_on_slice(slice, pattern)
+                locked_lane.or_else(|| lane_on_slice(slice, pattern))
             },
             excluded: out,
+            locked: locked_lane.is_some(),
         });
     }
     cards
@@ -907,11 +966,16 @@ fn lane_on_slice(slice: &SliceInfo, pattern: &Pattern) -> Option<Lane> {
     })
 }
 
-/// Clickable area of a card's badge: X in canvas units, Y in points. It sits
-/// in the top-right corner, or centered on a card too narrow for the corner.
+/// Minimum card width (in virtual X units) to place Lock and Exclude side by
+/// side in the top corners instead of centering them vertically.
+const BADGE_PAIR_MIN_WIDTH: f32 = BADGE_HIT * 2.0 + BADGE_INSET * 2.0 + 2.0;
+
+/// Clickable area of a card's exclude/restore badge: X in canvas units, Y in
+/// points. Top-right corner on cards wide enough for a pair, or centered
+/// horizontally on narrower cards.
 fn badge_hit(card: Rect) -> Rect {
     let width = card.width();
-    let x = if width >= BADGE_HIT + BADGE_INSET * 2.0 {
+    let x = if width >= BADGE_PAIR_MIN_WIDTH {
         card.left() + width - BADGE_INSET - BADGE_HIT
     } else {
         card.left() + (width - BADGE_HIT) * 0.5
@@ -926,6 +990,34 @@ fn badge_hit(card: Rect) -> Rect {
     )
 }
 
+/// Clickable area of a card's lock/unlock badge. Sits in the top-left corner
+/// when the card fits both badges side by side, or stacks directly below the
+/// centered top badge on narrower cards so toggling lock never jumps out from
+/// under the pointer.
+fn lock_badge_hit(card: Rect) -> Rect {
+    let width = card.width();
+    if width >= BADGE_PAIR_MIN_WIDTH {
+        Rect::from_min_size(
+            Point {
+                x: card.left() + BADGE_INSET,
+                y: card.top() + BADGE_INSET,
+            },
+            BADGE_HIT,
+            BADGE_HIT,
+        )
+    } else {
+        let top = badge_hit(card);
+        Rect::from_min_size(
+            Point {
+                x: top.left(),
+                y: top.top() + BADGE_HIT + 2.0,
+            },
+            BADGE_HIT,
+            BADGE_HIT,
+        )
+    }
+}
+
 fn contains(rect: Rect, point: Point) -> bool {
     point.x >= rect.left()
         && point.x <= rect.left() + rect.width()
@@ -933,10 +1025,14 @@ fn contains(rect: Rect, point: Point) -> bool {
         && point.y <= rect.top() + rect.height()
 }
 
-/// Badge for each card, or `None` where clicking would do nothing: past the
-/// slices the generator reads, or on the last slice still in the pick.
-fn card_badge(card: &WaveCard, pickable: usize, kept: u32) -> Option<BadgeIcon> {
-    if card.slice >= pickable {
+/// Exclude/restore badge for a card, or `None` when clicking would do nothing
+/// (locked slice, past pickable limit, or last slice still in the pick).
+fn exclude_badge(card: &WaveCard, pickable: usize, kept: u32) -> Option<BadgeIcon> {
+    if card.locked {
+        return None;
+    }
+    let bucket_index = card.bucket_index?;
+    if bucket_index >= pickable {
         return None;
     }
     if card.excluded {
@@ -948,45 +1044,109 @@ fn card_badge(card: &WaveCard, pickable: usize, kept: u32) -> Option<BadgeIcon> 
     }
 }
 
+/// Lock/unlock badge for a selected (or locked) card.
+fn lock_badge(card: &WaveCard) -> Option<BadgeIcon> {
+    if card.locked {
+        Some(BadgeIcon::Lock)
+    } else if card.lane.is_some() && !card.excluded {
+        Some(BadgeIcon::Unlock)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_waveform_contents(
     painter: &mut impl Painter,
     rect: Rect,
     sample: &SampleData,
     slices: &[SliceInfo],
-    excluded: u64,
+    excluded: &Excluded,
+    locked: &Locked,
     snapshot: &Snapshot,
     click: Option<Point>,
 ) -> Option<WaveClick> {
     let frames = sample.len() as f32;
     let pickable = slices.len().min(crate::features::MAX_SLICES);
-    let mut excluded = excluded & crate::excluded::pickable(pickable);
-    let mut kept = pickable as u32 - excluded.count_ones();
-    let mut cards = wave_cards(rect, slices, excluded, &snapshot.pattern, frames);
+    let mut excluded = *excluded;
+    let mut locked = *locked;
+    let mut excluded_mask = excluded.mask(slices) & crate::excluded::pickable(pickable);
+    let mut kept = pickable as u32 - excluded_mask.count_ones();
+    let mut display = effective_slices(slices, &locked);
+    let mut cards = wave_cards(
+        rect,
+        &display,
+        slices,
+        &excluded,
+        &locked,
+        &snapshot.pattern,
+        frames,
+    );
 
     let action = click.and_then(|pointer| {
         // The card under the pointer wins, so a centered badge that hangs over a
         // neighbor does not take that neighbor's click.
         let under = cards.iter().position(|card| contains(card.rect, pointer));
-        let badge = under
-            .into_iter()
-            .chain(0..cards.len())
-            .find(|&index| {
-                card_badge(&cards[index], pickable, kept).is_some()
-                    && contains(badge_hit(cards[index].rect), pointer)
-            });
-        if let Some(index) = badge {
-            let slice = cards[index].slice;
-            excluded ^= 1 << slice;
-            kept = pickable as u32 - excluded.count_ones();
-            cards = wave_cards(rect, slices, excluded, &snapshot.pattern, frames);
-            return Some(WaveClick::Toggle(slice));
+        let order: Vec<usize> = under.into_iter().chain(0..cards.len()).collect();
+
+        if let Some(&index) = order.iter().find(|&&index| {
+            lock_badge(&cards[index]).is_some()
+                && contains(lock_badge_hit(cards[index].rect), pointer)
+        }) {
+            let card = &cards[index];
+            if let Some(lane) = card.lane {
+                let slice = LockedSlice {
+                    start: card.start,
+                    end: card.end,
+                    norm_gain: card.norm_gain,
+                };
+                locked.toggle(lane, slice);
+                display = effective_slices(slices, &locked);
+                cards = wave_cards(
+                    rect,
+                    &display,
+                    slices,
+                    &excluded,
+                    &locked,
+                    &snapshot.pattern,
+                    frames,
+                );
+                return Some(WaveClick::ToggleLock(lane, slice));
+            }
         }
+
+        if let Some(&index) = order.iter().find(|&&index| {
+            exclude_badge(&cards[index], pickable, kept).is_some()
+                && contains(badge_hit(cards[index].rect), pointer)
+        }) {
+            let start = cards[index].start;
+            excluded.toggle(start);
+            excluded_mask = excluded.mask(slices) & crate::excluded::pickable(pickable);
+            kept = pickable as u32 - excluded_mask.count_ones();
+            cards = wave_cards(
+                rect,
+                &display,
+                slices,
+                &excluded,
+                &locked,
+                &snapshot.pattern,
+                frames,
+            );
+            return Some(WaveClick::ToggleExclude(start));
+        }
+
         let position = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 0.999);
         let frame = (position * frames) as usize;
-        slices
+        display
             .iter()
-            .position(|slice| frame >= slice.start && frame < slice.end)
-            .map(WaveClick::Preview)
+            .find(|slice| frame >= slice.start && frame < slice.end)
+            .map(|slice| {
+                WaveClick::Preview(Preview {
+                    start: slice.start,
+                    end: slice.end,
+                    norm_gain: slice.norm_gain,
+                })
+            })
     });
 
     for card in &cards {
@@ -999,7 +1159,10 @@ fn paint_waveform_contents(
     }
     paint_wave_strokes(painter, rect, sample, &cards);
     for (index, card) in cards.iter().enumerate() {
-        if let Some(icon) = card_badge(card, pickable, kept) {
+        if let Some(icon) = lock_badge(card) {
+            painter.badge(index, lock_badge_hit(card.rect), icon);
+        }
+        if let Some(icon) = exclude_badge(card, pickable, kept) {
             painter.badge(index, badge_hit(card.rect), icon);
         }
     }
@@ -1244,7 +1407,16 @@ mod tests {
             ],
         );
         let mut ink = Ink::default();
-        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, 0, &snapshot, None);
+        super::paint_waveform_contents(
+            &mut ink,
+            rect,
+            &sample,
+            &slices,
+            &crate::excluded::Excluded::default(),
+            &crate::locked::Locked::default(),
+            &snapshot,
+            None,
+        );
 
         assert_eq!(ink.fills.len(), 2);
         let (first, second) = (&ink.fills[0], &ink.fills[1]);
@@ -1282,11 +1454,15 @@ mod tests {
                 assert_eq!(*color, super::WAVE_INK);
             }
         }
-        assert_eq!(ink.badges.len(), 2);
-        assert!(
-            ink.badges
-                .iter()
-                .all(|badge| badge.2 == crate::ui::BadgeIcon::Exclude)
+        // Card 0 is unselected (Exclude); card 1 is selected on High (Unlock + Exclude).
+        let icons: Vec<_> = ink.badges.iter().map(|badge| (badge.0, badge.2)).collect();
+        assert_eq!(
+            icons,
+            vec![
+                (0, crate::ui::BadgeIcon::Exclude),
+                (1, crate::ui::BadgeIcon::Unlock),
+                (1, crate::ui::BadgeIcon::Exclude),
+            ]
         );
     }
 
@@ -1312,8 +1488,12 @@ mod tests {
     fn the_badge_toggles_and_the_card_previews() {
         let (rect, slices, sample) = three_slices();
         let snapshot = Snapshot::default();
+        let excluded = crate::excluded::Excluded::default();
+        let locked = crate::locked::Locked::default();
         let mut ink = Ink::default();
-        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, 0, &snapshot, None);
+        super::paint_waveform_contents(
+            &mut ink, rect, &sample, &slices, &excluded, &locked, &snapshot, None,
+        );
         let (card, hit, _) = ink.badges[1];
         assert_eq!(card, 1);
         let on_badge = crate::ui::Point {
@@ -1325,11 +1505,12 @@ mod tests {
             rect,
             &sample,
             &slices,
-            0,
+            &excluded,
+            &locked,
             &snapshot,
             Some(on_badge),
         );
-        assert_eq!(clicked, Some(super::WaveClick::Toggle(1)));
+        assert_eq!(clicked, Some(super::WaveClick::ToggleExclude(100)));
         let low_on_card = crate::ui::Point {
             x: hit.center().x,
             y: 100.0,
@@ -1339,11 +1520,19 @@ mod tests {
             rect,
             &sample,
             &slices,
-            0,
+            &excluded,
+            &locked,
             &snapshot,
             Some(low_on_card),
         );
-        assert_eq!(clicked, Some(super::WaveClick::Preview(1)));
+        assert_eq!(
+            clicked,
+            Some(super::WaveClick::Preview(crate::engine::Preview {
+                start: 100,
+                end: 200,
+                norm_gain: 1.0,
+            }))
+        );
     }
 
     #[test]
@@ -1353,8 +1542,12 @@ mod tests {
         // A stale pattern still names slice 1 on a lane. Exclusion wins.
         snapshot.pattern.lanes[crate::score::LANE_LOW].start = 100;
         snapshot.pattern.lanes[crate::score::LANE_LOW].end = 200;
+        let excluded = crate::excluded::Excluded::from_persist("100");
+        let locked = crate::locked::Locked::default();
         let mut ink = Ink::default();
-        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, 0b010, &snapshot, None);
+        super::paint_waveform_contents(
+            &mut ink, rect, &sample, &slices, &excluded, &locked, &snapshot, None,
+        );
         assert_eq!(ink.fills[1].2, super::WAVE_CARD_OFF);
         assert_eq!(ink.badges[1].2, crate::ui::BadgeIcon::Restore);
         assert_eq!(ink.badges[0].2, crate::ui::BadgeIcon::Exclude);
@@ -1370,8 +1563,12 @@ mod tests {
     fn the_last_slice_in_the_pick_has_no_exclude_badge() {
         let (rect, slices, sample) = three_slices();
         let snapshot = Snapshot::default();
+        let excluded = crate::excluded::Excluded::from_persist("0,100");
+        let locked = crate::locked::Locked::default();
         let mut ink = Ink::default();
-        super::paint_waveform_contents(&mut ink, rect, &sample, &slices, 0b011, &snapshot, None);
+        super::paint_waveform_contents(
+            &mut ink, rect, &sample, &slices, &excluded, &locked, &snapshot, None,
+        );
         let icons: Vec<_> = ink.badges.iter().map(|badge| (badge.0, badge.2)).collect();
         assert_eq!(
             icons,
@@ -1380,6 +1577,71 @@ mod tests {
                 (1, crate::ui::BadgeIcon::Restore),
             ]
         );
+    }
+
+    #[test]
+    fn a_selected_slice_can_be_locked_and_unlocked() {
+        let (rect, slices, sample) = three_slices();
+        let mut snapshot = Snapshot::default();
+        snapshot.pattern.lanes[crate::score::LANE_MID].start = 100;
+        snapshot.pattern.lanes[crate::score::LANE_MID].end = 200;
+        let excluded = crate::excluded::Excluded::default();
+        let mut locked = crate::locked::Locked::default();
+
+        let mut ink = Ink::default();
+        super::paint_waveform_contents(
+            &mut ink, rect, &sample, &slices, &excluded, &locked, &snapshot, None,
+        );
+        let lock_btn = ink
+            .badges
+            .iter()
+            .find(|badge| badge.0 == 1 && badge.2 == crate::ui::BadgeIcon::Unlock)
+            .expect("selected slice should offer an unlock/lock badge");
+        let click_pt = lock_btn.1.center();
+
+        let clicked = super::paint_waveform_contents(
+            &mut Ink::default(),
+            rect,
+            &sample,
+            &slices,
+            &excluded,
+            &locked,
+            &snapshot,
+            Some(click_pt),
+        );
+        let expected_slice = crate::locked::LockedSlice {
+            start: 100,
+            end: 200,
+            norm_gain: 1.0,
+        };
+        assert_eq!(
+            clicked,
+            Some(super::WaveClick::ToggleLock(
+                crate::score::Lane::Mid,
+                expected_slice
+            ))
+        );
+
+        locked.toggle(crate::score::Lane::Mid, expected_slice);
+        let mut locked_ink = Ink::default();
+        super::paint_waveform_contents(
+            &mut locked_ink,
+            rect,
+            &sample,
+            &slices,
+            &excluded,
+            &locked,
+            &snapshot,
+            None,
+        );
+        // Locked slice shows Lock badge and hides Exclude badge.
+        let card1_badges: Vec<_> = locked_ink
+            .badges
+            .iter()
+            .filter(|badge| badge.0 == 1)
+            .map(|badge| badge.2)
+            .collect();
+        assert_eq!(card1_badges, vec![crate::ui::BadgeIcon::Lock]);
     }
 
     #[test]

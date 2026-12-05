@@ -844,6 +844,11 @@ fn map_icon(icon: Icon) -> kit::Icon {
     match icon {
         Icon::Play => kit::Icon::Play,
         Icon::Stop => kit::Icon::Stop,
+        Icon::Import => kit::Icon::Import,
+        Icon::Randomize => kit::Icon::Randomize,
+        Icon::Undo => kit::Icon::Undo,
+        Icon::Save => kit::Icon::Save,
+        Icon::Load => kit::Icon::Load,
     }
 }
 
