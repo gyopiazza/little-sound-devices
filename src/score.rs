@@ -44,6 +44,33 @@ impl Lane {
 
 pub const LANES: usize = Lane::ALL.len();
 
+/// Maximum number of slices active simultaneously across all 4 lanes, matching
+/// XLN Life's 8-channel slice pool (`cBasicSamplerBlock` slots shared across
+/// the 4 sequencer lanes as round-robin variations).
+pub const MAX_ACTIVE_SLICES: usize = 8;
+
+/// Maximum number of round-robin slices a single lane can hold.
+pub const MAX_LANE_SLICES: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliceSlot {
+    pub slice: usize,
+    pub start: usize,
+    pub end: usize,
+    pub norm_gain: f32,
+}
+
+impl Default for SliceSlot {
+    fn default() -> Self {
+        Self {
+            slice: 0,
+            start: 0,
+            end: 0,
+            norm_gain: 1.0,
+        }
+    }
+}
+
 /// Per-lane mute and solo toggles, packed into one byte so the audio thread
 /// can read both masks in a single atomic load.
 ///
@@ -426,11 +453,19 @@ fn pulsed(spec: Spec, pos: usize) -> Place {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LanePattern {
     pub velocity: [f32; MAX_STEPS],
+    /// Extra sub-step hits inside each step: `0` = single hit, `1` = 2-hit flam/32nd,
+    /// `2` = 3-hit roll, `3` = 4-hit buzz roll.
+    pub flam: [u8; MAX_STEPS],
     pub slice: usize,
     /// Sample range copied from the chosen slice, so playback does not look the slice up again.
     pub start: usize,
     pub end: usize,
     pub norm_gain: f32,
+    /// Active slices assigned to this lane (slot 0 is the primary slice; additional
+    /// slots play as round-robin variations, up to `MAX_ACTIVE_SLICES` total across
+    /// all lanes). `slot_count == 0` falls back to the primary fields above.
+    pub slots: [SliceSlot; MAX_LANE_SLICES],
+    pub slot_count: u8,
     pub pitch: f32,
     pub decay: f32,
     pub tone: f32,
@@ -438,14 +473,76 @@ pub struct LanePattern {
     pub pan: f32,
 }
 
+impl LanePattern {
+    pub fn set_primary(&mut self, slot: SliceSlot) {
+        self.slice = slot.slice;
+        self.start = slot.start;
+        self.end = slot.end;
+        self.norm_gain = slot.norm_gain;
+        self.slots[0] = slot;
+        self.slot_count = 1;
+    }
+
+    pub fn push_slot(&mut self, slot: SliceSlot) -> bool {
+        let count = usize::from(self.slot_count);
+        if count == 0 {
+            self.set_primary(slot);
+            return true;
+        }
+        if count >= MAX_LANE_SLICES {
+            return false;
+        }
+        self.slots[count] = slot;
+        self.slot_count = (count + 1) as u8;
+        true
+    }
+
+    #[cfg(test)]
+    pub fn active_slot_count(&self) -> usize {
+        if self.slot_count == 0 {
+            if self.end > self.start { 1 } else { 0 }
+        } else {
+            usize::from(self.slot_count).min(MAX_LANE_SLICES)
+        }
+    }
+
+    pub fn slot_for_hit(&self, hit: usize) -> SliceSlot {
+        let count = usize::from(self.slot_count).min(MAX_LANE_SLICES);
+        if count <= 1 {
+            SliceSlot {
+                slice: self.slice,
+                start: self.start,
+                end: self.end,
+                norm_gain: self.norm_gain,
+            }
+        } else {
+            self.slots[hit % count]
+        }
+    }
+
+    pub fn contains_span(&self, start: usize, end: usize) -> bool {
+        let count = usize::from(self.slot_count).min(MAX_LANE_SLICES);
+        if count <= 1 {
+            self.end > self.start && self.start < end && start < self.end
+        } else {
+            self.slots[..count]
+                .iter()
+                .any(|slot| slot.end > slot.start && slot.start < end && start < slot.end)
+        }
+    }
+}
+
 impl Default for LanePattern {
     fn default() -> Self {
         Self {
             velocity: [0.0; MAX_STEPS],
+            flam: [0; MAX_STEPS],
             slice: 0,
             start: 0,
             end: 0,
             norm_gain: 1.0,
+            slots: [SliceSlot::default(); MAX_LANE_SLICES],
+            slot_count: 0,
             pitch: 0.0,
             decay: 0.55,
             tone: 0.8,

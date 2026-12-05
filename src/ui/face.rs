@@ -319,6 +319,11 @@ pub trait Surface: Sized {
         sense: Sense,
         draw: impl FnOnce(Rect, &mut Self::Painter<'a>, Option<Point>) -> R,
     ) -> R;
+    /// True while the Shift modifier is held (e.g. Shift+Click to cycle flams).
+    fn shift_held(&self) -> bool {
+        false
+    }
+
     fn request_repaint(&mut self);
 }
 

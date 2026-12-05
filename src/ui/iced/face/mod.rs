@@ -882,6 +882,10 @@ impl Surface for Face<'_> {
         result
     }
 
+    fn shift_held(&self) -> bool {
+        self.chrome.shift.get()
+    }
+
     fn request_repaint(&mut self) {
         self.chrome.wants_frame.set(true);
     }

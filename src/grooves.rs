@@ -44,15 +44,36 @@ pub(crate) struct Groove {
 }
 
 impl Groove {
-    pub(crate) fn loudest(&self, bar: usize, lane: usize, start: f32, end: f32) -> f32 {
+    /// Returns `(loudest_velocity, extra_sub_hits)` for hits landing in `[start, end)`.
+    /// Hits separated by at least 0.03 quarters inside the same step are preserved as
+    /// flams / rolls (`1..=3` extra sub-hits), matching XLN Life's rolling grooves.
+    pub(crate) fn step_hits(&self, bar: usize, lane: usize, start: f32, end: f32) -> (f32, u8) {
         let mut best = 0.0f32;
+        let mut times = [0.0f32; 8];
+        let mut count = 0usize;
         for hit in &self.lanes[lane] {
             if hit.bar as usize != bar || !inside(hit.quarter, start, end) {
                 continue;
             }
             best = best.max(hit.velocity);
+            if count < times.len() {
+                times[count] = hit.quarter;
+                count += 1;
+            }
         }
-        best
+        if count <= 1 {
+            return (best, 0);
+        }
+        times[..count].sort_by(|a, b| a.total_cmp(b));
+        let mut distinct = 1usize;
+        let mut prev = times[0];
+        for &t in &times[1..count] {
+            if t - prev >= 0.03 {
+                distinct += 1;
+                prev = t;
+            }
+        }
+        (best, distinct.saturating_sub(1).min(3) as u8)
     }
 }
 

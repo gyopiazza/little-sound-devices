@@ -12,7 +12,10 @@
 
 use crate::features::{self, MAX_SLICES, Role, RoleScores, SliceInfo};
 use crate::grooves::{self, Groove};
-use crate::score::{BARS_MAX, BARS_MIN, Beat, LANES, Lane, Pattern, Place};
+use crate::score::{
+    BARS_MAX, BARS_MIN, Beat, LANES, Lane, MAX_ACTIVE_SLICES, MAX_LANE_SLICES, Pattern, Place,
+    SliceSlot,
+};
 
 /// A library phrase plays as written at the default macros. Density below that
 /// brings the notes back in lane order, kick and backbeat first, and above it
@@ -193,19 +196,24 @@ pub fn generate_with_locks(
         let index = lane.index();
         let lane_pattern = &mut pattern.lanes[index];
         if let Some(lock) = locked.get(lane) {
-            lane_pattern.slice = slices
+            let slice_index = slices
                 .iter()
                 .position(|s| s.start == lock.start && s.end == lock.end)
                 .unwrap_or(0);
-            lane_pattern.start = lock.start;
-            lane_pattern.end = lock.end;
-            lane_pattern.norm_gain = lock.norm_gain;
+            lane_pattern.set_primary(SliceSlot {
+                slice: slice_index,
+                start: lock.start,
+                end: lock.end,
+                norm_gain: lock.norm_gain,
+            });
         } else {
             let slice = slices.get(chosen[index]);
-            lane_pattern.slice = chosen[index];
-            lane_pattern.start = slice.map(|slice| slice.start).unwrap_or(0);
-            lane_pattern.end = slice.map(|slice| slice.end).unwrap_or(0);
-            lane_pattern.norm_gain = slice.map(|slice| slice.norm_gain).unwrap_or(1.0);
+            lane_pattern.set_primary(SliceSlot {
+                slice: chosen[index],
+                start: slice.map(|slice| slice.start).unwrap_or(0),
+                end: slice.map(|slice| slice.end).unwrap_or(0),
+                norm_gain: slice.map(|slice| slice.norm_gain).unwrap_or(1.0),
+            });
         }
         lane_pattern.gain = lane_gain(lane);
         lane_pattern.pitch = lane_pitch(params.seed, lane, params.pitch, sound_var);
@@ -213,6 +221,15 @@ pub fn generate_with_locks(
         lane_pattern.tone = lane_tone(params.seed, lane, params.tone, sound_var);
         lane_pattern.pan = lane_pan(params.seed, lane, sound_var);
     }
+
+    fill_variation_slices(
+        &mut pattern,
+        slices,
+        params.slice_position,
+        params.slice_shift,
+        pick_excluded,
+        locked,
+    );
 
     if let Some(groove) = grooves::get(params.groove) {
         paint_groove(
@@ -255,8 +272,10 @@ pub fn generate_with_locks(
                 if copy {
                     pattern.lanes[lane_index].velocity[index] =
                         pattern.lanes[lane_index].velocity[source];
+                    pattern.lanes[lane_index].flam[index] =
+                        pattern.lanes[lane_index].flam[source];
                 } else {
-                    pattern.lanes[lane_index].velocity[index] = hit(
+                    let vel = hit(
                         params.seed,
                         lane,
                         beat,
@@ -267,6 +286,16 @@ pub fn generate_with_locks(
                         sync,
                         pattern_var,
                         1.0,
+                    );
+                    pattern.lanes[lane_index].velocity[index] = vel;
+                    pattern.lanes[lane_index].flam[index] = free_flam(
+                        params.seed,
+                        lane,
+                        beat.place(step),
+                        index,
+                        vel,
+                        density,
+                        pattern_var,
                     );
                 }
             }
@@ -283,6 +312,8 @@ pub fn generate_with_locks(
                 if keep {
                     pattern.lanes[lane_index].velocity[bar * steps_per_bar + step] =
                         pattern.lanes[lane_index].velocity[step];
+                    pattern.lanes[lane_index].flam[bar * steps_per_bar + step] =
+                        pattern.lanes[lane_index].flam[step];
                 }
             }
         }
@@ -319,8 +350,9 @@ fn paint_groove(
             let (start, end) = step_window(step, per_quarter);
             let place = beat.place(step);
             for lane in Lane::ALL {
-                let raw = groove.loudest(source_bar, lane.index(), start, end);
+                let (raw, raw_flam) = groove.step_hits(source_bar, lane.index(), start, end);
                 let mut velocity = shape_hit(raw, place, density, sync, lane, start);
+                let mut flam = if velocity > 0.0 { raw_flam } else { 0 };
                 let offbeat = is_offbeat(place);
                 // A low sync has already taken the offbeats out. Density must
                 // not put them back.
@@ -337,6 +369,7 @@ fn paint_groove(
                         0.0,
                         headroom,
                     );
+                    flam = 0;
                 }
                 if velocity <= 0.0 && sync_push > 0.0 && offbeat {
                     velocity = hit(
@@ -351,8 +384,10 @@ fn paint_groove(
                         0.0,
                         sync_push,
                     );
+                    flam = 0;
                 }
                 pattern.lanes[lane.index()].velocity[index] = velocity;
+                pattern.lanes[lane.index()].flam[index] = if velocity > 0.0 { flam } else { 0 };
             }
         }
         if symmetry > LIBRARY_SYMMETRY {
@@ -367,6 +402,8 @@ fn paint_groove(
                     if copy {
                         pattern.lanes[lane_index].velocity[index] =
                             pattern.lanes[lane_index].velocity[source];
+                        pattern.lanes[lane_index].flam[index] =
+                            pattern.lanes[lane_index].flam[source];
                     }
                 }
             }
@@ -384,6 +421,7 @@ fn paint_groove(
                     }
                     if hash01(fill_seed, 900 + lane_index as u32, index as u32) < amount {
                         pattern.lanes[lane_index].velocity[index] = 0.0;
+                        pattern.lanes[lane_index].flam[index] = 0;
                     }
                 }
             }
@@ -399,6 +437,8 @@ fn paint_groove(
                 let lane_index = lane.index();
                 pattern.lanes[lane_index].velocity[bar * steps_per_bar + step] =
                     pattern.lanes[lane_index].velocity[step];
+                pattern.lanes[lane_index].flam[bar * steps_per_bar + step] =
+                    pattern.lanes[lane_index].flam[step];
             }
         }
     }
@@ -422,7 +462,9 @@ fn paint_groove(
                             && hash01(fill_seed, 740 + lane_index as u32, index as u32)
                                 < depth * 0.35
                         {
+                            let moved_flam = pattern.lanes[lane_index].flam[index];
                             pattern.lanes[lane_index].velocity[index] = 0.0;
+                            pattern.lanes[lane_index].flam[index] = 0;
                             let forward =
                                 hash01(fill_seed, 760 + lane_index as u32, index as u32) < 0.5;
                             let shifted = if forward {
@@ -435,6 +477,7 @@ fn paint_groove(
                             {
                                 pattern.lanes[lane_index].velocity[target] =
                                     (velocity * 0.85).clamp(0.25, 1.0);
+                                pattern.lanes[lane_index].flam[target] = moved_flam;
                             }
                             continue;
                         }
@@ -543,8 +586,9 @@ fn write_step(
     sync: f32,
     pattern_var: f32,
 ) {
+    let place = beat.place(step);
     for lane in Lane::ALL {
-        pattern.lanes[lane.index()].velocity[index] = hit(
+        let vel = hit(
             seed,
             lane,
             beat,
@@ -556,6 +600,40 @@ fn write_step(
             pattern_var,
             1.0,
         );
+        pattern.lanes[lane.index()].velocity[index] = vel;
+        pattern.lanes[lane.index()].flam[index] =
+            free_flam(seed, lane, place, index, vel, density, pattern_var);
+    }
+}
+
+/// Deterministic sub-step flam placement for free-generated patterns (`groove == 0`).
+/// Places occasional rolling doubles on anticipation/sixteenth hits of Mid, High, or Extra.
+fn free_flam(
+    seed: u32,
+    lane: Lane,
+    place: Place,
+    index: usize,
+    velocity: f32,
+    density: f32,
+    pattern_var: f32,
+) -> u8 {
+    if velocity <= 0.0 || lane == Lane::Low {
+        return 0;
+    }
+    if !(place.anticipation || place.sixteenth) {
+        return 0;
+    }
+    let chance = match lane {
+        Lane::Mid => 0.16,
+        Lane::High => 0.14,
+        Lane::Extra => 0.18,
+        Lane::Low => 0.0,
+    } * (0.45 + 0.55 * density)
+        * (0.65 + 0.35 * pattern_var);
+    if hash01(seed, 510 + lane.index() as u32, index as u32) < chance {
+        1
+    } else {
+        0
     }
 }
 
@@ -706,21 +784,43 @@ fn pick_slices(
     }
 
     let weights = position_weights(&slices[..count], slice_position);
+    let prominence = prominence_weights(&slices[..count]);
     let mut used = [false; MAX_SLICES];
     let mut chosen = [0usize; LANES];
 
+    let contrast_bonus = |index: usize, chosen: &[usize; LANES]| -> f32 {
+        let mut max_sim = 0.0f32;
+        for (lane, _) in LANE_ROLES {
+            let other = chosen[lane.index()];
+            if other < count {
+                max_sim = max_sim.max(slice_similarity(&slices[index], &slices[other]));
+            }
+        }
+        0.65 + 0.35 * (1.0 - max_sim)
+    };
+
     if slice_shift == 0 {
         for (lane, role) in LANE_ROLES {
-            let pick = best_unused(count, &used, |index| scores[index].of(role) * weights[index]);
+            let pick = best_unused(count, &used, |index| {
+                scores[index].of(role) * weights[index] * prominence[index]
+            });
             used[pick] = true;
             chosen[lane.index()] = pick;
         }
         let extra = Lane::Extra.index();
         chosen[extra] = if groove == 0 {
-            best_unused(count, &used, |index| scores[index].best() * weights[index])
+            best_unused(count, &used, |index| {
+                scores[index].best()
+                    * weights[index]
+                    * prominence[index]
+                    * contrast_bonus(index, &chosen)
+            })
         } else {
             pick_top(count, &used, u32::from(groove), 903, |index| {
-                scores[index].best() * weights[index]
+                scores[index].best()
+                    * weights[index]
+                    * prominence[index]
+                    * contrast_bonus(index, &chosen)
             })
         };
         return chosen;
@@ -729,16 +829,200 @@ fn pick_slices(
     let max_pool = count.div_ceil(2).clamp(4, 8);
     for (lane, role) in LANE_ROLES {
         let pick = pick_shifted(count, &used, slice_shift, lane.index(), max_pool, |index| {
-            scores[index].of(role) * weights[index]
+            scores[index].of(role) * weights[index] * prominence[index]
         });
         used[pick] = true;
         chosen[lane.index()] = pick;
     }
     let extra = Lane::Extra.index();
     chosen[extra] = pick_shifted(count, &used, slice_shift, extra, max_pool, |index| {
-        scores[index].best() * weights[index]
+        scores[index].best()
+            * weights[index]
+            * prominence[index]
+            * contrast_bonus(index, &chosen)
     });
     chosen
+}
+
+/// Weight slices by attack-window loudness and percussive transient sharpness
+/// (matching XLN Life's `LUFS` + `transVal` / `DrumFactor` preference so real
+/// hits beat quiet room bleed). Returns all `1.0`s when RMS is unpopulated.
+fn prominence_weights(slices: &[SliceInfo]) -> [f32; MAX_SLICES] {
+    let mut out = [1.0f32; MAX_SLICES];
+    let count = slices.len().min(MAX_SLICES);
+    let mut max_rms = 0.0f32;
+    for slice in &slices[..count] {
+        max_rms = max_rms.max(slice.rms);
+    }
+    if max_rms <= 1.0e-5 {
+        return out;
+    }
+    for (index, slice) in slices[..count].iter().enumerate() {
+        let energy = (slice.rms / max_rms).clamp(0.0, 1.0).powf(0.35).clamp(0.15, 1.0);
+        let drum = 0.55 + 0.45 * slice.transient.clamp(0.0, 1.0);
+        out[index] = energy * drum;
+    }
+    out
+}
+
+/// Assign up to `MAX_ACTIVE_SLICES` (8) total slices across the 4 lanes by
+/// pairing unused, sonically similar slices with unlocked lanes as round-robin
+/// variations (matching XLN Life's 4-lane / 8-channel slice pool).
+fn fill_variation_slices(
+    pattern: &mut Pattern,
+    slices: &[SliceInfo],
+    slice_position: f32,
+    slice_shift: u16,
+    excluded: u64,
+    locked: &crate::locked::Locked,
+) {
+    let count = slices.len().min(MAX_SLICES);
+    if count <= LANES {
+        return;
+    }
+
+    let mut used = [false; MAX_SLICES];
+    let mut total = 0usize;
+    for lane in Lane::ALL {
+        let lp = &pattern.lanes[lane.index()];
+        if lp.end > lp.start {
+            total += 1;
+            if lp.slice < count {
+                used[lp.slice] = true;
+            }
+            for (index, slice) in slices[..count].iter().enumerate() {
+                if slice.start < lp.end && lp.start < slice.end {
+                    used[index] = true;
+                }
+            }
+        }
+    }
+    let pickable = crate::excluded::pickable(count);
+    let excluded = excluded & pickable;
+    let excluded = if excluded == pickable { 0 } else { excluded };
+    for (index, slot) in used.iter_mut().enumerate().take(count) {
+        if (excluded & (1u64 << index)) != 0 {
+            *slot = true;
+        }
+    }
+
+    if total >= MAX_ACTIVE_SLICES {
+        return;
+    }
+
+    let distinct = features::distinct_roles(&slices[..count]);
+    let mut scores = [RoleScores::ZERO; MAX_SLICES];
+    if distinct {
+        for index in 0..count {
+            scores[index] = features::role_scores(&slices[index]);
+        }
+    }
+    let weights = position_weights(&slices[..count], slice_position);
+    let prominence = prominence_weights(&slices[..count]);
+
+    // Minimum sonic similarity required for a slice to join a lane's round-robin
+    // pool. Prevents unrelated timbres from being forced into a lane just to hit 8.
+    const MIN_SIMILARITY: f32 = 0.58;
+
+    while total < MAX_ACTIVE_SLICES {
+        let mut best: Option<(usize, usize, f32)> = None;
+        for lane in Lane::ALL {
+            if locked.get(lane).is_some() {
+                continue;
+            }
+            let lane_index = lane.index();
+            let lp = &pattern.lanes[lane_index];
+            let slot_count = usize::from(lp.slot_count);
+            if slot_count == 0 || slot_count >= MAX_LANE_SLICES || lp.slice >= count {
+                continue;
+            }
+            let primary = &slices[lp.slice];
+            let balance = 1.0 / (1.0 + 0.25 * (slot_count - 1) as f32);
+
+            for candidate in 0..count {
+                if used[candidate] {
+                    continue;
+                }
+                let slice = &slices[candidate];
+                if slice.end <= slice.start {
+                    continue;
+                }
+                let sim = slice_similarity(primary, slice);
+                if sim < MIN_SIMILARITY {
+                    continue;
+                }
+                let role_fit = if distinct {
+                    match lane_role(lane) {
+                        Some(role) => {
+                            let target = scores[candidate].of(role);
+                            let best_any = scores[candidate].best();
+                            if best_any > 1.0e-4 && target < best_any * 0.55 {
+                                // Candidate belongs strongly to another drum role.
+                                continue;
+                            }
+                            0.6 + 0.4 * (target / best_any.max(1.0e-4)).clamp(0.0, 1.0)
+                        }
+                        None => 1.0,
+                    }
+                } else {
+                    1.0
+                };
+                let shift_bias = if slice_shift == 0 {
+                    1.0
+                } else {
+                    0.85 + 0.30 * hash01(u32::from(slice_shift), 971 + lane_index as u32, candidate as u32)
+                };
+                let score =
+                    sim * role_fit * weights[candidate] * prominence[candidate] * balance * shift_bias;
+                let better = match best {
+                    None => true,
+                    Some((bl, bc, bs)) => {
+                        score > bs
+                            || (score == bs && (lane_index < bl || (lane_index == bl && candidate < bc)))
+                    }
+                };
+                if better {
+                    best = Some((lane_index, candidate, score));
+                }
+            }
+        }
+
+        let Some((lane_index, candidate, _)) = best else {
+            break;
+        };
+        let slice = slices[candidate];
+        if pattern.lanes[lane_index].push_slot(SliceSlot {
+            slice: candidate,
+            start: slice.start,
+            end: slice.end,
+            norm_gain: slice.norm_gain,
+        }) {
+            used[candidate] = true;
+            total += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn lane_role(lane: Lane) -> Option<Role> {
+    match lane {
+        Lane::Low => Some(Role::Kick),
+        Lane::Mid => Some(Role::Snare),
+        Lane::High => Some(Role::Hat),
+        Lane::Extra => None,
+    }
+}
+
+fn slice_similarity(a: &SliceInfo, b: &SliceInfo) -> f32 {
+    let band = 1.0
+        - 0.5
+            * ((a.low_ratio - b.low_ratio).abs()
+                + (a.mid_ratio - b.mid_ratio).abs()
+                + (a.high_ratio - b.high_ratio).abs());
+    let bright = 1.0 - (a.brightness - b.brightness).abs();
+    let attack = 1.0 - ((a.attack - b.attack).abs() / 0.15).clamp(0.0, 1.0);
+    (0.55 * band + 0.25 * bright + 0.20 * attack).clamp(0.0, 1.0)
 }
 
 /// Timeline bias for each slice. Neutral (`position == 0`) returns all `1.0`s.
@@ -1167,6 +1451,8 @@ mod tests {
                     brightness,
                     punch: 3.0,
                     norm_gain: 1.0,
+                    rms: 0.0,
+                    transient: 0.5,
                     low_ratio: 1.0 - brightness,
                     mid_ratio: 0.35,
                     high_ratio: brightness,
@@ -1191,6 +1477,8 @@ mod tests {
             brightness,
             punch: 4.0,
             norm_gain: 1.0,
+            rms: 0.0,
+            transient: 0.5,
             low_ratio: low,
             mid_ratio: mid,
             high_ratio: high,
@@ -2232,6 +2520,8 @@ mod tests {
                 brightness,
                 punch: 3.5,
                 norm_gain: 1.0,
+                rms: 0.0,
+                transient: 0.5,
                 low_ratio: low,
                 mid_ratio: mid,
                 high_ratio: high,
@@ -2310,6 +2600,8 @@ mod tests {
                 brightness: 0.30 + (i % 4) as f32 * 0.01,
                 punch: 1.5,
                 norm_gain: 1.0,
+                rms: 0.0,
+                transient: 0.5,
                 low_ratio: 0.34 + (i % 4) as f32 * 0.01,
                 mid_ratio: 0.33,
                 high_ratio: 0.33 - (i % 4) as f32 * 0.01,
@@ -2347,5 +2639,88 @@ mod tests {
         let base_picks: [usize; LANES] = std::array::from_fn(|i| base.lanes[i].slice);
         let shifted_picks: [usize; LANES] = std::array::from_fn(|i| shifted.lanes[i].slice);
         assert_ne!(base_picks, shifted_picks);
+    }
+
+    #[test]
+    fn fills_up_to_eight_distinct_slices_across_lanes_respecting_locks_and_excludes() {
+        let slices = vec![
+            role_slice(0, 0.86, 0.10, 0.04, 0.30, 0.08),
+            role_slice(1, 0.82, 0.13, 0.05, 0.28, 0.10),
+            role_slice(2, 0.12, 0.55, 0.33, 0.16, 0.45),
+            role_slice(3, 0.10, 0.52, 0.38, 0.15, 0.48),
+            role_slice(4, 0.04, 0.16, 0.80, 0.04, 0.85),
+            role_slice(5, 0.05, 0.18, 0.77, 0.05, 0.82),
+            role_slice(6, 0.22, 0.48, 0.30, 0.20, 0.40),
+            role_slice(7, 0.20, 0.50, 0.30, 0.19, 0.42),
+            role_slice(8, 0.84, 0.11, 0.05, 0.29, 0.09),
+            role_slice(9, 0.04, 0.17, 0.79, 0.04, 0.84),
+        ];
+        let pattern = generate(&slices, &GenParams::default());
+
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
+        for lane in &pattern.lanes {
+            let count = lane.active_slot_count();
+            assert!(count >= 1);
+            total += count;
+            for hit in 0..count {
+                let slot = lane.slot_for_hit(hit);
+                assert!(seen.insert(slot.slice), "duplicate slice {}", slot.slice);
+            }
+        }
+        assert_eq!(total, MAX_ACTIVE_SLICES, "expected 8 active slices across 4 lanes");
+
+        // Excluding a slice keeps it out of every lane's primary and variation slots.
+        let excluded_idx = 1usize;
+        let without = generate_excluding(&slices, &GenParams::default(), 1 << excluded_idx);
+        for lane in &without.lanes {
+            for hit in 0..lane.active_slot_count() {
+                assert_ne!(lane.slot_for_hit(hit).slice, excluded_idx);
+            }
+        }
+
+        // Locking a lane pins it to a single slice without adding variations.
+        let mut locked = crate::locked::Locked::default();
+        locked.lock(
+            Lane::Low,
+            crate::locked::LockedSlice {
+                start: slices[0].start,
+                end: slices[0].end,
+                norm_gain: slices[0].norm_gain,
+            },
+        );
+        let with_lock = generate_with_locks(&slices, &GenParams::default(), 0, &locked);
+        assert_eq!(with_lock.lanes[LANE_LOW].active_slot_count(), 1);
+        assert_eq!(with_lock.lanes[LANE_LOW].start, slices[0].start);
+    }
+
+    #[test]
+    fn prominent_punchy_kick_beats_quiet_low_frequency_rumble() {
+        let mut quiet_rumble = role_slice(0, 0.92, 0.06, 0.02, 0.35, 0.05);
+        quiet_rumble.rms = 0.01;
+        quiet_rumble.transient = 0.25;
+
+        let mut real_kick = role_slice(1, 0.72, 0.22, 0.06, 0.18, 0.14);
+        real_kick.rms = 0.45;
+        real_kick.transient = 0.85;
+
+        let mut snare = role_slice(2, 0.10, 0.62, 0.28, 0.14, 0.48);
+        snare.rms = 0.40;
+        snare.transient = 0.80;
+
+        let mut hat = role_slice(3, 0.03, 0.17, 0.80, 0.04, 0.88);
+        hat.rms = 0.30;
+        hat.transient = 0.90;
+
+        let mut perc = role_slice(4, 0.22, 0.56, 0.22, 0.10, 0.42);
+        perc.rms = 0.35;
+        perc.transient = 0.78;
+
+        let slices = vec![quiet_rumble, real_kick, snare, hat, perc];
+        let pattern = generate(&slices, &GenParams::default());
+        assert_eq!(
+            pattern.lanes[LANE_LOW].slice, 1,
+            "expected prominent punchy kick (1) to beat quiet rumble (0)"
+        );
     }
 }

@@ -76,11 +76,15 @@ pub struct SliceInfo {
     pub brightness: f32,
     pub punch: f32,
     pub norm_gain: f32,
-    /// Share of energy below ~180 Hz. Kicks live here.
+    /// Attack-window RMS level. Lets the picker favor prominent musical hits over quiet bleed.
+    pub rms: f32,
+    /// Percussive transient sharpness in `0..=1` (early 15 ms attack vs trailing body).
+    pub transient: f32,
+    /// Share of energy below ~180 Hz in the hit window. Kicks live here.
     pub low_ratio: f32,
-    /// Share of energy between ~180 Hz and ~4.5 kHz.
+    /// Share of energy between ~180 Hz and ~4.5 kHz in the hit window.
     pub mid_ratio: f32,
-    /// Share of energy above ~4.5 kHz. Hats live here.
+    /// Share of energy above ~4.5 kHz in the hit window. Hats live here.
     pub high_ratio: f32,
     pub seconds: f32,
     /// Time from the slice start until the level falls through half of the
@@ -103,6 +107,9 @@ pub fn measure(
 
     let mut peak = 0.0f32;
     let mut sum = 0.0f64;
+    let mut attack_sum = 0.0f64;
+    let mut early_sum = 0.0f64;
+    let mut late_sum = 0.0f64;
     let mut low_energy = 0.0f64;
     let mut mid_energy = 0.0f64;
     let mut high_energy = 0.0f64;
@@ -111,23 +118,38 @@ pub fn measure(
     let mut crossings = 0usize;
     let mut previous = 0.0f32;
     let span = end.saturating_sub(start).max(1);
+    // Measure timbre primarily over the first 120 ms of the hit so a long
+    // low-frequency room tail does not disguise a crisp snare or hi-hat.
+    let hit_len = ((0.120 * rate) as usize).max(16).min(span);
+    let hit_end = start + hit_len;
+    let early_len = ((0.018 * rate) as usize).max(8).min(span);
+    let early_end = start + early_len;
 
     for index in start..end {
         let sample = mid(left[index], right[index]);
-        low += low_coef * (sample - low);
-        body += high_coef * (sample - body);
-        let high = sample - body;
-        let mid = body - low;
-        low_energy += f64::from(low) * f64::from(low);
-        mid_energy += f64::from(mid) * f64::from(mid);
-        high_energy += f64::from(high) * f64::from(high);
-
+        let sq = f64::from(sample) * f64::from(sample);
         peak = peak.max(left[index].abs()).max(right[index].abs());
-        sum += f64::from(sample) * f64::from(sample);
-        if index > start && previous.signum() != sample.signum() && sample.abs() > 1.0e-5 {
-            crossings += 1;
+        sum += sq;
+
+        if index < hit_end {
+            attack_sum += sq;
+            low += low_coef * (sample - low);
+            body += high_coef * (sample - body);
+            let high = sample - body;
+            let mid = body - low;
+            low_energy += f64::from(low) * f64::from(low);
+            mid_energy += f64::from(mid) * f64::from(mid);
+            high_energy += f64::from(high) * f64::from(high);
+            if index > start && previous.signum() != sample.signum() && sample.abs() > 1.0e-5 {
+                crossings += 1;
+            }
+            previous = sample;
         }
-        previous = sample;
+        if index < early_end {
+            early_sum += sq;
+        } else if index < hit_end {
+            late_sum += sq;
+        }
     }
 
     let total = low_energy + mid_energy + high_energy;
@@ -141,7 +163,20 @@ pub fn measure(
         (0.0, 0.0, 0.0)
     };
     let rms = (sum / span as f64).sqrt() as f32;
-    let zcr = crossings as f32 / span as f32;
+    let attack_rms = (attack_sum / hit_len.max(1) as f64).sqrt() as f32;
+    let early_rms = (early_sum / early_len.max(1) as f64).sqrt() as f32;
+    let late_len = hit_len.saturating_sub(early_len);
+    let late_rms = if late_len > 0 {
+        (late_sum / late_len as f64).sqrt() as f32
+    } else {
+        early_rms * 0.5
+    };
+    let transient = if early_rms + late_rms > 1.0e-6 {
+        (early_rms / (early_rms + late_rms)).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let zcr = crossings as f32 / hit_len.max(1) as f32;
     let brightness = (0.65 * high_ratio + 0.35 * (zcr / 0.08).clamp(0.0, 1.0)).clamp(0.0, 1.0);
     let punch = if rms > 1.0e-6 { peak / rms } else { 1.0 };
     let norm_gain = if peak < 1.0e-4 {
@@ -155,6 +190,8 @@ pub fn measure(
         brightness,
         punch,
         norm_gain,
+        rms: attack_rms,
+        transient,
         low_ratio,
         mid_ratio,
         high_ratio,

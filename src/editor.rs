@@ -392,6 +392,12 @@ impl SonomoriEditor {
         for lane in snapshot.pattern.lanes {
             hash = mix(hash, lane.start as u64);
             hash = mix(hash, lane.end as u64);
+            hash = mix(hash, lane.slot_count as u64);
+            let slots = usize::from(lane.slot_count).min(crate::score::MAX_LANE_SLICES);
+            for slot in &lane.slots[..slots] {
+                hash = mix(hash, slot.start as u64);
+                hash = mix(hash, slot.end as u64);
+            }
         }
         hash = mix(hash, snapshot.clock.host_playing as u64);
         hash = mix(hash, snapshot.clock.host_tempo as u64);
@@ -605,6 +611,7 @@ impl SonomoriEditor {
                     }
                 });
                 let audible = mix.is_audible(lane);
+                let shift = ui.shift_held();
                 ui.animate_lane(shown.steps as u16);
                 ui.canvas(
                     Breadth::Fill,
@@ -615,9 +622,30 @@ impl SonomoriEditor {
                             && shown.steps > 0
                         {
                             let step = step_index(pointer.x, rect, shown.steps);
-                            let next = edits::next_velocity(shown.lanes[lane_index].velocity[step]);
-                            edits.set(lane_index, step, next);
-                            shown.lanes[lane_index].velocity[step] = next;
+                            if shift {
+                                let vel = shown.lanes[lane_index].velocity[step];
+                                if vel <= 0.0 {
+                                    // Shift+Clicking an empty cell activates it with a 2x flam.
+                                    edits.set(lane_index, step, 0.75);
+                                    edits.set_flam(lane_index, step, 1);
+                                    shown.lanes[lane_index].velocity[step] = 0.75;
+                                    shown.lanes[lane_index].flam[step] = 1;
+                                } else {
+                                    let next_flam =
+                                        edits::next_flam(shown.lanes[lane_index].flam[step]);
+                                    edits.set_flam(lane_index, step, next_flam);
+                                    shown.lanes[lane_index].flam[step] = next_flam;
+                                }
+                            } else {
+                                let next =
+                                    edits::next_velocity(shown.lanes[lane_index].velocity[step]);
+                                edits.set(lane_index, step, next);
+                                shown.lanes[lane_index].velocity[step] = next;
+                                if next <= 0.0 {
+                                    edits.set_flam(lane_index, step, 0);
+                                    shown.lanes[lane_index].flam[step] = 0;
+                                }
+                            }
                             changed = true;
                         }
                         paint_lane(painter, rect, &shown, lane, playhead, audible);
@@ -1012,10 +1040,9 @@ fn wave_cards(
 }
 
 fn lane_on_slice(slice: &SliceInfo, pattern: &Pattern) -> Option<Lane> {
-    Lane::ALL.into_iter().find(|lane| {
-        let played = pattern.lanes[lane.index()];
-        played.end > played.start && played.start < slice.end && slice.start < played.end
-    })
+    Lane::ALL
+        .into_iter()
+        .find(|lane| pattern.lanes[lane.index()].contains_span(slice.start, slice.end))
 }
 
 /// Minimum card width (in virtual X units) to place Lock and Exclude side by
@@ -1369,6 +1396,7 @@ fn paint_lane(
             height,
         );
         let velocity = pattern.lanes[lane.index()].velocity[step];
+        let flam = pattern.lanes[lane.index()].flam[step];
         let place = pattern.beat.place(step);
         let color = if velocity > 0.0 {
             let strength = 0.22 + 0.78 * velocity.clamp(0.0, 1.0);
@@ -1381,6 +1409,22 @@ fn paint_lane(
             LANE_CELL
         };
         painter.fill(cell_rect, LANE_CELL_RADIUS, color);
+        if velocity > 0.0 && flam > 0 {
+            let parts = usize::from(flam.min(3)) + 1;
+            let bar_w = (cell_w * 0.08).clamp(1.2, 2.2);
+            for split in 1..parts {
+                let x = cell_rect.left() + cell_w * (split as f32 / parts as f32) - bar_w * 0.5;
+                let notch = Rect::from_min_size(
+                    Point {
+                        x,
+                        y: cell_rect.top() + 2.0,
+                    },
+                    bar_w,
+                    (height - 4.0).max(1.0),
+                );
+                painter.fill(notch, 0.5, WAVE_WELL);
+            }
+        }
         if playhead == Some(step) {
             painter.highlight(cell_rect, LANE_CELL_RADIUS, LANE_PLAYHEAD);
         }
@@ -1783,6 +1827,8 @@ mod tests {
             brightness: 0.0,
             punch: 0.0,
             norm_gain: 1.0,
+            rms: 0.0,
+            transient: 0.5,
             low_ratio: 0.0,
             mid_ratio: 0.0,
             high_ratio: 0.0,

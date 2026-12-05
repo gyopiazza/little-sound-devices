@@ -3,13 +3,22 @@ use crate::score::{LANES, Lane, MAX_STEPS, Pattern, samples_on_step, step_at};
 
 const ATTACK_SAMPLES: u32 = 16;
 const END_FADE_SAMPLES: f64 = 64.0;
+/// Overlapping voices per lane so fast grooves and flams ring out naturally
+/// instead of hard-choking the previous hit (matching XLN Life's voice pool).
+const VOICES_PER_LANE: usize = 3;
 
 #[derive(Clone, Copy)]
 struct Voice {
     active: bool,
+    start: usize,
+    loop_start: usize,
+    loop_fade: f64,
     pos: f64,
     increment: f64,
     end: usize,
+    extend: bool,
+    in_tail: bool,
+    reverse: bool,
     env: f32,
     attack_left: u32,
     decay: f32,
@@ -28,9 +37,15 @@ impl Default for Voice {
     fn default() -> Self {
         Self {
             active: false,
+            start: 0,
+            loop_start: 0,
+            loop_fade: 64.0,
             pos: 0.0,
             increment: 1.0,
             end: 0,
+            extend: false,
+            in_tail: false,
+            reverse: false,
             env: 0.0,
             attack_left: 0,
             decay: 1.0,
@@ -43,6 +58,20 @@ impl Default for Voice {
             mute_env: 1.0,
         }
     }
+}
+
+/// Scheduled sub-step flam / roll hits for one lane.
+#[derive(Clone, Copy, Default)]
+struct PendingFlam {
+    remaining: u8,
+    countdown: u32,
+    interval: u32,
+    velocity: f32,
+    pitch: f32,
+    decay: f32,
+    tone: f32,
+    gain: f32,
+    pan: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -81,9 +110,14 @@ pub struct Engine {
     sample_rate: f32,
     /// Stop-envelope step. Cached so a playing block does not divide per sample.
     fade_step: f32,
-    voices: [Voice; LANES],
+    voices: [[Voice; VOICES_PER_LANE]; LANES],
+    latest_voice: [u8; LANES],
     /// Click-to-preview ignores the transport fade. The lane voices do not.
     preview: Voice,
+    /// Per-lane round-robin hit counter for multi-slice lanes.
+    lane_rr: [u8; LANES],
+    /// Per-lane pending sub-step flam / roll hits.
+    flams: [PendingFlam; LANES],
     last_step: Option<usize>,
     stop_env: f32,
     dc_l: DcBlock,
@@ -123,8 +157,11 @@ impl Engine {
         Self {
             sample_rate,
             fade_step: fade_step(sample_rate),
-            voices: [Voice::default(); LANES],
+            voices: [[Voice::default(); VOICES_PER_LANE]; LANES],
+            latest_voice: [0; LANES],
             preview: Voice::default(),
+            lane_rr: [0; LANES],
+            flams: [PendingFlam::default(); LANES],
             last_step: None,
             stop_env: 0.0,
             dc_l: DcBlock::default(),
@@ -144,8 +181,11 @@ impl Engine {
     }
 
     pub fn reset(&mut self) {
-        self.voices = [Voice::default(); LANES];
+        self.voices = [[Voice::default(); VOICES_PER_LANE]; LANES];
+        self.latest_voice = [0; LANES];
         self.preview = Voice::default();
+        self.lane_rr = [0; LANES];
+        self.flams = [PendingFlam::default(); LANES];
         self.last_step = None;
         self.stop_env = 0.0;
         self.dc_l = DcBlock::default();
@@ -156,10 +196,16 @@ impl Engine {
 
     pub fn disarm_step(&mut self) {
         self.last_step = None;
+        self.flams = [PendingFlam::default(); LANES];
     }
 
     pub fn any_active(&self) -> bool {
-        self.voices.iter().any(|voice| voice.active) || self.preview.active || self.stop_env > 0.0
+        self.voices
+            .iter()
+            .any(|pool| pool.iter().any(|voice| voice.active))
+            || self.flams.iter().any(|flam| flam.remaining > 0)
+            || self.preview.active
+            || self.stop_env > 0.0
     }
 
     /// Normalized sample position of each lane voice. Idle lanes are negative.
@@ -169,8 +215,14 @@ impl Engine {
             return positions;
         }
         let denom = frames as f32;
-        for (lane, voice) in self.voices.iter().enumerate() {
-            if voice.active {
+        for (lane, pool) in self.voices.iter().enumerate() {
+            let latest = usize::from(self.latest_voice[lane]).min(VOICES_PER_LANE - 1);
+            let active = if pool[latest].active {
+                Some(&pool[latest])
+            } else {
+                pool.iter().find(|v| v.active)
+            };
+            if let Some(voice) = active {
                 positions[lane] = (voice.pos as f32 / denom).clamp(0.0, 0.999);
             }
         }
@@ -281,7 +333,7 @@ impl Engine {
         while frame < frames {
             let count = if playing {
                 let beats = start_beats + frame as f64 * beats_per_sample;
-                let count = samples_on_step(
+                let mut count = samples_on_step(
                     beats,
                     beats_per_sample,
                     swing,
@@ -290,7 +342,17 @@ impl Engine {
                     frames - frame,
                 );
                 let step = step_at(beats, swing, steps, per_quarter);
-                self.trigger_if_new(audio, pattern, step, audible_mask);
+                let step_samples = if beats_per_sample > 0.0 {
+                    ((1.0 / per_quarter.max(1) as f64) / beats_per_sample).round() as usize
+                } else {
+                    0
+                };
+                self.trigger_if_new(audio, pattern, step, audible_mask, step_samples);
+                for flam in &self.flams {
+                    if flam.remaining > 0 {
+                        count = count.min((flam.countdown as usize).max(1));
+                    }
+                }
                 count
             } else {
                 1
@@ -311,6 +373,9 @@ impl Engine {
                     }
                 }
             }
+            if playing {
+                self.advance_flams(audio, pattern, audible_mask, count as u32);
+            }
             frame += count;
         }
         peak
@@ -322,10 +387,49 @@ impl Engine {
         pattern: &Pattern,
         step: usize,
         audible_mask: u8,
+        step_samples: usize,
     ) {
         if self.last_step != Some(step) {
-            self.trigger_step(audio, pattern, step, audible_mask);
+            self.trigger_step(audio, pattern, step, audible_mask, step_samples);
             self.last_step = Some(step);
+        }
+    }
+
+    fn advance_flams(
+        &mut self,
+        audio: Option<Audio<'_>>,
+        pattern: &Pattern,
+        audible_mask: u8,
+        elapsed: u32,
+    ) {
+        let Some(audio) = audio else {
+            return;
+        };
+        for lane in 0..LANES {
+            if self.flams[lane].remaining == 0 {
+                continue;
+            }
+            if elapsed < self.flams[lane].countdown {
+                self.flams[lane].countdown -= elapsed;
+                continue;
+            }
+            let flam = self.flams[lane];
+            self.flams[lane].remaining -= 1;
+            self.flams[lane].countdown = flam.interval;
+            self.flams[lane].velocity = (flam.velocity * 0.82).max(0.15);
+            if (audible_mask & (1 << lane)) != 0 {
+                self.trigger_lane_hit(
+                    audio,
+                    &pattern.lanes[lane],
+                    lane,
+                    flam.velocity,
+                    flam.pitch,
+                    flam.decay,
+                    flam.tone,
+                    flam.gain,
+                    flam.pan,
+                );
+            }
         }
     }
 
@@ -343,9 +447,12 @@ impl Engine {
         } else {
             self.stop_env = (self.stop_env - self.fade_step).max(0.0);
             if self.stop_env == 0.0 {
-                for voice in &mut self.voices {
-                    voice.active = false;
+                for pool in &mut self.voices {
+                    for voice in pool {
+                        voice.active = false;
+                    }
                 }
+                self.flams = [PendingFlam::default(); LANES];
                 self.last_step = None;
             }
         }
@@ -358,27 +465,31 @@ impl Engine {
         let mut right = 0.0f32;
         let mut lane_raw = [(0.0f32, 0.0f32); LANES];
         if let Some(audio) = audio {
-            for (index, voice) in self.voices.iter_mut().enumerate() {
-                if !voice.active {
-                    continue;
-                }
+            for (index, pool) in self.voices.iter_mut().enumerate() {
                 let audible = (audible_mask & (1 << index)) != 0;
-                if audible {
-                    voice.mute_env = (voice.mute_env + self.fade_step).min(1.0);
-                } else {
-                    voice.mute_env = (voice.mute_env - self.fade_step).max(0.0);
-                    if voice.mute_env == 0.0 {
-                        voice.active = false;
+                let mut sum_l = 0.0f32;
+                let mut sum_r = 0.0f32;
+                for voice in pool.iter_mut() {
+                    if !voice.active {
                         continue;
                     }
+                    if audible {
+                        voice.mute_env = (voice.mute_env + self.fade_step).min(1.0);
+                    } else {
+                        voice.mute_env = (voice.mute_env - self.fade_step).max(0.0);
+                        if voice.mute_env == 0.0 {
+                            voice.active = false;
+                            continue;
+                        }
+                    }
+                    let (voice_l, voice_r) = voice.render(audio);
+                    let scale = self.stop_env * voice.mute_env;
+                    sum_l += voice_l * scale;
+                    sum_r += voice_r * scale;
                 }
-                let (voice_l, voice_r) = voice.render(audio);
-                let scale = self.stop_env * voice.mute_env;
-                let out_l = voice_l * scale;
-                let out_r = voice_r * scale;
-                lane_raw[index] = (out_l, out_r);
-                left += out_l;
-                right += out_r;
+                lane_raw[index] = (sum_l, sum_r);
+                left += sum_l;
+                right += sum_r;
             }
             let (preview_l, preview_r) = self.preview.render(audio);
             left += preview_l;
@@ -411,31 +522,99 @@ impl Engine {
         pattern: &Pattern,
         step: usize,
         audible_mask: u8,
+        step_samples: usize,
     ) {
         let Some(audio) = audio else {
             return;
         };
         for lane in Lane::ALL {
-            if (audible_mask & (1 << lane.index())) == 0 {
+            let lane_index = lane.index();
+            self.flams[lane_index].remaining = 0;
+            if (audible_mask & (1 << lane_index)) == 0 {
                 continue;
             }
-            let played = &pattern.lanes[lane.index()];
+            let played = &pattern.lanes[lane_index];
             let velocity = played.velocity[step];
             if velocity <= 0.0 {
                 continue;
             }
-            self.voices[lane.index()].trigger(
+            self.trigger_lane_hit(
                 audio,
-                played.start,
-                played.end,
+                played,
+                lane_index,
+                velocity,
                 played.pitch,
                 played.decay,
                 played.tone,
-                played.gain * played.norm_gain * velocity,
+                played.gain,
                 played.pan,
-                self.sample_rate,
             );
+            let sub = played.flam[step].min(3);
+            if sub > 0 && step_samples > 0 {
+                let interval = (step_samples / (usize::from(sub) + 1)).max(1) as u32;
+                self.flams[lane_index] = PendingFlam {
+                    remaining: sub,
+                    countdown: interval,
+                    interval,
+                    velocity: (velocity * 0.80).max(0.18),
+                    pitch: played.pitch,
+                    decay: played.decay,
+                    tone: played.tone,
+                    gain: played.gain,
+                    pan: played.pan,
+                };
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trigger_lane_hit(
+        &mut self,
+        audio: Audio<'_>,
+        played: &crate::score::LanePattern,
+        lane_index: usize,
+        velocity: f32,
+        pitch: f32,
+        decay: f32,
+        tone: f32,
+        gain: f32,
+        pan: f32,
+    ) {
+        let rr = usize::from(self.lane_rr[lane_index]);
+        self.lane_rr[lane_index] = self.lane_rr[lane_index].wrapping_add(1);
+        let slot = played.slot_for_hit(rr);
+        let voice_idx = self.pick_voice(lane_index);
+        self.latest_voice[lane_index] = voice_idx as u8;
+
+        // Quadratic velocity curve (matching Life's cBasicSamplerVoice::trigger)
+        // plus velocity-to-brightness so ghost notes & flams sit warmly in the pocket.
+        let vel = velocity.clamp(0.0, 1.0);
+        let vel_gain = 0.20 + 0.80 * vel * vel;
+        let vel_tone = (tone * (0.65 + 0.35 * vel)).clamp(0.05, 1.0);
+        self.voices[lane_index][voice_idx].trigger(
+            audio,
+            slot.start,
+            slot.end,
+            pitch,
+            decay,
+            vel_tone,
+            gain * slot.norm_gain * vel_gain,
+            pan,
+            self.sample_rate,
+            true,
+        );
+    }
+
+    fn pick_voice(&self, lane_index: usize) -> usize {
+        let pool = &self.voices[lane_index];
+        if let Some(idle) = pool.iter().position(|voice| !voice.active) {
+            return idle;
+        }
+        pool.iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.env.total_cmp(&b.env))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
     }
 
     fn trigger_preview(&mut self, audio: Option<Audio<'_>>, preview: Preview) {
@@ -452,11 +631,13 @@ impl Engine {
             preview.norm_gain,
             0.0,
             self.sample_rate,
+            false,
         );
     }
 }
 
 impl Voice {
+    #[allow(clippy::too_many_arguments)]
     fn trigger(
         &mut self,
         audio: Audio<'_>,
@@ -468,24 +649,46 @@ impl Voice {
         gain: f32,
         pan: f32,
         host_rate: f32,
+        allow_extend: bool,
     ) {
         let end = end.min(audio.left.len()).min(audio.right.len());
-        if end.saturating_sub(start) < MIN_SLICE_SAMPLES
-            || host_rate <= 0.0
-            || audio.sample_rate <= 0.0
-        {
+        let span = end.saturating_sub(start);
+        if span < MIN_SLICE_SAMPLES || host_rate <= 0.0 || audio.sample_rate <= 0.0 {
             self.active = false;
             return;
         }
         let ratio = 2.0f64.powf((pitch as f64) / 12.0);
+        self.start = start;
         self.pos = start as f64;
         self.end = end;
-        self.increment = (audio.sample_rate as f64 / host_rate as f64) * ratio;
-        self.increment = self.increment.clamp(0.05, 16.0);
+        self.increment = ((audio.sample_rate as f64 / host_rate as f64) * ratio).clamp(0.05, 16.0);
         self.env = 0.0;
         self.attack_left = ATTACK_SAMPLES;
-        let slice_seconds = (end - start) as f32 / audio.sample_rate;
-        let seconds = (0.045 + decay * decay * 1.35).min(slice_seconds.max(0.045));
+        let min_extend_samples = (0.012 * audio.sample_rate) as usize;
+        self.extend = allow_extend && span >= min_extend_samples;
+        self.in_tail = false;
+        self.reverse = false;
+        if self.extend {
+            self.loop_start = start + ((span as f64 * 0.35) as usize).min(span.saturating_sub(4));
+            let tail_span = end.saturating_sub(self.loop_start).max(4) as f64;
+            self.loop_fade = (0.010 * audio.sample_rate as f64)
+                .min(tail_span * 0.4)
+                .max(16.0);
+        } else {
+            self.loop_start = start;
+            self.loop_fade = END_FADE_SAMPLES;
+        }
+
+        // When tail extension is active, let the decay knob govern the full envelope
+        // (matching Life's SampleExtendFactor / SampleFadeLoopMs) instead of cutting
+        // short slices dry.
+        let slice_seconds = span as f32 / audio.sample_rate;
+        let target_seconds = 0.045 + decay * decay * 1.35;
+        let seconds = if self.extend {
+            target_seconds
+        } else {
+            target_seconds.min(slice_seconds.max(0.045))
+        };
         let samples = (seconds * host_rate).max(1.0);
         self.decay = 0.001f32.powf(1.0 / samples);
         self.gain = gain;
@@ -506,21 +709,70 @@ impl Voice {
             return (0.0, 0.0);
         }
         let limit = self.end.min(audio.left.len()).min(audio.right.len());
-        if self.pos + 1.0 >= limit as f64 {
+        if limit <= self.start + 1 {
+            self.active = false;
+            return (0.0, 0.0);
+        }
+        if !self.extend && self.pos + 1.0 >= limit as f64 {
             self.active = false;
             return (0.0, 0.0);
         }
 
-        let index = self.pos as usize;
-        let frac = (self.pos - index as f64) as f32;
-        let next = index + 1;
-        if next >= audio.left.len() || next >= audio.right.len() {
-            self.active = false;
-            return (0.0, 0.0);
+        let pos = self.pos.clamp(self.start as f64, (limit - 1) as f64);
+        let index = pos as usize;
+        let frac = (pos - index as f64) as f32;
+        let (mut left, mut right) = if (self.increment - 1.0).abs() > 1.0e-4 || frac > 1.0e-5 {
+            (
+                catmull_rom(audio.left, self.start, limit, index, frac),
+                catmull_rom(audio.right, self.start, limit, index, frac),
+            )
+        } else {
+            (audio.left[index], audio.right[index])
+        };
+
+        // Ping-pong reverse polarity inversion (matching Life's batchSampleMonoRead)
+        // prevents DC/slope discontinuities at the turnaround boundary.
+        if self.reverse {
+            left = -left;
+            right = -right;
         }
-        let left = audio.left[index] * (1.0 - frac) + audio.left[next] * frac;
-        let right = audio.right[index] * (1.0 - frac) + audio.right[next] * frac;
-        self.pos += self.increment;
+
+        let boundary_fade = if self.extend {
+            let mut fade = 1.0f32;
+            let dist_end = (limit as f64 - 1.0 - pos).max(0.0);
+            if dist_end < self.loop_fade {
+                fade = fade.min((dist_end / self.loop_fade).clamp(0.0, 1.0) as f32);
+            }
+            if self.in_tail {
+                let dist_start = (pos - self.loop_start as f64).max(0.0);
+                if dist_start < self.loop_fade {
+                    fade = fade.min((dist_start / self.loop_fade).clamp(0.0, 1.0) as f32);
+                }
+            }
+            fade
+        } else {
+            let remaining = (limit as f64 - pos).max(0.0);
+            if remaining < END_FADE_SAMPLES {
+                (remaining / END_FADE_SAMPLES).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            }
+        };
+
+        if self.reverse {
+            self.pos -= self.increment;
+            if self.pos <= self.loop_start as f64 {
+                self.pos = self.loop_start as f64;
+                self.reverse = false;
+            }
+        } else {
+            self.pos += self.increment;
+            if self.extend && self.pos + 1.0 >= limit as f64 {
+                self.pos = (limit as f64 - 1.0).max(self.loop_start as f64);
+                self.reverse = true;
+                self.in_tail = true;
+            }
+        }
 
         if self.attack_left > 0 {
             self.attack_left -= 1;
@@ -533,13 +785,6 @@ impl Voice {
             }
         }
 
-        let remaining = limit as f64 - self.pos;
-        let end_fade = if remaining < END_FADE_SAMPLES {
-            (remaining / END_FADE_SAMPLES).clamp(0.0, 1.0) as f32
-        } else {
-            1.0
-        };
-
         self.lp_l += self.lp_a * (left - self.lp_l);
         self.lp_r += self.lp_a * (right - self.lp_r);
         if self.lp_l.abs() < 1.0e-20 {
@@ -549,12 +794,29 @@ impl Voice {
             self.lp_r = 0.0;
         }
 
-        let level = self.env * end_fade * self.gain * 0.45;
+        let level = self.env * boundary_fade * self.gain * 0.48;
         (
             self.lp_l * level * self.pan_l,
             self.lp_r * level * self.pan_r,
         )
     }
+}
+
+/// 4-point Catmull-Rom cubic interpolation (matching Life's `batchSampleMonoRead`).
+#[inline]
+fn catmull_rom(samples: &[f32], start: usize, limit: usize, index: usize, t: f32) -> f32 {
+    let last = limit - 1;
+    let i0 = index.saturating_sub(1).max(start);
+    let i1 = index.min(last);
+    let i2 = (index + 1).min(last);
+    let i3 = (index + 2).min(last);
+    let y0 = samples[i0];
+    let y1 = samples[i1];
+    let y2 = samples[i2];
+    let y3 = samples[i3];
+    let a = 2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3;
+    let b = 3.0 * y1 - 3.0 * y2 + y3 - y0;
+    y1 + 0.5 * t * ((y2 - y0) + t * (a + t * b))
 }
 
 fn lowpass_coef(tone: f32, sample_rate: f32) -> f32 {
@@ -847,7 +1109,7 @@ mod tests {
             |_, _, _| {},
         );
         assert_eq!(peak, 0.0, "muted lane should not trigger");
-        assert!(!engine.voices[0].active);
+        assert!(!engine.voices[0].iter().any(|v| v.active));
 
         // Audible trigger, then muted mid-voice: fades out and deactivates.
         let mut engine = Engine::new(sample_rate);
@@ -865,7 +1127,7 @@ mod tests {
             |_, _, _| {},
         );
         assert!(audible_peak > 0.05);
-        assert!(engine.voices[0].active);
+        assert!(engine.voices[0].iter().any(|v| v.active));
 
         // 12 ms fade at 48 kHz is 576 samples; 1024 samples finishes the fade.
         engine.render_block(
@@ -881,7 +1143,10 @@ mod tests {
             |_| 1.0,
             |_, _, _| {},
         );
-        assert!(!engine.voices[0].active, "muted voice should fade to inactive");
+        assert!(
+            !engine.voices[0].iter().any(|v| v.active),
+            "muted voice should fade to inactive"
+        );
     }
 
     #[test]
@@ -990,5 +1255,184 @@ mod tests {
         assert_eq!(peak(&lane_muted[0]), 0.0);
         assert!(peak(&lane_muted[1]) > 0.05);
         assert!(peak(&master_muted) > 0.05);
+    }
+
+    #[test]
+    fn multi_slice_lane_cycles_round_robin_on_successive_hits() {
+        let sample_rate = 48_000.0;
+        let len = 8_000;
+        let mut left = vec![0.0f32; len];
+        let mut right = vec![0.0f32; len];
+        // Slice A (0..4000): positive DC; Slice B (4000..8000): negative DC.
+        for i in 0..4_000 {
+            left[i] = 0.5;
+            right[i] = 0.5;
+        }
+        for i in 4_000..8_000 {
+            left[i] = -0.5;
+            right[i] = -0.5;
+        }
+        let audio = Audio {
+            sample_rate,
+            left: &left,
+            right: &right,
+        };
+
+        let mut pattern = Pattern::default();
+        pattern.lanes[0].set_primary(crate::score::SliceSlot {
+            slice: 0,
+            start: 0,
+            end: 4_000,
+            norm_gain: 1.0,
+        });
+        assert!(pattern.lanes[0].push_slot(crate::score::SliceSlot {
+            slice: 1,
+            start: 4_000,
+            end: 8_000,
+            norm_gain: 1.0,
+        }));
+        pattern.lanes[0].velocity[0] = 1.0;
+        pattern.lanes[0].velocity[1] = 1.0;
+        pattern.lanes[0].velocity[2] = 1.0;
+
+        let mut engine = Engine::new(sample_rate);
+        let hit_at = |engine: &mut Engine, beats: f64| -> f32 {
+            let mut sum = 0.0;
+            for i in 0..64 {
+                let (l, _) = engine.frame(FrameInput {
+                    audio: Some(audio),
+                    pattern: &pattern,
+                    playing: true,
+                    beats: beats + i as f64 * 1.0e-5,
+                    swing: 0.5,
+                    preview: None,
+                    gain: 1.0,
+                });
+                sum += l;
+            }
+            sum
+        };
+
+        let first = hit_at(&mut engine, 0.0);
+        let second = hit_at(&mut engine, 0.25);
+        let third = hit_at(&mut engine, 0.50);
+        assert!(first > 0.1, "first hit should play slice A (+), got {first}");
+        assert!(second < 0.0, "second hit should play slice B (-), got {second}");
+        assert!(third > 0.0, "third hit should wrap back to slice A (+), got {third}");
+    }
+
+    #[test]
+    fn flam_step_triggers_sub_hits_inside_one_step() {
+        let sample_rate = 48_000.0;
+        // Short 20 ms impulse-like slice at 0..960
+        let mut left = vec![0.0f32; 960];
+        let mut right = vec![0.0f32; 960];
+        for i in 0..960 {
+            let s = (1.0 - i as f32 / 960.0) * (i as f32 * 0.15).sin();
+            left[i] = s;
+            right[i] = s;
+        }
+        let audio = Audio {
+            sample_rate,
+            left: &left,
+            right: &right,
+        };
+
+        let mut pattern = Pattern::default();
+        pattern.lanes[0].set_primary(crate::score::SliceSlot {
+            slice: 0,
+            start: 0,
+            end: 960,
+            norm_gain: 1.0,
+        });
+        pattern.lanes[0].decay = 0.1;
+        pattern.lanes[0].velocity[0] = 1.0;
+        pattern.lanes[0].flam[0] = 1; // 2-hit flam inside step 0
+
+        // 120 BPM => 0.25 beats per 16th = 0.125 s = 6000 samples per step.
+        // Second flam hit fires at sample 3000.
+        let bps = 120.0 / 60.0 / sample_rate as f64;
+        let frames = 6_000;
+        let mut out = vec![0.0f32; frames];
+        let mut engine = Engine::new(sample_rate);
+        engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            LaneMix::default().audible_mask(),
+            0.0,
+            bps,
+            0.5,
+            None,
+            frames,
+            |_| 1.0,
+            |i, l, _r| out[i] = l,
+        );
+
+        let peak_before_flam = out[2200..2900]
+            .iter()
+            .fold(0.0f32, |p, s| p.max(s.abs()));
+        let peak_at_flam = out[3000..3400]
+            .iter()
+            .fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(
+            peak_at_flam > peak_before_flam * 2.0 && peak_at_flam > 0.05,
+            "expected audible flam re-trigger at mid-step: before={peak_before_flam}, at={peak_at_flam}"
+        );
+    }
+
+    #[test]
+    fn short_slice_extends_tail_with_decay_instead_of_cutting_dry() {
+        let sample_rate = 48_000.0;
+        // 40 ms slice (1920 samples) with a 220 Hz tone
+        let len = 1_920;
+        let mut left = vec![0.0f32; len];
+        let mut right = vec![0.0f32; len];
+        for i in 0..len {
+            let s = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sample_rate).sin() * 0.8;
+            left[i] = s;
+            right[i] = s;
+        }
+        let audio = Audio {
+            sample_rate,
+            left: &left,
+            right: &right,
+        };
+
+        let mut pattern = Pattern::default();
+        pattern.lanes[0].set_primary(crate::score::SliceSlot {
+            slice: 0,
+            start: 0,
+            end: len,
+            norm_gain: 1.0,
+        });
+        pattern.lanes[0].decay = 0.65;
+        pattern.lanes[0].velocity[0] = 1.0;
+
+        let bps = 120.0 / 60.0 / sample_rate as f64;
+        let frames = 4_800; // 100 ms (well past the 40 ms raw slice end)
+        let mut out = vec![0.0f32; frames];
+        let mut engine = Engine::new(sample_rate);
+        engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            LaneMix::default().audible_mask(),
+            0.0,
+            bps,
+            0.5,
+            None,
+            frames,
+            |_| 1.0,
+            |i, l, _r| out[i] = l,
+        );
+
+        let tail_peak = out[2_400..4_000]
+            .iter()
+            .fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(
+            tail_peak > 0.02,
+            "short slice should extend smoothly past 40 ms, got tail peak {tail_peak}"
+        );
     }
 }

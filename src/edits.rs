@@ -19,16 +19,24 @@ pub fn next_velocity(current: f32) -> f32 {
     0.0
 }
 
+/// Off (0), then 2x flam (1), 3x roll (2), 4x buzz roll (3), then back to off.
+pub fn next_flam(current: u8) -> u8 {
+    (current + 1) % 4
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternEdits {
     /// `None` follows the generated groove. `Some` is a click, including 0.
     cells: [[Option<f32>; MAX_STEPS]; LANES],
+    /// `None` follows the generated groove's flam. `Some(0..=3)` is a Shift+Click override.
+    flams: [[Option<u8>; MAX_STEPS]; LANES],
 }
 
 impl Default for PatternEdits {
     fn default() -> Self {
         Self {
             cells: [[None; MAX_STEPS]; LANES],
+            flams: [[None; MAX_STEPS]; LANES],
         }
     }
 }
@@ -37,6 +45,12 @@ impl PatternEdits {
     pub fn set(&mut self, lane: usize, step: usize, velocity: f32) {
         if lane < LANES && step < MAX_STEPS {
             self.cells[lane][step] = Some(velocity.clamp(0.0, 1.0));
+        }
+    }
+
+    pub fn set_flam(&mut self, lane: usize, step: usize, flam: u8) {
+        if lane < LANES && step < MAX_STEPS {
+            self.flams[lane][step] = Some(flam.min(3));
         }
     }
 
@@ -50,6 +64,17 @@ impl PatternEdits {
             for step in 0..steps {
                 if let Some(velocity) = self.cells[lane][step] {
                     pattern.lanes[lane].velocity[step] = velocity;
+                    if velocity <= 0.0 {
+                        pattern.lanes[lane].flam[step] = 0;
+                    }
+                }
+                if let Some(flam) = self.flams[lane][step] {
+                    pattern.lanes[lane].flam[step] =
+                        if pattern.lanes[lane].velocity[step] > 0.0 {
+                            flam
+                        } else {
+                            0
+                        };
                 }
             }
         }
@@ -63,6 +88,9 @@ impl PatternEdits {
         for lane in 0..LANES {
             for step in 0..steps {
                 self.cells[lane][step] = Some(pattern.lanes[lane].velocity[step].clamp(0.0, 1.0));
+                if pattern.lanes[lane].flam[step] > 0 {
+                    self.flams[lane][step] = Some(pattern.lanes[lane].flam[step].min(3));
+                }
             }
         }
     }
@@ -71,12 +99,19 @@ impl PatternEdits {
         let mut cells = Vec::new();
         for lane in 0..LANES {
             for step in 0..MAX_STEPS {
-                if let Some(velocity) = self.cells[lane][step] {
-                    cells.push(format!(
-                        "{{\"lane\":{lane},\"step\":{step},\"velocity\":{}}}",
-                        json::format_velocity(velocity)
-                    ));
+                let vel = self.cells[lane][step];
+                let flam = self.flams[lane][step];
+                if vel.is_none() && flam.is_none() {
+                    continue;
                 }
+                let mut fields = vec![format!("\"lane\":{lane}"), format!("\"step\":{step}")];
+                if let Some(velocity) = vel {
+                    fields.push(format!("\"velocity\":{}", json::format_velocity(velocity)));
+                }
+                if let Some(flam) = flam {
+                    fields.push(format!("\"flam\":{flam}"));
+                }
+                cells.push(format!("{{{}}}", fields.join(",")));
             }
         }
         if cells.is_empty() {
@@ -105,6 +140,7 @@ impl PatternEdits {
                     let mut lane = None;
                     let mut step = None;
                     let mut velocity = None;
+                    let mut flam = None;
                     cursor.expect(b'{')?;
                     cursor.object(|cursor, key| match key {
                         "lane" => {
@@ -119,13 +155,25 @@ impl PatternEdits {
                             velocity = Some(cursor.number()?);
                             Ok(())
                         }
+                        "flam" => {
+                            flam = Some(cursor.integer()?);
+                            Ok(())
+                        }
                         _ => cursor.skip_value(),
                     })?;
                     cursor.expect(b'}')?;
-                    let (Some(lane), Some(step), Some(velocity)) = (lane, step, velocity) else {
+                    let (Some(lane), Some(step)) = (lane, step) else {
                         return Err(json::Error);
                     };
-                    edits.set(lane as usize, step as usize, velocity);
+                    if velocity.is_none() && flam.is_none() {
+                        return Err(json::Error);
+                    }
+                    if let Some(velocity) = velocity {
+                        edits.set(lane as usize, step as usize, velocity);
+                    }
+                    if let Some(flam) = flam {
+                        edits.set_flam(lane as usize, step as usize, flam.clamp(0, 3) as u8);
+                    }
                     Ok(())
                 })?;
                 cursor.expect(b']')?;
@@ -183,11 +231,21 @@ mod tests {
         let mut edits = PatternEdits::default();
         edits.set(Lane::Mid.index(), 3, 0.75);
         edits.set(Lane::High.index(), 15, 1.0);
+        edits.set_flam(Lane::Mid.index(), 3, 2);
+        edits.set_flam(Lane::Extra.index(), 7, 3);
         let restored = PatternEdits::from_persist(&edits.to_persist()).unwrap();
         assert_eq!(restored, edits);
         assert_eq!(
             PatternEdits::from_persist("").unwrap(),
             PatternEdits::default()
         );
+    }
+
+    #[test]
+    fn shift_click_flam_cycles_0_1_2_3_0() {
+        assert_eq!(next_flam(0), 1);
+        assert_eq!(next_flam(1), 2);
+        assert_eq!(next_flam(2), 3);
+        assert_eq!(next_flam(3), 0);
     }
 }
