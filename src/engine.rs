@@ -1,5 +1,6 @@
 use crate::features::MIN_SLICE_SAMPLES;
 use crate::score::{LANES, Lane, MAX_STEPS, Pattern, samples_on_step, step_at};
+use crate::session::LanePlayhead;
 
 const ATTACK_SAMPLES: u32 = 16;
 const END_FADE_SAMPLES: f64 = 64.0;
@@ -10,6 +11,7 @@ const VOICES_PER_LANE: usize = 3;
 #[derive(Clone, Copy)]
 struct Voice {
     active: bool,
+    hit_id: u32,
     start: usize,
     loop_start: usize,
     loop_fade: f64,
@@ -37,6 +39,7 @@ impl Default for Voice {
     fn default() -> Self {
         Self {
             active: false,
+            hit_id: 0,
             start: 0,
             loop_start: 0,
             loop_fade: 64.0,
@@ -116,6 +119,9 @@ pub struct Engine {
     preview: Voice,
     /// Per-lane round-robin hit counter for multi-slice lanes.
     lane_rr: [u8; LANES],
+    /// Monotonic per-lane trigger counter (`0` = idle) so the playhead overlay
+    /// knows when a lane switches to a new hit or slice.
+    lane_hit_id: [u32; LANES],
     /// Per-lane pending sub-step flam / roll hits.
     flams: [PendingFlam; LANES],
     last_step: Option<usize>,
@@ -161,6 +167,7 @@ impl Engine {
             latest_voice: [0; LANES],
             preview: Voice::default(),
             lane_rr: [0; LANES],
+            lane_hit_id: [0; LANES],
             flams: [PendingFlam::default(); LANES],
             last_step: None,
             stop_env: 0.0,
@@ -185,6 +192,7 @@ impl Engine {
         self.latest_voice = [0; LANES];
         self.preview = Voice::default();
         self.lane_rr = [0; LANES];
+        self.lane_hit_id = [0; LANES];
         self.flams = [PendingFlam::default(); LANES];
         self.last_step = None;
         self.stop_env = 0.0;
@@ -208,25 +216,32 @@ impl Engine {
             || self.stop_env > 0.0
     }
 
-    /// Normalized sample position of each lane voice. Idle lanes are negative.
-    pub(crate) fn lane_positions(&self, frames: usize) -> [f32; LANES] {
-        let mut positions = [-1.0; LANES];
+    /// Normalized playhead (`hit_id`, `start`, `pos`) of each lane's latest voice.
+    /// Once a voice enters tail extension (`in_tail`), the playhead stays at the
+    /// slice's end instead of following the internal ping-pong loop backwards.
+    pub(crate) fn lane_playheads(&self, frames: usize) -> [Option<LanePlayhead>; LANES] {
+        let mut playheads = [None; LANES];
         if frames == 0 {
-            return positions;
+            return playheads;
         }
         let denom = frames as f32;
         for (lane, pool) in self.voices.iter().enumerate() {
             let latest = usize::from(self.latest_voice[lane]).min(VOICES_PER_LANE - 1);
-            let active = if pool[latest].active {
-                Some(&pool[latest])
-            } else {
-                pool.iter().find(|v| v.active)
-            };
-            if let Some(voice) = active {
-                positions[lane] = (voice.pos as f32 / denom).clamp(0.0, 0.999);
+            let voice = &pool[latest];
+            if voice.active {
+                let display_pos = if voice.in_tail {
+                    voice.end as f32
+                } else {
+                    voice.pos as f32
+                };
+                playheads[lane] = Some(LanePlayhead {
+                    hit_id: voice.hit_id,
+                    start: (voice.start as f32 / denom).clamp(0.0, 0.999),
+                    pos: (display_pos / denom).clamp(0.0, 0.999),
+                });
             }
         }
-        positions
+        playheads
     }
 
     #[cfg(test)]
@@ -585,12 +600,16 @@ impl Engine {
         let slot = played.slot_for_hit(rr);
         let voice_idx = self.pick_voice(lane_index);
         self.latest_voice[lane_index] = voice_idx as u8;
+        let next_id = self.lane_hit_id[lane_index].wrapping_add(1);
+        let hit_id = if next_id == 0 { 1 } else { next_id };
+        self.lane_hit_id[lane_index] = hit_id;
 
         // Quadratic velocity curve (matching Life's cBasicSamplerVoice::trigger)
         // plus velocity-to-brightness so ghost notes & flams sit warmly in the pocket.
         let vel = velocity.clamp(0.0, 1.0);
         let vel_gain = 0.20 + 0.80 * vel * vel;
         let vel_tone = (tone * (0.65 + 0.35 * vel)).clamp(0.05, 1.0);
+        self.voices[lane_index][voice_idx].hit_id = hit_id;
         self.voices[lane_index][voice_idx].trigger(
             audio,
             slot.start,
@@ -1434,5 +1453,133 @@ mod tests {
             tail_peak > 0.02,
             "short slice should extend smoothly past 40 ms, got tail peak {tail_peak}"
         );
+    }
+
+    #[test]
+    fn lane_playheads_advance_hit_id_and_track_slice_start_across_multi_slice_hits() {
+        let sample_rate = 48_000.0;
+        let total = 20_000;
+        let left = vec![0.5f32; total];
+        let right = vec![0.5f32; total];
+        let audio = Audio {
+            sample_rate,
+            left: &left,
+            right: &right,
+        };
+
+        let mut pattern = Pattern::default();
+        pattern.lanes[0].set_primary(crate::score::SliceSlot {
+            slice: 0,
+            start: 2_000,
+            end: 6_000,
+            norm_gain: 1.0,
+        });
+        assert!(pattern.lanes[0].push_slot(crate::score::SliceSlot {
+            slice: 1,
+            start: 12_000,
+            end: 16_000,
+            norm_gain: 1.0,
+        }));
+        pattern.lanes[0].velocity[0] = 1.0;
+        pattern.lanes[0].velocity[1] = 1.0;
+
+        let mut engine = Engine::new(sample_rate);
+        let bps = 120.0 / 60.0 / sample_rate as f64;
+        // Step 0 triggers slice 0 (start = 2_000 / 20_000 = 0.1).
+        engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            LaneMix::default().audible_mask(),
+            0.0,
+            bps,
+            0.5,
+            None,
+            100,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        let first = engine.lane_playheads(total)[0].expect("first slice active");
+        assert_eq!(first.hit_id, 1);
+        assert!((first.start - 0.1).abs() < 1.0e-3);
+        assert!(first.pos >= first.start);
+
+        // Step 1 (0.25 beats) triggers slice 1 (start = 12_000 / 20_000 = 0.6).
+        engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            LaneMix::default().audible_mask(),
+            0.25,
+            bps,
+            0.5,
+            None,
+            100,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        let second = engine.lane_playheads(total)[0].expect("second slice active");
+        assert_eq!(second.hit_id, 2);
+        assert!((second.start - 0.6).abs() < 1.0e-3);
+        assert!(second.pos >= second.start);
+    }
+
+    #[test]
+    fn lane_playhead_stays_at_slice_end_during_tail_extension() {
+        let sample_rate = 48_000.0;
+        let total = 20_000;
+        let left = vec![0.5f32; total];
+        let right = vec![0.5f32; total];
+        let audio = Audio {
+            sample_rate,
+            left: &left,
+            right: &right,
+        };
+
+        // 40 ms slice (1920 samples) starting at 2000, ending at 3920, with long decay.
+        let mut pattern = Pattern::default();
+        pattern.lanes[0].set_primary(crate::score::SliceSlot {
+            slice: 0,
+            start: 2_000,
+            end: 3_920,
+            norm_gain: 1.0,
+        });
+        pattern.lanes[0].decay = 0.85;
+        pattern.lanes[0].velocity[0] = 1.0;
+
+        let mut engine = Engine::new(sample_rate);
+        let bps = 120.0 / 60.0 / sample_rate as f64;
+        let expected_end = 3_920.0 / total as f32;
+        let mut prev_pos = 0.0f32;
+        let mut saw_end = false;
+
+        // Render 100 ms in 10 ms chunks (well past the 40 ms slice end into ping-pong tail).
+        for chunk in 0..10 {
+            let start_beats = (chunk * 480) as f64 * bps;
+            engine.render_block(
+                Some(audio),
+                &pattern,
+                true,
+                LaneMix::default().audible_mask(),
+                start_beats,
+                bps,
+                0.5,
+                None,
+                480,
+                |_| 1.0,
+                |_, _, _| {},
+            );
+            let head = engine.lane_playheads(total)[0].expect("voice still decaying");
+            assert!(
+                head.pos + 1.0e-5 >= prev_pos,
+                "playhead moved backwards at chunk {chunk}: prev={prev_pos}, now={}",
+                head.pos
+            );
+            if (head.pos - expected_end).abs() < 1.0e-3 {
+                saw_end = true;
+            }
+            prev_pos = head.pos;
+        }
+        assert!(saw_end, "expected playhead to reach and hold at slice end");
     }
 }

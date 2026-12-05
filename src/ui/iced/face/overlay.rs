@@ -85,13 +85,16 @@ mod mac {
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
-    use objc2_app_kit::{NSView, NSWindow};
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindow};
     use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextCreateImage, CGColor, CGColorSpace, CGContext,
         CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
     };
-    use objc2_foundation::{NSDictionary, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
+    use objc2_foundation::{
+        NSDictionary, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSValue,
+    };
     use objc2_quartz_core::{
         CAAction, CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATextLayer,
         CATransaction, kCAAlignmentCenter, kCAGravityCenter, kCAMediaTimingFunctionLinear,
@@ -105,7 +108,7 @@ mod mac {
         LANE_CELL_RADIUS, LANE_PAD, LANE_PLAYHEAD, lane_cell_span, lane_color,
     };
     use crate::score::{LANES, Lane};
-    use crate::session::METER_ACTIVE;
+    use crate::session::{LanePlayhead, METER_ACTIVE};
     use crate::ui::{ACCENT, Color};
 
     /// Matches the compact meter readout size.
@@ -173,6 +176,9 @@ mod mac {
         /// Cached so a tick never calls `-[NSView window]`, which registers a
         /// KVO dependency on every call.
         host: Retained<NSWindow>,
+        /// Local monitor that consumes standalone Spacebar `keyDown:` events
+        /// before AppKit reaches `NSWindow` and triggers `NSBeep()`.
+        key_monitor: Option<Retained<AnyObject>>,
         root: Retained<CALayer>,
         cursors: [Retained<CALayer>; LANES],
         lane_fill: Vec<Retained<CALayer>>,
@@ -194,6 +200,7 @@ mod mac {
         batch: bool,
         root_at: Option<CGRect>,
         cursor_at: [Option<CGRect>; LANES],
+        cursor_hit: [u32; LANES],
         lane_fill_at: Vec<Option<CGRect>>,
         meter_bar_at: Option<CGRect>,
         meter_text_at: Option<CGRect>,
@@ -201,6 +208,9 @@ mod mac {
 
     impl Drop for Engine {
         fn drop(&mut self) {
+            if let Some(monitor) = self.key_monitor.take() {
+                unsafe { NSEvent::removeMonitor(&monitor) };
+            }
             self.stop_timer();
             self.root.removeFromSuperlayer();
         }
@@ -387,10 +397,43 @@ mod mac {
             root.setFrame(parent.bounds());
             let scale = host.backingScaleFactor();
 
+            let host_ptr = Retained::as_ptr(&host) as usize;
+            let key_shared = shared.clone();
+            let key_repaint = repaint.clone();
+            let key_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+                const VK_SPACE: u16 = 49;
+                let event = unsafe { event_ptr.as_ref() };
+                let disallowed = NSEventModifierFlags::Command
+                    | NSEventModifierFlags::Control
+                    | NSEventModifierFlags::Option
+                    | NSEventModifierFlags::Shift;
+                if key_shared.standalone.load(Ordering::Relaxed)
+                    && event.keyCode() == VK_SPACE
+                    && !event.modifierFlags().intersects(disallowed)
+                    && MainThreadMarker::new()
+                        .and_then(|mtm| event.window(mtm))
+                        .is_some_and(|win| Retained::as_ptr(&win) as usize == host_ptr)
+                {
+                    if !event.isARepeat() {
+                        key_shared.request_space_toggle();
+                        key_repaint.notify();
+                    }
+                    return null_mut();
+                }
+                event_ptr.as_ptr()
+            });
+            let key_monitor = unsafe {
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::KeyDown,
+                    &key_block,
+                )
+            };
+
             Some(Self {
                 shared,
                 repaint,
                 host,
+                key_monitor,
                 root,
                 cursors,
                 lane_fill: Vec::new(),
@@ -406,6 +449,7 @@ mod mac {
                 batch: false,
                 root_at: None,
                 cursor_at: [None; LANES],
+                cursor_hit: [0; LANES],
                 lane_fill_at: Vec::new(),
                 meter_bar_at: None,
                 meter_text_at: None,
@@ -457,6 +501,7 @@ mod mac {
                     &self.cursors[index],
                     &mut self.cursor_at[index],
                 );
+                self.cursor_hit[index] = 0;
             }
             for index in 0..self.lane_fill.len() {
                 conceal(
@@ -502,25 +547,50 @@ mod mac {
         fn layout_waves(&mut self, playing: bool) {
             let bounds = self.geom.waves.first().copied();
             let scale = self.scale;
-            let mut norms = [0.0f32; LANES];
-            for (index, slot) in self.shared.lanes.iter().enumerate() {
-                norms[index] = f32::from_bits(slot.load(Ordering::Relaxed));
-            }
             for index in 0..LANES {
-                let frame = wave_frame(bounds, playing, norms[index], scale);
-                if let Some(frame) = frame {
-                    place_glide(
-                        &mut self.batch,
-                        &self.cursors[index],
-                        &mut self.cursor_at[index],
-                        frame,
-                    );
+                let playhead =
+                    LanePlayhead::unpack(self.shared.lanes[index].load(Ordering::Relaxed));
+                let frames = playhead.and_then(|head| {
+                    let frame = wave_frame(bounds, playing, head.pos, scale)?;
+                    let start = wave_frame(bounds, playing, head.start, scale)?;
+                    Some((head.hit_id, start, frame))
+                });
+                if let Some((hit_id, start_frame, frame)) = frames {
+                    let prev_hit = self.cursor_hit[index];
+                    let same_hit = prev_hit == hit_id;
+                    let is_new_hit = !same_hit
+                        && (prev_hit == 0 || hit_id.wrapping_sub(prev_hit) < u32::MAX / 2);
+                    if same_hit {
+                        place_glide(
+                            &mut self.batch,
+                            &self.cursors[index],
+                            &mut self.cursor_at[index],
+                            frame,
+                        );
+                    } else if is_new_hit {
+                        place_from(
+                            &mut self.batch,
+                            &self.cursors[index],
+                            &mut self.cursor_at[index],
+                            start_frame,
+                            frame,
+                        );
+                    } else {
+                        place_snap(
+                            &mut self.batch,
+                            &self.cursors[index],
+                            &mut self.cursor_at[index],
+                            frame,
+                        );
+                    }
+                    self.cursor_hit[index] = hit_id;
                 } else {
                     conceal(
                         &mut self.batch,
                         &self.cursors[index],
                         &mut self.cursor_at[index],
                     );
+                    self.cursor_hit[index] = 0;
                 }
             }
         }
@@ -656,6 +726,66 @@ mod mac {
         *slot = Some(frame);
     }
 
+    /// Snap a playhead line immediately, cancelling any in-flight glide.
+    fn place_snap(batch: &mut bool, layer: &CALayer, slot: &mut Option<CGRect>, frame: CGRect) {
+        if *slot == Some(frame) {
+            return;
+        }
+        begin_batch(batch);
+        CATransaction::setDisableActions(true);
+        layer.removeAnimationForKey(&NSString::from_str("position"));
+        if slot.is_none() {
+            layer.setHidden(false);
+        }
+        layer.setFrame(frame);
+        CATransaction::setDisableActions(false);
+        *slot = Some(frame);
+    }
+
+    /// Start a new hit at the slice's beginning (`start`) and glide to its
+    /// current position (`frame`), without ever animating from a previous slice.
+    fn place_from(
+        batch: &mut bool,
+        layer: &CALayer,
+        slot: &mut Option<CGRect>,
+        start: CGRect,
+        frame: CGRect,
+    ) {
+        if frame.origin.x <= start.origin.x + 0.5 {
+            place_snap(batch, layer, slot, frame);
+            return;
+        }
+        begin_batch(batch);
+        CATransaction::setDisableActions(true);
+        let key = NSString::from_str("position");
+        layer.removeAnimationForKey(&key);
+        if slot.is_none() {
+            layer.setHidden(false);
+        }
+        layer.setFrame(frame);
+        let animation = CABasicAnimation::animationWithKeyPath(Some(&key));
+        let from_val = unsafe { NSValue::valueWithPoint(rect_center(start)) };
+        let to_val = unsafe { NSValue::valueWithPoint(rect_center(frame)) };
+        unsafe {
+            animation.setFromValue(Some(from_val.as_ref()));
+            animation.setToValue(Some(to_val.as_ref()));
+        }
+        animation.setDuration(TICK);
+        let linear =
+            CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionLinear });
+        animation.setTimingFunction(Some(&linear));
+        layer.addAnimation_forKey(&animation, Some(&key));
+        CATransaction::setDisableActions(false);
+        *slot = Some(frame);
+    }
+
+    fn rect_center(frame: CGRect) -> CGPoint {
+        CGPoint::new(
+            frame.origin.x + frame.size.width * 0.5,
+            frame.origin.y + frame.size.height * 0.5,
+        )
+    }
+
     /// Move a playhead line. Forward motion glides across the tick. A loop
     /// wrap snaps, so the line does not travel backwards across the wave.
     fn place_glide(batch: &mut bool, layer: &CALayer, slot: &mut Option<CGRect>, frame: CGRect) {
@@ -663,7 +793,7 @@ mod mac {
             .map(|previous| frame.origin.x + 0.5 >= previous.origin.x)
             .unwrap_or(false);
         if !forward {
-            place(batch, layer, slot, frame);
+            place_snap(batch, layer, slot, frame);
             return;
         }
         if *slot == Some(frame) {

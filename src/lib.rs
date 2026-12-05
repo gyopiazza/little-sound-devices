@@ -31,7 +31,9 @@ use locked::Locked;
 use params::{SonomoriParams, gen_params};
 use pattern::{GenParams, cache_key};
 use score::{LANES, MAX_STEPS, Pattern, cursor_f32, step_at, step_cursor};
-use session::{BeatCursor, Clock, LoadStatus, METER_ACTIVE, Shared, Snapshot, beats_from_samples};
+use session::{
+    BeatCursor, Clock, LanePlayhead, LoadStatus, METER_ACTIVE, Shared, Snapshot, beats_from_samples,
+};
 use slice::sensitivity_bucket;
 
 pub(crate) const WINDOW_SIZE: nice_plug::editor::dpi::LogicalSize<f32> =
@@ -469,13 +471,13 @@ impl Plugin for Sonomori {
             .store(cursor.to_bits(), Ordering::Relaxed);
         self.shared.playing.store(playing, Ordering::Relaxed);
         let frames_loaded = sample.map(|loaded| loaded.len()).unwrap_or(0);
-        for (slot, position) in self
+        for (slot, playhead) in self
             .shared
             .lanes
             .iter()
-            .zip(self.engine.lane_positions(frames_loaded))
+            .zip(self.engine.lane_playheads(frames_loaded))
         {
-            slot.store(position.to_bits(), Ordering::Relaxed);
+            slot.store(LanePlayhead::pack_option(playhead), Ordering::Relaxed);
         }
 
         let next_view = UiView {

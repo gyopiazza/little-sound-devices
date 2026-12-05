@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::score::LANES;
 
@@ -19,7 +19,41 @@ use crate::score::Pattern;
 /// Below this a falling meter counts as silence for the editor wake.
 pub const METER_ACTIVE: f32 = 0.001;
 
-const INACTIVE_LANE: u32 = (-1.0f32).to_bits();
+const INACTIVE_LANE: u64 = 0;
+
+/// Active voice playhead state for one lane, packed into a single `u64`
+/// so the UI reads `(hit_id, start, pos)` atomically without tearing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LanePlayhead {
+    pub hit_id: u32,
+    pub start: f32,
+    pub pos: f32,
+}
+
+impl LanePlayhead {
+    pub fn pack(self) -> u64 {
+        if self.hit_id == 0 {
+            return INACTIVE_LANE;
+        }
+        let start = (self.start.clamp(0.0, 0.999) * 65535.0).round() as u64;
+        let pos = (self.pos.clamp(0.0, 0.999) * 65535.0).round() as u64;
+        ((self.hit_id as u64) << 32) | (start << 16) | pos
+    }
+
+    pub fn pack_option(playhead: Option<Self>) -> u64 {
+        playhead.map(Self::pack).unwrap_or(INACTIVE_LANE)
+    }
+
+    pub fn unpack(bits: u64) -> Option<Self> {
+        let hit_id = (bits >> 32) as u32;
+        if hit_id == 0 {
+            return None;
+        }
+        let start = ((bits >> 16) & 0xFFFF) as f32 / 65535.0;
+        let pos = (bits & 0xFFFF) as f32 / 65535.0;
+        Some(Self { hit_id, start, pos })
+    }
+}
 
 pub const DEFAULT_BPM: f32 = 120.0;
 
@@ -36,12 +70,14 @@ pub struct Shared {
     /// Continuous step position while playing, or a negative value while stopped.
     /// `step_cursor` is the producer. The floor is the sounding step.
     pub cursor: Arc<AtomicU32>,
-    /// Sample position of each lane voice, `0..1`, or negative when that voice is idle.
-    pub lanes: Arc<[AtomicU32; LANES]>,
+    /// Active playhead (`LanePlayhead`) of each lane voice, or `0` when idle.
+    pub lanes: Arc<[AtomicU64; LANES]>,
     /// File path dropped onto the editor window (from Finder or a DAW).
     pub dropped_file: Arc<Mutex<Option<PathBuf>>>,
     /// True while a supported audio file or clip is being dragged over the editor window.
     pub drag_hover: Arc<AtomicBool>,
+    /// Set by the macOS local key monitor when Spacebar is pressed in standalone mode.
+    pub pending_space: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -53,9 +89,10 @@ impl Shared {
             standalone: Arc::new(AtomicBool::new(false)),
             playing: Arc::new(AtomicBool::new(false)),
             cursor: Arc::new(AtomicU32::new((-1.0f32).to_bits())),
-            lanes: Arc::new([const { AtomicU32::new(INACTIVE_LANE) }; LANES]),
+            lanes: Arc::new([const { AtomicU64::new(INACTIVE_LANE) }; LANES]),
             dropped_file: Arc::new(Mutex::new(None)),
             drag_hover: Arc::new(AtomicBool::new(false)),
+            pending_space: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -73,6 +110,14 @@ impl Shared {
 
     pub fn drag_hover(&self) -> bool {
         self.drag_hover.load(Ordering::Relaxed)
+    }
+
+    pub fn request_space_toggle(&self) {
+        self.pending_space.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_space_toggle(&self) -> bool {
+        self.pending_space.swap(false, Ordering::Relaxed)
     }
 
     pub fn set_status(&self, status: LoadStatus) {
@@ -256,5 +301,24 @@ mod tests {
         assert!(!standalone.host_playing);
         assert!(!standalone.host_tempo);
         assert_eq!(standalone.bpm, 110.0);
+    }
+
+    #[test]
+    fn lane_playhead_packs_and_unpacks_atomically() {
+        assert_eq!(LanePlayhead::unpack(INACTIVE_LANE), None);
+        assert_eq!(
+            LanePlayhead::pack_option(None),
+            INACTIVE_LANE
+        );
+
+        let head = LanePlayhead {
+            hit_id: 42,
+            start: 0.25,
+            pos: 0.625,
+        };
+        let unpacked = LanePlayhead::unpack(head.pack()).expect("active playhead");
+        assert_eq!(unpacked.hit_id, 42);
+        assert!((unpacked.start - 0.25).abs() < 1.0e-4);
+        assert!((unpacked.pos - 0.625).abs() < 1.0e-4);
     }
 }

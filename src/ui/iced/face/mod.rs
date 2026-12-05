@@ -126,6 +126,7 @@ pub(super) enum Message {
     DropAttached(usize),
     Resized,
     Mods(iced::keyboard::Modifiers),
+    Space,
     /// The track used to publish this. Tests call [`slider::apply_slider`]
     /// directly, and the arm stays so that path still closes a gesture.
     #[allow(dead_code)]
@@ -183,6 +184,11 @@ impl Screen {
             Message::Mods(mods) => {
                 self.chrome.shift.set(mods.shift());
                 self.chrome.command.set(mods.command());
+            }
+            Message::Space => {
+                if self.editor.borrow_mut().toggle_standalone_play() {
+                    self.repaint.notify();
+                }
             }
             Message::Slider(event) => {
                 if let Some(gui) = self.editor.borrow().gui() {
@@ -348,7 +354,7 @@ impl Screen {
         Subscription::batch([
             iced::poll_events().map(|()| Message::Poll),
             iced::window_resized().map(|()| Message::Resized),
-            iced::event::listen_with(on_mods),
+            iced::event::listen_with(on_event),
         ])
     }
 }
@@ -459,14 +465,25 @@ pub(super) fn window_style(_state: &Screen, _theme: &Theme) -> iced::theme::Styl
     }
 }
 
-fn on_mods(
+fn on_event(
     event: iced::Event,
-    _status: iced::event::Status,
+    status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
     match event {
         iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
             Some(Message::Mods(mods))
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat: false,
+            ..
+        }) if status == iced::event::Status::Ignored
+            && modifiers.is_empty()
+            && is_space(&key) =>
+        {
+            Some(Message::Space)
         }
         // The shell drops its modifier flags here and does not follow with
         // ModifiersChanged. The slider path reads these flags off chrome.
@@ -475,6 +492,13 @@ fn on_mods(
         }
         _ => None,
     }
+}
+
+fn is_space(key: &iced::keyboard::Key) -> bool {
+    matches!(
+        key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Space)
+    ) || matches!(key, iced::keyboard::Key::Character(text) if text.as_str() == " ")
 }
 
 impl Chrome {
@@ -1047,6 +1071,12 @@ mod tests {
             output
         );
         int!(pitch, slice_shift, bars, seed, beat, groove);
+        if ptr == params.audition.as_ptr() {
+            let plain = params.audition.preview_plain(normalized);
+            unsafe {
+                params.audition._internal_set_plain_value(plain);
+            }
+        }
     }
 
     struct Fixture {
@@ -1503,5 +1533,86 @@ mod tests {
             "a mark in the wider virtual space compresses into the widget"
         );
         assert!((unscale_x(virtual_w, bounds_w, pixel) - x).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn spacebar_event_maps_to_message_only_when_unmodified_and_unrepeated() {
+        use super::{Message, iced, on_event};
+
+        let win = iced::window::Id::unique();
+        let make_key = |key, modifiers, repeat| {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key,
+                modified_key: iced::keyboard::Key::Unidentified,
+                physical_key: iced::keyboard::key::Physical::Code(
+                    iced::keyboard::key::Code::Space,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            })
+        };
+
+        let named = make_key(
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Space),
+            iced::keyboard::Modifiers::empty(),
+            false,
+        );
+        assert!(matches!(
+            on_event(named.clone(), iced::event::Status::Ignored, win),
+            Some(Message::Space)
+        ));
+        assert!(on_event(named, iced::event::Status::Captured, win).is_none());
+
+        let char_space = make_key(
+            iced::keyboard::Key::Character(" ".into()),
+            iced::keyboard::Modifiers::empty(),
+            false,
+        );
+        assert!(matches!(
+            on_event(char_space, iced::event::Status::Ignored, win),
+            Some(Message::Space)
+        ));
+
+        let repeated = make_key(
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Space),
+            iced::keyboard::Modifiers::empty(),
+            true,
+        );
+        assert!(on_event(repeated, iced::event::Status::Ignored, win).is_none());
+
+        let cmd_space = make_key(
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Space),
+            iced::keyboard::Modifiers::COMMAND,
+            false,
+        );
+        assert!(on_event(cmd_space, iced::event::Status::Ignored, win).is_none());
+    }
+
+    #[test]
+    fn toggle_standalone_play_only_toggles_in_standalone_mode() {
+        use super::{Shared, SonomoriEditor};
+
+        let fx = fixture();
+        let shared = Shared::new();
+        let (preview_tx, _preview_rx) = rtrb::RingBuffer::new(4);
+        let (_snapshot_tx, snapshot_rx) =
+            triple_buffer::triple_buffer(&crate::session::Snapshot::default());
+        let mut editor =
+            SonomoriEditor::new(fx.params.clone(), shared.clone(), preview_tx, snapshot_rx);
+        editor.attach_gui(fx.gui.clone());
+
+        assert!(!fx.params.audition.value());
+        // DAW mode (standalone = false): spacebar must not toggle audition.
+        assert!(!editor.toggle_standalone_play());
+        assert!(!fx.params.audition.value());
+
+        // Standalone mode: spacebar toggles audition on and off.
+        shared.standalone.store(true, Ordering::Relaxed);
+        assert!(editor.toggle_standalone_play());
+        assert!(fx.params.audition.value());
+        assert!(editor.toggle_standalone_play());
+        assert!(!fx.params.audition.value());
     }
 }

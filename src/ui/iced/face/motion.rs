@@ -16,7 +16,7 @@ use crate::editor::{
     LANE_CELL_RADIUS, LANE_PAD, LANE_PLAYHEAD, lane_cell_span, lane_color,
 };
 use crate::score::Lane;
-use crate::session::{METER_ACTIVE, Shared};
+use crate::session::{LanePlayhead, METER_ACTIVE, Shared};
 use crate::ui::{ACCENT, TRACK};
 
 use super::scene::{self, HAlign, VAlign};
@@ -52,11 +52,10 @@ fn record_wave(bounds: Rectangle, shared: &Shared, frames: u32) {
         return;
     }
     for (index, slot) in shared.lanes.iter().enumerate() {
-        let norm = f32::from_bits(slot.load(Ordering::Relaxed));
-        if norm < SILENT {
+        let Some(head) = LanePlayhead::unpack(slot.load(Ordering::Relaxed)) else {
             continue;
-        }
-        let x = bounds.x + norm.clamp(0.0, 0.999) * bounds.width;
+        };
+        let x = bounds.x + head.pos.clamp(0.0, 0.999) * bounds.width;
         scene::live_quad(
             x - 1.0,
             bounds.y,

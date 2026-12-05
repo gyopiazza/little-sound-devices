@@ -193,6 +193,22 @@ impl SonomoriEditor {
         self.gui.clone()
     }
 
+    pub(crate) fn toggle_standalone_play(&mut self) -> bool {
+        if !self.shared.standalone.load(Ordering::Relaxed)
+            || self.import_open
+            || self.pattern_open
+        {
+            return false;
+        }
+        let Some(gui) = self.gui.as_ref() else {
+            return false;
+        };
+        let setter = gui.param_setter();
+        let audition = self.params.audition.value();
+        set_bool(&setter, &self.params.audition, !audition);
+        true
+    }
+
     /// Backends that write a parameter after dropping the editor lock read it here.
     #[allow(dead_code)]
     pub(crate) fn params(&self) -> &Arc<SonomoriParams> {
@@ -356,6 +372,9 @@ impl SonomoriEditor {
         self.poll_loads();
         self.poll_import();
         self.poll_drops();
+        if self.shared.take_space_toggle() {
+            self.toggle_standalone_play();
+        }
         self.sync_edits();
         self.sync_excluded();
         self.sync_locked();
