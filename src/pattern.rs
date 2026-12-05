@@ -177,20 +177,14 @@ pub fn generate_with_locks(
         ..Pattern::default()
     };
 
-    let all_pickable = crate::excluded::pickable(slices.len());
-    let combined = excluded | locked.overlap_mask(slices);
-    let pick_excluded = if (combined & all_pickable) == all_pickable {
-        excluded
-    } else {
-        combined
-    };
-
+    let count = slices.len().min(MAX_SLICES);
     let chosen = pick_allowed(
         slices,
         params.groove,
         params.slice_position,
         params.slice_shift,
-        pick_excluded,
+        excluded,
+        locked,
     );
     for lane in Lane::ALL {
         let index = lane.index();
@@ -206,6 +200,18 @@ pub fn generate_with_locks(
                 end: lock.end,
                 norm_gain: lock.norm_gain,
             });
+            if count > LANES
+                && let Some(picked) = slices.get(chosen[index])
+                && picked.end > picked.start
+                && !lock.overlaps(picked.start, picked.end)
+            {
+                lane_pattern.push_slot(SliceSlot {
+                    slice: chosen[index],
+                    start: picked.start,
+                    end: picked.end,
+                    norm_gain: picked.norm_gain,
+                });
+            }
         } else {
             let slice = slices.get(chosen[index]);
             lane_pattern.set_primary(SliceSlot {
@@ -225,10 +231,10 @@ pub fn generate_with_locks(
     fill_variation_slices(
         &mut pattern,
         slices,
+        params.groove,
         params.slice_position,
         params.slice_shift,
-        pick_excluded,
-        locked,
+        excluded,
     );
 
     if let Some(groove) = grooves::get(params.groove) {
@@ -735,18 +741,80 @@ fn step_weight(lane: Lane, place: Place, density: f32, sync: f32) -> f32 {
     }
 }
 
+struct LockConstraints {
+    locked_lane: [bool; LANES],
+    pinned: [Option<usize>; LANES],
+    /// Bit `lane.index()` is set when `slices[i]` overlaps that lane's locked slice.
+    overlap_lanes: [u8; MAX_SLICES],
+}
+
+impl LockConstraints {
+    fn from_locked(slices: &[SliceInfo], locked: &crate::locked::Locked) -> Self {
+        let count = slices.len().min(MAX_SLICES);
+        let mut locked_lane = [false; LANES];
+        let mut pinned = [None; LANES];
+        let mut overlap_lanes = [0u8; MAX_SLICES];
+        for lane in Lane::ALL {
+            if let Some(lock) = locked.get(lane) {
+                let index = lane.index();
+                locked_lane[index] = true;
+                pinned[index] = slices[..count]
+                    .iter()
+                    .position(|s| s.start == lock.start && s.end == lock.end);
+                let bit = 1u8 << index;
+                for (i, slice) in slices[..count].iter().enumerate() {
+                    if lock.overlaps(slice.start, slice.end) {
+                        overlap_lanes[i] |= bit;
+                    }
+                }
+            }
+        }
+        Self {
+            locked_lane,
+            pinned,
+            overlap_lanes,
+        }
+    }
+
+    /// Slices unavailable when picking for `lane`: already claimed primaries plus
+    /// any slice overlapping a lock on a *different* lane.
+    fn used_for_lane(&self, count: usize, claimed: &[bool; MAX_SLICES], lane: Lane) -> [bool; MAX_SLICES] {
+        let other_mask = !(1u8 << lane.index());
+        let mut used = *claimed;
+        for (i, slot) in used.iter_mut().enumerate().take(count) {
+            if (self.overlap_lanes[i] & other_mask) != 0 {
+                *slot = true;
+            }
+        }
+        used
+    }
+
+    fn all_overlaps(&self, count: usize) -> [bool; MAX_SLICES] {
+        let mut used = [false; MAX_SLICES];
+        for (i, slot) in used.iter_mut().enumerate().take(count) {
+            *slot = self.overlap_lanes[i] != 0;
+        }
+        used
+    }
+}
+
 /// Pick from the slices left after `excluded`, then map back to the full list.
+/// Locked lanes stay pinned in place rather than being stripped from the slice
+/// list, so locking an already-selected slice (primary or variation) does not
+/// perturb the other lanes.
 fn pick_allowed(
     slices: &[SliceInfo],
     groove: u16,
     slice_position: f32,
     slice_shift: u16,
     excluded: u64,
+    locked: &crate::locked::Locked,
 ) -> [usize; LANES] {
     let count = slices.len().min(MAX_SLICES);
     let excluded = excluded & crate::excluded::pickable(count);
     if excluded == 0 || excluded == crate::excluded::pickable(count) {
-        return pick_slices(slices, groove, slice_position, slice_shift);
+        let constraints = LockConstraints::from_locked(&slices[..count], locked);
+        return pick_slices(slices, groove, slice_position, slice_shift, &constraints);
     }
     let mut kept = [slices[0]; MAX_SLICES];
     let mut origin = [0usize; MAX_SLICES];
@@ -758,7 +826,9 @@ fn pick_allowed(
             n += 1;
         }
     }
-    pick_slices(&kept[..n], groove, slice_position, slice_shift).map(|index| origin[index])
+    let constraints = LockConstraints::from_locked(&kept[..n], locked);
+    pick_slices(&kept[..n], groove, slice_position, slice_shift, &constraints)
+        .map(|index| origin[index])
 }
 
 fn pick_slices(
@@ -766,6 +836,7 @@ fn pick_slices(
     groove: u16,
     slice_position: f32,
     slice_shift: u16,
+    constraints: &LockConstraints,
 ) -> [usize; LANES] {
     let count = slices.len().min(MAX_SLICES);
     if count == 0 {
@@ -780,17 +851,42 @@ fn pick_slices(
     // A shaker or a tone has no kick/snare/hat split. Order those by how dark
     // they are, and let the phrase choose only the extra lane.
     if !features::distinct_roles(&slices[..count]) {
-        return spread_by_tone(&slices[..count], groove, slice_position, slice_shift);
+        return spread_by_tone(
+            &slices[..count],
+            groove,
+            slice_position,
+            slice_shift,
+            constraints,
+        );
     }
 
     let weights = position_weights(&slices[..count], slice_position);
     let prominence = prominence_weights(&slices[..count]);
-    let mut used = [false; MAX_SLICES];
+    let allow_variations = count > LANES;
+    let mut claimed = if allow_variations {
+        [false; MAX_SLICES]
+    } else {
+        constraints.all_overlaps(count)
+    };
     let mut chosen = [0usize; LANES];
+    if !allow_variations {
+        for lane in Lane::ALL {
+            if let Some(index) = constraints.pinned[lane.index()] {
+                chosen[lane.index()] = index;
+                claimed[index] = true;
+            }
+        }
+    }
 
     let contrast_bonus = |index: usize, chosen: &[usize; LANES]| -> f32 {
         let mut max_sim = 0.0f32;
         for (lane, _) in LANE_ROLES {
+            if !allow_variations
+                && constraints.locked_lane[lane.index()]
+                && constraints.pinned[lane.index()].is_none()
+            {
+                continue;
+            }
             let other = chosen[lane.index()];
             if other < count {
                 max_sim = max_sim.max(slice_similarity(&slices[index], &slices[other]));
@@ -801,46 +897,60 @@ fn pick_slices(
 
     if slice_shift == 0 {
         for (lane, role) in LANE_ROLES {
+            if !allow_variations && constraints.locked_lane[lane.index()] {
+                continue;
+            }
+            let used = constraints.used_for_lane(count, &claimed, lane);
             let pick = best_unused(count, &used, |index| {
                 scores[index].of(role) * weights[index] * prominence[index]
             });
-            used[pick] = true;
+            claimed[pick] = true;
             chosen[lane.index()] = pick;
         }
         let extra = Lane::Extra.index();
-        chosen[extra] = if groove == 0 {
-            best_unused(count, &used, |index| {
-                scores[index].best()
-                    * weights[index]
-                    * prominence[index]
-                    * contrast_bonus(index, &chosen)
-            })
-        } else {
-            pick_top(count, &used, u32::from(groove), 903, |index| {
-                scores[index].best()
-                    * weights[index]
-                    * prominence[index]
-                    * contrast_bonus(index, &chosen)
-            })
-        };
+        if allow_variations || !constraints.locked_lane[extra] {
+            let used = constraints.used_for_lane(count, &claimed, Lane::Extra);
+            chosen[extra] = if groove == 0 {
+                best_unused(count, &used, |index| {
+                    scores[index].best()
+                        * weights[index]
+                        * prominence[index]
+                        * contrast_bonus(index, &chosen)
+                })
+            } else {
+                pick_top(count, &used, u32::from(groove), 903, |index| {
+                    scores[index].best()
+                        * weights[index]
+                        * prominence[index]
+                        * contrast_bonus(index, &chosen)
+                })
+            };
+        }
         return chosen;
     }
 
     let max_pool = count.div_ceil(2).clamp(4, 8);
     for (lane, role) in LANE_ROLES {
+        if !allow_variations && constraints.locked_lane[lane.index()] {
+            continue;
+        }
+        let used = constraints.used_for_lane(count, &claimed, lane);
         let pick = pick_shifted(count, &used, slice_shift, lane.index(), max_pool, |index| {
             scores[index].of(role) * weights[index] * prominence[index]
         });
-        used[pick] = true;
+        claimed[pick] = true;
         chosen[lane.index()] = pick;
     }
     let extra = Lane::Extra.index();
-    chosen[extra] = pick_shifted(count, &used, slice_shift, extra, max_pool, |index| {
-        scores[index].best()
-            * weights[index]
-            * prominence[index]
-            * contrast_bonus(index, &chosen)
-    });
+    if allow_variations || !constraints.locked_lane[extra] {
+        let used = constraints.used_for_lane(count, &claimed, Lane::Extra);
+        chosen[extra] = pick_shifted(count, &used, slice_shift, extra, max_pool, |index| {
+            scores[index].best()
+                * weights[index]
+                * prominence[index]
+                * contrast_bonus(index, &chosen)
+        });
+    }
     chosen
 }
 
@@ -866,15 +976,17 @@ fn prominence_weights(slices: &[SliceInfo]) -> [f32; MAX_SLICES] {
 }
 
 /// Assign up to `MAX_ACTIVE_SLICES` (8) total slices across the 4 lanes by
-/// pairing unused, sonically similar slices with unlocked lanes as round-robin
-/// variations (matching XLN Life's 4-lane / 8-channel slice pool).
+/// pairing unused, sonically similar slices with each lane as round-robin
+/// variations (matching XLN Life's 4-lane / 8-channel slice pool). Locked
+/// lanes keep their pinned primary slice while still accepting unlocked
+/// variation slices.
 fn fill_variation_slices(
     pattern: &mut Pattern,
     slices: &[SliceInfo],
+    groove: u16,
     slice_position: f32,
     slice_shift: u16,
     excluded: u64,
-    locked: &crate::locked::Locked,
 ) {
     let count = slices.len().min(MAX_SLICES);
     if count <= LANES {
@@ -885,14 +997,20 @@ fn fill_variation_slices(
     let mut total = 0usize;
     for lane in Lane::ALL {
         let lp = &pattern.lanes[lane.index()];
-        if lp.end > lp.start {
-            total += 1;
-            if lp.slice < count {
-                used[lp.slice] = true;
-            }
-            for (index, slice) in slices[..count].iter().enumerate() {
-                if slice.start < lp.end && lp.start < slice.end {
-                    used[index] = true;
+        let slots = usize::from(lp.slot_count).min(MAX_LANE_SLICES);
+        for slot in &lp.slots[..slots] {
+            if slot.end > slot.start {
+                total += 1;
+                if slot.slice < count
+                    && slices[slot.slice].start == slot.start
+                    && slices[slot.slice].end == slot.end
+                {
+                    used[slot.slice] = true;
+                }
+                for (index, slice) in slices[..count].iter().enumerate() {
+                    if slice.start < slot.end && slot.start < slice.end {
+                        used[index] = true;
+                    }
                 }
             }
         }
@@ -927,16 +1045,34 @@ fn fill_variation_slices(
     while total < MAX_ACTIVE_SLICES {
         let mut best: Option<(usize, usize, f32)> = None;
         for lane in Lane::ALL {
-            if locked.get(lane).is_some() {
-                continue;
-            }
             let lane_index = lane.index();
             let lp = &pattern.lanes[lane_index];
             let slot_count = usize::from(lp.slot_count);
-            if slot_count == 0 || slot_count >= MAX_LANE_SLICES || lp.slice >= count {
+            if slot_count == 0 || slot_count >= MAX_LANE_SLICES {
                 continue;
             }
-            let primary = &slices[lp.slice];
+            let primary_index = if lp.slice < count
+                && slices[lp.slice].start == lp.start
+                && slices[lp.slice].end == lp.end
+            {
+                Some(lp.slice)
+            } else {
+                // Resliced after locking: use the slice with the largest overlap
+                // as the timbre reference so variations stay sonically similar.
+                slices[..count]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        let overlap = s.end.min(lp.end).saturating_sub(s.start.max(lp.start));
+                        (overlap > 0).then_some((i, overlap))
+                    })
+                    .max_by_key(|&(_, overlap)| overlap)
+                    .map(|(i, _)| i)
+            };
+            let Some(primary_index) = primary_index else {
+                continue;
+            };
+            let primary = &slices[primary_index];
             let balance = 1.0 / (1.0 + 0.25 * (slot_count - 1) as f32);
 
             for candidate in 0..count {
@@ -972,8 +1108,18 @@ fn fill_variation_slices(
                 } else {
                     0.85 + 0.30 * hash01(u32::from(slice_shift), 971 + lane_index as u32, candidate as u32)
                 };
-                let score =
-                    sim * role_fit * weights[candidate] * prominence[candidate] * balance * shift_bias;
+                let groove_bias = if groove == 0 {
+                    1.0
+                } else {
+                    0.85 + 0.30 * hash01(u32::from(groove), 977 + lane_index as u32, candidate as u32)
+                };
+                let score = sim
+                    * role_fit
+                    * weights[candidate]
+                    * prominence[candidate]
+                    * balance
+                    * shift_bias
+                    * groove_bias;
                 let better = match best {
                     None => true,
                     Some((bl, bc, bs)) => {
@@ -1194,6 +1340,7 @@ fn spread_by_tone(
     groove: u16,
     slice_position: f32,
     slice_shift: u16,
+    constraints: &LockConstraints,
 ) -> [usize; LANES] {
     let count = slices.len().min(MAX_SLICES);
     let mut ranked = [0usize; MAX_SLICES];
@@ -1254,115 +1401,166 @@ fn spread_by_tone(
         }
     }
 
+    let allow_variations = count > LANES;
     let mut chosen = [ranked[0]; LANES];
+    let mut claimed = if allow_variations {
+        [false; MAX_SLICES]
+    } else {
+        constraints.all_overlaps(count)
+    };
+    if !allow_variations {
+        for lane in Lane::ALL {
+            if let Some(index) = constraints.pinned[lane.index()] {
+                chosen[lane.index()] = index;
+                claimed[index] = true;
+            }
+        }
+    }
     if active == 1 {
         return chosen;
     }
-    let mut used = [false; MAX_SLICES];
-    if slice_shift > 0 {
-        let low_pool = active.div_ceil(2).max(1);
-        let low = ranked[(slice_shift as usize) % low_pool];
-        chosen[Lane::Low.index()] = low;
-        used[low] = true;
 
-        let mut bright_candidates = [0usize; MAX_SLICES];
-        let mut bn = 0usize;
-        for slot in (0..active).rev() {
-            let index = ranked[slot];
-            if !used[index] {
-                bright_candidates[bn] = index;
-                bn += 1;
+    if slice_shift > 0 {
+        if allow_variations || !constraints.locked_lane[Lane::Low.index()] {
+            let used = constraints.used_for_lane(count, &claimed, Lane::Low);
+            let mut low_candidates = [0usize; MAX_SLICES];
+            let mut ln = 0usize;
+            for &index in &ranked[..active] {
+                if !used[index] {
+                    low_candidates[ln] = index;
+                    ln += 1;
+                }
+            }
+            if ln > 0 {
+                let low_pool = ln.min(active.div_ceil(2).max(1)).max(1);
+                let low = low_candidates[(slice_shift as usize) % low_pool];
+                chosen[Lane::Low.index()] = low;
+                claimed[low] = true;
             }
         }
-        let high_pool = bn.min(active.div_ceil(2).max(1)).max(1);
-        let h_pick = ((hash01(u32::from(slice_shift), 912, active as u32) * high_pool as f32)
-            as usize)
-            .min(high_pool - 1);
-        let bright = bright_candidates[h_pick];
-        chosen[Lane::High.index()] = bright;
-        used[bright] = true;
 
+        if allow_variations || !constraints.locked_lane[Lane::High.index()] {
+            let used = constraints.used_for_lane(count, &claimed, Lane::High);
+            let mut bright_candidates = [0usize; MAX_SLICES];
+            let mut bn = 0usize;
+            for slot in (0..active).rev() {
+                let index = ranked[slot];
+                if !used[index] {
+                    bright_candidates[bn] = index;
+                    bn += 1;
+                }
+            }
+            if bn > 0 {
+                let high_pool = bn.min(active.div_ceil(2).max(1)).max(1);
+                let h_pick = ((hash01(u32::from(slice_shift), 912, active as u32)
+                    * high_pool as f32) as usize)
+                    .min(high_pool - 1);
+                let bright = bright_candidates[h_pick];
+                chosen[Lane::High.index()] = bright;
+                claimed[bright] = true;
+            }
+        }
+
+        if allow_variations || !constraints.locked_lane[Lane::Mid.index()] {
+            let used = constraints.used_for_lane(count, &claimed, Lane::Mid);
+            let mut rest = [0usize; MAX_SLICES];
+            let mut n = 0usize;
+            for &index in &ranked[..active] {
+                if !used[index] {
+                    rest[n] = index;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                chosen[Lane::Mid.index()] = chosen[Lane::Low.index()];
+            } else {
+                let m_pick = ((hash01(u32::from(slice_shift), 913, active as u32) * n as f32)
+                    as usize)
+                    .min(n - 1);
+                let mid = rest[m_pick];
+                chosen[Lane::Mid.index()] = mid;
+                claimed[mid] = true;
+            }
+        }
+
+        if allow_variations || !constraints.locked_lane[Lane::Extra.index()] {
+            let used = constraints.used_for_lane(count, &claimed, Lane::Extra);
+            let mut leftovers = [0usize; MAX_SLICES];
+            let mut m = 0usize;
+            for &index in &ranked[..active] {
+                if !used[index] {
+                    leftovers[m] = index;
+                    m += 1;
+                }
+            }
+            if m == 0 {
+                chosen[Lane::Extra.index()] = chosen[Lane::Mid.index()];
+            } else {
+                let e_pick = ((hash01(u32::from(slice_shift), 914, active as u32) * m as f32)
+                    as usize)
+                    .min(m - 1);
+                chosen[Lane::Extra.index()] = leftovers[e_pick];
+            }
+        }
+        return chosen;
+    }
+
+    if allow_variations || !constraints.locked_lane[Lane::Low.index()] {
+        let used = constraints.used_for_lane(count, &claimed, Lane::Low);
+        if let Some(&low) = ranked[..active].iter().find(|&&index| !used[index]) {
+            chosen[Lane::Low.index()] = low;
+            claimed[low] = true;
+        }
+    }
+    if allow_variations || !constraints.locked_lane[Lane::High.index()] {
+        let used = constraints.used_for_lane(count, &claimed, Lane::High);
+        if let Some(&bright) = ranked[..active].iter().rev().find(|&&index| !used[index]) {
+            chosen[Lane::High.index()] = bright;
+            claimed[bright] = true;
+        }
+    }
+
+    if allow_variations || !constraints.locked_lane[Lane::Mid.index()] {
+        let used = constraints.used_for_lane(count, &claimed, Lane::Mid);
         let mut rest = [0usize; MAX_SLICES];
         let mut n = 0usize;
-        for slot in 0..active {
-            let index = ranked[slot];
+        for &index in &ranked[..active] {
             if !used[index] {
                 rest[n] = index;
                 n += 1;
             }
         }
         if n == 0 {
-            chosen[Lane::Mid.index()] = low;
-            chosen[Lane::Extra.index()] = bright;
-            return chosen;
+            chosen[Lane::Mid.index()] = chosen[Lane::Low.index()];
+        } else {
+            let mid = rest[(n - 1) / 2];
+            chosen[Lane::Mid.index()] = mid;
+            claimed[mid] = true;
         }
-        let m_pick = ((hash01(u32::from(slice_shift), 913, active as u32) * n as f32) as usize)
-            .min(n - 1);
-        let mid = rest[m_pick];
-        chosen[Lane::Mid.index()] = mid;
-        used[mid] = true;
+    }
 
+    if allow_variations || !constraints.locked_lane[Lane::Extra.index()] {
+        let used = constraints.used_for_lane(count, &claimed, Lane::Extra);
         let mut leftovers = [0usize; MAX_SLICES];
         let mut m = 0usize;
-        for slot in 0..n {
-            if !used[rest[slot]] {
-                leftovers[m] = rest[slot];
+        for &index in &ranked[..active] {
+            if !used[index] {
+                leftovers[m] = index;
                 m += 1;
             }
         }
         if m == 0 {
-            chosen[Lane::Extra.index()] = mid;
-            return chosen;
-        }
-        let e_pick = ((hash01(u32::from(slice_shift), 914, active as u32) * m as f32) as usize)
-            .min(m - 1);
-        chosen[Lane::Extra.index()] = leftovers[e_pick];
-        return chosen;
-    }
-
-    chosen[Lane::Low.index()] = ranked[0];
-    used[ranked[0]] = true;
-    let bright = ranked[active - 1];
-    chosen[Lane::High.index()] = bright;
-    used[bright] = true;
-
-    let mut rest = [0usize; MAX_SLICES];
-    let mut n = 0usize;
-    for slot in 0..active {
-        let index = ranked[slot];
-        if !used[index] {
-            rest[n] = index;
-            n += 1;
+            chosen[Lane::Extra.index()] = chosen[Lane::Mid.index()];
+        } else {
+            let extra = if groove == 0 || m == 1 {
+                leftovers[0]
+            } else {
+                let choice = (hash01(u32::from(groove), 903, 0) * m as f32) as usize;
+                leftovers[choice.min(m - 1)]
+            };
+            chosen[Lane::Extra.index()] = extra;
         }
     }
-    if n == 0 {
-        chosen[Lane::Mid.index()] = ranked[0];
-        chosen[Lane::Extra.index()] = bright;
-        return chosen;
-    }
-    let mid = rest[(n - 1) / 2];
-    chosen[Lane::Mid.index()] = mid;
-    used[mid] = true;
-
-    let mut leftovers = [0usize; MAX_SLICES];
-    let mut m = 0usize;
-    for slot in 0..n {
-        if !used[rest[slot]] {
-            leftovers[m] = rest[slot];
-            m += 1;
-        }
-    }
-    if m == 0 {
-        chosen[Lane::Extra.index()] = mid;
-        return chosen;
-    }
-    let extra = if groove == 0 || m == 1 {
-        leftovers[0]
-    } else {
-        let choice = (hash01(u32::from(groove), 903, 0) * m as f32) as usize;
-        leftovers[choice.min(m - 1)]
-    };
-    chosen[Lane::Extra.index()] = extra;
     chosen
 }
 
@@ -2679,19 +2877,198 @@ mod tests {
             }
         }
 
-        // Locking a lane pins it to a single slice without adding variations.
+        // Locking a lane's primary slice keeps it pinned, leaves every lane's
+        // slice assignment unchanged, and still allows unlocked variations.
         let mut locked = crate::locked::Locked::default();
         locked.lock(
             Lane::Low,
             crate::locked::LockedSlice {
-                start: slices[0].start,
-                end: slices[0].end,
-                norm_gain: slices[0].norm_gain,
+                start: pattern.lanes[LANE_LOW].start,
+                end: pattern.lanes[LANE_LOW].end,
+                norm_gain: pattern.lanes[LANE_LOW].norm_gain,
             },
         );
         let with_lock = generate_with_locks(&slices, &GenParams::default(), 0, &locked);
-        assert_eq!(with_lock.lanes[LANE_LOW].active_slot_count(), 1);
-        assert_eq!(with_lock.lanes[LANE_LOW].start, slices[0].start);
+        assert_eq!(with_lock.lanes[LANE_LOW].start, pattern.lanes[LANE_LOW].start);
+        assert!(
+            with_lock.lanes[LANE_LOW].active_slot_count() > 1,
+            "locked lane should still receive unlocked variation slices"
+        );
+        for lane in Lane::ALL {
+            let before = &pattern.lanes[lane.index()];
+            let after = &with_lock.lanes[lane.index()];
+            assert_eq!(
+                after.active_slot_count(),
+                before.active_slot_count(),
+                "locking Low's current slice changed slot count on {lane:?}"
+            );
+            for hit in 0..before.active_slot_count() {
+                assert_eq!(
+                    after.slot_for_hit(hit).slice,
+                    before.slot_for_hit(hit).slice,
+                    "locking Low's current slice moved slot {hit} on {lane:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn locking_primary_slice_does_not_perturb_other_lanes_with_groove_or_shift() {
+        let slices = vec![
+            role_slice(0, 0.86, 0.10, 0.04, 0.30, 0.08),
+            role_slice(1, 0.82, 0.13, 0.05, 0.28, 0.10),
+            role_slice(2, 0.12, 0.55, 0.33, 0.16, 0.45),
+            role_slice(3, 0.10, 0.52, 0.38, 0.15, 0.48),
+            role_slice(4, 0.04, 0.16, 0.80, 0.04, 0.85),
+            role_slice(5, 0.05, 0.18, 0.77, 0.05, 0.82),
+            role_slice(6, 0.22, 0.48, 0.30, 0.20, 0.40),
+            role_slice(7, 0.20, 0.50, 0.30, 0.19, 0.42),
+            role_slice(8, 0.84, 0.11, 0.05, 0.29, 0.09),
+            role_slice(9, 0.04, 0.17, 0.79, 0.04, 0.84),
+        ];
+
+        for params in [
+            GenParams {
+                groove: 7,
+                ..GenParams::default()
+            },
+            GenParams {
+                groove: 12,
+                slice_shift: 3,
+                ..GenParams::default()
+            },
+        ] {
+            let before = generate(&slices, &params);
+            let mut locked = crate::locked::Locked::default();
+            locked.lock(
+                Lane::Low,
+                crate::locked::LockedSlice {
+                    start: before.lanes[LANE_LOW].start,
+                    end: before.lanes[LANE_LOW].end,
+                    norm_gain: before.lanes[LANE_LOW].norm_gain,
+                },
+            );
+            let after = generate_with_locks(&slices, &params, 0, &locked);
+            for lane in Lane::ALL {
+                let b = &before.lanes[lane.index()];
+                let a = &after.lanes[lane.index()];
+                assert_eq!(
+                    a.active_slot_count(),
+                    b.active_slot_count(),
+                    "locking Low changed slot count on {lane:?} for {params:?}"
+                );
+                for hit in 0..b.active_slot_count() {
+                    assert_eq!(
+                        a.slot_for_hit(hit).slice,
+                        b.slot_for_hit(hit).slice,
+                        "locking Low moved slot {hit} on {lane:?} for {params:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locking_a_variation_slice_does_not_move_other_lanes() {
+        let slices = vec![
+            role_slice(0, 0.86, 0.10, 0.04, 0.30, 0.08),
+            role_slice(1, 0.82, 0.13, 0.05, 0.28, 0.10),
+            role_slice(2, 0.12, 0.55, 0.33, 0.16, 0.45),
+            role_slice(3, 0.10, 0.52, 0.38, 0.15, 0.48),
+            role_slice(4, 0.04, 0.16, 0.80, 0.04, 0.85),
+            role_slice(5, 0.05, 0.18, 0.77, 0.05, 0.82),
+            role_slice(6, 0.22, 0.48, 0.30, 0.20, 0.40),
+            role_slice(7, 0.20, 0.50, 0.30, 0.19, 0.42),
+            role_slice(8, 0.84, 0.11, 0.05, 0.29, 0.09),
+            role_slice(9, 0.04, 0.17, 0.79, 0.04, 0.84),
+        ];
+        let params = GenParams {
+            groove: 7,
+            ..GenParams::default()
+        };
+        let before = generate(&slices, &params);
+        assert!(before.lanes[LANE_LOW].active_slot_count() >= 2);
+        let variation = before.lanes[LANE_LOW].slot_for_hit(1);
+
+        let mut locked = crate::locked::Locked::default();
+        locked.lock(
+            Lane::Low,
+            crate::locked::LockedSlice {
+                start: variation.start,
+                end: variation.end,
+                norm_gain: variation.norm_gain,
+            },
+        );
+        let after = generate_with_locks(&slices, &params, 0, &locked);
+        assert_eq!(after.lanes[LANE_LOW].start, variation.start);
+
+        // Every unlocked lane must keep the exact same slices, and Low must
+        // keep the same set of slices (with the locked slice promoted to slot 0).
+        for lane in Lane::ALL {
+            let mut before_set: Vec<usize> = (0..before.lanes[lane.index()].active_slot_count())
+                .map(|i| before.lanes[lane.index()].slot_for_hit(i).slice)
+                .collect();
+            let mut after_set: Vec<usize> = (0..after.lanes[lane.index()].active_slot_count())
+                .map(|i| after.lanes[lane.index()].slot_for_hit(i).slice)
+                .collect();
+            before_set.sort_unstable();
+            after_set.sort_unstable();
+            assert_eq!(
+                after_set, before_set,
+                "locking Low's variation slice changed slices on {lane:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn locking_extra_still_allows_groove_changes_to_vary_unlocked_slices() {
+        let slices = vec![
+            role_slice(0, 0.86, 0.10, 0.04, 0.30, 0.08),
+            role_slice(1, 0.82, 0.13, 0.05, 0.28, 0.10),
+            role_slice(2, 0.12, 0.55, 0.33, 0.16, 0.45),
+            role_slice(3, 0.10, 0.52, 0.38, 0.15, 0.48),
+            role_slice(4, 0.04, 0.16, 0.80, 0.04, 0.85),
+            role_slice(5, 0.05, 0.18, 0.77, 0.05, 0.82),
+            role_slice(6, 0.22, 0.48, 0.30, 0.20, 0.40),
+            role_slice(7, 0.20, 0.50, 0.30, 0.19, 0.42),
+            role_slice(8, 0.84, 0.11, 0.05, 0.29, 0.09),
+            role_slice(9, 0.21, 0.49, 0.30, 0.19, 0.41),
+            role_slice(10, 0.11, 0.53, 0.36, 0.15, 0.47),
+            role_slice(11, 0.04, 0.17, 0.79, 0.04, 0.84),
+        ];
+        let base = generate(&slices, &GenParams { groove: 1, ..GenParams::default() });
+        let pinned = crate::locked::LockedSlice {
+            start: base.lanes[LANE_EXTRA].start,
+            end: base.lanes[LANE_EXTRA].end,
+            norm_gain: base.lanes[LANE_EXTRA].norm_gain,
+        };
+        let mut locked = crate::locked::Locked::default();
+        locked.lock(Lane::Extra, pinned);
+
+        let mut distinct_sets = std::collections::HashSet::new();
+        for groove in 1..=24u16 {
+            let pattern = generate_with_locks(
+                &slices,
+                &GenParams { groove, ..GenParams::default() },
+                0,
+                &locked,
+            );
+            assert_eq!(pattern.lanes[LANE_EXTRA].start, pinned.start);
+            assert_eq!(pattern.lanes[LANE_EXTRA].end, pinned.end);
+            let mut active: Vec<(usize, usize)> = Vec::new();
+            for lane in Lane::ALL {
+                let lp = &pattern.lanes[lane.index()];
+                for hit in 0..lp.active_slot_count() {
+                    active.push((lane.index(), lp.slot_for_hit(hit).slice));
+                }
+            }
+            active.sort_unstable();
+            distinct_sets.insert(active);
+        }
+        assert!(
+            distinct_sets.len() > 1,
+            "changing groove with Extra locked should still vary unlocked slices"
+        );
     }
 
     #[test]

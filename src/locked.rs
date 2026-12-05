@@ -83,10 +83,6 @@ impl Locked {
         self.lanes[lane.index()]
     }
 
-    pub fn is_locked(&self, lane: Lane) -> bool {
-        self.lanes[lane.index()].is_some()
-    }
-
     pub fn any(&self) -> bool {
         self.lanes.iter().any(Option::is_some)
     }
@@ -106,7 +102,9 @@ impl Locked {
     }
 
     pub fn toggle(&mut self, lane: Lane, slice: LockedSlice) {
-        if self.is_locked(lane) {
+        if self.lanes[lane.index()]
+            .is_some_and(|existing| existing.start == slice.start && existing.end == slice.end)
+        {
             self.unlock(lane);
         } else {
             self.lock(lane, slice);
@@ -119,25 +117,6 @@ impl Locked {
             self.lanes[lane.index()]
                 .is_some_and(|locked| locked.start == start && locked.end == end)
         })
-    }
-
-    /// Bit `i` is set when slice `i` overlaps any locked slice.
-    pub fn overlap_mask(&self, slices: &[SliceInfo]) -> u64 {
-        if !self.any() {
-            return 0;
-        }
-        let mut mask = 0u64;
-        for (index, slice) in slices.iter().take(crate::features::MAX_SLICES).enumerate() {
-            if self
-                .lanes
-                .iter()
-                .flatten()
-                .any(|locked| locked.overlaps(slice.start, slice.end))
-            {
-                mask |= 1 << index;
-            }
-        }
-        mask
     }
 }
 
@@ -241,12 +220,22 @@ mod tests {
             end: 500,
             norm_gain: 1.2,
         };
+        let other = LockedSlice {
+            start: 600,
+            end: 900,
+            norm_gain: 0.9,
+        };
         locked.toggle(Lane::Low, s);
         assert_eq!(locked.get(Lane::Low), Some(s));
         assert_eq!(locked.lane_at(100, 500), Some(Lane::Low));
-        locked.toggle(Lane::Low, s);
+        // Toggling a different slice on the same lane moves the lock to that slice.
+        locked.toggle(Lane::Low, other);
+        assert_eq!(locked.get(Lane::Low), Some(other));
+        assert_eq!(locked.lane_at(600, 900), Some(Lane::Low));
+        // Toggling the currently locked slice unlocks the lane.
+        locked.toggle(Lane::Low, other);
         assert_eq!(locked.get(Lane::Low), None);
-        assert_eq!(locked.lane_at(100, 500), None);
+        assert_eq!(locked.lane_at(600, 900), None);
     }
 
     #[test]
