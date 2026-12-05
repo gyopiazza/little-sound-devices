@@ -34,8 +34,7 @@ pub(super) fn header(title: &str, meta: &str, size: f32, meta_size: f32) -> El<'
     .into()
 }
 
-pub(super) fn lane_tag(color: Color, name: &str, width: f32, size: f32) -> El<'static> {
-    let height = (size * 1.35).ceil();
+pub(super) fn lane_tag(color: Color, name: &str, width: f32, height: f32, size: f32) -> El<'static> {
     iced::widget::canvas(LaneTagPlate {
         color,
         name: name.to_owned(),
@@ -176,11 +175,21 @@ impl canvas::Program<Message, Theme, Renderer> for LaneTagPlate {
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let swatch = 10.0;
-        let sy = bounds.y + (bounds.height - swatch) * 0.5;
-        scene::quad(bounds.x, sy, swatch, swatch, 2.0, self.color);
-        let text_x = bounds.x + swatch + 8.0;
-        let text_w = (bounds.width - swatch - 8.0).max(1.0);
+        scene::quad(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            crate::editor::LANE_WELL_RADIUS,
+            crate::editor::WAVE_WELL,
+        );
+        let bar_w = 3.0;
+        let bar_h = 12.0_f32.min((bounds.height - 8.0).max(4.0));
+        let bar_x = bounds.x + 9.0;
+        let bar_y = bounds.y + (bounds.height - bar_h) * 0.5;
+        scene::quad(bar_x, bar_y, bar_w, bar_h, bar_w * 0.5, self.color);
+        let text_x = bar_x + bar_w + 7.0;
+        let text_w = (bounds.x + bounds.width - text_x - 6.0).max(1.0);
         scene::text(
             text_x,
             bounds.y + bounds.height * 0.5,

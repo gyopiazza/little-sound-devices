@@ -469,8 +469,9 @@ fn hash_mark(mut hash: u64, mark: &Mark) -> u64 {
     }
 }
 
-fn is_slice_card(radius: f32) -> bool {
+fn is_interactive_card(radius: f32) -> bool {
     (radius - crate::editor::SLICE_RADIUS).abs() < 0.01
+        || (radius - crate::editor::LANE_CELL_RADIUS).abs() < 0.01
 }
 
 fn card_at(
@@ -498,7 +499,7 @@ fn card_at(
         else {
             continue;
         };
-        if !is_slice_card(*radius) {
+        if !is_interactive_card(*radius) {
             continue;
         }
         if x >= *left && x <= *left + *w && y >= *top && y <= *top + *h {
@@ -572,19 +573,19 @@ fn cell_lift_at(hovered: bool, flash_elapsed: Option<Duration>) -> f32 {
     PRESS_LIFT + (target - PRESS_LIFT) * eased
 }
 
-/// Waveform cards and strokes sit inside a uniform point inset from all four
-/// edges of the well. The well background itself still spans `bounds`.
+/// Waveform cards and lane cells sit inside a uniform point inset from all
+/// four edges of their well. The well background itself still spans `bounds`.
 fn content_bounds(bounds: Rectangle, live: Option<&Live>) -> Rectangle {
-    if matches!(live, Some(Live::Wave { .. })) {
-        let pad = crate::editor::WAVE_PAD;
-        Rectangle {
-            x: bounds.x + pad,
-            y: bounds.y,
-            width: (bounds.width - pad * 2.0).max(1.0),
-            height: bounds.height,
-        }
-    } else {
-        bounds
+    let pad = match live {
+        Some(Live::Wave { .. }) => crate::editor::WAVE_PAD,
+        Some(Live::Lane { .. }) => crate::editor::LANE_PAD,
+        None => return bounds,
+    };
+    Rectangle {
+        x: bounds.x + pad,
+        y: bounds.y,
+        width: (bounds.width - pad * 2.0).max(1.0),
+        height: bounds.height,
     }
 }
 
@@ -608,10 +609,11 @@ fn record_marks(
                 color,
             } => {
                 let mut color = *color;
-                let well = !is_slice_card(*radius)
+                let interactive = is_interactive_card(*radius);
+                let well = !interactive
                     && x.abs() < 0.01
                     && (*w - virtual_w).abs() < 0.01;
-                if is_slice_card(*radius) {
+                if interactive {
                     let lift = cell_lift(card, state.hover, state.flash.as_ref(), now);
                     if lift > 0.0 {
                         color = color.lift(lift);
@@ -790,6 +792,56 @@ mod tests {
         assert_eq!(at(130.0, 40.0), Some(1));
         assert_eq!(at(109.0, 40.0), None);
         assert_eq!(at(10.0, 20.0), None);
+    }
+
+    #[test]
+    fn the_pointer_hits_a_lane_cell_and_misses_the_well() {
+        let marks = vec![
+            Mark::Fill {
+                x: 0.0,
+                y: 0.0,
+                w: 160.0,
+                h: crate::editor::LANE_HEIGHT,
+                radius: crate::editor::LANE_WELL_RADIUS,
+                color: crate::editor::WAVE_WELL,
+            },
+            Mark::Fill {
+                x: 0.0,
+                y: crate::editor::LANE_PAD,
+                w: 78.0,
+                h: crate::editor::LANE_HEIGHT - crate::editor::LANE_PAD * 2.0,
+                radius: crate::editor::LANE_CELL_RADIUS,
+                color: Color::rgb(37, 37, 41),
+            },
+            Mark::Fill {
+                x: 82.0,
+                y: crate::editor::LANE_PAD,
+                w: 78.0,
+                h: crate::editor::LANE_HEIGHT - crate::editor::LANE_PAD * 2.0,
+                radius: crate::editor::LANE_CELL_RADIUS,
+                color: Color::rgb(232, 168, 74),
+            },
+        ];
+        let bounds = nice_plug_iced::iced::Rectangle {
+            x: 10.0,
+            y: 20.0,
+            width: 160.0,
+            height: crate::editor::LANE_HEIGHT,
+        };
+        let at = |x: f32, y: f32| {
+            card_at(
+                &marks,
+                160.0,
+                bounds,
+                nice_plug_iced::iced::mouse::Cursor::Available(nice_plug_iced::iced::Point::new(
+                    x, y,
+                )),
+            )
+        };
+        assert_eq!(at(25.0, 35.0), Some(0));
+        assert_eq!(at(120.0, 35.0), Some(1));
+        assert_eq!(at(90.0, 35.0), None);
+        assert_eq!(at(25.0, 21.0), None);
     }
 
     #[test]

@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::{self, Rectangle, Renderer, Theme};
 
-use crate::editor::lane_color;
+use crate::editor::{
+    LANE_CELL_RADIUS, LANE_PAD, LANE_PLAYHEAD, lane_cell_span, lane_color,
+};
 use crate::score::Lane;
 use crate::session::{METER_ACTIVE, Shared};
-use crate::ui::{ACCENT, Color, TRACK};
+use crate::ui::{ACCENT, TRACK};
 
 use super::scene::{self, HAlign, VAlign};
 use super::{METER_TEXT, Message, TEXT};
@@ -77,19 +79,16 @@ fn record_lane(bounds: Rectangle, shared: &Shared, steps: u16) {
     }
     let steps_f = steps as f32;
     let cursor = cursor.clamp(0.0, steps_f - 0.001);
-    let width = bounds.width;
-    let cell = width / steps_f;
-    let step = (cursor.floor() as u16).min(steps - 1);
-    let cell_x = cell * step as f32 + 1.0;
-    let cell_w = (cell - 2.0).max(1.0);
+    let step = (cursor.floor() as usize).min(steps as usize - 1);
+    let (cell_x, cell_w) = lane_cell_span(bounds.width, steps as usize, step);
     // The playhead is the lit cell. A line traveling the row is not drawn.
     scene::live_quad(
-        bounds.x + cell_x + 1.0,
-        bounds.y + 1.0,
-        (cell_w - 2.0).max(1.0),
-        (bounds.height - 2.0).max(1.0),
-        1.0,
-        Color::rgba(255, 255, 255, 70),
+        bounds.x + cell_x,
+        bounds.y + LANE_PAD,
+        cell_w,
+        (bounds.height - LANE_PAD * 2.0).max(1.0),
+        LANE_CELL_RADIUS,
+        LANE_PLAYHEAD,
     );
 }
 

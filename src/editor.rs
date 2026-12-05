@@ -17,7 +17,7 @@ use crate::sample::{IMPORT_EXTENSIONS, SampleData};
 use crate::score::{Lane, Pattern};
 use crate::session::{LoadStatus, Shared, Snapshot};
 use crate::ui::{
-    BadgeIcon, Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface, TRACK,
+    BadgeIcon, Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface,
 };
 
 pub(crate) fn lane_color(lane: Lane) -> Color {
@@ -41,7 +41,20 @@ fn lane_name(lane: Lane) -> &'static str {
 /// Waveform canvas height, shared by the loaded and empty states so loading a
 /// sound does not shift the bento cards underneath it.
 pub(crate) const WAVE_HEIGHT: f32 = 120.0;
-pub(crate) const LANE_HEIGHT: f32 = 26.0;
+pub(crate) const LANE_HEIGHT: f32 = 30.0;
+/// Inset of lane step cells from every edge of their recessed well, in points.
+/// Top and bottom are applied in `paint_lane`; left and right are applied in
+/// points by the canvas so all four sides match at any window width.
+pub(crate) const LANE_PAD: f32 = 3.0;
+/// Corner radius of a lane's recessed well and its matching tag pill.
+pub(crate) const LANE_WELL_RADIUS: f32 = 7.0;
+/// Corner radius of a lane step cell. Distinct from `SLICE_RADIUS` and the
+/// well radius so the canvas recognizes cells for hover lift and click flash.
+pub(crate) const LANE_CELL_RADIUS: f32 = 5.0;
+/// Gap between adjacent step cells, as a fraction of the inner track width.
+/// Shared by `paint_lane` (virtual space) and the playhead layers (points).
+const LANE_GAP_FRAC: f32 = 0.003;
+pub(crate) const LANE_PLAYHEAD: Color = Color::rgba(255, 255, 255, 64);
 
 /// Space between slice cards, in the fill canvas's virtual width. X is scaled
 /// to the laid-out width, so this lands a little under two points.
@@ -65,13 +78,16 @@ const BADGE_HIT: f32 = 20.0;
 /// Badge inset from the card's top and right edges.
 const BADGE_INSET: f32 = 3.0;
 
-const WAVE_WELL: Color = Color::rgb(22, 24, 28);
+pub(crate) const WAVE_WELL: Color = Color::rgb(22, 24, 28);
 const WAVE_CARD: Color = Color::rgb(42, 41, 46);
 /// An excluded slice keeps its outline but recedes into the well.
 const WAVE_CARD_OFF: Color = Color::rgb(29, 30, 34);
 const WAVE_INK: Color = Color::rgb(186, 188, 194);
 const WAVE_INK_ON: Color = Color::rgb(255, 255, 255);
 const WAVE_INK_OFF: Color = Color::rgb(78, 80, 86);
+const LANE_CELL: Color = Color::rgb(37, 37, 41);
+const LANE_CELL_BEAT: Color = Color::rgb(46, 45, 50);
+const LANE_CELL_BAR: Color = Color::rgb(54, 53, 59);
 
 struct LoadFinished {
     id: u64,
@@ -1087,6 +1103,25 @@ fn step_index(x: f32, rect: Rect, steps: usize) -> usize {
     ((t * steps as f32) as usize).min(steps - 1)
 }
 
+/// Horizontal `(left, width)` of one step cell inside a track of `width`.
+/// Outer cells sit flush against the track's `LANE_PAD` inset; interior gaps
+/// are split evenly between neighbors, matching `wave_cards`.
+pub(crate) fn lane_cell_span(width: f32, steps: usize, step: usize) -> (f32, f32) {
+    let steps = steps.max(1);
+    let cell = width / steps as f32;
+    let left = cell * step as f32;
+    let right = cell * (step + 1) as f32;
+    let gap = width * LANE_GAP_FRAC;
+    let inset_l = if step == 0 { 0.0 } else { gap * 0.5 };
+    let inset_r = if step + 1 >= steps { 0.0 } else { gap * 0.5 };
+    let w = (right - inset_r) - (left + inset_l);
+    if w >= 1.0 {
+        (left + inset_l, w)
+    } else {
+        (left, (right - left).max(1.0))
+    }
+}
+
 fn paint_lane(
     painter: &mut impl Painter,
     rect: Rect,
@@ -1094,29 +1129,35 @@ fn paint_lane(
     lane: Lane,
     playhead: Option<usize>,
 ) {
+    painter.fill(rect, LANE_WELL_RADIUS, WAVE_WELL);
     let steps = pattern.steps.max(1);
-    let cell = rect.width() / steps as f32;
+    let top = rect.top() + LANE_PAD;
+    let height = (rect.height() - LANE_PAD * 2.0).max(1.0);
+    let active_ink = lane_color(lane);
     for step in 0..pattern.steps {
-        let x = rect.left() + cell * step as f32;
+        let (offset_x, cell_w) = lane_cell_span(rect.width(), steps, step);
         let cell_rect = Rect::from_min_size(
             Point {
-                x: x + 1.0,
-                y: rect.top(),
+                x: rect.left() + offset_x,
+                y: top,
             },
-            (cell - 2.0).max(1.0),
-            rect.height(),
+            cell_w,
+            height,
         );
         let velocity = pattern.lanes[lane.index()].velocity[step];
+        let place = pattern.beat.place(step);
         let color = if velocity > 0.0 {
-            lane_color(lane).fade(0.35 + 0.65 * velocity)
-        } else if pattern.beat.place(step).downbeat {
-            Color::rgb(52, 54, 62)
+            LANE_CELL.mix(active_ink, 0.22 + 0.78 * velocity.clamp(0.0, 1.0))
+        } else if place.pos == 0 {
+            LANE_CELL_BAR
+        } else if place.downbeat {
+            LANE_CELL_BEAT
         } else {
-            TRACK
+            LANE_CELL
         };
-        painter.fill(cell_rect, 2.0, color);
+        painter.fill(cell_rect, LANE_CELL_RADIUS, color);
         if playhead == Some(step) {
-            painter.highlight(cell_rect.shrink(1.0), 1.0, Color::rgba(255, 255, 255, 70));
+            painter.highlight(cell_rect, LANE_CELL_RADIUS, LANE_PLAYHEAD);
         }
     }
 }
@@ -1360,6 +1401,50 @@ mod tests {
         assert!((to.y - from.y - super::WAVE_MIN_STROKE).abs() < 1.0e-3);
     }
 
+    #[test]
+    fn lane_paints_a_recessed_well_and_rounded_step_cells() {
+        let rect = crate::ui::Rect::from_min_size(
+            crate::ui::Point { x: 0.0, y: 0.0 },
+            1000.0,
+            super::LANE_HEIGHT,
+        );
+        let mut pattern = crate::score::Pattern::default();
+        pattern.lanes[crate::score::LANE_LOW].velocity[0] = 0.0;
+        pattern.lanes[crate::score::LANE_LOW].velocity[4] = 0.0;
+        pattern.lanes[crate::score::LANE_LOW].velocity[1] = 0.0;
+        pattern.lanes[crate::score::LANE_LOW].velocity[2] = 1.0;
+        pattern.lanes[crate::score::LANE_LOW].velocity[3] = 0.5;
+        let mut ink = Ink::default();
+        super::paint_lane(&mut ink, rect, &pattern, crate::score::Lane::Low, Some(2));
+
+        // 1 recessed well + `pattern.steps` step cells, plus 1 playhead highlight.
+        assert_eq!(ink.fills.len(), 1 + pattern.steps);
+        assert_eq!(ink.highlights.len(), 1);
+        let well = &ink.fills[0];
+        assert_eq!(well.1, super::LANE_WELL_RADIUS);
+        assert_eq!(well.2, super::WAVE_WELL);
+
+        let bar_cell = &ink.fills[1];
+        let off_cell = &ink.fills[2];
+        let full_cell = &ink.fills[3];
+        let half_cell = &ink.fills[4];
+        let beat_cell = &ink.fills[5];
+        assert_eq!(bar_cell.1, super::LANE_CELL_RADIUS);
+        assert_eq!(bar_cell.2, super::LANE_CELL_BAR);
+        assert_eq!(off_cell.2, super::LANE_CELL);
+        assert_eq!(beat_cell.2, super::LANE_CELL_BEAT);
+        assert_eq!(full_cell.2, super::lane_color(crate::score::Lane::Low));
+        assert_ne!(half_cell.2, super::LANE_CELL);
+        assert_ne!(half_cell.2, super::lane_color(crate::score::Lane::Low));
+        assert!(bar_cell.0.left().abs() < 0.01);
+        assert!((bar_cell.0.top() - super::LANE_PAD).abs() < 0.01);
+        let last = &ink.fills[pattern.steps];
+        assert!((last.0.left() + last.0.width() - rect.width()).abs() < 0.01);
+        assert_eq!(ink.highlights[0].0, full_cell.0);
+        assert_eq!(ink.highlights[0].1, super::LANE_CELL_RADIUS);
+        assert_eq!(ink.highlights[0].2, super::LANE_PLAYHEAD);
+    }
+
     fn slice_at(start: usize, end: usize) -> crate::features::SliceInfo {
         crate::features::SliceInfo {
             start,
@@ -1397,6 +1482,7 @@ mod tests {
     #[derive(Default)]
     struct Ink {
         fills: Vec<(crate::ui::Rect, f32, crate::ui::Color)>,
+        highlights: Vec<(crate::ui::Rect, f32, crate::ui::Color)>,
         lines: Vec<(crate::ui::Point, crate::ui::Point, f32, crate::ui::Color)>,
         badges: Vec<(usize, crate::ui::Rect, crate::ui::BadgeIcon)>,
     }
@@ -1404,6 +1490,10 @@ mod tests {
     impl crate::ui::Painter for Ink {
         fn fill(&mut self, rect: crate::ui::Rect, radius: f32, color: crate::ui::Color) {
             self.fills.push((rect, radius, color));
+        }
+
+        fn highlight(&mut self, rect: crate::ui::Rect, radius: f32, color: crate::ui::Color) {
+            self.highlights.push((rect, radius, color));
         }
 
         fn line(

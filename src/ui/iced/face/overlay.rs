@@ -101,7 +101,9 @@ mod mac {
     use std::cell::RefCell;
 
     use super::{PollSubNotifier, Rectangle, Shared};
-    use crate::editor::lane_color;
+    use crate::editor::{
+        LANE_CELL_RADIUS, LANE_PAD, LANE_PLAYHEAD, lane_cell_span, lane_color,
+    };
     use crate::score::{LANES, Lane};
     use crate::session::METER_ACTIVE;
     use crate::ui::{ACCENT, Color};
@@ -558,8 +560,8 @@ mod mac {
             }
             while self.lane_fill.len() < count {
                 let fill = CALayer::new();
-                paint(&fill, Color::rgba(255, 255, 255, 70));
-                fill.setCornerRadius(1.0);
+                paint(&fill, LANE_PLAYHEAD);
+                fill.setCornerRadius(LANE_CELL_RADIUS as f64);
                 fill.setHidden(true);
                 self.root.addSublayer(&fill);
                 self.lane_fill.push(fill);
@@ -717,16 +719,14 @@ mod mac {
         let steps = mark.steps.max(1);
         let steps_f = steps as f32;
         let cursor = cursor.clamp(0.0, steps_f - 0.001);
-        let cell = bounds.w / steps_f;
-        let step = (cursor.floor() as u16).min(steps - 1);
-        let cell_x = cell * step as f32 + 1.0;
-        let cell_w = (cell - 2.0).max(1.0);
+        let step = (cursor.floor() as usize).min(steps as usize - 1);
+        let (cell_x, cell_w) = lane_cell_span(bounds.w, steps as usize, step);
         Some(rect(
             scale,
-            bounds.x + cell_x + 1.0,
-            bounds.y + 1.0,
-            (cell_w - 2.0).max(1.0),
-            (bounds.h - 2.0).max(1.0),
+            bounds.x + cell_x,
+            bounds.y + LANE_PAD,
+            cell_w,
+            (bounds.h - LANE_PAD * 2.0).max(1.0),
         ))
     }
 

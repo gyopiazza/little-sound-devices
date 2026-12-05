@@ -45,13 +45,12 @@ use slider::{DragMem, SliderEvent, apply_slider};
 
 const COLUMN_GAP: f32 = 5.0;
 const ROW_GAP: f32 = 8.0;
-const LANE_TAG_WIDTH: f32 = 60.0;
+const LANE_TAG_WIDTH: f32 = 68.0;
 const METER_HEIGHT: f32 = 14.0;
 const METER_TEXT: f32 = 11.0;
 /// Fill-width canvases are painted in this width. A click is mapped back by
 /// the same ratio the frame uses to place marks.
 const VIRTUAL_WIDTH: f32 = 1000.0;
-const BODY: f32 = 13.0;
 const CARD_TITLE: f32 = 13.0;
 const CARD_META: f32 = 12.0;
 
@@ -605,7 +604,13 @@ impl Surface for Face<'_> {
     }
 
     fn lane_tag(&mut self, color: Color, name: &str) {
-        self.push(plate::lane_tag(color, name, LANE_TAG_WIDTH, BODY));
+        self.push(plate::lane_tag(
+            color,
+            name,
+            LANE_TAG_WIDTH,
+            crate::editor::LANE_HEIGHT,
+            CARD_META,
+        ));
     }
 
     fn button(&mut self, spec: Button<'_>) -> bool {

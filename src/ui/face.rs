@@ -20,6 +20,7 @@ impl Color {
     }
 
     /// Scale opacity. RGB stays straight; the backend premultiplies when it paints.
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn fade(self, factor: f32) -> Self {
         Self {
@@ -40,6 +41,20 @@ impl Color {
             g: channel(self.g),
             b: channel(self.b),
             a: self.a,
+        }
+    }
+
+    /// Blend from `self` toward `other` in straight sRGB.
+    #[inline(always)]
+    pub fn mix(self, other: Self, amount: f32) -> Self {
+        let t = amount.clamp(0.0, 1.0);
+        let channel =
+            |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t + 0.5).clamp(0.0, 255.0) as u8;
+        Self {
+            r: channel(self.r, other.r),
+            g: channel(self.g, other.g),
+            b: channel(self.b, other.b),
+            a: channel(self.a, other.a),
         }
     }
 }
@@ -101,6 +116,7 @@ impl Rect {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn shrink(self, amount: f32) -> Self {
         Self {
@@ -280,5 +296,14 @@ mod tests {
         assert_eq!((color.r, color.g, color.b), (149, 148, 151));
         assert_eq!(color.a, 200);
         assert_eq!(Color::rgb(10, 20, 30).lift(0.0), Color::rgb(10, 20, 30));
+    }
+
+    #[test]
+    fn mix_interpolates_between_endpoints() {
+        let low = Color::rgb(30, 30, 34);
+        let high = Color::rgb(230, 170, 74);
+        assert_eq!(low.mix(high, 0.0), low);
+        assert_eq!(low.mix(high, 1.0), high);
+        assert_eq!(low.mix(high, 0.5), Color::rgb(130, 100, 54));
     }
 }
