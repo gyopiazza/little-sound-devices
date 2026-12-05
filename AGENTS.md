@@ -1,57 +1,81 @@
 # AGENTS.md
 
-Sonomori is a tempo-synced slice instrument. The product behavior is in [README.md](README.md).
+Sonomori is a tempo-synced slice instrument plugin (CLAP, VST3, and standalone). Product behavior and build instructions are in [README.md](README.md).
 
-The budget for the application is about 2% CPU while a sample plays, and about 0% while it is stopped. Custom knobs, panels, the playhead, and the meter stay.
+## Commands
 
-## Measured floor
+- Tests: `cargo test`
+- Release standalone: `cargo build --release --bin sonomori`
+- Profiling build (release optimization + line tables for `sample`): `cargo build --profile profiling --bin sonomori`
+- Plugin bundles: `cargo nice-plug bundle sonomori --release`
 
-Release standalone, organ drone `/Users/giordanopiazza/Downloads/mixkit-creepy-organ-drone-2746.wav`, 15 s, 2026-12-02:
+## Performance Is Paramount
 
-- Playing: mean 1.33% (1 s buckets 1.03–1.86). `present_hz` 0. Overlay 8 Hz.
-- Stopped, sample loaded: mean 0.27% (0.23–0.32). Overlay 0. `present_hz` 0.
+Performance is a hard product requirement, not an afterthought.
 
-The stopped 0.27% is the CoreAudio client plus an open window. Threads sit in kernel waits. Another DSP pass will not erase it. A plugin in a host does not pay the host's IO thread on top of this.
+- **CPU budget (release standalone)**: **~2% CPU** while playing a sample, **~0% CPU** while stopped.
+- **No quality compromises**: Custom knobs, bento panels, vector icons, playheads, and the level meter must stay inside this budget. Do not disable antialiasing, force backing scale to 1, or shrink the window to hit the numbers.
+- **Measure before finishing**: Any change that can affect CPU, rendering, layout/widget rebuilds, event or poll loops, canvas batching, the Core Animation overlay, or the audio thread **must be measured on a release build** to verify there is no regression.
 
-Count CPU with `proc_pidinfo` (`pti_total_user` + `pti_total_system`). On the measurement machine those fields are mach absolute-time ticks, not nanoseconds: `proc_pidinfo` struct size 96, user at offset 16, system at offset 24, and `mach_timebase_info` was 125/3. Read the timebase on the machine you measure. `ps` reports whole seconds and misses the GPU semaphore wait, so it cannot certify this budget.
+### Reference Baseline
 
-`SONOMORI_STATS` rewrites, at most once a second, `present_hz` and `overlay_hz` (see `src/ui/iced/face/mod.rs`). During playback `present_hz` stays 0 and `overlay_hz` stays 8. Load with `SONOMORI_LOAD` and start audition with `SONOMORI_PLAY`. `SONOMORI_READY` receives `ok` when the sample is in. Do not click Import.
+Measured on release standalone (`target/release/sonomori`, 15 s steady-state window, organ drone sample):
 
-A release binary is `strip = "symbols"`. `sample` prints `???` for this crate. `target/release` is the binary the numbers refer to.
+- **Playing**: ~1.33% mean CPU (1 s buckets 1.03–1.86%), `present_hz = 0`, `overlay_hz = 8`.
+- **Stopped (sample loaded)**: ~0.27% mean CPU (0.23–0.32%), `present_hz = 0`, `overlay_hz = 0`.
 
-## Playback does not present
+The ~0.27% idle floor is the standalone CoreAudio client plus an open window idling in kernel waits; a plugin inside a DAW host does not pay the standalone IO thread.
 
-A full retina wgpu present is about 1 ms of CPU and held the process around 8–10% at 60 Hz. Widget rebuilds are rare and cheap. The waveform, lanes, and chrome are one quad batch. A cached triangle mesh and an image path both lost to that batch and stalled `nextDrawable`. Leave the quad batch.
+### How to Measure
 
-Steady motion is Core Animation, in `src/ui/iced/face/overlay.rs`. The layers are siblings of the Metal layer, above it (`zPosition` 8). A child window cost more. Leave the overlay on the editor view.
+1. **Always benchmark the release binary** (`target/release/sonomori`). Release uses `strip = "symbols"`, so switch to `--profile profiling` (or `SONOMORI_PROFILE_BUILD=profiling`) only when you need symbolicated `sample` stacks.
+2. **Drive the app via environment variables** (`src/profile.rs`) — do not click Import manually:
+   - `SONOMORI_LOAD=<path>` loads a sample at startup.
+   - `SONOMORI_PLAY=1` starts audition once loaded.
+   - `SONOMORI_READY=<path>` writes `ok` (or `fail`) when loading finishes.
+   - `SONOMORI_STATS=<path>` rewrites `present_hz` and `overlay_hz` at most once per second.
+3. **Certify CPU with `proc_pidinfo`, not `ps`**:
+   - Read `pti_total_user` + `pti_total_system` via `proc_pidinfo` (struct size 96, user at offset 16, system at offset 24) and convert mach absolute-time ticks using `mach_timebase_info` on the machine you measure.
+   - `ps` reports whole seconds and misses GPU semaphore waits, so it cannot certify the 2% / 0% budget.
+   - `scripts/profile-iced.sh [wav] [seconds]` is handy for smoke checks, `phys_footprint`, `SONOMORI_STATS`, and `sample` stacks, but its CPU loop uses `ps` — use `proc_pidinfo` for authoritative CPU checks.
+4. **Check frame rates**: During steady playback, `present_hz` must stay **0** and `overlay_hz` must stay **8**. Any non-zero `present_hz` during steady playback is a regression.
 
-`TICK` is `1.0 / 8.0`. That rate follows a step and stayed inside the budget. Eight commits a second, with a preinstalled linear action, is what the display composites between updates. There is no `SONOMORI_OVERLAY_HZ`. One `CATransaction` per tick. An empty commit still walks the layer tree, so the transaction opens on the first real change.
+## Architecture & Boundaries
 
-- Slice playheads glide on `position`. A loop wrap snaps, so a line does not travel backwards across the wave. A pattern lane has no traveling line. The current step is the lit cell, and that cell steps.
-- The output bar glides `position` and `bounds` together. The bar grows from the left; animating only one of those steps the left edge. The actions are installed once. Building a new implicit animation from the presentation layer on every tick is the cost this avoids, and it also restarts the glide from the wrong value.
-- Lane cells and the decibel bitmap step. The bitmap is a cached `CGImage` on a plain layer, refreshed at most every 200 ms. A live text layer redraws its typesetter on commits even when the string is unchanged.
-- `layer.frame()` does not return the frame last sent. Compare against the slot.
-- Frames are in points. `rect()` snaps in points. Multiplying by the backing scale doubles every layer.
-- The host `NSWindow` is cached at attach. `view.window()` on the tick is a KVO.
+- **UI backend seam (`src/ui/seam.rs`)**: Code outside `src/ui/` — plus `src/ui/face.rs` — must not reference `iced` (enforced by unit test). Product UI code (`src/editor.rs`) talks only through the `Surface` trait in `src/ui/face.rs`. Backend selection lives in `src/ui/ui.rs` and `build.rs`.
+- **Kit vs. Face**:
+  - `src/ui/iced/kit/` holds reusable chrome widgets (knobs, buttons, panels, tokens, and Phosphor vector icons parsed once from embedded SVGs via `OnceLock` with no `resvg`/`tiny-skia`). Keep it decoupled from Sonomori parameters, `Surface`, and the scene batch.
+  - `src/ui/iced/face/` maps `Surface` and parameter gestures onto `kit`, the batched canvas, and the Core Animation overlay.
+- **Renderer & window**:
+  - `nice-plug-iced` is built with `default-features = false` and `advanced`, `canvas`, `fira-sans`, `lazy`, `thread-pool`, `wgpu`. `tiny-skia` is intentionally omitted (the software renderer spikes CPU).
+  - Use crates.io `iced_baseview` via `nice-plug-iced`; do not vendor or fork it back into the repo.
+  - Window size is `960×660` logical (minimum `760×660`, see `src/lib.rs`) at native display scale with antialiasing enabled.
 
-The editor view is flipped, and AppKit already sets that layer's `geometryFlipped`. The overlay root uses `!parent.isGeometryFlipped()`. Setting the root from `view.isFlipped()` mirrors every child: the meter draws at the top, the lane marks sit high, and the wave cursors land on the knobs. Do not also convert y by hand.
+## Rendering & Core Animation Overlay (macOS)
 
-On macOS the meter canvas records its bounds and returns no geometry while the overlay is up, so a baked bar does not sit under the layer. Off macOS `overlay::ready()` is false and the meter asks for a redraw every 50 ms. That path will not hit 2%.
+A full retina `wgpu` present costs ~1 ms of CPU (8–10% at 60 Hz), so steady playback must **never** trigger a `wgpu` present.
 
-## The frame clock is the poll timer
+- **Poll timer (`src/ui/iced/mod.rs`)**: Polls at `1/64` s (the `iced_baseview` default — slower intervals delay clicks and the first playback frame). `always_redraw` stays `false` so idle ticks skip the GPU present.
+- **Single quad batch (`src/ui/iced/face/scene.rs`)**: Chrome, waveform, lanes, and meter share one instanced quad batch, with separate cached layers for static text, live text, and vector icons. Do not replace the quad batch with cached meshes or retained textures (both regressed performance).
+- **Core Animation overlay (`src/ui/iced/face/overlay.rs`)**:
+  - Live motion runs on sibling `CALayer`s above the Metal layer (`zPosition` 8) on the editor view. Do not move it to a child window (measured higher CPU).
+  - `TICK = 1.0 / 8.0` (8 Hz) with preinstalled linear `CABasicAnimation` actions so the compositor glides smoothly between updates. Open a `CATransaction` only on the first real change in a tick — empty commits still walk the layer tree.
+  - Slice playheads glide on `position` and snap on loop wrap. Pattern lanes step the lit cell (no traveling line).
+  - The output meter bar glides `position` and `bounds` together (animating only one steps the left edge).
+  - The dB readout is a cached `CGImage` on a plain layer, refreshed at most every 200 ms. Do not switch to a live `CATextLayer` (it re-typesets on every commit even when unchanged).
+- **macOS layer gotchas**:
+  - `layer.frame()` does not return the last frame sent; compare against stored slots.
+  - Frames are in points (`rect()` snaps in points); never multiply by backing scale.
+  - Cache the host `NSWindow` at attach; calling `view.window()` on ticks triggers KVO.
+  - The overlay root sets `geometryFlipped` to `!parent.isGeometryFlipped()` (AppKit already flips the editor view's layer). Do not derive it from `view.isFlipped()` or manually flip Y.
+  - In `src/ui/iced/face/motion.rs`, `Meter::draw` records bounds and skips drawing the live bar/readout while `overlay::ready()` is true. Non-macOS falls back to a 50 ms redraw (not expected to hit the 2% budget).
 
-`src/ui/iced/mod.rs` polls at `1/64` s, the published `iced_baseview` 0.6.0 default. That shell paints only when the timer fires, so a longer interval delays clicks and the first playback frame. `always_redraw` stays false: a tick with nothing queued skips the GPU present. Antialiasing stays on. The window stays 960×960 logical, minimum 760×960, at the display's backing scale. Forcing that scale to 1, or shrinking the window, is a retina dodge the budget does not need.
+## Audio Thread
 
-The 2026-12-02 numbers above were taken while a local shell painted only on demand. The editor now uses crates.io `iced_baseview` 0.6.0. Do not vendor that crate back.
+The audio callback (`process` in `src/lib.rs`) must stay allocation-free, lock-free, and quiet when idle:
 
-`src/ui/seam.rs` rejects the word `iced` in Rust under `src/` outside `src/ui`, and it still scans `src/ui/face.rs`. Backend files under `src/ui` may name the library.
-
-nice-plug-iced is built with default features off and `advanced`, `canvas`, `fira-sans`, `lazy`, `thread-pool`, `wgpu`. tiny-skia is not linked. If a host refuses the GPU surface, the window does not open.
-
-## Audio thread
-
-`process` in `src/lib.rs` takes the idle path when audition is stopped, nothing is previewing, and no voice is active: silence the outputs, step the output smoother once, decay the DC blocker, and return. The standalone host transport stays "playing"; `clock.running(audition)` is the flag that matters. `ProcessStatus::Normal` does not stop the device callback. Audition is an `AtomicBool`, not a parameter, so sleeping the audio thread misses Play.
-
-While a pattern is running, `samples_on_step` groups samples that share a step and triggers once per group. A release tail or a preview still renders one sample at a time. While the output gain is steady, one `next_step(frames)` covers the block. `Smoother::next_step` asserts a non-zero step count.
-
-`soft_clip` in `src/engine.rs` is the Padé [7/6] stand-in for `tanh(sample * 1.15)`. Absolute error against `tanh` on `[-6, 6]` stays under `2e-4`. The [3/2] rational does not. Past the knee (`|x| >= 5`) it returns the sign.
+- **Non-blocking state polling**: Persistent edits, excluded slices, and locked slices are polled via `try_lock()` and only rebuilt when their serial/key changes.
+- **Idle fast path**: When `!playing && pending_preview.is_none() && !self.engine.any_active()`, zero the outputs, advance the output smoother once (`frames > 0`), decay the DC blocker, and return. Standalone host transport always reports playing, so `clock.running(audition)` is the authoritative flag (`audition` is an `AtomicBool`, not a parameter).
+- **UI wake gating**: `ui_wake()` wakes the editor only when structural state (`UiView`) or the active/idle edge (`ui_hot`) changes — never on every audio block during a steady loop.
+- **Block rendering (`src/engine.rs`)**: `samples_on_step` groups samples sharing a step and triggers once per group (release tails and previews still render per-sample). Steady output gain uses one `Smoother::next_step(frames)` call (asserts `frames > 0`).
+- **Soft clip (`src/engine.rs`)**: `soft_clip` uses a Padé [7/6] approximant for `tanh(sample * 1.15)` (error `< 2e-4` on `[-6, 6]`, saturating to sign for `|x| >= 5`). Do not downgrade to a lower-order rational.
