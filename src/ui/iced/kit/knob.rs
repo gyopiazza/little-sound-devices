@@ -3,10 +3,11 @@
 //! from the press.
 //!
 //! Command and shift are remembered from modifier events. Switching away
-//! while one is held never delivers the key-up, so focus loss forgets them.
+//! while one is held never delivers the key-up, so focus changes forget them.
 //! Otherwise every later click is a reset and the dial looks dead. A drag
-//! also ends when the pointer leaves the window, and a press outside the
-//! disc never claims a drag that was left open.
+//! keeps running if the pointer leaves the window and ends on button release,
+//! Escape, or focus loss. A press outside the disc never claims a drag that
+//! was left open.
 //!
 //! The name sits centered above the disc. The readout sits centered below
 //! it. Those two lines are [`super::caption::label`] and
@@ -204,14 +205,20 @@ where
                 state.command = mods.command();
                 None
             }
-            iced::Event::Window(iced::window::Event::Focused | iced::window::Event::Unfocused) => {
+            iced::Event::Window(iced::window::Event::Focused) => {
+                // The shell clears its modifiers on focus changes without a
+                // matching ModifiersChanged. Keep an open drag alive in case a
+                // DAW delivers Focused right after the press that started it.
+                forget_modifiers(state);
+                None
+            }
+            iced::Event::Window(iced::window::Event::Unfocused) => {
                 // The shell clears its modifiers on these and does not send
                 // a matching ModifiersChanged. A command held across the
                 // switch would otherwise stay latched.
                 forget_modifiers(state);
                 finish_drag(state, &self.on_gesture)
             }
-            iced::Event::Mouse(mouse::Event::CursorLeft) => finish_drag(state, &self.on_gesture),
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let position = cursor.position()?;
                 // A drag that missed its mouse-up still has `dragging` set.
@@ -232,8 +239,10 @@ where
                 state.last_y = position.y;
                 Some(publish(&self.on_gesture, Gesture::Started))
             }
-            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
-                let position = cursor.position()?;
+            iced::Event::Mouse(mouse::Event::CursorMoved { position }) if state.dragging => {
+                // Leaving the window sets `cursor` to Unavailable in the shell,
+                // while the OS still delivers drag coordinates on the event.
+                let position = cursor.position().unwrap_or(*position);
                 state.last_y = position.y;
                 let value = drag_value(
                     state.origin,
@@ -313,8 +322,8 @@ fn forget_modifiers(state: &mut State) {
     state.command = false;
 }
 
-/// Close a drag that the button release will not. Focus loss and leaving
-/// the window both drop the mouse-up.
+/// Close a drag that the button release will not. Focus loss drops the
+/// mouse-up.
 fn finish_drag<Message>(
     state: &mut State,
     on_gesture: &impl Fn(Gesture) -> Message,
@@ -650,22 +659,78 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_window_ends_an_open_drag() {
+    fn dragging_outside_the_window_keeps_modifying_until_release() {
         let seen = RefCell::new(Vec::new());
         let dial = dial(0.4, &seen);
         let mut state = State::default();
         let bounds = bounds();
         dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
-        let left = iced::Event::Mouse(mouse::Event::CursorLeft);
-        dial.update(&mut state, &left, bounds, mouse::Cursor::Unavailable);
-        assert_eq!(seen.borrow().last().copied(), Some(Gesture::Ended));
-        assert!(!state.dragging);
         seen.borrow_mut().clear();
-        let event = iced::Event::Mouse(mouse::Event::CursorMoved {
-            position: Point::new(30.0, 10.0),
-        });
-        dial.update(&mut state, &event, bounds, at(30.0, 10.0));
+
+        let left = iced::Event::Mouse(mouse::Event::CursorLeft);
+        let action = dial.update(&mut state, &left, bounds, mouse::Cursor::Unavailable);
+        assert!(action.is_none());
+        assert!(state.dragging);
         assert!(seen.borrow().is_empty());
+
+        // Even when CursorLeft cleared the shell cursor to Unavailable in the
+        // same batch, CursorMoved still carries the pointer coordinates.
+        let outside_unavailable = iced::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(30.0, -20.0),
+        });
+        dial.update(
+            &mut state,
+            &outside_unavailable,
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        match seen.borrow().as_slice() {
+            [Gesture::Changed(value)] => {
+                let expect = drag_value(0.4, 40.0, -20.0, KNOB_SMALL.travel, false);
+                assert!((value - expect).abs() < 1.0e-4);
+            }
+            other => panic!("expected a change outside the window, got {other:?}"),
+        }
+
+        seen.borrow_mut().clear();
+        let outside_further = iced::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(30.0, -50.0),
+        });
+        dial.update(&mut state, &outside_further, bounds, at(30.0, -50.0));
+        match seen.borrow().as_slice() {
+            [Gesture::Changed(value)] => {
+                let expect = drag_value(0.4, 40.0, -50.0, KNOB_SMALL.travel, false);
+                assert!((value - expect).abs() < 1.0e-4);
+            }
+            other => panic!("expected continued change outside the window, got {other:?}"),
+        }
+
+        seen.borrow_mut().clear();
+        let release = iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        dial.update(&mut state, &release, bounds, mouse::Cursor::Unavailable);
+        assert_eq!(seen.borrow().as_slice(), &[Gesture::Ended]);
+        assert!(!state.dragging);
+    }
+
+    #[test]
+    fn focus_gain_keeps_an_open_drag_and_focus_loss_ends_it() {
+        let seen = RefCell::new(Vec::new());
+        let dial = dial(0.4, &seen);
+        let mut state = State::default();
+        let bounds = bounds();
+        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        seen.borrow_mut().clear();
+
+        let focused = iced::Event::Window(iced::window::Event::Focused);
+        let action = dial.update(&mut state, &focused, bounds, at(30.0, 40.0));
+        assert!(action.is_none());
+        assert!(state.dragging);
+        assert!(seen.borrow().is_empty());
+
+        let unfocused = iced::Event::Window(iced::window::Event::Unfocused);
+        dial.update(&mut state, &unfocused, bounds, at(30.0, 40.0));
+        assert_eq!(seen.borrow().as_slice(), &[Gesture::Ended]);
+        assert!(!state.dragging);
     }
 
     #[test]
