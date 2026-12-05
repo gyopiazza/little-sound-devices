@@ -53,6 +53,7 @@ const METER_TEXT: f32 = 11.0;
 const VIRTUAL_WIDTH: f32 = 1000.0;
 const CARD_TITLE: f32 = 13.0;
 const CARD_META: f32 = 12.0;
+const LOGO_HEIGHT: f32 = 12.0;
 
 const TEXT: Color = Color::rgb(232, 232, 236);
 const MUTED_TEXT: Color = Color::rgb(140, 144, 150);
@@ -601,6 +602,10 @@ impl Surface for Face<'_> {
 
     fn status_right(&mut self, text_value: &str) {
         self.push(plate::right(text_value, CARD_META, MUTED_TEXT));
+    }
+
+    fn brand_right(&mut self) {
+        self.push(plate::brand_right(LOGO_HEIGHT, TEXT));
     }
 
     fn lane_tag(&mut self, color: Color, name: &str) {

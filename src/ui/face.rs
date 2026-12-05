@@ -237,6 +237,7 @@ pub trait Surface: Sized {
         Self: 'a;
 
     fn status_right(&mut self, text: &str);
+    fn brand_right(&mut self);
     fn lane_tag(&mut self, color: Color, name: &str);
     fn button(&mut self, button: Button<'_>) -> bool;
     fn row(&mut self, body: impl FnOnce(&mut Self));

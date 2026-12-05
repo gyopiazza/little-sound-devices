@@ -1,5 +1,8 @@
-//! Labels, card headers, and lane tags. The shapes and glyphs record into the
-//! frame batch in `scene`, so a present does not prepare each one separately.
+//! Labels, card headers, lane tags, and the toolbar wordmark. The shapes and
+//! glyphs record into the frame batch in `scene`, so a present does not prepare
+//! each one separately.
+
+use std::sync::OnceLock;
 
 use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::{self, Length, Rectangle, Renderer, Theme};
@@ -8,6 +11,8 @@ use crate::ui::{Color, MUTED};
 
 use super::scene::{self, HAlign, VAlign};
 use super::{El, Message, TEXT};
+
+const LOGO_SVG: &str = include_str!("../../../assets/sonomori-logo.svg");
 
 pub(super) fn right(text: &str, size: f32, color: Color) -> El<'static> {
     widget(
@@ -19,6 +24,13 @@ pub(super) fn right(text: &str, size: f32, color: Color) -> El<'static> {
         (size * 1.35).ceil(),
         Length::Fill,
     )
+}
+
+pub(super) fn brand_right(height: f32, color: Color) -> El<'static> {
+    iced::widget::canvas(LogoPlate { height, color })
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .into()
 }
 
 pub(super) fn header(title: &str, meta: &str, size: f32, meta_size: f32) -> El<'static> {
@@ -202,5 +214,291 @@ impl canvas::Program<Message, Theme, Renderer> for LaneTagPlate {
             &self.name,
         );
         Vec::new()
+    }
+}
+
+struct LogoPlate {
+    height: f32,
+    color: Color,
+}
+
+impl canvas::Program<Message, Theme, Renderer> for LogoPlate {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        _renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let logo = logo();
+        if logo.width <= 0.0 || logo.height <= 0.0 || bounds.width <= 0.0 {
+            return Vec::new();
+        }
+        let scale = (self.height / logo.height).min(bounds.width / logo.width);
+        let draw_w = logo.width * scale;
+        let draw_h = logo.height * scale;
+        let origin_x = bounds.x + bounds.width - draw_w;
+        let origin_y = bounds.y + (bounds.height - draw_h) * 0.5;
+        for &[x0, y0, x1, y1] in &logo.rects {
+            scene::quad(
+                origin_x + x0 * scale,
+                origin_y + y0 * scale,
+                (x1 - x0) * scale,
+                (y1 - y0) * scale,
+                0.0,
+                self.color,
+            );
+        }
+        Vec::new()
+    }
+}
+
+struct Logo {
+    width: f32,
+    height: f32,
+    /// Disjoint filled rectangles `[x0, y0, x1, y1]` in normalized ink coordinates.
+    rects: Vec<[f32; 4]>,
+}
+
+fn logo() -> &'static Logo {
+    static LOGO: OnceLock<Logo> = OnceLock::new();
+    LOGO.get_or_init(|| parse_svg_logo(LOGO_SVG))
+}
+
+/// Decompose a rectilinear SVG `<path d="...">` (`M`/`H`/`V`/`Z`) into disjoint
+/// filled rectangles under the nonzero winding rule, so the wordmark renders in
+/// the single `scene::quad` batch without pulling in an SVG rasterizer.
+fn parse_svg_logo(svg: &str) -> Logo {
+    let mut subpaths: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut rest = svg;
+    while let Some(pos) = rest.find("d=\"") {
+        let after = &rest[pos + 3..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        parse_rectilinear_path(&after[..end], &mut subpaths);
+        rest = &after[end + 1..];
+    }
+
+    let mut edges: Vec<(f32, f32, f32, i32)> = Vec::new();
+    let mut xs: Vec<f32> = Vec::new();
+    for sp in &subpaths {
+        if sp.len() < 2 {
+            continue;
+        }
+        for i in 0..sp.len() {
+            let a = sp[i];
+            let b = sp[(i + 1) % sp.len()];
+            if (a.1 - b.1).abs() < 1e-4 && (a.0 - b.0).abs() > 1e-4 {
+                let (x_min, x_max, dir) = if a.0 < b.0 {
+                    (a.0, b.0, 1)
+                } else {
+                    (b.0, a.0, -1)
+                };
+                edges.push((a.1, x_min, x_max, dir));
+                xs.push(x_min);
+                xs.push(x_max);
+            }
+        }
+    }
+
+    xs.sort_by(|a, b| a.total_cmp(b));
+    xs.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+
+    let mut strips: Vec<[f32; 4]> = Vec::new();
+    for pair in xs.windows(2) {
+        let (x0, x1) = (pair[0], pair[1]);
+        if x1 - x0 < 1e-4 {
+            continue;
+        }
+        let xm = (x0 + x1) * 0.5;
+        let mut active: Vec<(f32, i32)> = edges
+            .iter()
+            .filter(|&&(_, x_min, x_max, _)| x_min <= xm && xm <= x_max)
+            .map(|&(y, _, _, dir)| (y, dir))
+            .collect();
+        active.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut winding = 0;
+        let mut y_start = 0.0;
+        for (y, dir) in active {
+            let prev = winding;
+            winding += dir;
+            if prev == 0 && winding != 0 {
+                y_start = y;
+            } else if prev != 0 && winding == 0 && y - y_start > 1e-4 {
+                strips.push([x0, y_start, x1, y]);
+            }
+        }
+    }
+
+    // Split any sub-pixel overlap sliver at its horizontal neighbors' y-edges
+    // so it merges into full-width bars instead of getting dropped by `scene::quad`.
+    let mut expanded: Vec<[f32; 4]> = Vec::with_capacity(strips.len());
+    for &[x0, y0, x1, y1] in &strips {
+        if x1 - x0 < 1.0 {
+            let mut cuts = vec![y0, y1];
+            for &[rx0, ry0, rx1, ry1] in &strips {
+                if (rx1 - x0).abs() < 1e-4 || (rx0 - x1).abs() < 1e-4 {
+                    if y0 + 1e-4 < ry0 && ry0 < y1 - 1e-4 {
+                        cuts.push(ry0);
+                    }
+                    if y0 + 1e-4 < ry1 && ry1 < y1 - 1e-4 {
+                        cuts.push(ry1);
+                    }
+                }
+            }
+            cuts.sort_by(|a, b| a.total_cmp(b));
+            cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+            for pair in cuts.windows(2) {
+                expanded.push([x0, pair[0], x1, pair[1]]);
+            }
+        } else {
+            expanded.push([x0, y0, x1, y1]);
+        }
+    }
+
+    let mut rects: Vec<[f32; 4]> = Vec::with_capacity(expanded.len());
+    for r in expanded {
+        if let Some(m) = rects.iter_mut().find(|m| {
+            (m[1] - r[1]).abs() < 1e-4 && (m[3] - r[3]).abs() < 1e-4 && (m[2] - r[0]).abs() < 1e-4
+        }) {
+            m[2] = r[2];
+        } else {
+            rects.push(r);
+        }
+    }
+
+    if rects.is_empty() {
+        return Logo {
+            width: 0.0,
+            height: 0.0,
+            rects,
+        };
+    }
+
+    let min_x = rects.iter().map(|r| r[0]).fold(f32::INFINITY, f32::min);
+    let min_y = rects.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
+    let max_x = rects.iter().map(|r| r[2]).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = rects.iter().map(|r| r[3]).fold(f32::NEG_INFINITY, f32::max);
+    for r in &mut rects {
+        r[0] -= min_x;
+        r[1] -= min_y;
+        r[2] -= min_x;
+        r[3] -= min_y;
+    }
+
+    Logo {
+        width: max_x - min_x,
+        height: max_y - min_y,
+        rects,
+    }
+}
+
+fn parse_rectilinear_path(d: &str, out: &mut Vec<Vec<(f32, f32)>>) {
+    let bytes = d.as_bytes();
+    let mut i = 0;
+    let mut x = 0.0_f32;
+    let mut y = 0.0_f32;
+    let mut current: Vec<(f32, f32)> = Vec::new();
+
+    let next_number = |bytes: &[u8], idx: &mut usize| -> Option<f32> {
+        while *idx < bytes.len() && (bytes[*idx].is_ascii_whitespace() || bytes[*idx] == b',') {
+            *idx += 1;
+        }
+        let start = *idx;
+        if *idx < bytes.len() && (bytes[*idx] == b'-' || bytes[*idx] == b'+') {
+            *idx += 1;
+        }
+        while *idx < bytes.len() && (bytes[*idx].is_ascii_digit() || bytes[*idx] == b'.') {
+            *idx += 1;
+        }
+        if *idx == start {
+            return None;
+        }
+        std::str::from_utf8(&bytes[start..*idx]).ok()?.parse().ok()
+    };
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let cmd = bytes[i];
+        i += 1;
+        match cmd {
+            b'M' => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                if let (Some(nx), Some(ny)) = (next_number(bytes, &mut i), next_number(bytes, &mut i))
+                {
+                    x = nx;
+                    y = ny;
+                    current.push((x, y));
+                }
+            }
+            b'H' => {
+                if let Some(nx) = next_number(bytes, &mut i) {
+                    x = nx;
+                    current.push((x, y));
+                }
+            }
+            b'V' => {
+                if let Some(ny) = next_number(bytes, &mut i) {
+                    y = ny;
+                    current.push((x, y));
+                }
+            }
+            b'Z' | b'z' if !current.is_empty() => {
+                out.push(std::mem::take(&mut current));
+            }
+            _ => {}
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(logo: &Logo, x: f32, y: f32) -> bool {
+        logo.rects
+            .iter()
+            .any(|&[x0, y0, x1, y1]| x0 <= x && x <= x1 && y0 <= y && y <= y1)
+    }
+
+    #[test]
+    fn sonomori_svg_decomposes_without_slivers_and_keeps_counter_holes() {
+        let logo = logo();
+        assert!((logo.width - 177.3).abs() < 0.01);
+        assert!((logo.height - 22.5).abs() < 0.01);
+        assert!(!logo.rects.is_empty());
+
+        for &[x0, y0, x1, y1] in &logo.rects {
+            assert!(
+                x1 - x0 >= 4.0 && y1 - y0 >= 4.0,
+                "unexpected sliver rect: [{x0}, {y0}, {x1}, {y1}]"
+            );
+        }
+
+        // First 'O' stroke is filled; its counter hole is open.
+        assert!(hit(logo, 25.5, 11.25));
+        assert!(!hit(logo, 32.4, 11.25));
+
+        // 'R' top loop stroke is filled; its counter hole is open.
+        assert!(hit(logo, 151.5, 6.75));
+        assert!(!hit(logo, 158.0, 6.75));
+
+        // Final 'I' vertical stem is filled.
+        assert!(hit(logo, 175.0, 11.25));
     }
 }

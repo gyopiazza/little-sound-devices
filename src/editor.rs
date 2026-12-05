@@ -454,15 +454,19 @@ impl SonomoriEditor {
                 LoadStatus::Idle => None,
             };
             let status = if let Some(note) = load_note {
-                note
+                Some(note)
             } else if !self.pattern_note.is_empty() {
-                self.pattern_note.clone()
+                Some(self.pattern_note.clone())
             } else if snapshot.clock.host_playing {
-                format!("Host · {:.1} BPM", snapshot.clock.bpm)
+                Some(format!("Host · {:.1} BPM", snapshot.clock.bpm))
             } else {
-                crate::Sonomori::NAME.to_string()
+                None
             };
-            ui.status_right(&status);
+            if let Some(status) = status {
+                ui.status_right(&status);
+            } else {
+                ui.brand_right();
+            }
         });
 
         if request_import {
