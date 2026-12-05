@@ -3,10 +3,11 @@
 //! The audio thread decides whether the host transport counts. The editor reads
 //! that decision and writes the audition toggle.
 
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::score::{LANES, LaneMix};
+use crate::score::LANES;
 
 use arc_swap::ArcSwapOption;
 use atomic_float::AtomicF32;
@@ -26,7 +27,6 @@ pub const DEFAULT_BPM: f32 = 120.0;
 pub struct Shared {
     pub sample: Arc<ArcSwapOption<SampleData>>,
     pub status: Arc<Mutex<LoadStatus>>,
-    pub audition: Arc<AtomicBool>,
     pub meter: Arc<AtomicF32>,
     /// The standalone wrapper reports a playing transport for the whole session.
     /// Playback and tempo then come from the editor instead of that transport.
@@ -38,8 +38,10 @@ pub struct Shared {
     pub cursor: Arc<AtomicU32>,
     /// Sample position of each lane voice, `0..1`, or negative when that voice is idle.
     pub lanes: Arc<[AtomicU32; LANES]>,
-    /// Packed mute/solo bitmasks for the four lanes. See [`LaneMix`].
-    pub lane_mix: Arc<AtomicU8>,
+    /// File path dropped onto the editor window (from Finder or a DAW).
+    pub dropped_file: Arc<Mutex<Option<PathBuf>>>,
+    /// True while a supported audio file or clip is being dragged over the editor window.
+    pub drag_hover: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -47,22 +49,30 @@ impl Shared {
         Self {
             sample: Arc::new(ArcSwapOption::empty()),
             status: Arc::new(Mutex::new(LoadStatus::Idle)),
-            audition: Arc::new(AtomicBool::new(false)),
             meter: Arc::new(AtomicF32::new(0.0)),
             standalone: Arc::new(AtomicBool::new(false)),
             playing: Arc::new(AtomicBool::new(false)),
             cursor: Arc::new(AtomicU32::new((-1.0f32).to_bits())),
             lanes: Arc::new([const { AtomicU32::new(INACTIVE_LANE) }; LANES]),
-            lane_mix: Arc::new(AtomicU8::new(LaneMix::default().to_bits())),
+            dropped_file: Arc::new(Mutex::new(None)),
+            drag_hover: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn lane_mix(&self) -> LaneMix {
-        LaneMix::from_bits(self.lane_mix.load(Ordering::Relaxed))
+    pub fn push_dropped_file(&self, path: PathBuf) {
+        *self.dropped_file.lock() = Some(path);
     }
 
-    pub fn set_lane_mix(&self, mix: LaneMix) {
-        self.lane_mix.store(mix.to_bits(), Ordering::Relaxed);
+    pub fn take_dropped_file(&self) -> Option<PathBuf> {
+        self.dropped_file.lock().take()
+    }
+
+    pub fn set_drag_hover(&self, hovered: bool) {
+        self.drag_hover.store(hovered, Ordering::Relaxed);
+    }
+
+    pub fn drag_hover(&self) -> bool {
+        self.drag_hover.load(Ordering::Relaxed)
     }
 
     pub fn set_status(&self, status: LoadStatus) {
@@ -85,6 +95,7 @@ pub enum LoadStatus {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clock {
     pub host_playing: bool,
+    pub host_tempo: bool,
     pub bpm: f32,
 }
 
@@ -108,13 +119,11 @@ impl Clock {
         tempo_param: f64,
     ) -> Self {
         let host_playing = transport_playing && !standalone;
-        let bpm = if host_playing {
-            host_tempo.unwrap_or(tempo_param)
-        } else {
-            tempo_param
-        };
+        let synced = if standalone { None } else { host_tempo };
+        let bpm = synced.unwrap_or(tempo_param);
         Self {
             host_playing,
+            host_tempo: synced.is_some(),
             bpm: bpm.clamp(20.0, 999.0) as f32,
         }
     }
@@ -220,8 +229,32 @@ impl Default for Snapshot {
             playhead: None,
             clock: Clock {
                 host_playing: false,
+                host_tempo: false,
                 bpm: DEFAULT_BPM,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_tempo_locks_even_when_daw_is_stopped() {
+        let stopped_daw = Clock::from_transport(false, false, Some(128.0), 120.0);
+        assert!(!stopped_daw.host_playing);
+        assert!(stopped_daw.host_tempo);
+        assert_eq!(stopped_daw.bpm, 128.0);
+
+        let playing_daw = Clock::from_transport(false, true, Some(135.5), 120.0);
+        assert!(playing_daw.host_playing);
+        assert!(playing_daw.host_tempo);
+        assert_eq!(playing_daw.bpm, 135.5);
+
+        let standalone = Clock::from_transport(true, true, Some(128.0), 110.0);
+        assert!(!standalone.host_playing);
+        assert!(!standalone.host_tempo);
+        assert_eq!(standalone.bpm, 110.0);
     }
 }

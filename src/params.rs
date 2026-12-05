@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use crate::grooves;
 use crate::json::{self, Cursor};
 use crate::pattern::{self, GenParams};
-use crate::score::{BARS_MAX, BARS_MIN, Beat, SWING_MAX, SWING_MIN};
+use crate::score::{BARS_MAX, BARS_MIN, Beat, Lane, LaneMix, SWING_MAX, SWING_MIN};
 use crate::session::DEFAULT_BPM;
 
 pub const SEED_MIN: i32 = 1;
@@ -54,6 +54,24 @@ pub struct SonomoriParams {
     pub output: FloatParam,
     #[id = "seed"]
     pub seed: IntParam,
+    #[id = "audition"]
+    pub audition: BoolParam,
+    #[id = "low_mute"]
+    pub low_mute: BoolParam,
+    #[id = "mid_mute"]
+    pub mid_mute: BoolParam,
+    #[id = "high_mute"]
+    pub high_mute: BoolParam,
+    #[id = "extra_mute"]
+    pub extra_mute: BoolParam,
+    #[id = "low_solo"]
+    pub low_solo: BoolParam,
+    #[id = "mid_solo"]
+    pub mid_solo: BoolParam,
+    #[id = "high_solo"]
+    pub high_solo: BoolParam,
+    #[id = "extra_solo"]
+    pub extra_solo: BoolParam,
 
     /// Restored with the DAW project so the imported file reloads next session.
     #[persist = "sample_path"]
@@ -140,7 +158,7 @@ impl Default for SonomoriParams {
                 }
             })),
             tempo: FloatParam::new(
-                "Audition BPM",
+                "BPM",
                 DEFAULT_BPM,
                 FloatRange::Linear {
                     min: 40.0,
@@ -167,6 +185,15 @@ impl Default for SonomoriParams {
                     max: SEED_MAX,
                 },
             ),
+            audition: BoolParam::new("Audition", false),
+            low_mute: BoolParam::new("Low Mute", false),
+            mid_mute: BoolParam::new("Mid Mute", false),
+            high_mute: BoolParam::new("High Mute", false),
+            extra_mute: BoolParam::new("Extra Mute", false),
+            low_solo: BoolParam::new("Low Solo", false),
+            mid_solo: BoolParam::new("Mid Solo", false),
+            high_solo: BoolParam::new("High Solo", false),
+            extra_solo: BoolParam::new("Extra Solo", false),
             sample_path: Mutex::new(String::new()),
             pattern_edits: Mutex::new(String::new()),
             excluded_slices: Mutex::new(String::new()),
@@ -197,7 +224,51 @@ impl SonomoriParams {
         hash = mix_int(hash, &self.bars);
         hash = mix_int(hash, &self.beat);
         hash = mix_int(hash, &self.groove);
-        mix_int(hash, &self.seed)
+        hash = mix_int(hash, &self.seed);
+        hash = mix_bool(hash, &self.audition);
+        hash = mix_bool(hash, &self.low_mute);
+        hash = mix_bool(hash, &self.mid_mute);
+        hash = mix_bool(hash, &self.high_mute);
+        hash = mix_bool(hash, &self.extra_mute);
+        hash = mix_bool(hash, &self.low_solo);
+        hash = mix_bool(hash, &self.mid_solo);
+        hash = mix_bool(hash, &self.high_solo);
+        mix_bool(hash, &self.extra_solo)
+    }
+
+    pub fn lane_mute(&self, lane: Lane) -> &BoolParam {
+        match lane {
+            Lane::Low => &self.low_mute,
+            Lane::Mid => &self.mid_mute,
+            Lane::High => &self.high_mute,
+            Lane::Extra => &self.extra_mute,
+        }
+    }
+
+    pub fn lane_solo(&self, lane: Lane) -> &BoolParam {
+        match lane {
+            Lane::Low => &self.low_solo,
+            Lane::Mid => &self.mid_solo,
+            Lane::High => &self.high_solo,
+            Lane::Extra => &self.extra_solo,
+        }
+    }
+
+    pub fn lane_mix(&self) -> LaneMix {
+        LaneMix::from_flags(
+            [
+                self.low_mute.value(),
+                self.mid_mute.value(),
+                self.high_mute.value(),
+                self.extra_mute.value(),
+            ],
+            [
+                self.low_solo.value(),
+                self.mid_solo.value(),
+                self.high_solo.value(),
+                self.extra_solo.value(),
+            ],
+        )
     }
 }
 
@@ -535,6 +606,12 @@ pub(crate) fn set_float(setter: &ParamSetter<'_>, param: &FloatParam, value: f32
     setter.end_set_parameter(param);
 }
 
+pub(crate) fn set_bool(setter: &ParamSetter<'_>, param: &BoolParam, value: bool) {
+    setter.begin_set_parameter(param);
+    setter.set_parameter(param, value);
+    setter.end_set_parameter(param);
+}
+
 const MACRO_MIN: f32 = -0.5;
 const MACRO_MAX: f32 = 0.5;
 
@@ -592,6 +669,11 @@ fn mix_int(hash: u64, param: &IntParam) -> u64 {
     mix_f32(hash, param.modulated_normalized_value())
 }
 
+fn mix_bool(hash: u64, param: &BoolParam) -> u64 {
+    let hash = mix(hash, param.value() as u64);
+    mix_f32(hash, param.modulated_normalized_value())
+}
+
 fn parse_ratio(text: &str, signed: bool) -> Option<f32> {
     let trimmed = text.trim().trim_end_matches('%').trim();
     let value = trimmed.parse::<f32>().ok()?;
@@ -643,5 +725,38 @@ mod tests {
             }
             assert!(moved, "{id} could not leave its default");
         }
+    }
+
+    #[test]
+    fn lane_mix_reads_host_mute_and_solo_params() {
+        let params = SonomoriParams::default();
+        assert_eq!(params.lane_mix().audible_mask(), 0b1111);
+
+        unsafe {
+            params
+                .lane_mute(Lane::Low)
+                .as_ptr()
+                ._internal_set_normalized_value(1.0);
+        }
+        assert!(params.lane_mix().is_muted(Lane::Low));
+        assert_eq!(params.lane_mix().audible_mask(), 0b1110);
+
+        unsafe {
+            params
+                .lane_solo(Lane::Mid)
+                .as_ptr()
+                ._internal_set_normalized_value(1.0);
+        }
+        assert!(params.lane_mix().is_soloed(Lane::Mid));
+        assert_eq!(params.lane_mix().audible_mask(), 0b0010);
+
+        // Un-soloing restores the mute state on Low.
+        unsafe {
+            params
+                .lane_solo(Lane::Mid)
+                .as_ptr()
+                ._internal_set_normalized_value(0.0);
+        }
+        assert_eq!(params.lane_mix().audible_mask(), 0b1110);
     }
 }

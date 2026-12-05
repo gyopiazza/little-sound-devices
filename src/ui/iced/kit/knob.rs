@@ -62,6 +62,19 @@ pub(in crate::ui::iced) enum Track {
     Ticks,
 }
 
+/// Visual and interaction variant of a knob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui::iced) enum KnobVariant {
+    Default,
+    Disabled,
+}
+
+impl KnobVariant {
+    const fn is_disabled(self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+}
+
 /// What the pointer did. The host maps this onto a parameter. The knob does
 /// not know what a parameter is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,17 +103,49 @@ where
     Message: 'static,
     F: Fn(Gesture) -> Message + 'static,
 {
+    knob_variant(
+        value,
+        readout,
+        name,
+        size,
+        track,
+        KnobVariant::Default,
+        on_gesture,
+    )
+}
+
+pub(in crate::ui::iced) fn knob_variant<Message, F>(
+    value: f32,
+    readout: impl Into<String>,
+    name: impl Into<String>,
+    size: KnobSize,
+    track: Track,
+    variant: KnobVariant,
+    on_gesture: F,
+) -> Element<'static, Message, Theme, Renderer>
+where
+    Message: 'static,
+    F: Fn(Gesture) -> Message + 'static,
+{
     let metrics = size.metrics();
     debug_assert!(metrics_fit(metrics));
     let dial = canvas::Canvas::new(Dial {
         value: normalized(value),
         size,
         track,
+        variant,
         on_gesture,
     })
     .width(Length::Fixed(metrics.diameter))
     .height(Length::Fixed(metrics.diameter));
-    column([caption::label(name), dial.into(), caption::value(readout)])
+    let (label_el, value_el) = match variant {
+        KnobVariant::Default => (caption::label(name), caption::value(readout)),
+        KnobVariant::Disabled => (
+            caption::label_disabled(name),
+            caption::value_disabled(readout),
+        ),
+    };
+    column([label_el, dial.into(), value_el])
         .spacing(CAPTION_GAP)
         .width(Length::Fill)
         .align_x(Horizontal::Center)
@@ -148,6 +193,7 @@ struct Dial<F> {
     value: f32,
     size: KnobSize,
     track: Track,
+    variant: KnobVariant,
     on_gesture: F,
 }
 
@@ -160,7 +206,7 @@ struct State {
     command: bool,
     previous: Option<Click>,
     cache: Cache,
-    painted: Cell<Option<(u32, u8, u8)>>,
+    painted: Cell<Option<(u32, u8, u8, u8)>>,
 }
 
 impl Default for State {
@@ -192,6 +238,9 @@ where
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        if self.variant.is_disabled() {
+            return None;
+        }
         match event {
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
                 let fine = mods.shift();
@@ -278,9 +327,14 @@ where
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        // Size and track sit beside the value so swapping either rebuilds
+        // Size, track, and variant sit beside the value so swapping any rebuilds
         // the mesh. The cache otherwise keeps it until the widget resizes.
-        let key = (self.value.to_bits(), self.size as u8, self.track as u8);
+        let key = (
+            self.value.to_bits(),
+            self.size as u8,
+            self.track as u8,
+            self.variant as u8,
+        );
         if state.painted.get() != Some(key) {
             state.cache.clear();
             state.painted.set(Some(key));
@@ -288,8 +342,9 @@ where
         let value = self.value;
         let size = self.size;
         let track = self.track;
+        let variant = self.variant;
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            paint(frame, value, size, track);
+            paint(frame, value, size, track, variant);
         });
         vec![geometry]
     }
@@ -300,7 +355,9 @@ where
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if state.dragging {
+        if self.variant.is_disabled() {
+            mouse::Interaction::None
+        } else if state.dragging {
             mouse::Interaction::Grabbing
         } else if cursor.is_over(bounds) {
             mouse::Interaction::Grab
@@ -335,33 +392,72 @@ fn finish_drag<Message>(
     Some(publish(on_gesture, Gesture::Ended))
 }
 
-fn paint(frame: &mut canvas::Frame, value: f32, size: KnobSize, track: Track) {
+fn paint(
+    frame: &mut canvas::Frame,
+    value: f32,
+    size: KnobSize,
+    track: Track,
+    variant: KnobVariant,
+) {
+    let disabled = variant.is_disabled();
     let metrics = size.metrics();
     let center = frame.center();
     let face_r = metrics.face * 0.5;
     hole::paint(frame, center, metrics.hole);
-    frame.fill(&Path::circle(center, face_r), PALETTE.knob_face);
+    let face_fill = if disabled {
+        Color {
+            r: PALETTE.knob_face.r * 0.86,
+            g: PALETTE.knob_face.g * 0.86,
+            b: PALETTE.knob_face.b * 0.86,
+            a: PALETTE.knob_face.a,
+        }
+    } else {
+        PALETTE.knob_face
+    };
+    let edge_color = if disabled {
+        Color {
+            a: 0.35,
+            ..PALETTE.knob_edge
+        }
+    } else {
+        PALETTE.knob_edge
+    };
+    frame.fill(&Path::circle(center, face_r), face_fill);
     if metrics.face_stroke > 0.0 {
         let stroke_r = face_r - metrics.face_stroke * 0.5;
         if stroke_r > 0.0 {
             frame.stroke(
                 &Path::circle(center, stroke_r),
-                face_edge(center, face_r, metrics.face_stroke),
+                face_edge(center, face_r, metrics.face_stroke, edge_color),
             );
         }
     }
-    paint_indicator(frame, center, metrics, sweep_angle(value));
+    paint_indicator(frame, center, metrics, sweep_angle(value), disabled);
     match track {
-        Track::Ticks => paint_ticks(frame, center, metrics, value),
+        Track::Ticks => paint_ticks(frame, center, metrics, value, disabled),
     }
 }
 
-fn paint_indicator(frame: &mut canvas::Frame, center: Point, metrics: KnobMetrics, angle: f32) {
+fn paint_indicator(
+    frame: &mut canvas::Frame,
+    center: Point,
+    metrics: KnobMetrics,
+    angle: f32,
+    disabled: bool,
+) {
     let length = metrics.indicator_length;
     let thick = metrics.indicator_thickness;
     if length <= 0.0 || thick <= 0.0 {
         return;
     }
+    let mark = if disabled {
+        Color {
+            a: 0.4,
+            ..PALETTE.muted
+        }
+    } else {
+        PALETTE.knob_mark
+    };
     frame.with_save(|frame| {
         frame.translate(Vector::new(center.x, center.y));
         frame.rotate(Radians(angle));
@@ -372,27 +468,24 @@ fn paint_indicator(frame: &mut canvas::Frame, center: Point, metrics: KnobMetric
                 Size::new(length, thick),
                 Radius::new(radius),
             ),
-            PALETTE.knob_mark,
+            mark,
         );
     });
 }
 
 /// Inside stroke of the face. Opaque at the down-right and up-left poles,
 /// clear across the rest, matching the Figma gradient on layer `Face`.
-fn face_edge(center: Point, radius: f32, width: f32) -> Stroke<'static> {
+fn face_edge(center: Point, radius: f32, width: f32, edge: Color) -> Stroke<'static> {
     let diag = radius * std::f32::consts::FRAC_1_SQRT_2;
-    let clear = Color {
-        a: 0.0,
-        ..PALETTE.knob_edge
-    };
+    let clear = Color { a: 0.0, ..edge };
     let gradient = canvas::gradient::Linear::new(
         Point::new(center.x + diag, center.y + diag),
         Point::new(center.x - diag, center.y - diag),
     )
-    .add_stop(0.0, PALETTE.knob_edge)
+    .add_stop(0.0, edge)
     .add_stop(0.1, clear)
     .add_stop(0.9, clear)
-    .add_stop(1.0, PALETTE.knob_edge);
+    .add_stop(1.0, edge);
     Stroke {
         style: canvas::Style::Gradient(canvas::Gradient::Linear(gradient)),
         width,
@@ -402,7 +495,13 @@ fn face_edge(center: Point, radius: f32, width: f32) -> Stroke<'static> {
     }
 }
 
-fn paint_ticks(frame: &mut canvas::Frame, center: Point, metrics: KnobMetrics, value: f32) {
+fn paint_ticks(
+    frame: &mut canvas::Frame,
+    center: Point,
+    metrics: KnobMetrics,
+    value: f32,
+    locked: bool,
+) {
     let inner = metrics.hole * 0.5 + metrics.tick_gap;
     let outer = inner + metrics.tick_length;
     let count = metrics.tick_count;
@@ -420,8 +519,22 @@ fn paint_ticks(frame: &mut canvas::Frame, center: Point, metrics: KnobMetrics, v
             }
         }
     });
-    frame.stroke(&dim, tick_stroke(PALETTE.tick, metrics.tick_width));
-    frame.stroke(&lit, tick_stroke(PALETTE.accent, metrics.tick_width));
+    let (dim_color, lit_color) = if locked {
+        (
+            Color {
+                a: 0.45,
+                ..PALETTE.tick
+            },
+            Color {
+                a: 0.5,
+                ..PALETTE.muted
+            },
+        )
+    } else {
+        (PALETTE.tick, PALETTE.accent)
+    };
+    frame.stroke(&dim, tick_stroke(dim_color, metrics.tick_width));
+    frame.stroke(&lit, tick_stroke(lit_color, metrics.tick_width));
 }
 
 fn tick_stroke(color: Color, width: f32) -> Stroke<'static> {
@@ -484,10 +597,27 @@ mod tests {
             value,
             size: KnobSize::Small,
             track: Track::Ticks,
+            variant: super::KnobVariant::Default,
             on_gesture: |gesture| {
                 seen.borrow_mut().push(gesture);
             },
         }
+    }
+
+    #[test]
+    fn a_disabled_knob_ignores_presses_and_drags() {
+        let seen = RefCell::new(Vec::new());
+        let mut d = dial(0.5, &seen);
+        d.variant = super::KnobVariant::Disabled;
+        let mut state = State::default();
+        let rect = Rectangle::new(Point::ORIGIN, super::Size::new(50.0, 50.0));
+        let center = rect.center();
+        assert!(d.update(&mut state, &press(center.y), rect, at(center.x, center.y)).is_none());
+        assert!(seen.borrow().is_empty());
+        assert_eq!(
+            d.mouse_interaction(&state, rect, at(center.x, center.y)),
+            mouse::Interaction::None
+        );
     }
 
     fn press(y: f32) -> iced::Event {

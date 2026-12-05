@@ -32,6 +32,7 @@ use crate::ui::{
 
 use super::kit;
 
+mod drop;
 mod knob;
 mod marks;
 mod motion;
@@ -94,6 +95,7 @@ pub(super) struct Screen {
     ctx: IcedNiceContext,
     repaint: PollSubNotifier,
     chrome: Chrome,
+    drop_key: Cell<usize>,
 }
 
 struct Chrome {
@@ -121,6 +123,7 @@ struct Chrome {
 pub(super) enum Message {
     Press(u32),
     Poll,
+    DropAttached(usize),
     Resized,
     Mods(iced::keyboard::Modifiers),
     /// The track used to publish this. Tests call [`slider::apply_slider`]
@@ -157,13 +160,17 @@ impl Screen {
             ctx,
             repaint,
             chrome: Chrome::new(),
+            drop_key: Cell::new(0),
         };
         // The playhead clock is not an iced frame. Attach it once the view exists.
-        overlay::prepare(screen.editor.borrow().shared(), screen.repaint.clone());
-        let task = iced::window::run(iced::window::Id::unique(), |window| {
+        let shared = screen.editor.borrow().shared();
+        overlay::prepare(shared.clone(), screen.repaint.clone());
+        let drop_repaint = screen.repaint.clone();
+        let task = iced::window::run(iced::window::Id::unique(), move |window| {
             overlay::attach(window);
+            drop::attach(window, shared.clone(), drop_repaint.clone())
         })
-        .map(|()| Message::Poll);
+        .map(Message::DropAttached);
         (screen, task)
     }
 
@@ -171,6 +178,7 @@ impl Screen {
         match message {
             Message::Press(id) => self.chrome.pressed.set(Some(id)),
             Message::Poll => {}
+            Message::DropAttached(key) => self.drop_key.set(key),
             Message::Resized => self.ctx.sync_window_size(),
             Message::Mods(mods) => {
                 self.chrome.shift.set(mods.shift());
@@ -219,7 +227,12 @@ impl Screen {
         // waveform, and bento controls when a structural wake rebuilds the tree.
         let top = lazy(key, |_| self.rebuild_top());
         let controls = lazy(key, |_| self.rebuild_controls());
-        let pattern = self.with_editor(|editor, face| editor.paint_grid(face));
+        let pattern = self.with_editor(|editor, face| {
+            if let Some(gui) = editor.gui() {
+                let setter = gui.param_setter();
+                editor.paint_grid(face, &setter);
+            }
+        });
 
         // Toolbar, waveform, lanes, and bento control grid. The kit draws the
         // fill, the corner, and the top line. Playback still skips this
@@ -342,6 +355,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        drop::shutdown(self.drop_key.get());
         overlay::shutdown();
         self.editor.borrow_mut().detach_gui();
         write_stats();
@@ -781,6 +795,19 @@ impl Surface for Face<'_> {
             kit::KnobSize::Small,
             kit::Track::Ticks,
             move |gesture| Message::Knob(knob::Msg { ptr, gesture }),
+        ));
+    }
+
+    fn disabled_knob(&mut self, label: &str, fraction: f32, readout: &str) {
+        self.chrome.note_knob();
+        self.push(kit::knob_variant(
+            fraction,
+            readout.to_owned(),
+            label,
+            kit::KnobSize::Small,
+            kit::Track::Ticks,
+            kit::KnobVariant::Disabled,
+            |_| Message::Poll,
         ));
     }
 

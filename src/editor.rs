@@ -13,13 +13,15 @@ use crate::excluded::Excluded;
 use crate::features::SliceInfo;
 use crate::grooves;
 use crate::locked::{Locked, LockedSlice, effective_slices};
-use crate::params::{ParamValues, SEED_MAX, SEED_MIN, SonomoriParams, set_float, set_int};
+use crate::params::{
+    ParamValues, SEED_MAX, SEED_MIN, SonomoriParams, set_bool, set_float, set_int,
+};
 use crate::profile::{self, Watch};
 use crate::sample::{IMPORT_EXTENSIONS, SampleData};
 use crate::score::{Lane, Pattern};
 use crate::session::{LoadStatus, Shared, Snapshot};
 use crate::ui::{
-    BadgeIcon, Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface,
+    ACCENT, BadgeIcon, Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface,
 };
 
 pub(crate) fn lane_color(lane: Lane) -> Color {
@@ -212,8 +214,10 @@ impl SonomoriEditor {
                     self.store_excluded();
                     self.locked.clear();
                     self.store_locked();
-                    if self.profile.finish(finished.id, true) {
-                        self.shared.audition.store(true, Ordering::Relaxed);
+                    if self.profile.finish(finished.id, true)
+                        && let Some(gui) = self.gui.as_ref()
+                    {
+                        set_bool(&gui.param_setter(), &self.params.audition, true);
                     }
                 }
                 Err(message) => {
@@ -341,10 +345,17 @@ impl SonomoriEditor {
         shown
     }
 
+    fn poll_drops(&mut self) {
+        if let Some(path) = self.shared.take_dropped_file() {
+            self.begin_load(path);
+        }
+    }
+
     pub(crate) fn prepare(&mut self) {
         self.boot_profile();
         self.poll_loads();
         self.poll_import();
+        self.poll_drops();
         self.sync_edits();
         self.sync_excluded();
         self.sync_locked();
@@ -360,8 +371,7 @@ impl SonomoriEditor {
     pub(crate) fn chrome_key(&mut self) -> u64 {
         let mut hash = self.params.fingerprint();
         hash = mix(hash, self.shared.standalone.load(Ordering::Relaxed) as u64);
-        hash = mix(hash, self.shared.audition.load(Ordering::Relaxed) as u64);
-        hash = mix(hash, self.shared.lane_mix().to_bits() as u64);
+        hash = mix(hash, self.shared.drag_hover() as u64);
         hash = mix(hash, self.import_open as u64);
         hash = mix(hash, self.pattern_open as u64);
         hash = mix(hash, self.undo.is_some() as u64);
@@ -384,6 +394,7 @@ impl SonomoriEditor {
             hash = mix(hash, lane.end as u64);
         }
         hash = mix(hash, snapshot.clock.host_playing as u64);
+        hash = mix(hash, snapshot.clock.host_tempo as u64);
         hash = mix(hash, snapshot.clock.bpm_tenth() as u64);
         let status = self.shared.status.lock();
         mix_status(hash, &status)
@@ -403,7 +414,7 @@ impl SonomoriEditor {
         self.prepare();
         self.paint_toolbar(ui, setter);
         self.paint_waveform_section(ui);
-        self.paint_grid(ui);
+        self.paint_grid(ui, setter);
         self.paint_controls(ui, setter);
         if self.wants_pump() {
             ui.request_repaint();
@@ -439,10 +450,11 @@ impl SonomoriEditor {
         let dialog = self.import_open || self.pattern_open;
 
         ui.row(|ui| {
-            let audition = self.shared.audition.load(Ordering::Relaxed);
-            let icon = if audition { Icon::Stop } else { Icon::Play };
-            if ui.button(Button::round_icon(icon).active(audition)) {
-                self.shared.audition.store(!audition, Ordering::Relaxed);
+            let audition = self.params.audition.value();
+            let playing = snapshot.clock.running(audition);
+            let icon = if playing { Icon::Stop } else { Icon::Play };
+            if ui.button(Button::round_icon(icon).active(playing)) && !snapshot.clock.host_playing {
+                set_bool(setter, &self.params.audition, !audition);
             }
             if ui.button(Button::rect_icon_text(Icon::Import, "Import").enabled(!dialog)) {
                 request_import = true;
@@ -486,8 +498,6 @@ impl SonomoriEditor {
                 Some(note)
             } else if !self.pattern_note.is_empty() {
                 Some(self.pattern_note.clone())
-            } else if snapshot.clock.host_playing {
-                Some(format!("Host · {:.1} BPM", snapshot.clock.bpm))
             } else {
                 None
             };
@@ -528,6 +538,7 @@ impl SonomoriEditor {
             .map(|loaded| loaded.slices(self.params.sensitivity.value()))
             .unwrap_or(&[]);
 
+        let drag_hover = self.shared.drag_hover();
         if let Some(loaded) = sample.as_ref() {
             match paint_waveform(
                 ui,
@@ -537,6 +548,7 @@ impl SonomoriEditor {
                 &self.locked,
                 &snapshot,
                 &mut self.preview_tx,
+                drag_hover,
             ) {
                 Some(WaveClick::ToggleExclude(start)) => {
                     self.excluded.toggle(start);
@@ -556,31 +568,40 @@ impl SonomoriEditor {
                 WAVE_HEIGHT,
                 Sense::Hover,
                 |rect, painter, _| {
-                    painter.fill(rect, 4.0, WAVE_WELL);
-                    painter.text_centered(rect.center(), "No sound loaded", 14.0, MUTED);
+                    let fill = if drag_hover {
+                        WAVE_WELL.mix(ACCENT, 0.14)
+                    } else {
+                        WAVE_WELL
+                    };
+                    painter.fill(rect, 4.0, fill);
+                    let (label, color) = if drag_hover {
+                        ("Drop audio to import", ACCENT)
+                    } else {
+                        ("Drop an audio file or click Import", MUTED)
+                    };
+                    painter.text_centered(rect.center(), label, 14.0, color);
                 },
             );
         }
     }
 
-    pub(crate) fn paint_grid(&mut self, ui: &mut impl Surface) {
+    pub(crate) fn paint_grid(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
         let mut shown = self.shown_pattern();
         let playhead = self.snapshot.read().playhead;
         let mut edits = self.edits.clone();
         let mut changed = false;
-        let mut mix = self.shared.lane_mix();
-        let mut mix_changed = false;
+        let mix = self.params.lane_mix();
         for lane in Lane::ALL {
             let lane_index = lane.index();
             ui.row(|ui| {
                 ui.lane_tag(lane_color(lane), lane_name(lane), |ui| {
-                    if ui.button(Button::tiny_rect("M").active(mix.is_muted(lane))) {
-                        mix.toggle_mute(lane);
-                        mix_changed = true;
+                    let muted = mix.is_muted(lane);
+                    if ui.button(Button::tiny_rect("M").active(muted)) {
+                        set_bool(setter, self.params.lane_mute(lane), !muted);
                     }
-                    if ui.button(Button::tiny_rect("S").active(mix.is_soloed(lane))) {
-                        mix.toggle_solo(lane);
-                        mix_changed = true;
+                    let soloed = mix.is_soloed(lane);
+                    if ui.button(Button::tiny_rect("S").active(soloed)) {
+                        set_bool(setter, self.params.lane_solo(lane), !soloed);
                     }
                 });
                 let audible = mix.is_audible(lane);
@@ -604,9 +625,6 @@ impl SonomoriEditor {
                 );
             });
         }
-        if mix_changed {
-            self.shared.set_lane_mix(mix);
-        }
         if changed {
             self.edits = edits;
             self.store_edits();
@@ -616,17 +634,13 @@ impl SonomoriEditor {
     /// Bento grid of logical parameter groups and the output level meter.
     pub(crate) fn paint_controls(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
         self.settle_groove(setter);
+        let snapshot = *self.snapshot.read();
         let params = &self.params;
         let groove = params.groove.value();
         let groove_meta = if groove <= 0 {
             format!("Seed {}", params.seed.value())
         } else {
             format!("#{groove}")
-        };
-        let tempo_label = if self.shared.standalone.load(Ordering::Relaxed) {
-            "Tempo"
-        } else {
-            "Audition"
         };
 
         ui.bento_row(|ui| {
@@ -641,7 +655,14 @@ impl SonomoriEditor {
             });
             ui.bento_card(4, "Timing", "", |ui| {
                 ui.knob_row(|ui| {
-                    ui.param_knob(tempo_label, &params.tempo, setter);
+                    if snapshot.clock.host_tempo {
+                        let bpm = snapshot.clock.bpm;
+                        let fraction = params.tempo.preview_normalized(bpm);
+                        let readout = format_bpm(bpm);
+                        ui.disabled_knob("BPM", fraction, &readout);
+                    } else {
+                        ui.param_knob("BPM", &params.tempo, setter);
+                    }
                     ui.param_knob("Beat", &params.beat, setter);
                     ui.param_knob("Bars", &params.bars, setter);
                     ui.param_knob("Swing", &params.swing, setter);
@@ -679,6 +700,14 @@ impl SonomoriEditor {
                 });
             });
         });
+    }
+}
+
+fn format_bpm(bpm: f32) -> String {
+    if (bpm - bpm.round()).abs() < 0.05 {
+        format!("{:.0} BPM", bpm.round())
+    } else {
+        format!("{bpm:.1} BPM")
     }
 }
 
@@ -869,6 +898,7 @@ enum WaveClick {
 }
 
 /// Paints the waveform and returns any badge toggle action.
+#[allow(clippy::too_many_arguments)]
 fn paint_waveform(
     ui: &mut impl Surface,
     sample: &SampleData,
@@ -877,6 +907,7 @@ fn paint_waveform(
     locked: &Locked,
     snapshot: &Snapshot,
     preview_tx: &mut rtrb::Producer<Preview>,
+    drag_hover: bool,
 ) -> Option<WaveClick> {
     ui.animate_wave(sample.len() as u32);
     ui.canvas(
@@ -888,7 +919,7 @@ fn paint_waveform(
             if sample.len() == 0 || rect.width() < 2.0 {
                 return None;
             }
-            match paint_waveform_contents(
+            let result = match paint_waveform_contents(
                 painter, rect, sample, slices, excluded, locked, snapshot, click,
             ) {
                 Some(WaveClick::Preview(preview)) => {
@@ -896,7 +927,12 @@ fn paint_waveform(
                     None
                 }
                 other => other,
+            };
+            if drag_hover {
+                painter.fill(rect, 4.0, WAVE_WELL.fade(0.75));
+                painter.text_centered(rect.center(), "Drop audio to replace", 14.0, ACCENT);
             }
+            result
         },
     )
 }

@@ -14,7 +14,16 @@ use crate::features::{self, MIN_SLICE_SAMPLES};
 use crate::slice::{self, SENSITIVITY_BUCKETS};
 
 pub const MAX_SECONDS: f32 = 30.0;
-pub const IMPORT_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "aac", "m4a"];
+pub const IMPORT_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "mp3", "flac", "ogg", "aac", "m4a"];
+
+pub fn is_supported_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    IMPORT_EXTENSIONS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+}
 /// Peak columns across the whole file. Each waveform stroke reads every column
 /// under its pitch, so this only has to stay finer than the stroke grid.
 const WAVEFORM_COLUMNS: usize = 1024;
@@ -240,6 +249,32 @@ fn waveform_peaks(left: &[f32], right: &[f32]) -> Vec<WaveformPeak> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_extensions_accept_common_daw_formats_case_insensitively() {
+        for name in [
+            "kick.wav",
+            "DRUM.WAV",
+            "clip.aif",
+            "region.AIFF",
+            "loop.mp3",
+            "stem.flac",
+            "pad.ogg",
+            "hit.aac",
+            "bounce.m4a",
+        ] {
+            assert!(
+                is_supported_extension(Path::new(name)),
+                "expected {name} to be accepted"
+            );
+        }
+        for name in ["notes.txt", "pattern.json", "project.als", "noext"] {
+            assert!(
+                !is_supported_extension(Path::new(name)),
+                "expected {name} to be rejected"
+            );
+        }
+    }
 
     fn write_pcm16_mono(path: &Path, sample_rate: u32, samples: &[f32]) {
         let data_bytes = samples.len() * 2;

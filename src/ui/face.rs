@@ -299,6 +299,9 @@ pub trait Surface: Sized {
     /// the control. The readout is centered under the dial. A gesture opens
     /// and closes on the host.
     fn param_knob<P: Param>(&mut self, label: &str, param: &P, setter: &ParamSetter<'_>);
+
+    /// Read-only disabled rotary control (e.g. BPM synced to the DAW host).
+    fn disabled_knob(&mut self, label: &str, fraction: f32, readout: &str);
     fn progress(&mut self, fraction: f32, text: &str);
 
     /// The next `canvas` is the waveform. `frames` is the loaded sample length.

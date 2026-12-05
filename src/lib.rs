@@ -30,7 +30,7 @@ use excluded::Excluded;
 use locked::Locked;
 use params::{SonomoriParams, gen_params};
 use pattern::{GenParams, cache_key};
-use score::{MAX_STEPS, Pattern, cursor_f32, step_at, step_cursor};
+use score::{LANES, MAX_STEPS, Pattern, cursor_f32, step_at, step_cursor};
 use session::{BeatCursor, Clock, LoadStatus, METER_ACTIVE, Shared, Snapshot, beats_from_samples};
 use slice::sensitivity_bucket;
 
@@ -184,19 +184,50 @@ impl Plugin for Sonomori {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        // Default: stereo Master mix of all 4 lanes + 4 stereo auxiliary lane outputs.
+        AudioIOLayout {
+            main_input_channels: None,
+            main_output_channels: NonZeroU32::new(2),
+            aux_input_ports: &[],
+            aux_output_ports: &[
+                new_nonzero_u32(2),
+                new_nonzero_u32(2),
+                new_nonzero_u32(2),
+                new_nonzero_u32(2),
+            ],
+            names: PortNames {
+                layout: Some("Stereo + 4 Lane Outs"),
+                main_input: None,
+                main_output: Some("Master"),
+                aux_inputs: &[],
+                aux_outputs: &["Low", "Mid", "High", "Extra"],
+            },
+        },
         AudioIOLayout {
             main_input_channels: None,
             main_output_channels: NonZeroU32::new(2),
             aux_input_ports: &[],
             aux_output_ports: &[],
-            names: PortNames::const_default(),
+            names: PortNames {
+                layout: Some("Stereo"),
+                main_input: None,
+                main_output: Some("Master"),
+                aux_inputs: &[],
+                aux_outputs: &[],
+            },
         },
         AudioIOLayout {
             main_input_channels: None,
             main_output_channels: NonZeroU32::new(1),
             aux_input_ports: &[],
             aux_output_ports: &[],
-            names: PortNames::const_default(),
+            names: PortNames {
+                layout: Some("Mono"),
+                main_input: None,
+                main_output: Some("Master"),
+                aux_inputs: &[],
+                aux_outputs: &[],
+            },
         },
     ];
 
@@ -244,7 +275,7 @@ impl Plugin for Sonomori {
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        _aux: &mut AuxiliaryBuffers,
+        aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let guard = self.shared.sample.load();
@@ -292,7 +323,7 @@ impl Plugin for Sonomori {
         // Standalone always marks the transport as playing and ignores the tempo slider.
         let standalone = context.plugin_api() == PluginApi::Standalone;
         self.shared.standalone.store(standalone, Ordering::Relaxed);
-        let audition = self.shared.audition.load(Ordering::Relaxed);
+        let audition = self.params.audition.value();
         let clock = Clock::from_transport(
             standalone,
             transport.playing,
@@ -335,6 +366,14 @@ impl Plugin for Sonomori {
                 let count = frames.min(channel.len());
                 channel[..count].fill(0.0);
             }
+            if !standalone {
+                for aux_buf in aux.outputs.iter_mut().take(LANES) {
+                    for channel in aux_buf.as_slice().iter_mut() {
+                        let count = frames.min(channel.len());
+                        channel[..count].fill(0.0);
+                    }
+                }
+            }
             if frames > 0 {
                 let _ = self.params.output.smoothed.next_step(frames as u32);
             }
@@ -348,12 +387,23 @@ impl Plugin for Sonomori {
                 self.params.output.smoothed.next_step(frames as u32)
             };
             let params = &self.params;
-            let audible_mask = self.shared.lane_mix().audible_mask();
-            self.engine.render_block(
+            let audible_mask = self.params.lane_mix().audible_mask();
+            let mut aux_mask = 0u8;
+            if !standalone {
+                for (lane, aux_buf) in aux.outputs.iter_mut().enumerate().take(LANES) {
+                    let slices = aux_buf.as_slice();
+                    if !slices.is_empty() && slices.iter().all(|ch| ch.len() >= frames) {
+                        aux_mask |= 1 << lane;
+                    }
+                }
+            }
+            let aux_outputs = &mut aux.outputs;
+            self.engine.render_block_multi(
                 audio,
                 &self.pattern,
                 playing,
                 audible_mask,
+                aux_mask,
                 start_beats,
                 beats_per_sample,
                 swing as f64,
@@ -374,6 +424,20 @@ impl Plugin for Sonomori {
                         outputs[1][frame] = right;
                         for extra in outputs.iter_mut().skip(2) {
                             extra[frame] = 0.0;
+                        }
+                    }
+                },
+                |lane, frame, left, right| {
+                    if let Some(aux_buf) = aux_outputs.get_mut(lane) {
+                        let slices = aux_buf.as_slice();
+                        if slices.len() == 1 {
+                            slices[0][frame] = 0.5 * (left + right);
+                        } else if slices.len() >= 2 {
+                            slices[0][frame] = left;
+                            slices[1][frame] = right;
+                            for extra in slices.iter_mut().skip(2) {
+                                extra[frame] = 0.0;
+                            }
                         }
                     }
                 },
@@ -416,10 +480,12 @@ impl Plugin for Sonomori {
 
         let next_view = UiView {
             host_playing: clock.host_playing,
+            host_tempo: clock.host_tempo,
             audition,
             standalone,
             bpm_tenth: clock.bpm_tenth(),
             pattern: self.pattern_serial,
+            params: self.params.fingerprint(),
         };
         // The playhead and the meter move from these atomics. Wake the editor
         // only when the picture's structure changes, or when that motion starts
@@ -484,20 +550,24 @@ impl Vst3Plugin for Sonomori {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UiView {
     host_playing: bool,
+    host_tempo: bool,
     audition: bool,
     standalone: bool,
     bpm_tenth: i16,
     pattern: u64,
+    params: u64,
 }
 
 impl Default for UiView {
     fn default() -> Self {
         Self {
             host_playing: false,
+            host_tempo: false,
             audition: false,
             standalone: false,
             bpm_tenth: 0,
             pattern: 0,
+            params: 0,
         }
     }
 }
@@ -516,10 +586,12 @@ mod ui_wake_tests {
     fn view() -> UiView {
         UiView {
             host_playing: false,
+            host_tempo: false,
             audition: false,
             standalone: true,
             bpm_tenth: 1200,
             pattern: 1,
+            params: 42,
         }
     }
 
@@ -539,5 +611,24 @@ mod ui_wake_tests {
         assert!(ui_wake(previous, next, false, true));
         assert!(ui_wake(previous, previous, false, true));
         assert!(ui_wake(next, next, true, false));
+    }
+
+    #[test]
+    fn host_param_automation_wakes_the_editor() {
+        let previous = view();
+        let mut next = previous;
+        next.params = previous.params.wrapping_add(1);
+        assert!(ui_wake(previous, next, false, false));
+        assert!(ui_wake(previous, next, true, true));
+    }
+
+    #[test]
+    fn audio_io_layouts_expose_master_and_four_named_lane_outputs() {
+        let default = Sonomori::AUDIO_IO_LAYOUTS[0];
+        assert_eq!(default.main_output_channels, NonZeroU32::new(2));
+        assert_eq!(default.aux_output_ports.len(), LANES);
+        assert!(default.aux_output_ports.iter().all(|ch| ch.get() == 2));
+        assert_eq!(default.names.main_output, Some("Master"));
+        assert_eq!(default.names.aux_outputs, &["Low", "Mid", "High", "Extra"]);
     }
 }

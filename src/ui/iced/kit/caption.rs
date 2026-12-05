@@ -20,6 +20,22 @@ where
     caption(name.into(), PALETTE.muted)
 }
 
+/// Dimmed control name for a disabled control.
+pub(in crate::ui::iced) fn label_disabled<Message>(
+    name: impl Into<String>,
+) -> Element<'static, Message, Theme, Renderer>
+where
+    Message: 'static,
+{
+    caption(
+        name.into(),
+        Color {
+            a: 0.45,
+            ..PALETTE.muted
+        },
+    )
+}
+
 /// The control's readout, centered on the width it is given.
 pub(in crate::ui::iced) fn value<Message>(
     readout: impl Into<String>,
@@ -28,6 +44,22 @@ where
     Message: 'static,
 {
     caption(readout.into(), PALETTE.text)
+}
+
+/// Dimmed readout for a disabled control (still legible, clearly inactive).
+pub(in crate::ui::iced) fn value_disabled<Message>(
+    readout: impl Into<String>,
+) -> Element<'static, Message, Theme, Renderer>
+where
+    Message: 'static,
+{
+    caption(
+        readout.into(),
+        Color {
+            a: 0.65,
+            ..PALETTE.muted
+        },
+    )
 }
 
 fn caption<Message>(content: String, color: Color) -> Element<'static, Message, Theme, Renderer>

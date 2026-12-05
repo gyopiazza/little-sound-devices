@@ -88,6 +88,8 @@ pub struct Engine {
     stop_env: f32,
     dc_l: DcBlock,
     dc_r: DcBlock,
+    lane_dc_l: [DcBlock; LANES],
+    lane_dc_r: [DcBlock; LANES],
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +129,8 @@ impl Engine {
             stop_env: 0.0,
             dc_l: DcBlock::default(),
             dc_r: DcBlock::default(),
+            lane_dc_l: [DcBlock::default(); LANES],
+            lane_dc_r: [DcBlock::default(); LANES],
         }
     }
 
@@ -146,6 +150,8 @@ impl Engine {
         self.stop_env = 0.0;
         self.dc_l = DcBlock::default();
         self.dc_r = DcBlock::default();
+        self.lane_dc_l = [DcBlock::default(); LANES];
+        self.lane_dc_r = [DcBlock::default(); LANES];
     }
 
     pub fn disarm_step(&mut self) {
@@ -194,10 +200,16 @@ impl Engine {
     pub(crate) fn decay_dc(&mut self, frames: u32) {
         self.dc_l.silence(frames);
         self.dc_r.silence(frames);
+        for dc in &mut self.lane_dc_l {
+            dc.silence(frames);
+        }
+        for dc in &mut self.lane_dc_r {
+            dc.silence(frames);
+        }
     }
 
-    /// Render `frames` samples. While playing, samples that share a step are
-    /// triggered once. `gain_at` and `write` run once per sample, in order.
+    /// Render `frames` samples to a single master bus.
+    #[cfg(test)]
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_block<G, W>(
@@ -209,14 +221,58 @@ impl Engine {
         start_beats: f64,
         beats_per_sample: f64,
         swing: f64,
-        mut preview: Option<Preview>,
+        preview: Option<Preview>,
         frames: usize,
-        mut gain_at: G,
-        mut write: W,
+        gain_at: G,
+        write: W,
     ) -> f32
     where
         G: FnMut(usize) -> f32,
         W: FnMut(usize, f32, f32),
+    {
+        self.render_block_multi(
+            audio,
+            pattern,
+            playing,
+            audible_mask,
+            0,
+            start_beats,
+            beats_per_sample,
+            swing,
+            preview,
+            frames,
+            gain_at,
+            write,
+            |_, _, _, _| {},
+        )
+    }
+
+    /// Render `frames` samples to the master bus and any active per-lane aux
+    /// outputs indicated by `aux_mask`. While playing, samples that share a
+    /// step are triggered once. `gain_at`, `write_master`, and `write_lane`
+    /// run in frame order.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_block_multi<G, W, L>(
+        &mut self,
+        audio: Option<Audio<'_>>,
+        pattern: &Pattern,
+        playing: bool,
+        audible_mask: u8,
+        aux_mask: u8,
+        start_beats: f64,
+        beats_per_sample: f64,
+        swing: f64,
+        mut preview: Option<Preview>,
+        frames: usize,
+        mut gain_at: G,
+        mut write_master: W,
+        mut write_lane: L,
+    ) -> f32
+    where
+        G: FnMut(usize) -> f32,
+        W: FnMut(usize, f32, f32),
+        L: FnMut(usize, usize, f32, f32),
     {
         let steps = pattern.steps.clamp(1, MAX_STEPS);
         let per_quarter = pattern.steps_per_quarter();
@@ -242,10 +298,18 @@ impl Engine {
             for offset in 0..count {
                 let index = frame + offset;
                 let preview = if index == 0 { preview.take() } else { None };
-                let (left, right) =
-                    self.render_sample(audio, playing, audible_mask, preview, gain_at(index));
+                let gain = gain_at(index);
+                let ((left, right), lane_out) =
+                    self.render_sample(audio, playing, audible_mask, aux_mask, preview, gain);
                 peak = peak.max(left.abs()).max(right.abs());
-                write(index, left, right);
+                write_master(index, left, right);
+                if aux_mask != 0 {
+                    for (lane, &(lane_l, lane_r)) in lane_out.iter().enumerate() {
+                        if (aux_mask & (1 << lane)) != 0 {
+                            write_lane(lane, index, lane_l, lane_r);
+                        }
+                    }
+                }
             }
             frame += count;
         }
@@ -270,9 +334,10 @@ impl Engine {
         audio: Option<Audio<'_>>,
         playing: bool,
         audible_mask: u8,
+        aux_mask: u8,
         preview: Option<Preview>,
         gain: f32,
-    ) -> (f32, f32) {
+    ) -> ((f32, f32), [(f32, f32); LANES]) {
         if playing {
             self.stop_env = (self.stop_env + self.fade_step).min(1.0);
         } else {
@@ -291,6 +356,7 @@ impl Engine {
 
         let mut left = 0.0f32;
         let mut right = 0.0f32;
+        let mut lane_raw = [(0.0f32, 0.0f32); LANES];
         if let Some(audio) = audio {
             for (index, voice) in self.voices.iter_mut().enumerate() {
                 if !voice.active {
@@ -308,18 +374,35 @@ impl Engine {
                 }
                 let (voice_l, voice_r) = voice.render(audio);
                 let scale = self.stop_env * voice.mute_env;
-                left += voice_l * scale;
-                right += voice_r * scale;
+                let out_l = voice_l * scale;
+                let out_r = voice_r * scale;
+                lane_raw[index] = (out_l, out_r);
+                left += out_l;
+                right += out_r;
             }
             let (preview_l, preview_r) = self.preview.render(audio);
             left += preview_l;
             right += preview_r;
         }
 
-        (
+        let master = (
             soft_clip(self.dc_l.process(left) * gain),
             soft_clip(self.dc_r.process(right) * gain),
-        )
+        );
+
+        let mut lane_out = [(0.0f32, 0.0f32); LANES];
+        if aux_mask != 0 {
+            for index in 0..LANES {
+                if (aux_mask & (1 << index)) != 0 {
+                    lane_out[index] = (
+                        soft_clip(self.lane_dc_l[index].process(lane_raw[index].0) * gain),
+                        soft_clip(self.lane_dc_r[index].process(lane_raw[index].1) * gain),
+                    );
+                }
+            }
+        }
+
+        (master, lane_out)
     }
 
     fn trigger_step(
@@ -799,5 +882,113 @@ mod tests {
             |_, _, _| {},
         );
         assert!(!engine.voices[0].active, "muted voice should fade to inactive");
+    }
+
+    #[test]
+    fn multi_output_routes_each_lane_individually_and_sums_to_master() {
+        let sample_rate = 48_000.0;
+        let low_wave: Vec<f32> = (0..4_000)
+            .map(|i| ((i as f32) * 0.04).sin() * 0.7)
+            .collect();
+        let high_wave: Vec<f32> = (0..4_000)
+            .map(|i| ((i as f32) * 0.25).sin() * 0.7)
+            .collect();
+        let mut combined = low_wave.clone();
+        combined.extend_from_slice(&high_wave);
+
+        let sample = SampleData::from_channels(
+            combined.clone(),
+            combined,
+            sample_rate,
+            "multi".into(),
+            String::new(),
+            false,
+        );
+        let audio = Audio {
+            sample_rate,
+            left: &sample.left,
+            right: &sample.right,
+        };
+
+        let mut pattern = Pattern {
+            steps: 16,
+            lanes: [LanePattern::default(); LANES],
+            ..Pattern::default()
+        };
+        pattern.lanes[0].start = 0;
+        pattern.lanes[0].end = 4_000;
+        pattern.lanes[0].gain = 1.0;
+        pattern.lanes[0].norm_gain = 1.0;
+        pattern.lanes[0].decay = 0.9;
+        pattern.lanes[0].tone = 1.0;
+        pattern.lanes[0].velocity[0] = 1.0;
+
+        pattern.lanes[1].start = 4_000;
+        pattern.lanes[1].end = 8_000;
+        pattern.lanes[1].gain = 1.0;
+        pattern.lanes[1].norm_gain = 1.0;
+        pattern.lanes[1].decay = 0.9;
+        pattern.lanes[1].tone = 1.0;
+        pattern.lanes[1].velocity[0] = 1.0;
+
+        let frames = 1_024;
+        let bps = crate::session::beats_from_samples(1.0, 120.0, f64::from(sample_rate));
+        let mut master_l = vec![0.0f32; frames];
+        let mut lane_l = vec![vec![0.0f32; frames]; LANES];
+
+        let mut engine = Engine::new(sample_rate);
+        engine.render_block_multi(
+            Some(audio),
+            &pattern,
+            true,
+            LaneMix::default().audible_mask(),
+            0b1111,
+            0.0,
+            bps,
+            0.5,
+            None,
+            frames,
+            |_| 1.0,
+            |i, l, _r| master_l[i] = l,
+            |lane, i, l, _r| lane_l[lane][i] = l,
+        );
+
+        let peak = |buf: &[f32]| buf.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(peak(&master_l) > 0.1, "master should carry the combined mix");
+        assert!(peak(&lane_l[0]) > 0.05, "Low aux bus should carry Lane 0");
+        assert!(peak(&lane_l[1]) > 0.05, "Mid aux bus should carry Lane 1");
+        assert_eq!(peak(&lane_l[2]), 0.0, "High aux bus should stay silent");
+        assert_eq!(peak(&lane_l[3]), 0.0, "Extra aux bus should stay silent");
+
+        let diff_0_1: f32 = lane_l[0]
+            .iter()
+            .zip(&lane_l[1])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(diff_0_1 > 0.05, "lane aux outputs must be independent");
+
+        let mut muted = LaneMix::default();
+        muted.toggle_mute(Lane::Low);
+        let mut engine = Engine::new(sample_rate);
+        let mut master_muted = vec![0.0f32; frames];
+        let mut lane_muted = vec![vec![0.0f32; frames]; LANES];
+        engine.render_block_multi(
+            Some(audio),
+            &pattern,
+            true,
+            muted.audible_mask(),
+            0b1111,
+            0.0,
+            bps,
+            0.5,
+            None,
+            frames,
+            |_| 1.0,
+            |i, l, _r| master_muted[i] = l,
+            |lane, i, l, _r| lane_muted[lane][i] = l,
+        );
+        assert_eq!(peak(&lane_muted[0]), 0.0);
+        assert!(peak(&lane_muted[1]) > 0.05);
+        assert!(peak(&master_muted) > 0.05);
     }
 }

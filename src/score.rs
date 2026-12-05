@@ -59,14 +59,35 @@ pub struct LaneMix {
 impl LaneMix {
     const MASK: u8 = (1 << LANES) - 1;
 
+    #[cfg(test)]
     pub const fn to_bits(self) -> u8 {
         (self.muted & Self::MASK) | ((self.soloed & Self::MASK) << 4)
     }
 
+    #[cfg(test)]
     pub const fn from_bits(bits: u8) -> Self {
         Self {
             muted: bits & Self::MASK,
             soloed: (bits >> 4) & Self::MASK,
+        }
+    }
+
+    pub const fn from_flags(muted: [bool; LANES], soloed: [bool; LANES]) -> Self {
+        let mut mute_bits = 0u8;
+        let mut solo_bits = 0u8;
+        let mut i = 0;
+        while i < LANES {
+            if muted[i] {
+                mute_bits |= 1 << i;
+            }
+            if soloed[i] {
+                solo_bits |= 1 << i;
+            }
+            i += 1;
+        }
+        Self {
+            muted: mute_bits,
+            soloed: solo_bits,
         }
     }
 
@@ -78,10 +99,12 @@ impl LaneMix {
         (self.soloed & (1 << lane.index())) != 0
     }
 
+    #[cfg(test)]
     pub const fn toggle_mute(&mut self, lane: Lane) {
         self.muted ^= 1 << lane.index();
     }
 
+    #[cfg(test)]
     pub const fn toggle_solo(&mut self, lane: Lane) {
         self.soloed ^= 1 << lane.index();
     }
