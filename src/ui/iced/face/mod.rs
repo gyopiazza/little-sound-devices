@@ -26,7 +26,8 @@ use nice_plug_iced::{IcedNiceContext, PersistentState};
 use crate::editor::SonomoriEditor;
 use crate::session::Shared;
 use crate::ui::{
-    Breadth, Button, ButtonContent, ButtonShape, Color, Icon, Point, Rect, Sense, Surface,
+    Breadth, Button, ButtonContent, ButtonShape, ButtonSize, Color, Icon, Point, Rect, Sense,
+    Surface,
 };
 
 use super::kit;
@@ -45,7 +46,7 @@ use slider::{DragMem, SliderEvent, apply_slider};
 
 const COLUMN_GAP: f32 = 5.0;
 const ROW_GAP: f32 = 8.0;
-const LANE_TAG_WIDTH: f32 = 68.0;
+const LANE_TAG_WIDTH: f32 = 61.0;
 const METER_HEIGHT: f32 = 14.0;
 const METER_TEXT: f32 = 11.0;
 /// Fill-width canvases are painted in this width. A click is mapped back by
@@ -140,7 +141,7 @@ struct LayoutLog {
     knobs: u32,
     /// How many knobs each bento card held, in paint order.
     groups: Vec<u32>,
-    buttons: Vec<ButtonShape>,
+    buttons: Vec<(ButtonShape, ButtonSize)>,
 }
 
 impl Screen {
@@ -563,13 +564,13 @@ impl Chrome {
         let _ = knobs;
     }
 
-    fn note_button(&self, shape: ButtonShape) {
+    fn note_button(&self, shape: ButtonShape, size: ButtonSize) {
         #[cfg(test)]
         {
-            self.log.borrow_mut().buttons.push(shape);
+            self.log.borrow_mut().buttons.push((shape, size));
         }
         #[cfg(not(test))]
-        let _ = shape;
+        let _ = (shape, size);
     }
 }
 
@@ -608,14 +609,37 @@ impl Surface for Face<'_> {
         self.push(plate::brand_right(LOGO_HEIGHT, TEXT));
     }
 
-    fn lane_tag(&mut self, color: Color, name: &str) {
-        self.push(plate::lane_tag(
+    fn lane_tag(&mut self, color: Color, name: &str, body: impl FnOnce(&mut Self)) {
+        let mut nested = Face {
+            chrome: self.chrome,
+            shared: self.shared.clone(),
+            children: Vec::new(),
+        };
+        nested.push(plate::lane_tag(
             color,
             name,
             LANE_TAG_WIDTH,
             crate::editor::LANE_HEIGHT,
             CARD_META,
         ));
+        body(&mut nested);
+        self.push(
+            container(
+                row(nested.children)
+                    .spacing(0.0)
+                    .width(Length::Shrink)
+                    .height(Length::Fixed(crate::editor::LANE_HEIGHT))
+                    .align_y(iced::alignment::Vertical::Center),
+            )
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 2.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .height(Length::Fixed(crate::editor::LANE_HEIGHT))
+            .style(lane_well),
+        );
     }
 
     fn button(&mut self, spec: Button<'_>) -> bool {
@@ -624,7 +648,7 @@ impl Surface for Face<'_> {
         if pressed {
             self.chrome.wants_frame.set(true);
         }
-        self.chrome.note_button(spec.shape);
+        self.chrome.note_button(spec.shape, spec.size);
         let content = match spec.content {
             ButtonContent::Text(label) => kit::ButtonContent::Text(label.to_owned()),
             ButtonContent::Icon(icon) => kit::ButtonContent::Icon(map_icon(icon)),
@@ -636,9 +660,14 @@ impl Surface for Face<'_> {
             ButtonShape::Round => kit::ButtonShape::Round,
             ButtonShape::Rect => kit::ButtonShape::Rect,
         };
+        let size = match spec.size {
+            ButtonSize::Regular => kit::ButtonSize::Regular,
+            ButtonSize::Tiny => kit::ButtonSize::Tiny,
+        };
         self.push(kit::button(
             content,
             shape,
+            size,
             spec.enabled,
             spec.active,
             move || Message::Press(id),
@@ -862,6 +891,17 @@ fn paper(_theme: &Theme) -> iced::widget::container::Style {
     }
 }
 
+fn lane_well(_theme: &Theme) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(iced::Background::Color(ink(crate::editor::WAVE_WELL))),
+        border: iced::Border {
+            radius: crate::editor::LANE_WELL_RADIUS.into(),
+            ..iced::Border::default()
+        },
+        ..iced::widget::container::Style::default()
+    }
+}
+
 fn ink(color: Color) -> iced::Color {
     // iced stores sRGB and its shader multiplies rgb by alpha. Pass straight
     // bytes. Decoding or premultiplying here would darken the lane wash.
@@ -1066,12 +1106,20 @@ mod tests {
         assert_eq!(
             log.buttons,
             vec![
-                super::ButtonShape::Round,
-                super::ButtonShape::Rect,
-                super::ButtonShape::Rect,
-                super::ButtonShape::Rect,
-                super::ButtonShape::Rect,
-                super::ButtonShape::Rect,
+                (super::ButtonShape::Round, super::ButtonSize::Regular),
+                (super::ButtonShape::Rect, super::ButtonSize::Regular),
+                (super::ButtonShape::Rect, super::ButtonSize::Regular),
+                (super::ButtonShape::Rect, super::ButtonSize::Regular),
+                (super::ButtonShape::Rect, super::ButtonSize::Regular),
+                (super::ButtonShape::Rect, super::ButtonSize::Regular),
+                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
+                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
+                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
+                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
+                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
+                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
+                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
+                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
             ]
         );
         drop(log);

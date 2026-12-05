@@ -21,6 +21,6 @@ pub(crate) use backend::{
     EditorState, Repaint, is_open, new_repaint, new_state, open, request_repaint,
 };
 pub(crate) use face::{
-    ACCENT, BadgeIcon, Breadth, Button, ButtonContent, ButtonShape, Color, Icon, MUTED, Painter,
-    Point, Rect, Sense, Surface, TRACK,
+    ACCENT, BadgeIcon, Breadth, Button, ButtonContent, ButtonShape, ButtonSize, Color, Icon, MUTED,
+    Painter, Point, Rect, Sense, Surface, TRACK,
 };

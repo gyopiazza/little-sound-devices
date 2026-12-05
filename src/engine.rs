@@ -20,6 +20,8 @@ struct Voice {
     lp_r: f32,
     /// One-pole lowpass coefficient. 1 follows the input exactly.
     lp_a: f32,
+    /// Per-lane mute fade envelope (`0..=1`) so muting/soloing does not click.
+    mute_env: f32,
 }
 
 impl Default for Voice {
@@ -38,6 +40,7 @@ impl Default for Voice {
             lp_l: 0.0,
             lp_r: 0.0,
             lp_a: 1.0,
+            mute_env: 1.0,
         }
     }
 }
@@ -175,6 +178,7 @@ impl Engine {
             input.audio,
             input.pattern,
             input.playing,
+            crate::score::LaneMix::default().audible_mask(),
             input.beats,
             0.0,
             input.swing as f64,
@@ -195,11 +199,13 @@ impl Engine {
     /// Render `frames` samples. While playing, samples that share a step are
     /// triggered once. `gain_at` and `write` run once per sample, in order.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_block<G, W>(
         &mut self,
         audio: Option<Audio<'_>>,
         pattern: &Pattern,
         playing: bool,
+        audible_mask: u8,
         start_beats: f64,
         beats_per_sample: f64,
         swing: f64,
@@ -228,7 +234,7 @@ impl Engine {
                     frames - frame,
                 );
                 let step = step_at(beats, swing, steps, per_quarter);
-                self.trigger_if_new(audio, pattern, step);
+                self.trigger_if_new(audio, pattern, step, audible_mask);
                 count
             } else {
                 1
@@ -236,7 +242,8 @@ impl Engine {
             for offset in 0..count {
                 let index = frame + offset;
                 let preview = if index == 0 { preview.take() } else { None };
-                let (left, right) = self.render_sample(audio, playing, preview, gain_at(index));
+                let (left, right) =
+                    self.render_sample(audio, playing, audible_mask, preview, gain_at(index));
                 peak = peak.max(left.abs()).max(right.abs());
                 write(index, left, right);
             }
@@ -245,9 +252,15 @@ impl Engine {
         peak
     }
 
-    fn trigger_if_new(&mut self, audio: Option<Audio<'_>>, pattern: &Pattern, step: usize) {
+    fn trigger_if_new(
+        &mut self,
+        audio: Option<Audio<'_>>,
+        pattern: &Pattern,
+        step: usize,
+        audible_mask: u8,
+    ) {
         if self.last_step != Some(step) {
-            self.trigger_step(audio, pattern, step);
+            self.trigger_step(audio, pattern, step, audible_mask);
             self.last_step = Some(step);
         }
     }
@@ -256,6 +269,7 @@ impl Engine {
         &mut self,
         audio: Option<Audio<'_>>,
         playing: bool,
+        audible_mask: u8,
         preview: Option<Preview>,
         gain: f32,
     ) -> (f32, f32) {
@@ -278,10 +292,24 @@ impl Engine {
         let mut left = 0.0f32;
         let mut right = 0.0f32;
         if let Some(audio) = audio {
-            for voice in &mut self.voices {
+            for (index, voice) in self.voices.iter_mut().enumerate() {
+                if !voice.active {
+                    continue;
+                }
+                let audible = (audible_mask & (1 << index)) != 0;
+                if audible {
+                    voice.mute_env = (voice.mute_env + self.fade_step).min(1.0);
+                } else {
+                    voice.mute_env = (voice.mute_env - self.fade_step).max(0.0);
+                    if voice.mute_env == 0.0 {
+                        voice.active = false;
+                        continue;
+                    }
+                }
                 let (voice_l, voice_r) = voice.render(audio);
-                left += voice_l * self.stop_env;
-                right += voice_r * self.stop_env;
+                let scale = self.stop_env * voice.mute_env;
+                left += voice_l * scale;
+                right += voice_r * scale;
             }
             let (preview_l, preview_r) = self.preview.render(audio);
             left += preview_l;
@@ -294,11 +322,20 @@ impl Engine {
         )
     }
 
-    fn trigger_step(&mut self, audio: Option<Audio<'_>>, pattern: &Pattern, step: usize) {
+    fn trigger_step(
+        &mut self,
+        audio: Option<Audio<'_>>,
+        pattern: &Pattern,
+        step: usize,
+        audible_mask: u8,
+    ) {
         let Some(audio) = audio else {
             return;
         };
         for lane in Lane::ALL {
+            if (audible_mask & (1 << lane.index())) == 0 {
+                continue;
+            }
             let played = &pattern.lanes[lane.index()];
             let velocity = played.velocity[step];
             if velocity <= 0.0 {
@@ -376,6 +413,7 @@ impl Voice {
         self.lp_a = lowpass_coef(tone, host_rate);
         self.lp_l = 0.0;
         self.lp_r = 0.0;
+        self.mute_env = 1.0;
         self.active = true;
     }
 
@@ -469,7 +507,7 @@ fn soft_clip(sample: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::sample::SampleData;
-    use crate::score::{LANES, LanePattern, Pattern};
+    use crate::score::{LANES, LaneMix, LanePattern, Pattern};
     use crate::slice::sensitivity_bucket;
 
     #[test]
@@ -651,6 +689,7 @@ mod tests {
             Some(audio),
             &pattern,
             true,
+            LaneMix::default().audible_mask(),
             0.0,
             bps,
             swing as f64,
@@ -671,5 +710,94 @@ mod tests {
                 left_b[index]
             );
         }
+    }
+
+    #[test]
+    fn muted_lane_does_not_sound_and_mid_voice_mute_fades_out() {
+        let sample_rate = 48_000.0;
+        let mono: Vec<f32> = (0..8_000)
+            .map(|i| ((i as f32) * 0.08).sin() * 0.8)
+            .collect();
+        let sample = SampleData::from_channels(
+            mono.clone(),
+            mono,
+            sample_rate,
+            "tone".into(),
+            String::new(),
+            false,
+        );
+        let audio = Audio {
+            sample_rate,
+            left: &sample.left,
+            right: &sample.right,
+        };
+        let mut pattern = Pattern {
+            steps: 16,
+            lanes: [LanePattern::default(); LANES],
+            ..Pattern::default()
+        };
+        pattern.lanes[0].start = 0;
+        pattern.lanes[0].end = sample.left.len();
+        pattern.lanes[0].gain = 1.0;
+        pattern.lanes[0].norm_gain = 1.0;
+        pattern.lanes[0].decay = 0.9;
+        pattern.lanes[0].tone = 1.0;
+        pattern.lanes[0].velocity[0] = 1.0;
+
+        let bps = crate::session::beats_from_samples(1.0, 120.0, f64::from(sample_rate));
+
+        // Muted before trigger: stays completely silent.
+        let mut mix = LaneMix::default();
+        mix.toggle_mute(Lane::Low);
+        let mut engine = Engine::new(sample_rate);
+        let peak = engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            mix.audible_mask(),
+            0.0,
+            bps,
+            0.5,
+            None,
+            1_024,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        assert_eq!(peak, 0.0, "muted lane should not trigger");
+        assert!(!engine.voices[0].active);
+
+        // Audible trigger, then muted mid-voice: fades out and deactivates.
+        let mut engine = Engine::new(sample_rate);
+        let audible_peak = engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            LaneMix::default().audible_mask(),
+            0.0,
+            bps,
+            0.5,
+            None,
+            512,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        assert!(audible_peak > 0.05);
+        assert!(engine.voices[0].active);
+
+        // 12 ms fade at 48 kHz is 576 samples; 1024 samples finishes the fade.
+        engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            mix.audible_mask(),
+            512.0 * bps,
+            bps,
+            0.5,
+            None,
+            1_024,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        assert!(!engine.voices[0].active, "muted voice should fade to inactive");
     }
 }

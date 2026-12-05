@@ -244,6 +244,21 @@ pub(super) const fn metrics_fit(metrics: KnobMetrics) -> bool {
         && metrics.travel > 0.0
 }
 
+/// Geometry of one button size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ButtonMetrics {
+    pub ring: f32,
+    pub face_stroke: f32,
+    pub shadow_pad: f32,
+    pub round_hole: f32,
+    pub rect_hole_height: f32,
+    pub rect_radius: f32,
+    pub text_size: f32,
+    pub icon_size: f32,
+    pub icon_gap: f32,
+    pub pad_x: f32,
+}
+
 /// Geometry of the kit button. Shares the small knob's 3 px black bezel and
 /// 1.5 px diagonal face bevel.
 pub(super) const BUTTON_RING: f32 = 3.0;
@@ -262,6 +277,35 @@ pub(super) const BUTTON_ICON_SIZE: f32 = 13.0;
 pub(super) const BUTTON_ICON_GAP: f32 = 6.0;
 pub(super) const BUTTON_PAD_X: f32 = 10.0;
 
+pub(super) const BUTTON_REGULAR: ButtonMetrics = ButtonMetrics {
+    ring: BUTTON_RING,
+    face_stroke: BUTTON_FACE_STROKE,
+    shadow_pad: BUTTON_SHADOW_PAD,
+    round_hole: BUTTON_ROUND_HOLE,
+    rect_hole_height: BUTTON_RECT_HOLE_HEIGHT,
+    rect_radius: BUTTON_RECT_RADIUS,
+    text_size: BUTTON_TEXT_SIZE,
+    icon_size: BUTTON_ICON_SIZE,
+    icon_gap: BUTTON_ICON_GAP,
+    pad_x: BUTTON_PAD_X,
+};
+
+/// Compact button variant for inline controls such as lane mute/solo toggles.
+/// Total footprint is 26×26 px (24 px hole + 1 px shadow pad each side),
+/// fitting inside a 30 px lane row with a 2 px gap between adjacent buttons.
+pub(super) const BUTTON_TINY: ButtonMetrics = ButtonMetrics {
+    ring: 2.0,
+    face_stroke: 1.0,
+    shadow_pad: 1.0,
+    round_hole: 24.0,
+    rect_hole_height: 24.0,
+    rect_radius: 6.0,
+    text_size: 10.5,
+    icon_size: 10.0,
+    icon_gap: 4.0,
+    pad_x: 4.0,
+};
+
 /// Widget footprints, including [`BUTTON_SHADOW_PAD`].
 #[cfg(test)]
 pub(in crate::ui::iced) const BUTTON_ROUND_SIZE: f32 =
@@ -269,15 +313,18 @@ pub(in crate::ui::iced) const BUTTON_ROUND_SIZE: f32 =
 #[cfg(test)]
 pub(in crate::ui::iced) const BUTTON_RECT_HEIGHT: f32 =
     BUTTON_RECT_HOLE_HEIGHT + BUTTON_SHADOW_PAD * 2.0;
+#[cfg(test)]
+pub(in crate::ui::iced) const BUTTON_TINY_RECT_HEIGHT: f32 =
+    BUTTON_TINY.rect_hole_height + BUTTON_TINY.shadow_pad * 2.0;
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BUTTON_FACE_STROKE, BUTTON_RECT_HOLE_HEIGHT, BUTTON_RECT_RADIUS, BUTTON_RING,
-        BUTTON_ROUND_HOLE, BUTTON_SHADOW_PAD, FIGMA_FACE, FIGMA_FACE_STROKE, FIGMA_HOLE,
-        FIGMA_INDICATOR_DISTANCE, FIGMA_INDICATOR_LENGTH, FIGMA_INDICATOR_THICKNESS,
-        FIGMA_RING_GAP, FIGMA_SHADOW_BLUR, FIGMA_SHADOW_OFFSET_Y, KNOB_LARGE, KNOB_MEDIUM,
-        KNOB_SMALL, metrics_fit,
+        BUTTON_FACE_STROKE, BUTTON_RECT_HOLE_HEIGHT, BUTTON_RECT_RADIUS, BUTTON_REGULAR,
+        BUTTON_RING, BUTTON_ROUND_HOLE, BUTTON_SHADOW_PAD, BUTTON_TINY, FIGMA_FACE,
+        FIGMA_FACE_STROKE, FIGMA_HOLE, FIGMA_INDICATOR_DISTANCE, FIGMA_INDICATOR_LENGTH,
+        FIGMA_INDICATOR_THICKNESS, FIGMA_RING_GAP, FIGMA_SHADOW_BLUR, FIGMA_SHADOW_OFFSET_Y,
+        KNOB_LARGE, KNOB_MEDIUM, KNOB_SMALL, metrics_fit,
     };
 
     #[test]
@@ -344,5 +391,22 @@ mod tests {
             assert!(hole > BUTTON_RING * 2.0);
         }
         assert!(BUTTON_RECT_RADIUS > BUTTON_RING);
+        for metrics in [BUTTON_REGULAR, BUTTON_TINY] {
+            for hole in [metrics.round_hole, metrics.rect_hole_height] {
+                let scale = hole / FIGMA_HOLE;
+                let overhang = (FIGMA_SHADOW_OFFSET_Y + FIGMA_SHADOW_BLUR) * scale;
+                assert!(
+                    metrics.shadow_pad > overhang,
+                    "shadow overhang {overhang} clips pad {}",
+                    metrics.shadow_pad
+                );
+                assert!(hole > metrics.ring * 2.0);
+            }
+            assert!(metrics.rect_radius > metrics.ring);
+        }
+        assert!(
+            BUTTON_TINY.rect_hole_height + BUTTON_TINY.shadow_pad * 2.0
+                <= crate::editor::LANE_HEIGHT
+        );
     }
 }

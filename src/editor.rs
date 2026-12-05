@@ -361,6 +361,7 @@ impl SonomoriEditor {
         let mut hash = self.params.fingerprint();
         hash = mix(hash, self.shared.standalone.load(Ordering::Relaxed) as u64);
         hash = mix(hash, self.shared.audition.load(Ordering::Relaxed) as u64);
+        hash = mix(hash, self.shared.lane_mix().to_bits() as u64);
         hash = mix(hash, self.import_open as u64);
         hash = mix(hash, self.pattern_open as u64);
         hash = mix(hash, self.undo.is_some() as u64);
@@ -567,10 +568,22 @@ impl SonomoriEditor {
         let playhead = self.snapshot.read().playhead;
         let mut edits = self.edits.clone();
         let mut changed = false;
+        let mut mix = self.shared.lane_mix();
+        let mut mix_changed = false;
         for lane in Lane::ALL {
             let lane_index = lane.index();
             ui.row(|ui| {
-                ui.lane_tag(lane_color(lane), lane_name(lane));
+                ui.lane_tag(lane_color(lane), lane_name(lane), |ui| {
+                    if ui.button(Button::tiny_rect("M").active(mix.is_muted(lane))) {
+                        mix.toggle_mute(lane);
+                        mix_changed = true;
+                    }
+                    if ui.button(Button::tiny_rect("S").active(mix.is_soloed(lane))) {
+                        mix.toggle_solo(lane);
+                        mix_changed = true;
+                    }
+                });
+                let audible = mix.is_audible(lane);
                 ui.animate_lane(shown.steps as u16);
                 ui.canvas(
                     Breadth::Fill,
@@ -586,10 +599,13 @@ impl SonomoriEditor {
                             shown.lanes[lane_index].velocity[step] = next;
                             changed = true;
                         }
-                        paint_lane(painter, rect, &shown, lane, playhead);
+                        paint_lane(painter, rect, &shown, lane, playhead, audible);
                     },
                 );
             });
+        }
+        if mix_changed {
+            self.shared.set_lane_mix(mix);
         }
         if changed {
             self.edits = edits;
@@ -1299,6 +1315,7 @@ fn paint_lane(
     pattern: &Pattern,
     lane: Lane,
     playhead: Option<usize>,
+    audible: bool,
 ) {
     painter.fill(rect, LANE_WELL_RADIUS, WAVE_WELL);
     let steps = pattern.steps.max(1);
@@ -1318,7 +1335,8 @@ fn paint_lane(
         let velocity = pattern.lanes[lane.index()].velocity[step];
         let place = pattern.beat.place(step);
         let color = if velocity > 0.0 {
-            LANE_CELL.mix(active_ink, 0.22 + 0.78 * velocity.clamp(0.0, 1.0))
+            let strength = 0.22 + 0.78 * velocity.clamp(0.0, 1.0);
+            LANE_CELL.mix(active_ink, if audible { strength } else { strength * 0.35 })
         } else if place.pos == 0 {
             LANE_CELL_BAR
         } else if place.downbeat {
@@ -1685,7 +1703,14 @@ mod tests {
         pattern.lanes[crate::score::LANE_LOW].velocity[2] = 1.0;
         pattern.lanes[crate::score::LANE_LOW].velocity[3] = 0.5;
         let mut ink = Ink::default();
-        super::paint_lane(&mut ink, rect, &pattern, crate::score::Lane::Low, Some(2));
+        super::paint_lane(
+            &mut ink,
+            rect,
+            &pattern,
+            crate::score::Lane::Low,
+            Some(2),
+            true,
+        );
 
         // 1 recessed well + `pattern.steps` step cells, plus 1 playhead highlight.
         assert_eq!(ink.fills.len(), 1 + pattern.steps);

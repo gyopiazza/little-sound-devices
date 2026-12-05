@@ -44,6 +44,68 @@ impl Lane {
 
 pub const LANES: usize = Lane::ALL.len();
 
+/// Per-lane mute and solo toggles, packed into one byte so the audio thread
+/// can read both masks in a single atomic load.
+///
+/// Low nibble (`0..4`): muted lanes. High nibble (`4..8`): soloed lanes.
+/// Soloing a lane silences non-soloed lanes without altering any lane's mute
+/// bit, so un-soloing restores the previous mute state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneMix {
+    muted: u8,
+    soloed: u8,
+}
+
+impl LaneMix {
+    const MASK: u8 = (1 << LANES) - 1;
+
+    pub const fn to_bits(self) -> u8 {
+        (self.muted & Self::MASK) | ((self.soloed & Self::MASK) << 4)
+    }
+
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            muted: bits & Self::MASK,
+            soloed: (bits >> 4) & Self::MASK,
+        }
+    }
+
+    pub const fn is_muted(self, lane: Lane) -> bool {
+        (self.muted & (1 << lane.index())) != 0
+    }
+
+    pub const fn is_soloed(self, lane: Lane) -> bool {
+        (self.soloed & (1 << lane.index())) != 0
+    }
+
+    pub const fn toggle_mute(&mut self, lane: Lane) {
+        self.muted ^= 1 << lane.index();
+    }
+
+    pub const fn toggle_solo(&mut self, lane: Lane) {
+        self.soloed ^= 1 << lane.index();
+    }
+
+    /// True when `lane` should sound. If any lane is soloed, only soloed lanes
+    /// sound; otherwise every unmuted lane sounds.
+    pub const fn is_audible(self, lane: Lane) -> bool {
+        if self.soloed != 0 {
+            self.is_soloed(lane)
+        } else {
+            !self.is_muted(lane)
+        }
+    }
+
+    /// Bit `i` is set when lane `i` is audible.
+    pub const fn audible_mask(self) -> u8 {
+        if self.soloed != 0 {
+            self.soloed & Self::MASK
+        } else {
+            (!self.muted) & Self::MASK
+        }
+    }
+}
+
 #[cfg(test)]
 pub const LANE_LOW: usize = Lane::Low as usize;
 #[cfg(test)]
@@ -750,6 +812,63 @@ mod tests {
         assert_eq!(Beat::parse("4/4 triplets"), Some(Beat::Triplets));
         assert_eq!(Beat::from_index(100), Beat::FourFour);
         assert_eq!(Beat::from_index(-1), Beat::FourFour);
+    }
+
+    #[test]
+    fn lane_mix_mute_and_solo_preserve_previous_mute_state() {
+        let mut mix = LaneMix::default();
+        for lane in Lane::ALL {
+            assert!(!mix.is_muted(lane));
+            assert!(!mix.is_soloed(lane));
+            assert!(mix.is_audible(lane));
+        }
+
+        // Mute Low.
+        mix.toggle_mute(Lane::Low);
+        assert!(mix.is_muted(Lane::Low));
+        assert!(!mix.is_audible(Lane::Low));
+        assert!(mix.is_audible(Lane::Mid));
+        assert!(mix.is_audible(Lane::High));
+        assert!(mix.is_audible(Lane::Extra));
+
+        // Solo Mid while Low is muted: only Mid plays, Low keeps its mute bit.
+        mix.toggle_solo(Lane::Mid);
+        assert!(mix.is_muted(Lane::Low));
+        assert!(mix.is_soloed(Lane::Mid));
+        assert!(!mix.is_audible(Lane::Low));
+        assert!(mix.is_audible(Lane::Mid));
+        assert!(!mix.is_audible(Lane::High));
+        assert!(!mix.is_audible(Lane::Extra));
+
+        // Soloing a second lane lets both soloed lanes play.
+        mix.toggle_solo(Lane::High);
+        assert!(mix.is_audible(Lane::Mid));
+        assert!(mix.is_audible(Lane::High));
+        assert!(!mix.is_audible(Lane::Low));
+        assert!(!mix.is_audible(Lane::Extra));
+
+        // Un-soloing both restores the previous mute state (Low stays muted).
+        mix.toggle_solo(Lane::Mid);
+        mix.toggle_solo(Lane::High);
+        assert!(mix.is_muted(Lane::Low));
+        assert!(!mix.is_audible(Lane::Low));
+        assert!(mix.is_audible(Lane::Mid));
+        assert!(mix.is_audible(Lane::High));
+        assert!(mix.is_audible(Lane::Extra));
+
+        // Soloing a muted lane makes it audible; un-soloing returns it to muted.
+        mix.toggle_solo(Lane::Low);
+        assert!(mix.is_muted(Lane::Low));
+        assert!(mix.is_audible(Lane::Low));
+        assert!(!mix.is_audible(Lane::Mid));
+        mix.toggle_solo(Lane::Low);
+        assert!(mix.is_muted(Lane::Low));
+        assert!(!mix.is_audible(Lane::Low));
+        assert!(mix.is_audible(Lane::Mid));
+
+        // Packed byte round-trips both nibbles.
+        mix.toggle_solo(Lane::Extra);
+        assert_eq!(LaneMix::from_bits(mix.to_bits()), mix);
     }
 
     #[test]

@@ -23,17 +23,29 @@ use nice_plug_iced::iced::{
 
 use super::hole;
 use super::icon::{self, Icon};
-use super::tokens::{
-    BUTTON_FACE_STROKE, BUTTON_ICON_GAP, BUTTON_ICON_SIZE, BUTTON_PAD_X, BUTTON_RECT_HOLE_HEIGHT,
-    BUTTON_RECT_RADIUS, BUTTON_RING, BUTTON_ROUND_HOLE, BUTTON_SHADOW_PAD, BUTTON_TEXT_SIZE,
-    FIGMA_HOLE, PALETTE,
-};
+use super::tokens::{BUTTON_REGULAR, BUTTON_TINY, ButtonMetrics, FIGMA_HOLE, PALETTE};
 
 /// Silhouette of the button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui::iced) enum ButtonShape {
     Round,
     Rect,
+}
+
+/// Footprint of the button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui::iced) enum ButtonSize {
+    Regular,
+    Tiny,
+}
+
+impl ButtonSize {
+    const fn metrics(self) -> ButtonMetrics {
+        match self {
+            Self::Regular => BUTTON_REGULAR,
+            Self::Tiny => BUTTON_TINY,
+        }
+    }
 }
 
 /// What sits on the button face: text, an icon, or both side by side.
@@ -64,6 +76,7 @@ impl ButtonContent {
 pub(in crate::ui::iced) fn button<Message, F>(
     content: ButtonContent,
     shape: ButtonShape,
+    size: ButtonSize,
     enabled: bool,
     active: bool,
     on_press: F,
@@ -72,60 +85,62 @@ where
     Message: 'static,
     F: Fn() -> Message + 'static,
 {
-    let size = widget_size(&content, shape);
+    let dims = widget_size(&content, shape, size);
     canvas::Canvas::new(Button {
         content,
         shape,
+        size,
         enabled,
         active,
         on_press,
     })
-    .width(Length::Fixed(size.width))
-    .height(Length::Fixed(size.height))
+    .width(Length::Fixed(dims.width))
+    .height(Length::Fixed(dims.height))
     .into()
 }
 
-pub(super) fn widget_size(content: &ButtonContent, shape: ButtonShape) -> Size {
-    let inner = content_width(content);
+pub(super) fn widget_size(content: &ButtonContent, shape: ButtonShape, size: ButtonSize) -> Size {
+    let metrics = size.metrics();
+    let inner = content_width(content, metrics);
     match shape {
         ButtonShape::Round => {
-            let hole = (inner + BUTTON_PAD_X * 1.4 + BUTTON_RING * 2.0)
-                .max(BUTTON_ROUND_HOLE)
+            let hole = (inner + metrics.pad_x * 1.4 + metrics.ring * 2.0)
+                .max(metrics.round_hole)
                 .ceil();
-            let side = hole + BUTTON_SHADOW_PAD * 2.0;
+            let side = hole + metrics.shadow_pad * 2.0;
             Size::new(side, side)
         }
         ButtonShape::Rect => {
-            let hole_h = BUTTON_RECT_HOLE_HEIGHT;
-            let hole_w = (inner + BUTTON_PAD_X * 2.0 + BUTTON_RING * 2.0)
+            let hole_h = metrics.rect_hole_height;
+            let hole_w = (inner + metrics.pad_x * 2.0 + metrics.ring * 2.0)
                 .max(hole_h)
                 .ceil();
             Size::new(
-                hole_w + BUTTON_SHADOW_PAD * 2.0,
-                hole_h + BUTTON_SHADOW_PAD * 2.0,
+                hole_w + metrics.shadow_pad * 2.0,
+                hole_h + metrics.shadow_pad * 2.0,
             )
         }
     }
 }
 
-fn content_width(content: &ButtonContent) -> f32 {
+fn content_width(content: &ButtonContent, metrics: ButtonMetrics) -> f32 {
     match content {
-        ButtonContent::Icon(_) => BUTTON_ICON_SIZE,
-        ButtonContent::Text(label) => measure_text_width(label),
+        ButtonContent::Icon(_) => metrics.icon_size,
+        ButtonContent::Text(label) => measure_text_width(label, metrics.text_size),
         ButtonContent::IconText(_, label) => {
-            BUTTON_ICON_SIZE + BUTTON_ICON_GAP + measure_text_width(label)
+            metrics.icon_size + metrics.icon_gap + measure_text_width(label, metrics.text_size)
         }
     }
 }
 
-fn measure_text_width(label: &str) -> f32 {
+fn measure_text_width(label: &str, text_size: f32) -> f32 {
     if label.is_empty() {
         return 0.0;
     }
     let paragraph = Paragraph::with_text(text::Text {
         content: label,
         bounds: Size::INFINITE,
-        size: Pixels(BUTTON_TEXT_SIZE),
+        size: Pixels(text_size),
         line_height: LineHeight::Relative(1.2),
         font: iced::Font::default(),
         align_x: Alignment::Left,
@@ -139,6 +154,7 @@ fn measure_text_width(label: &str) -> f32 {
 struct Button<F> {
     content: ButtonContent,
     shape: ButtonShape,
+    size: ButtonSize,
     enabled: bool,
     active: bool,
     on_press: F,
@@ -147,6 +163,7 @@ struct Button<F> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PaintKey {
     shape: u8,
+    size: u8,
     icon: u8,
     text_hash: u64,
     enabled: bool,
@@ -196,7 +213,7 @@ where
         }
         match event {
             iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                let hovered = hit_test(self.shape, bounds, cursor);
+                let hovered = hit_test(self.shape, self.size.metrics(), bounds, cursor);
                 if state.hovered == hovered {
                     return None;
                 }
@@ -219,7 +236,7 @@ where
                 Some(canvas::Action::request_redraw())
             }
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if !hit_test(self.shape, bounds, cursor) {
+                if !hit_test(self.shape, self.size.metrics(), bounds, cursor) {
                     return None;
                 }
                 state.hovered = true;
@@ -230,7 +247,7 @@ where
                 if state.pressed =>
             {
                 state.pressed = false;
-                let inside = hit_test(self.shape, bounds, cursor);
+                let inside = hit_test(self.shape, self.size.metrics(), bounds, cursor);
                 state.hovered = inside;
                 if inside {
                     Some(canvas::Action::publish((self.on_press)()).and_capture())
@@ -254,6 +271,7 @@ where
         let pressed = self.enabled && state.pressed;
         let key = PaintKey {
             shape: self.shape as u8,
+            size: self.size as u8,
             icon: self.content.icon().map_or(0, |icon| icon as u8),
             text_hash: hash_opt_str(self.content.text()),
             enabled: self.enabled,
@@ -265,11 +283,13 @@ where
             state.cache.clear();
             state.painted.set(Some(key));
         }
+        let metrics = self.size.metrics();
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
             paint(
                 frame,
                 &self.content,
                 self.shape,
+                metrics,
                 self.enabled,
                 self.active,
                 hovered,
@@ -285,7 +305,8 @@ where
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if self.enabled && (state.pressed || hit_test(self.shape, bounds, cursor)) {
+        if self.enabled && (state.pressed || hit_test(self.shape, self.size.metrics(), bounds, cursor))
+        {
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::None
@@ -293,20 +314,25 @@ where
     }
 }
 
-fn hit_test(shape: ButtonShape, bounds: Rectangle, cursor: mouse::Cursor) -> bool {
+fn hit_test(
+    shape: ButtonShape,
+    metrics: ButtonMetrics,
+    bounds: Rectangle,
+    cursor: mouse::Cursor,
+) -> bool {
     let Some(pos) = cursor.position() else {
         return false;
     };
     match shape {
         ButtonShape::Round => {
             let center = bounds.center();
-            let hole_r = (bounds.width.min(bounds.height) - BUTTON_SHADOW_PAD * 2.0).max(0.0) * 0.5;
+            let hole_r = (bounds.width.min(bounds.height) - metrics.shadow_pad * 2.0).max(0.0) * 0.5;
             let dx = pos.x - center.x;
             let dy = pos.y - center.y;
             dx * dx + dy * dy <= hole_r * hole_r
         }
         ButtonShape::Rect => {
-            let hole = inset_rect(bounds, BUTTON_SHADOW_PAD);
+            let hole = inset_rect(bounds, metrics.shadow_pad);
             hole.contains(pos)
         }
     }
@@ -321,10 +347,12 @@ fn inset_rect(rect: Rectangle, inset: f32) -> Rectangle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint(
     frame: &mut canvas::Frame,
     content: &ButtonContent,
     shape: ButtonShape,
+    metrics: ButtonMetrics,
     enabled: bool,
     active: bool,
     hovered: bool,
@@ -337,27 +365,29 @@ fn paint(
     match shape {
         ButtonShape::Round => {
             let center = frame.center();
-            let hole_d = (size.width.min(size.height) - BUTTON_SHADOW_PAD * 2.0).max(0.0);
-            let face_r = (hole_d * 0.5 - BUTTON_RING).max(0.0);
+            let hole_d = (size.width.min(size.height) - metrics.shadow_pad * 2.0).max(0.0);
+            let face_r = (hole_d * 0.5 - metrics.ring).max(0.0);
             hole::paint(frame, center, hole_d);
             if face_r > 0.0 {
                 frame.fill(&Path::circle(center, face_r), face_fill);
-                let stroke_r = face_r - BUTTON_FACE_STROKE * 0.5;
+                let stroke_r = face_r - metrics.face_stroke * 0.5;
                 if stroke_r > 0.0 {
                     frame.stroke(
                         &Path::circle(center, stroke_r),
-                        round_face_edge(center, face_r, BUTTON_FACE_STROKE, edge_color),
+                        round_face_edge(center, face_r, metrics.face_stroke, edge_color),
                     );
                 }
             }
         }
         ButtonShape::Rect => {
-            let hole_rect = inset_rect(local, BUTTON_SHADOW_PAD);
-            let hole_r = BUTTON_RECT_RADIUS.min(hole_rect.width.min(hole_rect.height) * 0.5);
+            let hole_rect = inset_rect(local, metrics.shadow_pad);
+            let hole_r = metrics
+                .rect_radius
+                .min(hole_rect.width.min(hole_rect.height) * 0.5);
             let scale = hole_rect.height / FIGMA_HOLE;
             hole::paint_rounded_rect(frame, hole_rect, hole_r, scale);
-            let face_rect = inset_rect(hole_rect, BUTTON_RING);
-            let face_r = (hole_r - BUTTON_RING)
+            let face_rect = inset_rect(hole_rect, metrics.ring);
+            let face_r = (hole_r - metrics.ring)
                 .max(2.0)
                 .min(face_rect.width.min(face_rect.height) * 0.5);
             if face_rect.width > 0.0 && face_rect.height > 0.0 {
@@ -369,16 +399,16 @@ fn paint(
                     ),
                     face_fill,
                 );
-                let stroke_rect = inset_rect(face_rect, BUTTON_FACE_STROKE * 0.5);
+                let stroke_rect = inset_rect(face_rect, metrics.face_stroke * 0.5);
                 if stroke_rect.width > 0.0 && stroke_rect.height > 0.0 {
-                    let stroke_r = (face_r - BUTTON_FACE_STROKE * 0.5).max(0.0);
+                    let stroke_r = (face_r - metrics.face_stroke * 0.5).max(0.0);
                     frame.stroke(
                         &Path::rounded_rectangle(
                             stroke_rect.position(),
                             stroke_rect.size(),
                             Radius::new(stroke_r),
                         ),
-                        rect_face_edge(face_rect, BUTTON_FACE_STROKE, edge_color),
+                        rect_face_edge(face_rect, metrics.face_stroke, edge_color),
                     );
                 }
             }
@@ -387,28 +417,44 @@ fn paint(
 
     let press_nudge = if pressed && enabled { 0.5 } else { 0.0 };
     let center = Point::new(size.width * 0.5, size.height * 0.5 + press_nudge);
-    let max_text_w = (size.width - (BUTTON_SHADOW_PAD + BUTTON_RING) * 2.0).max(1.0);
+    let max_text_w = (size.width - (metrics.shadow_pad + metrics.ring) * 2.0).max(1.0);
     let glow = enabled && active;
 
     match content {
         ButtonContent::Icon(icon) => {
             let color = icon_color(enabled, active, hovered);
-            paint_icon(frame, *icon, center, BUTTON_ICON_SIZE, color, glow);
+            paint_icon(frame, *icon, center, metrics.icon_size, color, glow);
         }
         ButtonContent::Text(label) => {
             let color = text_color(enabled, active, hovered);
-            paint_text(frame, label, center, max_text_w, Alignment::Center, color);
+            paint_text(
+                frame,
+                label,
+                center,
+                max_text_w,
+                metrics.text_size,
+                Alignment::Center,
+                color,
+            );
         }
         ButtonContent::IconText(icon, label) => {
-            let text_w = measure_text_width(label);
-            let total_w = BUTTON_ICON_SIZE + BUTTON_ICON_GAP + text_w;
+            let text_w = measure_text_width(label, metrics.text_size);
+            let total_w = metrics.icon_size + metrics.icon_gap + text_w;
             let start_x = center.x - total_w * 0.5;
-            let icon_center = Point::new(start_x + BUTTON_ICON_SIZE * 0.5, center.y);
-            let text_pos = Point::new(start_x + BUTTON_ICON_SIZE + BUTTON_ICON_GAP, center.y);
+            let icon_center = Point::new(start_x + metrics.icon_size * 0.5, center.y);
+            let text_pos = Point::new(start_x + metrics.icon_size + metrics.icon_gap, center.y);
             let i_color = icon_color(enabled, active, hovered);
             let t_color = text_color(enabled, active, hovered);
-            paint_icon(frame, *icon, icon_center, BUTTON_ICON_SIZE, i_color, glow);
-            paint_text(frame, label, text_pos, max_text_w, Alignment::Left, t_color);
+            paint_icon(frame, *icon, icon_center, metrics.icon_size, i_color, glow);
+            paint_text(
+                frame,
+                label,
+                text_pos,
+                max_text_w,
+                metrics.text_size,
+                Alignment::Left,
+                t_color,
+            );
         }
     }
 }
@@ -551,6 +597,7 @@ fn paint_text(
     label: &str,
     position: Point,
     max_width: f32,
+    text_size: f32,
     align_x: Alignment,
     color: Color,
 ) {
@@ -559,7 +606,7 @@ fn paint_text(
         position,
         max_width,
         color,
-        size: Pixels(BUTTON_TEXT_SIZE),
+        size: Pixels(text_size),
         line_height: LineHeight::Relative(1.2),
         font: iced::Font::default(),
         align_x,
@@ -605,8 +652,12 @@ mod tests {
     use nice_plug_iced::iced::widget::canvas::Program;
     use nice_plug_iced::iced::{self, Point, Rectangle, mouse};
 
-    use super::{Button, ButtonContent, ButtonShape, Icon, State, hit_test, widget_size};
-    use crate::ui::iced::kit::tokens::{BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE};
+    use super::{
+        Button, ButtonContent, ButtonShape, ButtonSize, Icon, State, hit_test, widget_size,
+    };
+    use crate::ui::iced::kit::tokens::{
+        BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_TINY_RECT_HEIGHT,
+    };
 
     fn at(x: f32, y: f32) -> mouse::Cursor {
         mouse::Cursor::Available(Point::new(x, y))
@@ -628,17 +679,26 @@ mod tests {
 
     #[test]
     fn round_and_rect_buttons_size_for_icons_text_and_both() {
-        let round_icon = widget_size(&ButtonContent::Icon(Icon::Play), ButtonShape::Round);
+        let round_icon = widget_size(
+            &ButtonContent::Icon(Icon::Play),
+            ButtonShape::Round,
+            ButtonSize::Regular,
+        );
         assert_eq!(round_icon.width, BUTTON_ROUND_SIZE);
         assert_eq!(round_icon.height, BUTTON_ROUND_SIZE);
 
-        let rect_text = widget_size(&ButtonContent::Text("Import".into()), ButtonShape::Rect);
+        let rect_text = widget_size(
+            &ButtonContent::Text("Import".into()),
+            ButtonShape::Rect,
+            ButtonSize::Regular,
+        );
         assert_eq!(rect_text.height, BUTTON_RECT_HEIGHT);
         assert!(rect_text.width > rect_text.height);
 
         let rect_both = widget_size(
             &ButtonContent::IconText(Icon::Play, "Import".into()),
             ButtonShape::Rect,
+            ButtonSize::Regular,
         );
         assert_eq!(rect_both.height, BUTTON_RECT_HEIGHT);
         assert!(rect_both.width > rect_text.width);
@@ -646,9 +706,25 @@ mod tests {
         let round_both = widget_size(
             &ButtonContent::IconText(Icon::Play, "Play".into()),
             ButtonShape::Round,
+            ButtonSize::Regular,
         );
         assert_eq!(round_both.width, round_both.height);
         assert!(round_both.width > round_icon.width);
+
+        let tiny_m = widget_size(
+            &ButtonContent::Text("M".into()),
+            ButtonShape::Rect,
+            ButtonSize::Tiny,
+        );
+        let tiny_s = widget_size(
+            &ButtonContent::Text("S".into()),
+            ButtonShape::Rect,
+            ButtonSize::Tiny,
+        );
+        assert_eq!(tiny_m.height, BUTTON_TINY_RECT_HEIGHT);
+        assert_eq!(tiny_m.width, BUTTON_TINY_RECT_HEIGHT);
+        assert_eq!(tiny_s, tiny_m);
+        assert!(tiny_m.height < rect_text.height);
     }
 
     #[test]
@@ -662,11 +738,17 @@ mod tests {
         let center = bounds.center();
         assert!(hit_test(
             ButtonShape::Round,
+            ButtonSize::Regular.metrics(),
             bounds,
             at(center.x, center.y)
         ));
         // The bounding box corner sits outside the circle.
-        assert!(!hit_test(ButtonShape::Round, bounds, at(10.5, 20.5)));
+        assert!(!hit_test(
+            ButtonShape::Round,
+            ButtonSize::Regular.metrics(),
+            bounds,
+            at(10.5, 20.5)
+        ));
     }
 
     #[test]
@@ -675,6 +757,7 @@ mod tests {
         let button = Button {
             content: ButtonContent::Icon(Icon::Play),
             shape: ButtonShape::Round,
+            size: ButtonSize::Regular,
             enabled: true,
             active: false,
             on_press: || {
@@ -713,6 +796,7 @@ mod tests {
         let button = Button {
             content: ButtonContent::Text("Import".into()),
             shape: ButtonShape::Rect,
+            size: ButtonSize::Regular,
             enabled: true,
             active: false,
             on_press: || {
@@ -741,6 +825,7 @@ mod tests {
         let button = Button {
             content: ButtonContent::Text("Undo".into()),
             shape: ButtonShape::Rect,
+            size: ButtonSize::Regular,
             enabled: false,
             active: false,
             on_press: || {

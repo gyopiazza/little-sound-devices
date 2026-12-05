@@ -148,6 +148,12 @@ pub enum ButtonShape {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonSize {
+    Regular,
+    Tiny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Play,
     Stop,
@@ -182,6 +188,7 @@ pub enum ButtonContent<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Button<'a> {
     pub shape: ButtonShape,
+    pub size: ButtonSize,
     pub content: ButtonContent<'a>,
     pub enabled: bool,
     pub active: bool,
@@ -192,6 +199,17 @@ impl<'a> Button<'a> {
     pub const fn rect(label: &'a str) -> Self {
         Self {
             shape: ButtonShape::Rect,
+            size: ButtonSize::Regular,
+            content: ButtonContent::Text(label),
+            enabled: true,
+            active: false,
+        }
+    }
+
+    pub const fn tiny_rect(label: &'a str) -> Self {
+        Self {
+            shape: ButtonShape::Rect,
+            size: ButtonSize::Tiny,
             content: ButtonContent::Text(label),
             enabled: true,
             active: false,
@@ -201,6 +219,7 @@ impl<'a> Button<'a> {
     pub const fn rect_icon_text(icon: Icon, label: &'a str) -> Self {
         Self {
             shape: ButtonShape::Rect,
+            size: ButtonSize::Regular,
             content: ButtonContent::IconText(icon, label),
             enabled: true,
             active: false,
@@ -210,6 +229,7 @@ impl<'a> Button<'a> {
     pub const fn round_icon(icon: Icon) -> Self {
         Self {
             shape: ButtonShape::Round,
+            size: ButtonSize::Regular,
             content: ButtonContent::Icon(icon),
             enabled: true,
             active: false,
@@ -257,7 +277,7 @@ pub trait Surface: Sized {
 
     fn status_right(&mut self, text: &str);
     fn brand_right(&mut self);
-    fn lane_tag(&mut self, color: Color, name: &str);
+    fn lane_tag(&mut self, color: Color, name: &str, body: impl FnOnce(&mut Self));
     fn button(&mut self, button: Button<'_>) -> bool;
     fn row(&mut self, body: impl FnOnce(&mut Self));
 

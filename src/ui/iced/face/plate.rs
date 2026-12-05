@@ -187,21 +187,13 @@ impl canvas::Program<Message, Theme, Renderer> for LaneTagPlate {
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        scene::quad(
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            bounds.height,
-            crate::editor::LANE_WELL_RADIUS,
-            crate::editor::WAVE_WELL,
-        );
         let bar_w = 3.0;
         let bar_h = 12.0_f32.min((bounds.height - 8.0).max(4.0));
         let bar_x = bounds.x + 9.0;
         let bar_y = bounds.y + (bounds.height - bar_h) * 0.5;
         scene::quad(bar_x, bar_y, bar_w, bar_h, bar_w * 0.5, self.color);
         let text_x = bar_x + bar_w + 7.0;
-        let text_w = (bounds.x + bounds.width - text_x - 6.0).max(1.0);
+        let text_w = (bounds.x + bounds.width - text_x - 4.0).max(1.0);
         scene::text(
             text_x,
             bounds.y + bounds.height * 0.5,

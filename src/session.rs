@@ -4,9 +4,9 @@
 //! that decision and writes the audition toggle.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
-use crate::score::LANES;
+use crate::score::{LANES, LaneMix};
 
 use arc_swap::ArcSwapOption;
 use atomic_float::AtomicF32;
@@ -38,6 +38,8 @@ pub struct Shared {
     pub cursor: Arc<AtomicU32>,
     /// Sample position of each lane voice, `0..1`, or negative when that voice is idle.
     pub lanes: Arc<[AtomicU32; LANES]>,
+    /// Packed mute/solo bitmasks for the four lanes. See [`LaneMix`].
+    pub lane_mix: Arc<AtomicU8>,
 }
 
 impl Shared {
@@ -51,7 +53,16 @@ impl Shared {
             playing: Arc::new(AtomicBool::new(false)),
             cursor: Arc::new(AtomicU32::new((-1.0f32).to_bits())),
             lanes: Arc::new([const { AtomicU32::new(INACTIVE_LANE) }; LANES]),
+            lane_mix: Arc::new(AtomicU8::new(LaneMix::default().to_bits())),
         }
+    }
+
+    pub fn lane_mix(&self) -> LaneMix {
+        LaneMix::from_bits(self.lane_mix.load(Ordering::Relaxed))
+    }
+
+    pub fn set_lane_mix(&self, mix: LaneMix) {
+        self.lane_mix.store(mix.to_bits(), Ordering::Relaxed);
     }
 
     pub fn set_status(&self, status: LoadStatus) {

@@ -348,10 +348,12 @@ impl Plugin for Sonomori {
                 self.params.output.smoothed.next_step(frames as u32)
             };
             let params = &self.params;
+            let audible_mask = self.shared.lane_mix().audible_mask();
             self.engine.render_block(
                 audio,
                 &self.pattern,
                 playing,
+                audible_mask,
                 start_beats,
                 beats_per_sample,
                 swing as f64,
