@@ -16,7 +16,7 @@ pub mod kit;
 pub use core::color::Color;
 pub use core::icon::{SvgAsset, SvgIcon};
 pub use core::param::Gesture;
-pub use kit::Theme;
+pub use kit::{Skin, Theme};
 
 #[cfg(test)]
 mod tests {

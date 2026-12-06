@@ -87,3 +87,24 @@ let dial = SYNTH_THEME
     .knob(val, readout, "CUTOFF", KnobSize::Medium, Track::Ticks, on_gesture)
     .painter(flat_arc_painter);
 ```
+
+### Bundling All Three Tiers (`Skin`)
+
+To switch an entire plugin's look (tokens + default widget styles + custom painters) without repeating `.style(...)` and `.painter(...)` on every widget, bundle them into a `const` `Skin`:
+
+```rust
+use ui::kit::{Skin, Theme, panel};
+
+const FLAT_SKIN: Skin = Skin {
+    theme: SYNTH_THEME,
+    panel_style: |t| panel::Style { stroke_width: 0.0, ..panel::default_style(t) },
+    knob_painter: flat_arc_painter,
+    ..Skin::DEFAULT
+};
+
+// Every widget built from FLAT_SKIN inherits its tokens, styles, and painters:
+// FLAT_SKIN.panel(content)
+// FLAT_SKIN.knob(val, readout, "CUTOFF", KnobSize::Medium, Track::Ticks, on_gesture)
+// FLAT_SKIN.button(content, shape, size, active, Msg::Toggle)
+// FLAT_SKIN.window_style()
+```
