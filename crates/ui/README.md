@@ -1,0 +1,89 @@
+# `ui`
+
+High-performance `iced` + macOS Core Animation GUI runtime and 3-tier customizable widget kit for audio plugins in the `little-sound-devices` workspace.
+
+Designed to hold a **~2% CPU playing / ~0% CPU idle** budget on release standalone builds at native display scale with antialiasing enabled (`present_hz = 0`, `overlay_hz = 8` during steady playback).
+
+## Architecture
+
+- **`ui::core`** — Always-reused performance runtime:
+  - `shell`: `wgpu`-only `nice-plug-iced` editor bootstrap (`always_redraw = false`, `1/64` s poll, `Repaint`).
+  - `scene`: Single instanced quad batch (`SceneRoot`) + hash-cached static text, live text, and vector icon layers.
+  - `overlay`: Generic macOS Core Animation overlay host (`OverlaySource` + `OverlayTick` with `glide_line`, `glide_line_from`, `step_cell`, `bar`, `label`, `hide`) and automatic non-macOS fallback.
+  - `drop`: macOS Finder + DAW clip (`NSFilePromiseReceiver`) drag-and-drop.
+  - `keys`: Opt-in macOS standalone Spacebar monitor (silences `NSBeep()`).
+  - `icon`: Zero-rasterizer `OnceLock`-cached SVG `<path d="...">` parser (`SvgAsset`, `SvgIcon`).
+  - `param`: Host parameter gesture helpers (`Gesture`, `DragMem`, `apply_slider`).
+  - `perf`: `PerfCounters` (`present_hz` / `overlay_hz`) and `UiWakeGate`.
+- **`ui::kit`** — Optional, 3-tier customizable widget kit (`Panel`, `Knob`, `Button`, `Caption`, `Theme`).
+
+## 3-Tier Customization
+
+### Tier 1 — App-Wide Design Tokens (`Theme`)
+
+`Theme` is a `Copy` struct (`Palette`, `Space`, `Radii`, `Typography`, `KnobMetrics`, `ButtonMetrics`). Override only what you want via struct update syntax:
+
+```rust
+use ui::kit::{Palette, Radii, Theme};
+use ui::nice_plug_iced::iced::Color;
+
+const SYNTH_THEME: Theme = Theme {
+    palette: Palette {
+        accent: Color::from_rgb(0.18, 0.85, 0.72),
+        ..Theme::DEFAULT.palette
+    },
+    radii: Radii {
+        panel: 2.0,
+        ..Theme::DEFAULT.radii
+    },
+    ..Theme::DEFAULT
+};
+
+// Build widgets with the theme:
+// SYNTH_THEME.panel(content)
+// SYNTH_THEME.knob(val, readout, name, KnobSize::Small, Track::Ticks, on_gesture)
+// SYNTH_THEME.button(content, ButtonShape::Round, ButtonSize::Regular, active, Msg::Play)
+```
+
+### Tier 2 — Per-Widget Style Overrides (`.style(...)`)
+
+Override individual widgets without creating new types:
+
+```rust
+use ui::kit::{button, panel};
+
+let flat_card = SYNTH_THEME.panel(content).style(|t| panel::Style {
+    stroke_width: 0.0,
+    ..panel::default_style(t)
+});
+
+let accent_btn = SYNTH_THEME
+    .button(content, shape, size, active, Msg::Toggle)
+    .style(|t, status| button::Style {
+        active_content: t.palette.accent,
+        ..button::default_style(t, status)
+    });
+```
+
+### Tier 3 — Completely Different Visuals (`.painter(...)`)
+
+Reuse all knob interaction behavior (drag, Shift-fine, double-click/Cmd-click reset, Escape cancel, focus-loss modifier reset) while replacing the rendering completely:
+
+```rust
+use ui::kit::{KnobPaintState, KnobSize, Theme, Track, knob};
+use ui::nice_plug_iced::iced::{Size, widget::canvas};
+
+fn flat_arc_painter(
+    frame: &mut canvas::Frame,
+    bounds: Size,
+    state: KnobPaintState,
+    theme: &Theme,
+    style: knob::Style,
+) {
+    // Draw any custom dial geometry here
+}
+
+let dial = SYNTH_THEME
+    .knob(val, readout, "CUTOFF", KnobSize::Medium, Track::Ticks, on_gesture)
+    .painter(flat_arc_painter);
+```

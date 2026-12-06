@@ -1,0 +1,23 @@
+[package]
+name = "ui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "High-performance iced + Core Animation GUI runtime and themeable widget kit for audio plugins"
+publish = false
+
+[dependencies]
+nice-plug.workspace = true
+nice-plug-iced.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+dispatch2.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-foundation.workspace = true
+objc2-quartz-core.workspace = true
+raw-window-handle.workspace = true

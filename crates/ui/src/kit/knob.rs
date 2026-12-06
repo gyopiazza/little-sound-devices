@@ -9,47 +9,43 @@
 //! Escape, or focus loss. A press outside the disc never claims a drag that
 //! was left open.
 //!
-//! The name sits centered above the disc. The readout sits centered below
-//! it. Those two lines are [`super::caption::label`] and
-//! [`super::caption::value`], so another control can use the same type.
-//!
-//! The ring around the disc is a [`Track`]. [`Track::Ticks`] is our dashed
-//! ring. Further rings (an arc, a wedge) can be added beside it without
-//! changing the gesture. The black disc is [`super::hole::paint`], seated
-//! with a gap before the dashes.
+//! Supports all three theming tiers:
+//! - Tier 1: [`Knob::theme`] (app-wide design tokens)
+//! - Tier 2: [`Knob::style`] (per-widget color overrides)
+//! - Tier 3: [`Knob::painter`] (swappable zero-cost [`KnobPainterFn`])
 
 use std::cell::Cell;
+use std::marker::PhantomData;
 
 use nice_plug_iced::iced::alignment::Horizontal;
 use nice_plug_iced::iced::border::Radius;
 use nice_plug_iced::iced::core::mouse::{Click, click::Kind};
-use nice_plug_iced::iced::widget::canvas::{self, Cache, LineCap, Path, Stroke};
+use nice_plug_iced::iced::widget::canvas::{self, Cache, LineCap, LineJoin, Path, Stroke};
 use nice_plug_iced::iced::widget::column;
 use nice_plug_iced::iced::{
-    self, Color, Element, Length, Point, Radians, Rectangle, Renderer, Size, Theme, Vector, mouse,
+    self, Color, Element, Length, Point, Radians, Rectangle, Renderer, Size, Vector, mouse,
 };
+
+pub use crate::core::param::Gesture;
 
 use super::caption;
-use super::hole;
-use super::tokens::{
-    CAPTION_GAP, FINE_PER_PX, KNOB_LARGE, KNOB_MEDIUM, KNOB_SMALL, KnobMetrics, PALETTE,
-    metrics_fit,
-};
+use super::hole::{self, HoleColors};
+use super::theme::{KnobMetrics, Theme, metrics_fit};
 
-/// Which drawing of the control to use. The metrics live in the token module.
+/// Which drawing of the control to use. The metrics live in [`Theme`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui::iced) enum KnobSize {
+pub enum KnobSize {
     Small,
     Medium,
     Large,
 }
 
 impl KnobSize {
-    pub(super) fn metrics(self) -> KnobMetrics {
+    pub const fn metrics(self, theme: &Theme) -> KnobMetrics {
         match self {
-            Self::Small => KNOB_SMALL,
-            Self::Medium => KNOB_MEDIUM,
-            Self::Large => KNOB_LARGE,
+            Self::Small => theme.knob_small,
+            Self::Medium => theme.knob_medium,
+            Self::Large => theme.knob_large,
         }
     }
 }
@@ -57,48 +53,120 @@ impl KnobSize {
 /// The marks around the disc. New variants draw a different ring. The
 /// gesture does not change with the ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui::iced) enum Track {
+pub enum Track {
     /// Short radial dashes. Dashes up to the value take the accent.
     Ticks,
 }
 
 /// Visual and interaction variant of a knob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui::iced) enum KnobVariant {
+pub enum KnobVariant {
     Default,
     Disabled,
 }
 
 impl KnobVariant {
-    const fn is_disabled(self) -> bool {
+    pub const fn is_disabled(self) -> bool {
         matches!(self, Self::Disabled)
     }
 }
 
-/// What the pointer did. The host maps this onto a parameter. The knob does
-/// not know what a parameter is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::ui::iced) enum Gesture {
-    Started,
-    /// Normalized, clamped to `0.0..=1.0`.
-    Changed(f32),
-    Ended,
-    Reset,
-    Cancelled,
+/// Interaction status of a [`Knob`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Idle,
+    Hovered,
+    Dragging,
+    Disabled,
 }
 
-/// Sweep of the ring. 270°, gap centered at the bottom, matching a pot.
-const SWEEP_START: f32 = 135.0 * std::f32::consts::PI / 180.0;
-const SWEEP: f32 = 270.0 * std::f32::consts::PI / 180.0;
+/// Visual style of a [`Knob`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Style {
+    pub hole: Color,
+    pub face: Color,
+    pub edge: Color,
+    pub hole_light: Color,
+    pub hole_lip: Color,
+    pub shadow: Color,
+    pub mark: Color,
+    pub tick: Color,
+    pub accent: Color,
+}
 
-pub(in crate::ui::iced) fn knob<Message, F>(
+/// Default knob style derived from a [`Theme`] and [`Status`].
+pub fn default_style(theme: &Theme, status: Status) -> Style {
+    match status {
+        Status::Disabled => Style {
+            hole: theme.palette.knob_hole,
+            face: Color {
+                r: theme.palette.knob_face.r * 0.86,
+                g: theme.palette.knob_face.g * 0.86,
+                b: theme.palette.knob_face.b * 0.86,
+                a: theme.palette.knob_face.a,
+            },
+            edge: Color {
+                a: 0.35,
+                ..theme.palette.knob_edge
+            },
+            hole_light: theme.palette.knob_hole_light,
+            hole_lip: theme.palette.knob_hole_lip,
+            shadow: theme.palette.knob_shadow,
+            mark: Color {
+                a: 0.4,
+                ..theme.palette.muted
+            },
+            tick: Color {
+                a: 0.45,
+                ..theme.palette.tick
+            },
+            accent: Color {
+                a: 0.5,
+                ..theme.palette.muted
+            },
+        },
+        Status::Idle | Status::Hovered | Status::Dragging => Style {
+            hole: theme.palette.knob_hole,
+            face: theme.palette.knob_face,
+            edge: theme.palette.knob_edge,
+            hole_light: theme.palette.knob_hole_light,
+            hole_lip: theme.palette.knob_hole_lip,
+            shadow: theme.palette.knob_shadow,
+            mark: theme.palette.knob_mark,
+            tick: theme.palette.tick,
+            accent: theme.palette.accent,
+        },
+    }
+}
+
+/// Snapshot passed to a Tier 3 [`KnobPainterFn`].
+#[derive(Clone, Copy, Debug)]
+pub struct KnobPaintState {
+    pub value: f32,
+    pub size: KnobSize,
+    pub track: Track,
+    pub variant: KnobVariant,
+    pub status: Status,
+    pub metrics: KnobMetrics,
+}
+
+/// Tier 3 swappable painter function pointer. Zero-cost, `Copy`, `PartialEq`,
+/// and compatible with [`canvas::Cache`].
+pub type KnobPainterFn = fn(&mut canvas::Frame, Size, KnobPaintState, &Theme, Style);
+
+/// Sweep of the ring. 270°, gap centered at the bottom, matching a pot.
+pub const SWEEP_START: f32 = 135.0 * std::f32::consts::PI / 180.0;
+pub const SWEEP: f32 = 270.0 * std::f32::consts::PI / 180.0;
+
+/// Builds a rotary knob with [`KnobVariant::Default`].
+pub fn knob<Message, F>(
     value: f32,
     readout: impl Into<String>,
     name: impl Into<String>,
     size: KnobSize,
     track: Track,
     on_gesture: F,
-) -> Element<'static, Message, Theme, Renderer>
+) -> Knob<Message, F>
 where
     Message: 'static,
     F: Fn(Gesture) -> Message + 'static,
@@ -114,7 +182,8 @@ where
     )
 }
 
-pub(in crate::ui::iced) fn knob_variant<Message, F>(
+/// Builds a rotary knob with an explicit [`KnobVariant`].
+pub fn knob_variant<Message, F>(
     value: f32,
     readout: impl Into<String>,
     name: impl Into<String>,
@@ -122,34 +191,94 @@ pub(in crate::ui::iced) fn knob_variant<Message, F>(
     track: Track,
     variant: KnobVariant,
     on_gesture: F,
-) -> Element<'static, Message, Theme, Renderer>
+) -> Knob<Message, F>
 where
     Message: 'static,
     F: Fn(Gesture) -> Message + 'static,
 {
-    let metrics = size.metrics();
-    debug_assert!(metrics_fit(metrics));
-    let dial = canvas::Canvas::new(Dial {
+    Knob {
         value: normalized(value),
+        readout: readout.into(),
+        name: name.into(),
         size,
         track,
         variant,
         on_gesture,
-    })
-    .width(Length::Fixed(metrics.diameter))
-    .height(Length::Fixed(metrics.diameter));
-    let (label_el, value_el) = match variant {
-        KnobVariant::Default => (caption::label(name), caption::value(readout)),
-        KnobVariant::Disabled => (
-            caption::label_disabled(name),
-            caption::value_disabled(readout),
-        ),
-    };
-    column([label_el, dial.into(), value_el])
-        .spacing(CAPTION_GAP)
-        .width(Length::Fill)
-        .align_x(Horizontal::Center)
-        .into()
+        theme: Theme::DEFAULT,
+        style_fn: default_style,
+        painter: recessed_knob_painter,
+        _marker: PhantomData,
+    }
+}
+
+/// A themeable rotary knob builder with captions above and below the dial.
+pub struct Knob<Message, F> {
+    value: f32,
+    readout: String,
+    name: String,
+    size: KnobSize,
+    track: Track,
+    variant: KnobVariant,
+    on_gesture: F,
+    theme: Theme,
+    style_fn: fn(&Theme, Status) -> Style,
+    painter: KnobPainterFn,
+    _marker: PhantomData<Message>,
+}
+
+impl<Message, F> Knob<Message, F> {
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    pub fn style(mut self, f: fn(&Theme, Status) -> Style) -> Self {
+        self.style_fn = f;
+        self
+    }
+
+    pub fn painter(mut self, painter: KnobPainterFn) -> Self {
+        self.painter = painter;
+        self
+    }
+}
+
+impl<Message, F> From<Knob<Message, F>> for Element<'static, Message, iced::Theme, Renderer>
+where
+    Message: 'static,
+    F: Fn(Gesture) -> Message + 'static,
+{
+    fn from(k: Knob<Message, F>) -> Self {
+        let metrics = k.size.metrics(&k.theme);
+        debug_assert!(metrics_fit(metrics));
+        let dial = canvas::Canvas::new(Dial {
+            value: k.value,
+            size: k.size,
+            track: k.track,
+            variant: k.variant,
+            on_gesture: k.on_gesture,
+            theme: k.theme,
+            style_fn: k.style_fn,
+            painter: k.painter,
+        })
+        .width(Length::Fixed(metrics.diameter))
+        .height(Length::Fixed(metrics.diameter));
+        let (label_el, value_el) = match k.variant {
+            KnobVariant::Default => (
+                caption::label(k.name, &k.theme),
+                caption::value(k.readout, &k.theme),
+            ),
+            KnobVariant::Disabled => (
+                caption::label_disabled(k.name, &k.theme),
+                caption::value_disabled(k.readout, &k.theme),
+            ),
+        };
+        column([label_el, dial.into(), value_el])
+            .spacing(k.theme.typography.caption_gap)
+            .width(Length::Fill)
+            .align_x(Horizontal::Center)
+            .into()
+    }
 }
 
 fn normalized(value: f32) -> f32 {
@@ -162,14 +291,22 @@ fn normalized(value: f32) -> f32 {
 
 /// Angle of `value` on the ring, clockwise from the positive x axis, in the
 /// renderer's y-down space.
-pub(super) fn sweep_angle(value: f32) -> f32 {
+pub fn sweep_angle(value: f32) -> f32 {
     SWEEP_START + SWEEP * normalized(value)
 }
 
-pub(super) fn drag_value(origin: f32, origin_y: f32, y: f32, travel: f32, fine: bool) -> f32 {
+/// Computes the next normalized value from a vertical drag gesture.
+pub fn drag_value(
+    origin: f32,
+    origin_y: f32,
+    y: f32,
+    travel: f32,
+    fine: bool,
+    fine_per_px: f32,
+) -> f32 {
     let delta = origin_y - y;
     let next = if fine {
-        origin + delta * FINE_PER_PX
+        origin + delta * fine_per_px
     } else if travel > 0.0 {
         origin + delta / travel
     } else {
@@ -180,7 +317,7 @@ pub(super) fn drag_value(origin: f32, origin_y: f32, y: f32, travel: f32, fine: 
 
 /// A dash at `index` is lit when it lies on the value or just under it, so
 /// the dash nearest the pointer is included.
-pub(super) fn tick_lit(index: u16, count: u16, value: f32) -> bool {
+pub fn tick_lit(index: u16, count: u16, value: f32) -> bool {
     if count <= 1 {
         return true;
     }
@@ -189,15 +326,88 @@ pub(super) fn tick_lit(index: u16, count: u16, value: f32) -> bool {
     t <= normalized(value) + 0.5 / steps
 }
 
+type ColorKey = [u32; 4];
+
+fn color_key(c: Color) -> ColorKey {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StyleKey {
+    hole: ColorKey,
+    face: ColorKey,
+    edge: ColorKey,
+    hole_light: ColorKey,
+    hole_lip: ColorKey,
+    shadow: ColorKey,
+    mark: ColorKey,
+    tick: ColorKey,
+    accent: ColorKey,
+}
+
+fn style_key(s: Style) -> StyleKey {
+    StyleKey {
+        hole: color_key(s.hole),
+        face: color_key(s.face),
+        edge: color_key(s.edge),
+        hole_light: color_key(s.hole_light),
+        hole_lip: color_key(s.hole_lip),
+        shadow: color_key(s.shadow),
+        mark: color_key(s.mark),
+        tick: color_key(s.tick),
+        accent: color_key(s.accent),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaintKey {
+    value_bits: u32,
+    size: u8,
+    track: u8,
+    variant: u8,
+    status: u8,
+    painter: usize,
+    style: StyleKey,
+}
+
 struct Dial<F> {
     value: f32,
     size: KnobSize,
     track: Track,
     variant: KnobVariant,
     on_gesture: F,
+    theme: Theme,
+    style_fn: fn(&Theme, Status) -> Style,
+    painter: KnobPainterFn,
+}
+
+impl<F> Dial<F> {
+    fn status(&self, hovered: bool, dragging: bool) -> Status {
+        if self.variant.is_disabled() {
+            Status::Disabled
+        } else if dragging {
+            Status::Dragging
+        } else if hovered {
+            Status::Hovered
+        } else {
+            Status::Idle
+        }
+    }
+
+    fn needs_hover_redraw(&self, was_hovered: bool, now_hovered: bool) -> bool {
+        let custom_painter =
+            !std::ptr::fn_addr_eq(self.painter, recessed_knob_painter as KnobPainterFn);
+        if custom_painter {
+            return true;
+        }
+        let prev = (self.style_fn)(&self.theme, self.status(was_hovered, false));
+        let next = (self.style_fn)(&self.theme, self.status(now_hovered, false));
+        prev != next
+    }
 }
 
 struct State {
+    hovered: bool,
     dragging: bool,
     origin: f32,
     origin_y: f32,
@@ -206,12 +416,13 @@ struct State {
     command: bool,
     previous: Option<Click>,
     cache: Cache,
-    painted: Cell<Option<(u32, u8, u8, u8)>>,
+    painted: Cell<Option<PaintKey>>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
+            hovered: false,
             dragging: false,
             origin: 0.0,
             origin_y: 0.0,
@@ -225,7 +436,7 @@ impl Default for State {
     }
 }
 
-impl<Message, F> canvas::Program<Message, Theme, Renderer> for Dial<F>
+impl<Message, F> canvas::Program<Message, iced::Theme, Renderer> for Dial<F>
 where
     F: Fn(Gesture) -> Message,
 {
@@ -266,6 +477,7 @@ where
                 // a matching ModifiersChanged. A command held across the
                 // switch would otherwise stay latched.
                 forget_modifiers(state);
+                state.hovered = false;
                 finish_drag(state, &self.on_gesture)
             }
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -297,15 +509,42 @@ where
                     state.origin,
                     state.origin_y,
                     position.y,
-                    self.size.metrics().travel,
+                    self.size.metrics(&self.theme).travel,
                     state.fine,
+                    self.theme.fine_per_px,
                 );
                 Some(publish(&self.on_gesture, Gesture::Changed(value)))
+            }
+            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let hovered = cursor.is_over(bounds);
+                if hovered == state.hovered {
+                    return None;
+                }
+                let was_hovered = state.hovered;
+                state.hovered = hovered;
+                if self.needs_hover_redraw(was_hovered, hovered) {
+                    Some(canvas::Action::request_redraw())
+                } else {
+                    None
+                }
+            }
+            iced::Event::Mouse(mouse::Event::CursorLeft) => {
+                if !state.hovered || state.dragging {
+                    state.hovered = false;
+                    return None;
+                }
+                state.hovered = false;
+                if self.needs_hover_redraw(true, false) {
+                    Some(canvas::Action::request_redraw())
+                } else {
+                    None
+                }
             }
             iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 if state.dragging =>
             {
                 state.dragging = false;
+                state.hovered = cursor.is_over(bounds);
                 Some(publish(&self.on_gesture, Gesture::Ended))
             }
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
@@ -323,28 +562,38 @@ where
         &self,
         state: &State,
         renderer: &Renderer,
-        _theme: &Theme,
+        _theme: &iced::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        // Size, track, and variant sit beside the value so swapping any rebuilds
-        // the mesh. The cache otherwise keeps it until the widget resizes.
-        let key = (
-            self.value.to_bits(),
-            self.size as u8,
-            self.track as u8,
-            self.variant as u8,
-        );
+        let status = self.status(state.hovered, state.dragging);
+        let style = (self.style_fn)(&self.theme, status);
+        let key = PaintKey {
+            value_bits: self.value.to_bits(),
+            size: self.size as u8,
+            track: self.track as u8,
+            variant: self.variant as u8,
+            status: status as u8,
+            painter: self.painter as usize,
+            style: style_key(style),
+        };
         if state.painted.get() != Some(key) {
             state.cache.clear();
             state.painted.set(Some(key));
         }
-        let value = self.value;
-        let size = self.size;
-        let track = self.track;
-        let variant = self.variant;
+        let metrics = self.size.metrics(&self.theme);
+        let paint_state = KnobPaintState {
+            value: self.value,
+            size: self.size,
+            track: self.track,
+            variant: self.variant,
+            status,
+            metrics,
+        };
+        let painter = self.painter;
+        let theme = self.theme;
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            paint(frame, value, size, track, variant);
+            painter(frame, bounds.size(), paint_state, &theme, style);
         });
         vec![geometry]
     }
@@ -392,49 +641,41 @@ fn finish_drag<Message>(
     Some(publish(on_gesture, Gesture::Ended))
 }
 
-fn paint(
+/// Default Tier 3 knob painter matching the Sonomori recessed Figma knob.
+pub fn recessed_knob_painter(
     frame: &mut canvas::Frame,
-    value: f32,
-    size: KnobSize,
-    track: Track,
-    variant: KnobVariant,
+    _bounds: Size,
+    state: KnobPaintState,
+    _theme: &Theme,
+    style: Style,
 ) {
-    let disabled = variant.is_disabled();
-    let metrics = size.metrics();
+    let metrics = state.metrics;
     let center = frame.center();
     let face_r = metrics.face * 0.5;
-    hole::paint(frame, center, metrics.hole);
-    let face_fill = if disabled {
-        Color {
-            r: PALETTE.knob_face.r * 0.86,
-            g: PALETTE.knob_face.g * 0.86,
-            b: PALETTE.knob_face.b * 0.86,
-            a: PALETTE.knob_face.a,
-        }
-    } else {
-        PALETTE.knob_face
-    };
-    let edge_color = if disabled {
-        Color {
-            a: 0.35,
-            ..PALETTE.knob_edge
-        }
-    } else {
-        PALETTE.knob_edge
-    };
-    frame.fill(&Path::circle(center, face_r), face_fill);
+    hole::paint(
+        frame,
+        center,
+        metrics.hole,
+        HoleColors {
+            hole: style.hole,
+            hole_light: style.hole_light,
+            hole_lip: style.hole_lip,
+            shadow: style.shadow,
+        },
+    );
+    frame.fill(&Path::circle(center, face_r), style.face);
     if metrics.face_stroke > 0.0 {
         let stroke_r = face_r - metrics.face_stroke * 0.5;
         if stroke_r > 0.0 {
             frame.stroke(
                 &Path::circle(center, stroke_r),
-                face_edge(center, face_r, metrics.face_stroke, edge_color),
+                face_edge(center, face_r, metrics.face_stroke, style.edge),
             );
         }
     }
-    paint_indicator(frame, center, metrics, sweep_angle(value), disabled);
-    match track {
-        Track::Ticks => paint_ticks(frame, center, metrics, value, disabled),
+    paint_indicator(frame, center, metrics, sweep_angle(state.value), style.mark);
+    match state.track {
+        Track::Ticks => paint_ticks(frame, center, metrics, state.value, style.tick, style.accent),
     }
 }
 
@@ -443,21 +684,13 @@ fn paint_indicator(
     center: Point,
     metrics: KnobMetrics,
     angle: f32,
-    disabled: bool,
+    mark: Color,
 ) {
     let length = metrics.indicator_length;
     let thick = metrics.indicator_thickness;
     if length <= 0.0 || thick <= 0.0 {
         return;
     }
-    let mark = if disabled {
-        Color {
-            a: 0.4,
-            ..PALETTE.muted
-        }
-    } else {
-        PALETTE.knob_mark
-    };
     frame.with_save(|frame| {
         frame.translate(Vector::new(center.x, center.y));
         frame.rotate(Radians(angle));
@@ -490,7 +723,7 @@ fn face_edge(center: Point, radius: f32, width: f32, edge: Color) -> Stroke<'sta
         style: canvas::Style::Gradient(canvas::Gradient::Linear(gradient)),
         width,
         line_cap: LineCap::Butt,
-        line_join: canvas::LineJoin::Miter,
+        line_join: LineJoin::Miter,
         line_dash: canvas::LineDash::default(),
     }
 }
@@ -500,7 +733,8 @@ fn paint_ticks(
     center: Point,
     metrics: KnobMetrics,
     value: f32,
-    locked: bool,
+    dim_color: Color,
+    lit_color: Color,
 ) {
     let inner = metrics.hole * 0.5 + metrics.tick_gap;
     let outer = inner + metrics.tick_length;
@@ -519,20 +753,6 @@ fn paint_ticks(
             }
         }
     });
-    let (dim_color, lit_color) = if locked {
-        (
-            Color {
-                a: 0.45,
-                ..PALETTE.tick
-            },
-            Color {
-                a: 0.5,
-                ..PALETTE.muted
-            },
-        )
-    } else {
-        (PALETTE.tick, PALETTE.accent)
-    };
     frame.stroke(&dim, tick_stroke(dim_color, metrics.tick_width));
     frame.stroke(&lit, tick_stroke(lit_color, metrics.tick_width));
 }
@@ -574,10 +794,13 @@ mod tests {
     use std::cell::RefCell;
 
     use nice_plug_iced::iced::widget::canvas::Program;
-    use nice_plug_iced::iced::{self, Point, Rectangle, mouse};
+    use nice_plug_iced::iced::{self, Point, Rectangle, Size, mouse};
 
-    use super::{Dial, Gesture, KnobSize, State, Track, drag_value, sweep_angle, tick_lit};
-    use crate::ui::iced::kit::tokens::{FINE_PER_PX, KNOB_SMALL};
+    use super::{
+        Dial, Gesture, KnobSize, KnobVariant, SWEEP, SWEEP_START, State, Track, default_style,
+        drag_value, recessed_knob_painter, sweep_angle, tick_lit,
+    };
+    use crate::kit::theme::{CAPTION_GAP, CAPTION_LINE, FINE_PER_PX, KNOB_SMALL, Theme, metrics_fit};
 
     fn bounds() -> Rectangle {
         Rectangle {
@@ -597,22 +820,32 @@ mod tests {
             value,
             size: KnobSize::Small,
             track: Track::Ticks,
-            variant: super::KnobVariant::Default,
+            variant: KnobVariant::Default,
             on_gesture: |gesture| {
                 seen.borrow_mut().push(gesture);
             },
+            theme: Theme::DEFAULT,
+            style_fn: default_style,
+            painter: recessed_knob_painter,
         }
+    }
+
+    fn press() -> iced::Event {
+        iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
     }
 
     #[test]
     fn a_disabled_knob_ignores_presses_and_drags() {
         let seen = RefCell::new(Vec::new());
         let mut d = dial(0.5, &seen);
-        d.variant = super::KnobVariant::Disabled;
+        d.variant = KnobVariant::Disabled;
         let mut state = State::default();
-        let rect = Rectangle::new(Point::ORIGIN, super::Size::new(50.0, 50.0));
+        let rect = Rectangle::new(Point::ORIGIN, Size::new(50.0, 50.0));
         let center = rect.center();
-        assert!(d.update(&mut state, &press(center.y), rect, at(center.x, center.y)).is_none());
+        assert!(
+            d.update(&mut state, &press(), rect, at(center.x, center.y))
+                .is_none()
+        );
         assert!(seen.borrow().is_empty());
         assert_eq!(
             d.mouse_interaction(&state, rect, at(center.x, center.y)),
@@ -620,16 +853,9 @@ mod tests {
         );
     }
 
-    fn press(y: f32) -> iced::Event {
-        let _ = y;
-        iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-    }
-
     #[test]
     fn the_readout_sits_under_the_disc_and_the_name_sits_above_it() {
-        use crate::ui::iced::kit::tokens::{CAPTION_GAP, CAPTION_LINE};
-
-        let disc = KnobSize::Small.metrics().diameter;
+        let disc = KnobSize::Small.metrics(&Theme::DEFAULT).diameter;
         let stack = CAPTION_LINE + CAPTION_GAP + disc + CAPTION_GAP + CAPTION_LINE;
         assert!(stack > disc);
         assert!(stack < disc * 2.0, "a knob card should stay one row tall");
@@ -637,13 +863,13 @@ mod tests {
 
     #[test]
     fn every_size_holds_its_ring() {
-        use super::metrics_fit;
+        let theme = Theme::DEFAULT;
         for size in [KnobSize::Small, KnobSize::Medium, KnobSize::Large] {
-            let metrics = size.metrics();
+            let metrics = size.metrics(&theme);
             assert!(metrics_fit(metrics), "{size:?} clips its ticks");
         }
-        assert!(KnobSize::Small.metrics().diameter < KnobSize::Medium.metrics().diameter);
-        assert!(KnobSize::Medium.metrics().diameter < KnobSize::Large.metrics().diameter);
+        assert!(KnobSize::Small.metrics(&theme).diameter < KnobSize::Medium.metrics(&theme).diameter);
+        assert!(KnobSize::Medium.metrics(&theme).diameter < KnobSize::Large.metrics(&theme).diameter);
     }
 
     #[test]
@@ -651,18 +877,18 @@ mod tests {
         let angle = sweep_angle(0.5);
         assert!(angle.cos().abs() < 1.0e-4);
         assert!(angle.sin() < -0.99);
-        assert!((sweep_angle(0.0) - super::SWEEP_START).abs() < 1.0e-5);
-        assert!((sweep_angle(1.0) - (super::SWEEP_START + super::SWEEP)).abs() < 1.0e-4);
+        assert!((sweep_angle(0.0) - SWEEP_START).abs() < 1.0e-5);
+        assert!((sweep_angle(1.0) - (SWEEP_START + SWEEP)).abs() < 1.0e-4);
     }
 
     #[test]
     fn drag_up_increases_and_fine_drag_stays_close() {
         let travel = KNOB_SMALL.travel;
-        let up = drag_value(0.4, 100.0, 100.0 - travel * 0.25, travel, false);
+        let up = drag_value(0.4, 100.0, 100.0 - travel * 0.25, travel, false, FINE_PER_PX);
         assert!((up - 0.65).abs() < 1.0e-4);
-        let down = drag_value(0.4, 100.0, 100.0 + travel, travel, false);
+        let down = drag_value(0.4, 100.0, 100.0 + travel, travel, false, FINE_PER_PX);
         assert_eq!(down, 0.0);
-        let fine = drag_value(0.4, 100.0, 90.0, travel, true);
+        let fine = drag_value(0.4, 100.0, 90.0, travel, true, FINE_PER_PX);
         assert!((fine - (0.4 + 10.0 * FINE_PER_PX)).abs() < 1.0e-5);
         assert!(fine - 0.4 < 0.05);
     }
@@ -684,7 +910,7 @@ mod tests {
         let dial = dial(0.4, &seen);
         let mut state = State::default();
         let bounds = bounds();
-        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        dial.update(&mut state, &press(), bounds, at(30.0, 40.0));
         assert_eq!(seen.borrow().as_slice(), &[Gesture::Started]);
         assert!(state.dragging);
         seen.borrow_mut().clear();
@@ -694,7 +920,7 @@ mod tests {
         dial.update(&mut state, &event, bounds, at(30.0, 16.0));
         match seen.borrow().as_slice() {
             [Gesture::Changed(value)] => {
-                let expect = drag_value(0.4, 40.0, 16.0, KNOB_SMALL.travel, false);
+                let expect = drag_value(0.4, 40.0, 16.0, KNOB_SMALL.travel, false, FINE_PER_PX);
                 assert!((value - expect).abs() < 1.0e-4);
             }
             other => panic!("expected a change, got {other:?}"),
@@ -706,7 +932,7 @@ mod tests {
         let seen = RefCell::new(Vec::new());
         let dial = dial(0.4, &seen);
         let mut state = State::default();
-        let action = dial.update(&mut state, &press(0.0), bounds(), at(0.0, 0.0));
+        let action = dial.update(&mut state, &press(), bounds(), at(0.0, 0.0));
         assert!(action.is_none());
         assert!(seen.borrow().is_empty());
         assert!(!state.dragging);
@@ -718,7 +944,7 @@ mod tests {
         let dial = dial(0.4, &seen);
         let mut state = State::default();
         let bounds = bounds();
-        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        dial.update(&mut state, &press(), bounds, at(30.0, 40.0));
         let mods = iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
             iced::keyboard::Modifiers::SHIFT,
         ));
@@ -730,7 +956,7 @@ mod tests {
         dial.update(&mut state, &event, bounds, at(30.0, 30.0));
         match seen.borrow().as_slice() {
             [Gesture::Changed(value)] => {
-                let expect = drag_value(0.4, 40.0, 30.0, KNOB_SMALL.travel, true);
+                let expect = drag_value(0.4, 40.0, 30.0, KNOB_SMALL.travel, true, FINE_PER_PX);
                 assert!((value - expect).abs() < 1.0e-4);
             }
             other => panic!("expected a fine change, got {other:?}"),
@@ -743,7 +969,7 @@ mod tests {
         let dial = dial(0.4, &seen);
         let mut state = State::default();
         let bounds = bounds();
-        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        dial.update(&mut state, &press(), bounds, at(30.0, 40.0));
         let escape = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
             modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -762,7 +988,7 @@ mod tests {
             iced::keyboard::Modifiers::COMMAND,
         ));
         dial.update(&mut state, &mods, bounds, at(30.0, 40.0));
-        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        dial.update(&mut state, &press(), bounds, at(30.0, 40.0));
         assert_eq!(seen.borrow().as_slice(), &[Gesture::Reset]);
         assert!(!state.dragging);
     }
@@ -783,7 +1009,7 @@ mod tests {
         assert!(!state.command);
         assert!(!state.fine);
         seen.borrow_mut().clear();
-        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        dial.update(&mut state, &press(), bounds, at(30.0, 40.0));
         assert_eq!(seen.borrow().as_slice(), &[Gesture::Started]);
         assert!(state.dragging);
     }
@@ -794,7 +1020,7 @@ mod tests {
         let dial = dial(0.4, &seen);
         let mut state = State::default();
         let bounds = bounds();
-        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        dial.update(&mut state, &press(), bounds, at(30.0, 40.0));
         seen.borrow_mut().clear();
 
         let left = iced::Event::Mouse(mouse::Event::CursorLeft);
@@ -803,8 +1029,6 @@ mod tests {
         assert!(state.dragging);
         assert!(seen.borrow().is_empty());
 
-        // Even when CursorLeft cleared the shell cursor to Unavailable in the
-        // same batch, CursorMoved still carries the pointer coordinates.
         let outside_unavailable = iced::Event::Mouse(mouse::Event::CursorMoved {
             position: Point::new(30.0, -20.0),
         });
@@ -816,7 +1040,7 @@ mod tests {
         );
         match seen.borrow().as_slice() {
             [Gesture::Changed(value)] => {
-                let expect = drag_value(0.4, 40.0, -20.0, KNOB_SMALL.travel, false);
+                let expect = drag_value(0.4, 40.0, -20.0, KNOB_SMALL.travel, false, FINE_PER_PX);
                 assert!((value - expect).abs() < 1.0e-4);
             }
             other => panic!("expected a change outside the window, got {other:?}"),
@@ -829,7 +1053,7 @@ mod tests {
         dial.update(&mut state, &outside_further, bounds, at(30.0, -50.0));
         match seen.borrow().as_slice() {
             [Gesture::Changed(value)] => {
-                let expect = drag_value(0.4, 40.0, -50.0, KNOB_SMALL.travel, false);
+                let expect = drag_value(0.4, 40.0, -50.0, KNOB_SMALL.travel, false, FINE_PER_PX);
                 assert!((value - expect).abs() < 1.0e-4);
             }
             other => panic!("expected continued change outside the window, got {other:?}"),
@@ -848,7 +1072,7 @@ mod tests {
         let dial = dial(0.4, &seen);
         let mut state = State::default();
         let bounds = bounds();
-        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        dial.update(&mut state, &press(), bounds, at(30.0, 40.0));
         seen.borrow_mut().clear();
 
         let focused = iced::Event::Window(iced::window::Event::Focused);
@@ -869,9 +1093,9 @@ mod tests {
         let dial = dial(0.4, &seen);
         let mut state = State::default();
         let bounds = bounds();
-        dial.update(&mut state, &press(0.0), bounds, at(30.0, 40.0));
+        dial.update(&mut state, &press(), bounds, at(30.0, 40.0));
         seen.borrow_mut().clear();
-        let action = dial.update(&mut state, &press(0.0), bounds, at(0.0, 0.0));
+        let action = dial.update(&mut state, &press(), bounds, at(0.0, 0.0));
         assert!(action.is_none());
         assert!(seen.borrow().is_empty());
         assert!(state.dragging);

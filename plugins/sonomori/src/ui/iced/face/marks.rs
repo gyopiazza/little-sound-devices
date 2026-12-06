@@ -4,12 +4,12 @@ use std::time::{Duration, Instant};
 
 use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::{self, Rectangle, Renderer, Theme};
+use ui::core::scene::{self, HAlign, VAlign};
 
 use crate::ui::{BadgeIcon, Color, Painter, Point, Rect};
 
 use super::motion::Live;
-use super::scene::{self, HAlign, VAlign};
-use super::{MARK_HASH, Message, mix};
+use super::{MARK_HASH, Message, icons, mix, ui_color};
 
 pub(super) fn scale_x(virtual_w: f32, bounds_w: f32, x: f32) -> f32 {
     if virtual_w > 0.0 {
@@ -625,7 +625,7 @@ fn record_marks(
                 let target = if well { bounds } else { content };
                 let x = target.x + scale_x(virtual_w, target.width, *x);
                 let w = scale_x(virtual_w, target.width, *w);
-                scene::quad(x, target.y + *y, w, *h, *radius, color);
+                scene::quad(x, target.y + *y, w, *h, *radius, ui_color(color));
             }
             Mark::Lines {
                 width,
@@ -652,7 +652,7 @@ fn record_marks(
                     content.y + *y,
                     content.width,
                     *size,
-                    *color,
+                    ui_color(*color),
                     HAlign::Center,
                     VAlign::Middle,
                     1.0,
@@ -681,7 +681,7 @@ fn record_marks(
                     (BADGE_FILL, BADGE_INK)
                 };
                 let half = BADGE_SIZE * 0.5;
-                scene::quad(cx - half, cy - half, BADGE_SIZE, BADGE_SIZE, half, fill);
+                scene::quad(cx - half, cy - half, BADGE_SIZE, BADGE_SIZE, half, ui_color(fill));
                 record_badge_glyph(cx, cy, *icon, ink);
             }
         }
@@ -690,19 +690,14 @@ fn record_marks(
 
 /// Paints a Phosphor badge glyph centered on the circular badge disc.
 fn record_badge_glyph(cx: f32, cy: f32, icon: BadgeIcon, ink: Color) {
-    let glyph = match icon {
-        BadgeIcon::Exclude => super::kit::Icon::Exclude,
-        BadgeIcon::Restore => super::kit::Icon::Restore,
-        BadgeIcon::Lock => super::kit::Icon::Lock,
-        BadgeIcon::Unlock => super::kit::Icon::Unlock,
-    };
-    scene::icon(cx, cy, BADGE_GLYPH * 0.86, glyph, ink);
+    scene::icon(cx, cy, BADGE_GLYPH * 0.86, icons::badge(icon), ui_color(ink));
 }
 
 fn record_stroke(x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
     let width = width.max(1.0);
     let dx = (x2 - x1).abs();
     let dy = (y2 - y1).abs();
+    let color = ui_color(color);
     if dx < 0.5 {
         let h = dy.max(width);
         scene::quad(x1 - width * 0.5, y1.min(y2), width, h, 0.0, color);

@@ -22,28 +22,25 @@ use nice_plug_iced::iced::{
     self, Element, Length, PollSubNotifier, Renderer, Subscription, Task, Theme,
 };
 use nice_plug_iced::{IcedNiceContext, PersistentState};
+use ui::core::param::{DragMem, SliderEvent, apply_slider};
+use ui::core::perf::PerfCounters;
+use ui::core::{drop as ui_drop, keys as ui_keys, overlay, scene};
+use ui::kit;
 
 use crate::editor::SonomoriEditor;
 use crate::session::Shared;
 use crate::ui::{
-    Breadth, Button, ButtonContent, ButtonShape, ButtonSize, Color, Icon, Point, Rect, Sense,
-    Surface,
+    Breadth, Button, ButtonContent, ButtonShape, ButtonSize, Color, Point, Rect, Sense, Surface,
 };
 
-use super::kit;
-
-mod drop;
+mod icons;
 mod knob;
 mod marks;
 mod motion;
-mod overlay;
 mod plate;
-mod scene;
-mod slider;
 
 use marks::{Mark, MarkPainter, marks_canvas};
-use motion::{Live, Meter};
-use slider::{DragMem, SliderEvent, apply_slider};
+use motion::{Live, Meter, SonomoriOverlay};
 
 const COLUMN_GAP: f32 = 5.0;
 const ROW_GAP: f32 = 8.0;
@@ -70,10 +67,6 @@ struct Counters {
     reuse: AtomicU64,
     built: AtomicU64,
     chrome: AtomicU64,
-    presents: AtomicU64,
-    present_hz: AtomicU64,
-    overlay: AtomicU64,
-    overlay_hz: AtomicU64,
 }
 
 static COUNTERS: Counters = Counters {
@@ -84,11 +77,9 @@ static COUNTERS: Counters = Counters {
     reuse: AtomicU64::new(0),
     built: AtomicU64::new(0),
     chrome: AtomicU64::new(0),
-    presents: AtomicU64::new(0),
-    present_hz: AtomicU64::new(0),
-    overlay: AtomicU64::new(0),
-    overlay_hz: AtomicU64::new(0),
 };
+
+static PERF: PerfCounters = PerfCounters::new();
 
 pub(super) struct Screen {
     editor: RefCell<PersistentState<SonomoriEditor>>,
@@ -96,6 +87,7 @@ pub(super) struct Screen {
     repaint: PollSubNotifier,
     chrome: Chrome,
     drop_key: Cell<usize>,
+    space_key: Cell<usize>,
 }
 
 struct Chrome {
@@ -109,6 +101,7 @@ struct Chrome {
     /// Consumed by the next canvas. The waveform sets one, each lane the other.
     pending_wave: Cell<Option<u32>>,
     pending_lane: Cell<Option<u16>>,
+    lane_cursor: Cell<u8>,
     ids: Cell<u32>,
     /// Fingerprint of each canvas, in paint order. A match counts as a reuse.
     /// The marks still go to the widget: the quad batch replays them every present.
@@ -123,7 +116,10 @@ struct Chrome {
 pub(super) enum Message {
     Press(u32),
     Poll,
-    DropAttached(usize),
+    WindowAttached {
+        drop_key: usize,
+        space_key: usize,
+    },
     Resized,
     Mods(iced::keyboard::Modifiers),
     Space,
@@ -162,16 +158,46 @@ impl Screen {
             repaint,
             chrome: Chrome::new(),
             drop_key: Cell::new(0),
+            space_key: Cell::new(0),
         };
         // The playhead clock is not an iced frame. Attach it once the view exists.
         let shared = screen.editor.borrow().shared();
-        overlay::prepare(shared.clone(), screen.repaint.clone());
+        overlay::prepare(
+            Box::new(SonomoriOverlay::new(shared.clone())),
+            screen.repaint.clone(),
+            Some(note_overlay),
+        );
+        let drop_shared = shared.clone();
+        let hover_shared = shared.clone();
+        let space_enabled = shared.clone();
+        let space_shared = shared;
         let drop_repaint = screen.repaint.clone();
+        let space_repaint = screen.repaint.clone();
         let task = iced::window::run(iced::window::Id::unique(), move |window| {
             overlay::attach(window);
-            drop::attach(window, shared.clone(), drop_repaint.clone())
+            let drop_key = ui_drop::attach_with_hover(
+                window,
+                |ext| {
+                    crate::sample::IMPORT_EXTENSIONS
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+                },
+                move |path| drop_shared.push_dropped_file(path),
+                move |hovered| hover_shared.set_drag_hover(hovered),
+                drop_repaint.clone(),
+            );
+            let space_key = ui_keys::attach_space(
+                window,
+                move || space_enabled.standalone.load(Ordering::Relaxed),
+                move || space_shared.request_space_toggle(),
+                space_repaint.clone(),
+            );
+            (drop_key, space_key)
         })
-        .map(Message::DropAttached);
+        .map(|(drop_key, space_key)| Message::WindowAttached {
+            drop_key,
+            space_key,
+        });
         (screen, task)
     }
 
@@ -179,7 +205,13 @@ impl Screen {
         match message {
             Message::Press(id) => self.chrome.pressed.set(Some(id)),
             Message::Poll => {}
-            Message::DropAttached(key) => self.drop_key.set(key),
+            Message::WindowAttached {
+                drop_key,
+                space_key,
+            } => {
+                self.drop_key.set(drop_key);
+                self.space_key.set(space_key);
+            }
             Message::Resized => self.ctx.sync_window_size(),
             Message::Mods(mods) => {
                 self.chrome.shift.set(mods.shift());
@@ -192,7 +224,13 @@ impl Screen {
             }
             Message::Slider(event) => {
                 if let Some(gui) = self.editor.borrow().gui() {
-                    apply_slider(&gui, &self.chrome, event);
+                    apply_slider(
+                        &gui,
+                        &self.chrome.drag,
+                        self.chrome.shift.get(),
+                        self.chrome.command.get(),
+                        event,
+                    );
                 }
             }
             Message::Knob(event) => {
@@ -249,7 +287,7 @@ impl Screen {
                     .width(Length::Fill)
                     .height(Length::Shrink)
                     .into(),
-                kit::panel(column(pattern).spacing(COLUMN_GAP).width(Length::Fill)),
+                kit::panel(column(pattern).spacing(COLUMN_GAP).width(Length::Fill)).into(),
                 container(controls)
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -267,7 +305,7 @@ impl Screen {
         self.note_frame(started);
         // Shapes and labels record during draw. The host flushes chrome quads,
         // cached labels, and the playhead layer.
-        scene::host(root)
+        scene::root(root.into(), Some(note_present))
     }
 
     fn rebuild_top(&self) -> El<'static> {
@@ -298,8 +336,8 @@ impl Screen {
             self.repaint.notify();
         }
         column([
-            kit::panel(toolbar.into_column()),
-            kit::panel(wave.into_column()),
+            kit::panel(toolbar.into_column()).into(),
+            kit::panel(wave.into_column()).into(),
         ])
         .spacing(kit::SPACE.gap)
         .width(Length::Fill)
@@ -361,54 +399,24 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        drop::shutdown(self.drop_key.get());
+        ui_keys::shutdown(self.space_key.get());
+        ui_drop::shutdown(self.drop_key.get());
         overlay::shutdown();
         self.editor.borrow_mut().detach_gui();
         write_stats();
     }
 }
 
-/// One present of the iced picture. The meter is the only canvas that
-/// counts, so a lane or a waveform draw is not a second frame.
+/// One present of the iced picture.
 pub(super) fn note_present() {
-    COUNTERS.presents.fetch_add(1, Ordering::Relaxed);
-    publish_rates();
+    PERF.record_present();
     maybe_write_stats();
 }
 
 /// One Core Animation tick of the playhead and meter. This is not a present.
 pub(super) fn note_overlay() {
-    COUNTERS.overlay.fetch_add(1, Ordering::Relaxed);
-    publish_rates();
+    PERF.record_overlay();
     maybe_write_stats();
-}
-
-fn publish_rates() {
-    static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    static WINDOW_START_MS: AtomicU64 = AtomicU64::new(0);
-    static WINDOW_PRESENTS: AtomicU64 = AtomicU64::new(0);
-    static WINDOW_OVERLAY: AtomicU64 = AtomicU64::new(0);
-    let origin = ORIGIN.get_or_init(Instant::now);
-    let now_ms = origin.elapsed().as_millis() as u64;
-    let start = WINDOW_START_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(start) < 1_000 {
-        return;
-    }
-    if WINDOW_START_MS
-        .compare_exchange(start, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    let seconds = (now_ms - start).max(1) as f64 / 1_000.0;
-    let presents = COUNTERS.presents.load(Ordering::Relaxed);
-    let previous_presents = WINDOW_PRESENTS.swap(presents, Ordering::Relaxed);
-    let present_hz = (presents.saturating_sub(previous_presents) as f64 / seconds).round() as u64;
-    COUNTERS.present_hz.store(present_hz, Ordering::Relaxed);
-    let overlays = COUNTERS.overlay.load(Ordering::Relaxed);
-    let previous_overlays = WINDOW_OVERLAY.swap(overlays, Ordering::Relaxed);
-    let overlay_hz = (overlays.saturating_sub(previous_overlays) as f64 / seconds).round() as u64;
-    COUNTERS.overlay_hz.store(overlay_hz, Ordering::Relaxed);
 }
 
 fn maybe_write_stats() {
@@ -438,6 +446,7 @@ fn write_stats() {
     let views = COUNTERS.views.load(Ordering::Relaxed);
     let nanos = COUNTERS.view_ns.load(Ordering::Relaxed);
     let mean = if views == 0 { 0 } else { nanos / views };
+    let perf = PERF.snapshot();
     let body = format!(
         "views {views}\nview_ns_mean {mean}\ngeom_hits {}\ngeom_misses {}\nmark_reuse {}\nmark_build {}\nchrome_rebuilds {}\npresents {}\npresent_hz {}\noverlay {}\noverlay_hz {}\n",
         COUNTERS.hits.load(Ordering::Relaxed),
@@ -445,10 +454,10 @@ fn write_stats() {
         COUNTERS.reuse.load(Ordering::Relaxed),
         COUNTERS.built.load(Ordering::Relaxed),
         COUNTERS.chrome.load(Ordering::Relaxed),
-        COUNTERS.presents.load(Ordering::Relaxed),
-        COUNTERS.present_hz.load(Ordering::Relaxed),
-        COUNTERS.overlay.load(Ordering::Relaxed),
-        COUNTERS.overlay_hz.load(Ordering::Relaxed),
+        perf.presents,
+        perf.present_hz,
+        perf.overlay,
+        perf.overlay_hz,
     );
     let tmp = format!("{path}.tmp");
     if std::fs::write(&tmp, body).is_ok() {
@@ -513,6 +522,7 @@ impl Chrome {
             wants_frame: Cell::new(false),
             pending_wave: Cell::new(None),
             pending_lane: Cell::new(None),
+            lane_cursor: Cell::new(0),
             ids: Cell::new(0),
             slots: RefCell::new(Vec::new()),
             slot_cursor: Cell::new(0),
@@ -528,6 +538,7 @@ impl Chrome {
         self.wants_frame.set(false);
         self.pending_wave.set(None);
         self.pending_lane.set(None);
+        self.lane_cursor.set(0);
         #[cfg(test)]
         self.log.borrow_mut().clear();
     }
@@ -689,9 +700,9 @@ impl Surface for Face<'_> {
         self.chrome.note_button(spec.shape, spec.size);
         let content = match spec.content {
             ButtonContent::Text(label) => kit::ButtonContent::Text(label.to_owned()),
-            ButtonContent::Icon(icon) => kit::ButtonContent::Icon(map_icon(icon)),
+            ButtonContent::Icon(icon) => kit::ButtonContent::Icon(icons::icon(icon)),
             ButtonContent::IconText(icon, label) => {
-                kit::ButtonContent::IconText(map_icon(icon), label.to_owned())
+                kit::ButtonContent::IconText(icons::icon(icon), label.to_owned())
             }
         };
         let shape = match spec.shape {
@@ -702,14 +713,10 @@ impl Surface for Face<'_> {
             ButtonSize::Regular => kit::ButtonSize::Regular,
             ButtonSize::Tiny => kit::ButtonSize::Tiny,
         };
-        self.push(kit::button(
-            content,
-            shape,
-            size,
-            spec.enabled,
-            spec.active,
-            move || Message::Press(id),
-        ));
+        self.push(
+            kit::button(content, shape, size, spec.active, Message::Press(id))
+                .enabled(spec.enabled),
+        );
         pressed
     }
 
@@ -890,9 +897,12 @@ impl Surface for Face<'_> {
                 frames,
             })
         } else if let Some(steps) = self.chrome.pending_lane.take() {
+            let index = self.chrome.lane_cursor.get();
+            self.chrome.lane_cursor.set(index.wrapping_add(1));
             Some(Live::Lane {
                 shared: self.shared.clone(),
                 steps,
+                index,
             })
         } else {
             None
@@ -924,15 +934,13 @@ impl Face<'_> {
     }
 }
 
-fn map_icon(icon: Icon) -> kit::Icon {
-    match icon {
-        Icon::Play => kit::Icon::Play,
-        Icon::Stop => kit::Icon::Stop,
-        Icon::Import => kit::Icon::Import,
-        Icon::Randomize => kit::Icon::Randomize,
-        Icon::Undo => kit::Icon::Undo,
-        Icon::Save => kit::Icon::Save,
-        Icon::Load => kit::Icon::Load,
+#[inline(always)]
+pub(super) fn ui_color(c: Color) -> ui::Color {
+    ui::Color {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
     }
 }
 
@@ -985,11 +993,12 @@ mod tests {
     use crate::params::SonomoriParams;
     use crate::session::{Shared, Snapshot};
 
-    use super::super::kit::Gesture;
+    use ui::Gesture;
+    use ui::core::param::{SliderEvent, apply_slider};
+
     use super::Chrome;
     use super::knob::{self, Msg as KnobMsg};
     use super::marks::{scale_x, unscale_x};
-    use super::slider::{SliderEvent, apply_slider};
 
     fn render_editor(editor: &mut SonomoriEditor, chrome: &Chrome) {
         chrome.begin_frame();
@@ -1111,7 +1120,13 @@ mod tests {
 
     impl Fixture {
         fn slide(&self, event: SliderEvent) {
-            apply_slider(&self.gui, &self.chrome, event);
+            apply_slider(
+                &self.gui,
+                &self.chrome.drag,
+                self.chrome.shift.get(),
+                self.chrome.command.get(),
+                event,
+            );
         }
 
         fn turn(&self, event: KnobMsg) {

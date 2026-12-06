@@ -1,28 +1,64 @@
-//! Drag-and-drop audio import for the editor window (standalone and DAW).
+//! Native file drag-and-drop for plugin editor windows (standalone and DAW).
 //!
 //! `iced_baseview` ignores `baseview`'s drag events, so on macOS we attach
 //! `NSDraggingDestination` handlers directly to this view instance's unique
 //! `BaseviewNSView_*` class. Both direct file URLs (Finder, DAW browsers) and
 //! `NSFilePromiseReceiver` drags (DAW arrangement/session clips) are supported.
 
+use std::path::PathBuf;
+
 use nice_plug_iced::iced::PollSubNotifier;
 use nice_plug_iced::iced::window::Window;
 
-use crate::session::Shared;
+/// Attach drag-and-drop handlers to `window`.
+///
+/// - `accept_ext` receives the file extension (without leading dot) and returns
+///   `true` if the file should be accepted.
+/// - `on_drop` is called with the dropped (or promised) file path.
+/// - `repaint` is notified after a drop completes.
+///
+/// Returns an opaque key to pass to [`shutdown`] when the editor closes, or `0`
+/// if drag-and-drop could not be attached (including on non-macOS targets).
+pub fn attach<F, C>(
+    window: &dyn Window,
+    accept_ext: F,
+    on_drop: C,
+    repaint: PollSubNotifier,
+) -> usize
+where
+    F: Fn(&str) -> bool + Send + Sync + 'static,
+    C: Fn(PathBuf) + Send + Sync + 'static,
+{
+    attach_with_hover(window, accept_ext, on_drop, |_| {}, repaint)
+}
 
-pub(super) fn attach(window: &dyn Window, shared: Shared, repaint: PollSubNotifier) -> usize {
+/// Like [`attach`], also invoking `on_hover(bool)` when an accepted drag enters
+/// or leaves the editor window.
+pub fn attach_with_hover<F, C, H>(
+    window: &dyn Window,
+    accept_ext: F,
+    on_drop: C,
+    on_hover: H,
+    repaint: PollSubNotifier,
+) -> usize
+where
+    F: Fn(&str) -> bool + Send + Sync + 'static,
+    C: Fn(PathBuf) + Send + Sync + 'static,
+    H: Fn(bool) + Send + Sync + 'static,
+{
     #[cfg(target_os = "macos")]
     {
-        mac::attach(window, shared, repaint)
+        mac::attach(window, accept_ext, on_drop, on_hover, repaint)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (window, shared, repaint);
+        let _ = (window, accept_ext, on_drop, on_hover, repaint);
         0
     }
 }
 
-pub(super) fn shutdown(key: usize) {
+/// Detach drag-and-drop handlers registered for `key`.
+pub fn shutdown(key: usize) {
     #[cfg(target_os = "macos")]
     mac::shutdown(key);
     #[cfg(not(target_os = "macos"))]
@@ -34,8 +70,9 @@ mod mac {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::ptr::NonNull;
+    use std::sync::Arc;
 
     use block2::RcBlock;
     use objc2::ffi::{class_replaceMethod, object_getClass};
@@ -51,11 +88,17 @@ mod mac {
     };
     use raw_window_handle::RawWindowHandle;
 
-    use super::{PollSubNotifier, Shared};
-    use crate::sample::is_supported_extension;
+    use super::{PollSubNotifier, Window};
+
+    type AcceptFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+    type DropFn = Arc<dyn Fn(PathBuf) + Send + Sync>;
+    type HoverFn = Arc<dyn Fn(bool) + Send + Sync>;
 
     struct Target {
-        shared: Shared,
+        accept_ext: AcceptFn,
+        on_drop: DropFn,
+        on_hover: HoverFn,
+        hovered: bool,
         repaint: PollSubNotifier,
         queue: Retained<NSOperationQueue>,
     }
@@ -64,18 +107,25 @@ mod mac {
         static TARGETS: RefCell<HashMap<usize, Target>> = RefCell::new(HashMap::new());
     }
 
-    pub(super) fn attach(
-        window: &dyn super::Window,
-        shared: Shared,
+    pub(super) fn attach<F, C, H>(
+        window: &dyn Window,
+        accept_ext: F,
+        on_drop: C,
+        on_hover: H,
         repaint: PollSubNotifier,
-    ) -> usize {
+    ) -> usize
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+        C: Fn(PathBuf) + Send + Sync + 'static,
+        H: Fn(bool) + Send + Sync + 'static,
+    {
         let Some(view) = ns_view(window) else {
             return 0;
         };
         let key = Retained::as_ptr(&view) as usize;
 
         // Register file URLs, legacy filename lists, and file promises (used by
-        // macOS DAWs when dragging audio clips from tracks or session slots).
+        // macOS DAWs when dragging clips from tracks or session slots).
         let mut types: Vec<Retained<NSString>> = Vec::new();
         unsafe {
             types.push(Retained::from(NSPasteboardTypeFileURL));
@@ -132,7 +182,10 @@ mod mac {
             map.borrow_mut().insert(
                 key,
                 Target {
-                    shared,
+                    accept_ext: Arc::new(accept_ext),
+                    on_drop: Arc::new(on_drop),
+                    on_hover: Arc::new(on_hover),
+                    hovered: false,
                     repaint,
                     queue,
                 },
@@ -145,14 +198,15 @@ mod mac {
         if key == 0 {
             return;
         }
-        TARGETS.with(|map| {
-            if let Some(target) = map.borrow_mut().remove(&key) {
-                target.shared.set_drag_hover(false);
-            }
-        });
+        let removed = TARGETS.with(|map| map.borrow_mut().remove(&key));
+        if let Some(target) = removed
+            && target.hovered
+        {
+            (target.on_hover)(false);
+        }
     }
 
-    fn ns_view(window: &dyn super::Window) -> Option<Retained<NSView>> {
+    fn ns_view(window: &dyn Window) -> Option<Retained<NSView>> {
         let handle = window.window_handle().ok()?;
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
             return None;
@@ -161,24 +215,41 @@ mod mac {
         unsafe { Retained::retain(ptr) }
     }
 
+    fn accept_fn(key: usize) -> Option<AcceptFn> {
+        TARGETS.with(|map| map.borrow().get(&key).map(|t| t.accept_ext.clone()))
+    }
+
     fn set_hover(key: usize, hovered: bool) {
-        TARGETS.with(|map| {
-            let map = map.borrow();
-            if let Some(target) = map.get(&key) {
-                let was = target.shared.drag_hover();
-                if was != hovered {
-                    target.shared.set_drag_hover(hovered);
-                    target.repaint.notify();
-                }
+        let changed = TARGETS.with(|map| {
+            let mut map = map.borrow_mut();
+            let target = map.get_mut(&key)?;
+            if target.hovered == hovered {
+                return None;
             }
+            target.hovered = hovered;
+            Some((target.on_hover.clone(), target.repaint.clone()))
         });
+        if let Some((on_hover, repaint)) = changed {
+            on_hover(hovered);
+            repaint.notify();
+        }
     }
 
-    fn accepts_pasteboard(pasteboard: &NSPasteboard) -> bool {
-        extract_audio_path(pasteboard).is_some() || find_audio_promise(pasteboard).is_some()
+    fn path_accepted(path: &Path, accept_ext: &dyn Fn(&str) -> bool) -> bool {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(accept_ext)
     }
 
-    fn extract_audio_path(pasteboard: &NSPasteboard) -> Option<PathBuf> {
+    fn accepts_pasteboard(pasteboard: &NSPasteboard, accept_ext: &dyn Fn(&str) -> bool) -> bool {
+        extract_accepted_path(pasteboard, accept_ext).is_some()
+            || find_accepted_promise(pasteboard, accept_ext).is_some()
+    }
+
+    fn extract_accepted_path(
+        pasteboard: &NSPasteboard,
+        accept_ext: &dyn Fn(&str) -> bool,
+    ) -> Option<PathBuf> {
         if let Some(items) = pasteboard.pasteboardItems() {
             for i in 0..items.count() {
                 let item = items.objectAtIndex(i);
@@ -189,7 +260,7 @@ mod mac {
                     && let Some(path_str) = file_url.path()
                 {
                     let path = PathBuf::from(path_str.to_string());
-                    if is_supported_extension(&path) {
+                    if path_accepted(&path, accept_ext) {
                         return Some(path);
                     }
                 }
@@ -204,7 +275,7 @@ mod mac {
                 let elem = array.objectAtIndex(i);
                 if let Ok(path_str) = elem.downcast::<NSString>() {
                     let path = PathBuf::from(path_str.to_string());
-                    if is_supported_extension(&path) {
+                    if path_accepted(&path, accept_ext) {
                         return Some(path);
                     }
                 }
@@ -214,13 +285,16 @@ mod mac {
         None
     }
 
-    fn find_audio_promise(pasteboard: &NSPasteboard) -> Option<Retained<NSFilePromiseReceiver>> {
+    fn find_accepted_promise(
+        pasteboard: &NSPasteboard,
+        accept_ext: &dyn Fn(&str) -> bool,
+    ) -> Option<Retained<NSFilePromiseReceiver>> {
         let classes = NSArray::from_slice(&[NSFilePromiseReceiver::class()]);
         let objects = unsafe { pasteboard.readObjectsForClasses_options(&classes, None) }?;
         for i in 0..objects.count() {
             let obj = objects.objectAtIndex(i);
             if let Ok(receiver) = obj.downcast::<NSFilePromiseReceiver>()
-                && promise_looks_like_audio(&receiver)
+                && promise_accepted(&receiver, accept_ext)
             {
                 return Some(receiver);
             }
@@ -228,12 +302,15 @@ mod mac {
         None
     }
 
-    fn promise_looks_like_audio(receiver: &NSFilePromiseReceiver) -> bool {
+    fn promise_accepted(
+        receiver: &NSFilePromiseReceiver,
+        accept_ext: &dyn Fn(&str) -> bool,
+    ) -> bool {
         let names = receiver.fileNames();
         if names.count() > 0 {
             for i in 0..names.count() {
                 let name = names.objectAtIndex(i).to_string();
-                if is_supported_extension(std::path::Path::new(&name)) {
+                if path_accepted(Path::new(&name), accept_ext) {
                     return true;
                 }
             }
@@ -244,17 +321,13 @@ mod mac {
         if types.count() > 0 {
             for i in 0..types.count() {
                 let uti = types.objectAtIndex(i).to_string().to_ascii_lowercase();
-                if uti.contains("audio")
-                    || uti.contains("wav")
-                    || uti.contains("aiff")
-                    || uti.contains("mp3")
-                    || uti.contains("mpeg")
-                    || uti.contains("flac")
-                    || uti.contains("ogg")
-                    || uti.contains("aac")
-                    || uti.contains("m4a")
-                    || uti == "public.data"
+                if uti == "public.data"
                     || uti == "public.item"
+                    || uti.contains("audio")
+                    || uti
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(accept_ext)
                 {
                     return true;
                 }
@@ -272,8 +345,9 @@ mod mac {
         sender: Option<&ProtocolObject<dyn NSDraggingInfo>>,
     ) -> NSDragOperation {
         let key = this as *const AnyObject as usize;
-        let accepted = sender
-            .map(|info| accepts_pasteboard(&info.draggingPasteboard()))
+        let accepted = accept_fn(key)
+            .zip(sender)
+            .map(|(accept, info)| accepts_pasteboard(&info.draggingPasteboard(), &*accept))
             .unwrap_or(false);
         set_hover(key, accepted);
         if accepted {
@@ -289,8 +363,9 @@ mod mac {
         sender: Option<&ProtocolObject<dyn NSDraggingInfo>>,
     ) -> NSDragOperation {
         let key = this as *const AnyObject as usize;
-        let accepted = sender
-            .map(|info| accepts_pasteboard(&info.draggingPasteboard()))
+        let accepted = accept_fn(key)
+            .zip(sender)
+            .map(|(accept, info)| accepts_pasteboard(&info.draggingPasteboard(), &*accept))
             .unwrap_or(false);
         set_hover(key, accepted);
         if accepted {
@@ -301,12 +376,14 @@ mod mac {
     }
 
     extern "C-unwind" fn prepare_for_drag_operation(
-        _this: &AnyObject,
+        this: &AnyObject,
         _sel: Sel,
         sender: Option<&ProtocolObject<dyn NSDraggingInfo>>,
     ) -> Bool {
-        let accepted = sender
-            .map(|info| accepts_pasteboard(&info.draggingPasteboard()))
+        let key = this as *const AnyObject as usize;
+        let accepted = accept_fn(key)
+            .zip(sender)
+            .map(|(accept, info)| accepts_pasteboard(&info.draggingPasteboard(), &*accept))
             .unwrap_or(false);
         Bool::new(accepted)
     }
@@ -319,23 +396,26 @@ mod mac {
         let key = this as *const AnyObject as usize;
         set_hover(key, false);
 
-        let Some(info) = sender else {
+        let (Some(accept), Some(info)) = (accept_fn(key), sender) else {
             return Bool::NO;
         };
         let pasteboard = info.draggingPasteboard();
 
-        if let Some(path) = extract_audio_path(&pasteboard) {
-            TARGETS.with(|map| {
-                if let Some(target) = map.borrow().get(&key) {
-                    target.shared.push_dropped_file(path);
-                    target.repaint.notify();
-                }
+        if let Some(path) = extract_accepted_path(&pasteboard, &*accept) {
+            let callbacks = TARGETS.with(|map| {
+                map.borrow()
+                    .get(&key)
+                    .map(|t| (t.on_drop.clone(), t.repaint.clone()))
             });
+            if let Some((on_drop, repaint)) = callbacks {
+                on_drop(path);
+                repaint.notify();
+            }
             return Bool::YES;
         }
 
-        if let Some(receiver) = find_audio_promise(&pasteboard) {
-            let dest_dir = std::env::temp_dir().join("sonomori-drops");
+        if let Some(receiver) = find_accepted_promise(&pasteboard, &*accept) {
+            let dest_dir = std::env::temp_dir().join("ui-drops");
             if std::fs::create_dir_all(&dest_dir).is_err() {
                 return Bool::NO;
             }
@@ -347,7 +427,7 @@ mod mac {
             let received = TARGETS.with(|map| {
                 let map = map.borrow();
                 let target = map.get(&key)?;
-                let shared = target.shared.clone();
+                let on_drop = target.on_drop.clone();
                 let repaint = target.repaint.clone();
                 let block = RcBlock::new(move |url: NonNull<NSURL>, err: *mut NSError| {
                     if !err.is_null() {
@@ -355,7 +435,7 @@ mod mac {
                     }
                     let url = unsafe { url.as_ref() };
                     if let Some(path_str) = url.path() {
-                        shared.push_dropped_file(PathBuf::from(path_str.to_string()));
+                        on_drop(PathBuf::from(path_str.to_string()));
                         repaint.notify();
                     }
                 });

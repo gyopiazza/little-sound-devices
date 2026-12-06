@@ -1,13 +1,15 @@
-//! Chrome, the waveform, the lanes, and the meter share one instanced quad
-//! draw. Labels share one cached text draw. While the window is still, the
-//! playhead and the meter move on Core Animation layers instead of this batch.
-//! The live quads are the same marks before that overlay is attached.
+//! Single instanced quad batch with hash-cached static text, live text, and
+//! vector icon layers.
 //!
-//! A cached mesh would sit in its own render pass and drop the present below
-//! 60 Hz on the retina window. A retained texture of the same shapes cost
-//! more CPU than uploading this quad batch.
+//! Chrome, waveforms, pattern lanes, and meters share one instanced quad draw.
+//! Labels and icons share hash-cached `canvas::Cache` layers so unchanged text
+//! or icons are never re-shaped or re-tessellated on unrelated repaints.
+//!
+//! Do not replace the quad batch with cached meshes or retained textures: both
+//! split render passes or cost more CPU than uploading this quad batch.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nice_plug_iced::iced::advanced::graphics::geometry::Renderer as _;
 use nice_plug_iced::iced::advanced::layout::{self, Layout};
@@ -21,21 +23,26 @@ use nice_plug_iced::iced::{
     Theme, Vector,
 };
 
-use crate::ui::Color;
+use super::color::Color;
+use super::icon::SvgIcon;
 
-use super::kit;
-use super::{El, Message, ink};
+const HASH_BASIS: u64 = 0xcbf29ce484222325;
+const HASH_PRIME: u64 = 0x100000001b3;
 
-#[derive(Clone, Copy)]
-pub(super) enum HAlign {
+#[inline(always)]
+fn hash_mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(HASH_PRIME)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HAlign {
     Left,
     Center,
     Right,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum VAlign {
-    #[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VAlign {
     Top,
     Middle,
 }
@@ -65,23 +72,23 @@ struct IconStamp {
     cx: f32,
     cy: f32,
     size: f32,
-    icon: kit::Icon,
+    icon: SvgIcon,
     color: Color,
 }
 
 struct Buffer {
     quads: Vec<QuadStamp>,
-    /// Playhead and waveform cursors. A later layer, painted above the batch.
+    /// Live overlay fallback marks painted in a later layer above the batch.
     live_quads: Vec<QuadStamp>,
-    /// Vector icon glyphs painted above the quad batch (slice badges).
+    /// Vector icon glyphs painted above the quad batch.
     icons: Vec<IconStamp>,
     texts: Vec<TextStamp>,
-    /// The meter readout. Kept out of `texts` so a moving level does not
-    /// prepare every other label again.
+    /// Live text (e.g. meter readout) kept out of `texts` so a moving value
+    /// does not re-prepare every other label.
     live_text: Vec<TextStamp>,
 }
 
-struct TextLayer {
+struct CachedLayers {
     cache: Cache,
     hash: Cell<u64>,
     live_cache: Cache,
@@ -89,6 +96,9 @@ struct TextLayer {
     icon_cache: Cache,
     icon_hash: Cell<u64>,
 }
+
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static SCENE: RefCell<Buffer> = RefCell::new(Buffer {
@@ -98,7 +108,7 @@ thread_local! {
         texts: Vec::with_capacity(64),
         live_text: Vec::with_capacity(2),
     });
-    static TEXT: RefCell<TextLayer> = RefCell::new(TextLayer {
+    static LAYERS: RefCell<CachedLayers> = RefCell::new(CachedLayers {
         cache: Cache::new(),
         hash: Cell::new(0),
         live_cache: Cache::new(),
@@ -108,17 +118,30 @@ thread_local! {
     });
 }
 
-pub(super) fn quad(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
+/// Clear all per-frame scene buffers before widgets draw.
+pub fn begin_frame() {
+    SCENE.with(|scene| {
+        let mut scene = scene.borrow_mut();
+        scene.quads.clear();
+        scene.live_quads.clear();
+        scene.icons.clear();
+        scene.texts.clear();
+        scene.live_text.clear();
+    });
+}
+
+/// Record a quad into the main single-batch layer.
+pub fn quad(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
     push_quad(QuadSlot::Chrome, x, y, w, h, radius, color);
 }
 
-/// A quad that must paint above the retained waveform and lane pictures.
-pub(super) fn live_quad(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
+/// Record a quad painted in a later layer above the main quad batch.
+pub fn live_quad(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
     push_quad(QuadSlot::Live, x, y, w, h, radius, color);
 }
 
-/// One vector icon glyph painted above the quad batch.
-pub(super) fn icon(cx: f32, cy: f32, size: f32, icon: kit::Icon, color: Color) {
+/// Record one vector icon glyph painted above the quad batch.
+pub fn icon(cx: f32, cy: f32, size: f32, icon: SvgIcon, color: Color) {
     SCENE.with(|scene| {
         scene.borrow_mut().icons.push(IconStamp {
             cx,
@@ -157,32 +180,9 @@ fn push_quad(slot: QuadSlot, x: f32, y: f32, w: f32, h: f32, radius: f32, color:
     });
 }
 
-pub(super) fn live_text(
-    x: f32,
-    y: f32,
-    max_width: f32,
-    size: f32,
-    color: Color,
-    align_x: HAlign,
-    align_y: VAlign,
-    line_height: f32,
-    text: &str,
-) {
-    push_text(
-        TextSlot::Live,
-        x,
-        y,
-        max_width,
-        size,
-        color,
-        align_x,
-        align_y,
-        line_height,
-        text,
-    );
-}
-
-pub(super) fn text(
+/// Record a static text label into the hash-cached text layer.
+#[allow(clippy::too_many_arguments)]
+pub fn text(
     x: f32,
     y: f32,
     max_width: f32,
@@ -207,11 +207,39 @@ pub(super) fn text(
     );
 }
 
+/// Record a frequently changing text label into the separate live-text cache.
+#[allow(clippy::too_many_arguments)]
+pub fn live_text(
+    x: f32,
+    y: f32,
+    max_width: f32,
+    size: f32,
+    color: Color,
+    align_x: HAlign,
+    align_y: VAlign,
+    line_height: f32,
+    text: &str,
+) {
+    push_text(
+        TextSlot::Live,
+        x,
+        y,
+        max_width,
+        size,
+        color,
+        align_x,
+        align_y,
+        line_height,
+        text,
+    );
+}
+
 enum TextSlot {
     Stable,
     Live,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_text(
     slot: TextSlot,
     x: f32,
@@ -247,30 +275,27 @@ fn push_text(
     });
 }
 
-fn begin() {
-    SCENE.with(|scene| {
-        let mut scene = scene.borrow_mut();
-        scene.quads.clear();
-        scene.live_quads.clear();
-        scene.icons.clear();
-        scene.texts.clear();
-        scene.live_text.clear();
-    });
+/// Cumulative `(hits, misses)` for the hash-cached text layers.
+pub fn cache_stats() -> (u64, u64) {
+    (
+        CACHE_HITS.load(Ordering::Relaxed),
+        CACHE_MISSES.load(Ordering::Relaxed),
+    )
 }
 
 fn hash_texts(texts: &[TextStamp]) -> u64 {
-    let mut hash = super::MARK_HASH;
+    let mut hash = HASH_BASIS;
     for stamp in texts {
-        hash = super::mix(hash, stamp.x.to_bits() as u64);
-        hash = super::mix(hash, stamp.y.to_bits() as u64);
-        hash = super::mix(hash, stamp.max_width.to_bits() as u64);
-        hash = super::mix(hash, stamp.size.to_bits() as u64);
-        hash = super::mix(hash, stamp.line_height.to_bits() as u64);
-        hash = super::mix(
+        hash = hash_mix(hash, stamp.x.to_bits() as u64);
+        hash = hash_mix(hash, stamp.y.to_bits() as u64);
+        hash = hash_mix(hash, stamp.max_width.to_bits() as u64);
+        hash = hash_mix(hash, stamp.size.to_bits() as u64);
+        hash = hash_mix(hash, stamp.line_height.to_bits() as u64);
+        hash = hash_mix(
             hash,
             u32::from_le_bytes([stamp.color.r, stamp.color.g, stamp.color.b, stamp.color.a]) as u64,
         );
-        hash = super::mix(
+        hash = hash_mix(
             hash,
             match stamp.align_x {
                 HAlign::Left => 1,
@@ -278,7 +303,7 @@ fn hash_texts(texts: &[TextStamp]) -> u64 {
                 HAlign::Right => 3,
             },
         );
-        hash = super::mix(
+        hash = hash_mix(
             hash,
             match stamp.align_y {
                 VAlign::Top => 1,
@@ -286,7 +311,7 @@ fn hash_texts(texts: &[TextStamp]) -> u64 {
             },
         );
         for byte in stamp.text.bytes() {
-            hash = super::mix(hash, byte as u64);
+            hash = hash_mix(hash, byte as u64);
         }
     }
     hash
@@ -309,7 +334,7 @@ fn emit(renderer: &mut Renderer, stamp: &QuadStamp, origin_x: f32, origin_y: f32
             shadow: Shadow::default(),
             snap: true,
         },
-        Background::Color(ink(stamp.color)),
+        Background::Color(stamp.color.into_iced()),
     );
 }
 
@@ -344,7 +369,7 @@ fn paint_text(frame: &mut canvas::Frame, origin_x: f32, origin_y: f32, stamp: &T
         content: stamp.text.clone(),
         position: Point::new(stamp.x - origin_x, stamp.y - origin_y),
         max_width: stamp.max_width,
-        color: ink(stamp.color),
+        color: stamp.color.into_iced(),
         size: Pixels(stamp.size),
         line_height: iced::widget::text::LineHeight::Relative(stamp.line_height),
         font: iced::Font::default(),
@@ -367,7 +392,6 @@ fn flush(renderer: &mut Renderer, bounds: Rectangle) {
         paint_labels(renderer, bounds, origin_x, origin_y);
         paint_icons(renderer, bounds, origin_x, origin_y);
     });
-    // The playhead is a later layer so it paints above the waveform quads.
     let has_live = SCENE.with(|scene| !scene.borrow().live_quads.is_empty());
     if has_live {
         renderer.with_layer(bounds, |renderer| {
@@ -387,7 +411,7 @@ fn paint_labels(renderer: &mut Renderer, bounds: Rectangle, origin_x: f32, origi
     let size = Size::new(bounds.width.max(1.0), bounds.height.max(1.0));
     let stable_hash = SCENE.with(|scene| hash_texts(&scene.borrow().texts));
     let live_hash = SCENE.with(|scene| hash_texts(&scene.borrow().live_text));
-    let (stable, live) = TEXT.with(|layer| {
+    let (stable, live) = LAYERS.with(|layer| {
         let layer = layer.borrow();
         note_text(&layer.hash, stable_hash, &layer.cache);
         note_text(&layer.live_hash, live_hash, &layer.live_cache);
@@ -409,22 +433,22 @@ fn paint_labels(renderer: &mut Renderer, bounds: Rectangle, origin_x: f32, origi
         });
         (stable, live)
     });
-    if stable_hash != super::MARK_HASH {
+    if stable_hash != HASH_BASIS {
         renderer.draw_geometry(stable);
     }
-    if live_hash != super::MARK_HASH {
+    if live_hash != HASH_BASIS {
         renderer.draw_geometry(live);
     }
 }
 
 fn hash_icons(icons: &[IconStamp], origin_x: f32, origin_y: f32) -> u64 {
-    let mut hash = super::MARK_HASH;
+    let mut hash = HASH_BASIS;
     for stamp in icons {
-        hash = super::mix(hash, (stamp.cx - origin_x).to_bits() as u64);
-        hash = super::mix(hash, (stamp.cy - origin_y).to_bits() as u64);
-        hash = super::mix(hash, stamp.size.to_bits() as u64);
-        hash = super::mix(hash, stamp.icon as u64);
-        hash = super::mix(
+        hash = hash_mix(hash, (stamp.cx - origin_x).to_bits() as u64);
+        hash = hash_mix(hash, (stamp.cy - origin_y).to_bits() as u64);
+        hash = hash_mix(hash, stamp.size.to_bits() as u64);
+        hash = hash_mix(hash, stamp.icon.id() as u64);
+        hash = hash_mix(
             hash,
             u32::from_le_bytes([stamp.color.r, stamp.color.g, stamp.color.b, stamp.color.a]) as u64,
         );
@@ -444,7 +468,7 @@ fn paint_icons(renderer: &mut Renderer, bounds: Rectangle, origin_x: f32, origin
         return;
     };
     let size = Size::new(bounds.width.max(1.0), bounds.height.max(1.0));
-    let geometry = TEXT.with(|layer| {
+    let geometry = LAYERS.with(|layer| {
         let layer = layer.borrow();
         if layer.icon_hash.get() != icon_hash {
             layer.icon_cache.clear();
@@ -454,12 +478,12 @@ fn paint_icons(renderer: &mut Renderer, bounds: Rectangle, origin_x: f32, origin
             SCENE.with(|scene| {
                 let scene = scene.borrow();
                 for stamp in &scene.icons {
-                    let path = kit::icon::path(
-                        stamp.icon,
+                    stamp.icon.paint(
+                        frame,
                         Point::new(stamp.cx - origin_x, stamp.cy - origin_y),
                         stamp.size,
+                        stamp.color.into_iced(),
                     );
-                    frame.fill(&path, ink(stamp.color));
                 }
             });
         })
@@ -471,29 +495,32 @@ fn note_text(stored: &Cell<u64>, hash: u64, cache: &Cache) {
     if stored.get() != hash {
         cache.clear();
         stored.set(hash);
-        super::COUNTERS
-            .misses
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     } else {
-        super::COUNTERS
-            .hits
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CACHE_HITS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Draws `content`, then the quads and labels those widgets recorded.
-pub(super) struct Host<'host> {
-    content: El<'host>,
+/// Root wrapper widget that clears per-frame scene buffers, draws `content`,
+/// flushes the single quad batch + cached text/icon layers, syncs the Core
+/// Animation overlay, and optionally notifies a present counter.
+pub struct SceneRoot<'a, Message> {
+    content: Element<'a, Message, Theme, Renderer>,
+    on_present: Option<fn()>,
 }
 
-pub(super) fn host<'host>(content: impl Into<El<'host>>) -> El<'host> {
-    Host {
-        content: content.into(),
+pub fn root<'a, Message: 'a>(
+    content: Element<'a, Message, Theme, Renderer>,
+    on_present: Option<fn()>,
+) -> Element<'a, Message, Theme, Renderer> {
+    SceneRoot {
+        content,
+        on_present,
     }
     .into()
 }
 
-impl Widget<Message, Theme, Renderer> for Host<'_> {
+impl<Message> Widget<Message, Theme, Renderer> for SceneRoot<'_, Message> {
     fn size(&self) -> Size<iced::Length> {
         self.content.as_widget().size()
     }
@@ -574,13 +601,16 @@ impl Widget<Message, Theme, Renderer> for Host<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        begin();
+        begin_frame();
         super::overlay::begin_frame();
         self.content
             .as_widget()
             .draw(tree, renderer, theme, style, layout, cursor, viewport);
         flush(renderer, layout.bounds());
         super::overlay::sync();
+        if let Some(on_present) = self.on_present {
+            on_present();
+        }
     }
 
     fn overlay<'a>(
@@ -597,8 +627,8 @@ impl Widget<Message, Theme, Renderer> for Host<'_> {
     }
 }
 
-impl<'host> From<Host<'host>> for El<'host> {
-    fn from(host: Host<'host>) -> Self {
-        Element::new(host)
+impl<'a, Message: 'a> From<SceneRoot<'a, Message>> for Element<'a, Message, Theme, Renderer> {
+    fn from(root: SceneRoot<'a, Message>) -> Self {
+        Element::new(root)
     }
 }

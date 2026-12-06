@@ -3,10 +3,9 @@
 
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::ParamPtr;
+use ui::core::param::{Gesture, begin, end, normalized, reset, restore, set_snapped};
 
-use super::super::kit::Gesture;
 use super::Chrome;
-use super::slider::{begin, end, normalized, reset, restore, set_snapped};
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::ui::iced) struct Msg {

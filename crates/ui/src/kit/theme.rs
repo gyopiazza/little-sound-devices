@@ -1,17 +1,15 @@
-//! Numbers and colors shared by the chrome widgets.
+//! Tier 1 — App-Wide Design Tokens and [`Theme`].
 //!
-//! A new control reads these instead of picking its own hex. The face still
-//! draws its own headings and the meter.
-//!
-//! Panel and knob colors are the Figma components `Panel` (`1:8`) and `Knob`
-//! (`1:60`). Floats are the paint values from the file, straight sRGB. The
-//! renderer premultiplies, so these stay unmultiplied.
+//! A new control reads these tokens via [`Theme`] instead of picking its own
+//! hex values or magic geometry numbers. Panel and knob defaults match the
+//! Figma components `Panel` (`1:8`) and `Knob` (`1:60`). Color floats are
+//! straight sRGB; the renderer premultiplies.
 
 use nice_plug_iced::iced::Color;
 
 /// Page, gap, and the padding inside a panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::ui::iced) struct Space {
+pub struct Space {
     pub page: f32,
     pub gap: f32,
     pub panel: f32,
@@ -20,7 +18,7 @@ pub(in crate::ui::iced) struct Space {
     pub control: f32,
 }
 
-pub(in crate::ui::iced) const SPACE: Space = Space {
+pub const SPACE: Space = Space {
     page: 1.0,
     gap: 1.0,
     panel: 10.0,
@@ -29,32 +27,46 @@ pub(in crate::ui::iced) const SPACE: Space = Space {
 
 /// Control name and readout, in pixels. One line, so a longer number cannot
 /// push the disc around.
-pub(in crate::ui::iced) const CAPTION_SIZE: f32 = 12.0;
-pub(in crate::ui::iced) const CAPTION_LINE: f32 = 16.0;
+pub const CAPTION_SIZE: f32 = 12.0;
+pub const CAPTION_LINE: f32 = 16.0;
 
 /// Clear pixels between the disc and a caption.
-pub(in crate::ui::iced) const CAPTION_GAP: f32 = 4.0;
+pub const CAPTION_GAP: f32 = 4.0;
 
-/// Corner radius of a panel. The Figma base rectangle is 10.
+/// Typography metrics for control captions.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Radii {
+pub struct Typography {
+    pub caption_size: f32,
+    pub caption_line: f32,
+    pub caption_gap: f32,
+}
+
+pub const TYPOGRAPHY: Typography = Typography {
+    caption_size: CAPTION_SIZE,
+    caption_line: CAPTION_LINE,
+    caption_gap: CAPTION_GAP,
+};
+
+/// Corner radius of a panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Radii {
     pub panel: f32,
 }
 
-pub(super) const RADII: Radii = Radii { panel: 5.0 };
+pub const RADII: Radii = Radii { panel: 5.0 };
 
 /// Inside stroke of a panel, in pixels.
-pub(super) const PANEL_STROKE: f32 = 1.0;
+pub const PANEL_STROKE: f32 = 1.0;
 
 /// Where the panel stroke has faded out, as a fraction of the card height.
 ///
 /// Figma linear stop on the base rectangle: opaque at the top, clear at
 /// `0.34134498` of the height. The rest of the stroke is invisible.
-pub(super) const PANEL_STROKE_FADE: f32 = 0.3413449823856354;
+pub const PANEL_STROKE_FADE: f32 = 0.3413449823856354;
 
 /// Colors. Straight sRGB.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::ui::iced) struct Palette {
+pub struct Palette {
     /// Window fill behind the panels.
     pub canvas: Color,
     /// Panel fill. Figma base `rgb(0.2, 0.2, 0.2)`.
@@ -83,7 +95,7 @@ pub(in crate::ui::iced) struct Palette {
     pub tick: Color,
 }
 
-pub(in crate::ui::iced) const PALETTE: Palette = Palette {
+pub const PALETTE: Palette = Palette {
     canvas: Color::from_rgba8(18, 18, 20, 1.0),
     surface: Color::from_rgb(0.2, 0.2, 0.2),
     panel_stroke: Color::from_rgb(0.2773505747318268, 0.2773505747318268, 0.2773505747318268),
@@ -113,14 +125,12 @@ pub(in crate::ui::iced) const PALETTE: Palette = Palette {
     tick: Color::from_rgba8(110, 110, 118, 1.0),
 };
 
-/// Full-scale drag, in pixels, and the shift-drag rate.
-///
-/// Shift matches the slider: `0.0015` of the normalized range per pixel.
-pub(super) const FINE_PER_PX: f32 = 0.0015;
+/// Shift-drag rate: normalized range per pixel.
+pub const FINE_PER_PX: f32 = 0.0015;
 
 /// Figma `Knob` component. The hole is the black disc. The face sits inside
 /// it. Dashes are not in the file; they are drawn outside the hole.
-pub(super) const FIGMA_HOLE: f32 = 299.0;
+pub const FIGMA_HOLE: f32 = 299.0;
 pub(super) const FIGMA_FACE: f32 = 271.0;
 pub(super) const FIGMA_FACE_STROKE: f32 = 3.0;
 pub(super) const FIGMA_INDICATOR_LENGTH: f32 = 60.0;
@@ -151,7 +161,7 @@ pub(super) const FIGMA_RING_GAP: f32 = 21.5;
 /// hole and our dashes. `diameter` includes that ring. `travel` is the
 /// vertical drag that covers the normalized range.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct KnobMetrics {
+pub struct KnobMetrics {
     pub diameter: f32,
     pub hole: f32,
     pub face: f32,
@@ -172,7 +182,7 @@ pub(super) struct KnobMetrics {
 /// Same 48 px footprint as the first small knob: a 28 px face, 17 dashes of
 /// 4×1 with a 2 px gap, and the short radial mark. The hole is 34 px, so the
 /// black ring is 3 px all the way around.
-pub(super) const KNOB_SMALL: KnobMetrics = KnobMetrics {
+pub const KNOB_SMALL: KnobMetrics = KnobMetrics {
     diameter: 48.0,
     hole: 34.0,
     face: 28.0,
@@ -188,10 +198,10 @@ pub(super) const KNOB_SMALL: KnobMetrics = KnobMetrics {
 };
 
 /// Half-scale of the Figma knob, with the medium dash set.
-pub(super) const KNOB_MEDIUM: KnobMetrics = scaled_knob(150.0, 25, 6.0, 1.5, 130.0);
+pub const KNOB_MEDIUM: KnobMetrics = scaled_knob(150.0, 25, 6.0, 1.5, 130.0);
 
 /// The Figma knob. The hole is 299 px. Our dashes sit in the 21.5 px gap.
-pub(super) const KNOB_LARGE: KnobMetrics = scaled_knob(FIGMA_HOLE, 31, 9.0, 2.0, 170.0);
+pub const KNOB_LARGE: KnobMetrics = scaled_knob(FIGMA_HOLE, 31, 9.0, 2.0, 170.0);
 
 const fn scaled_knob(
     hole: f32,
@@ -219,7 +229,7 @@ const fn scaled_knob(
     }
 }
 
-pub(super) const fn tick_outer(metrics: KnobMetrics) -> f32 {
+pub const fn tick_outer(metrics: KnobMetrics) -> f32 {
     metrics.hole * 0.5 + metrics.tick_gap + metrics.tick_length
 }
 
@@ -228,7 +238,7 @@ const fn diameter_for(hole: f32, tick_gap: f32, tick_length: f32) -> f32 {
 }
 
 /// The disc, the pip, and the tick ring all sit inside `diameter`.
-pub(super) const fn metrics_fit(metrics: KnobMetrics) -> bool {
+pub const fn metrics_fit(metrics: KnobMetrics) -> bool {
     let outer = tick_outer(metrics);
     let scale = metrics.hole / FIGMA_HOLE;
     let shadow = (FIGMA_SHADOW_OFFSET_Y + FIGMA_SHADOW_BLUR) * scale;
@@ -246,7 +256,7 @@ pub(super) const fn metrics_fit(metrics: KnobMetrics) -> bool {
 
 /// Geometry of one button size.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct ButtonMetrics {
+pub struct ButtonMetrics {
     pub ring: f32,
     pub face_stroke: f32,
     pub shadow_pad: f32,
@@ -261,23 +271,23 @@ pub(super) struct ButtonMetrics {
 
 /// Geometry of the kit button. Shares the small knob's 3 px black bezel and
 /// 1.5 px diagonal face bevel.
-pub(super) const BUTTON_RING: f32 = 3.0;
-pub(super) const BUTTON_FACE_STROKE: f32 = KNOB_SMALL.face_stroke;
+pub const BUTTON_RING: f32 = 3.0;
+pub const BUTTON_FACE_STROKE: f32 = KNOB_SMALL.face_stroke;
 /// Clear margin around a button's hole so its drop shadow and top lip never clip.
-pub(super) const BUTTON_SHADOW_PAD: f32 = 2.0;
+pub const BUTTON_SHADOW_PAD: f32 = 2.0;
 /// Outer hole diameter of the round button.
-pub(super) const BUTTON_ROUND_HOLE: f32 = 38.0;
+pub const BUTTON_ROUND_HOLE: f32 = 38.0;
 /// Outer hole height of the rectangular button.
-pub(super) const BUTTON_RECT_HOLE_HEIGHT: f32 = 30.0;
+pub const BUTTON_RECT_HOLE_HEIGHT: f32 = 30.0;
 /// Corner radius of the rectangular button's hole. The face radius shrinks by
 /// [`BUTTON_RING`] so both shapes stay concentric.
-pub(super) const BUTTON_RECT_RADIUS: f32 = 9.0;
-pub(super) const BUTTON_TEXT_SIZE: f32 = 12.5;
-pub(super) const BUTTON_ICON_SIZE: f32 = 13.0;
-pub(super) const BUTTON_ICON_GAP: f32 = 6.0;
-pub(super) const BUTTON_PAD_X: f32 = 10.0;
+pub const BUTTON_RECT_RADIUS: f32 = 9.0;
+pub const BUTTON_TEXT_SIZE: f32 = 12.5;
+pub const BUTTON_ICON_SIZE: f32 = 13.0;
+pub const BUTTON_ICON_GAP: f32 = 6.0;
+pub const BUTTON_PAD_X: f32 = 10.0;
 
-pub(super) const BUTTON_REGULAR: ButtonMetrics = ButtonMetrics {
+pub const BUTTON_REGULAR: ButtonMetrics = ButtonMetrics {
     ring: BUTTON_RING,
     face_stroke: BUTTON_FACE_STROKE,
     shadow_pad: BUTTON_SHADOW_PAD,
@@ -291,9 +301,8 @@ pub(super) const BUTTON_REGULAR: ButtonMetrics = ButtonMetrics {
 };
 
 /// Compact button variant for inline controls such as lane mute/solo toggles.
-/// Total footprint is 26×26 px (24 px hole + 1 px shadow pad each side),
-/// fitting inside a 30 px lane row with a 2 px gap between adjacent buttons.
-pub(super) const BUTTON_TINY: ButtonMetrics = ButtonMetrics {
+/// Total footprint is 26×26 px (24 px hole + 1 px shadow pad each side).
+pub const BUTTON_TINY: ButtonMetrics = ButtonMetrics {
     ring: 2.0,
     face_stroke: 1.0,
     shadow_pad: 1.0,
@@ -307,15 +316,54 @@ pub(super) const BUTTON_TINY: ButtonMetrics = ButtonMetrics {
 };
 
 /// Widget footprints, including [`BUTTON_SHADOW_PAD`].
-#[cfg(test)]
-pub(in crate::ui::iced) const BUTTON_ROUND_SIZE: f32 =
-    BUTTON_ROUND_HOLE + BUTTON_SHADOW_PAD * 2.0;
-#[cfg(test)]
-pub(in crate::ui::iced) const BUTTON_RECT_HEIGHT: f32 =
-    BUTTON_RECT_HOLE_HEIGHT + BUTTON_SHADOW_PAD * 2.0;
-#[cfg(test)]
-pub(in crate::ui::iced) const BUTTON_TINY_RECT_HEIGHT: f32 =
-    BUTTON_TINY.rect_hole_height + BUTTON_TINY.shadow_pad * 2.0;
+pub const BUTTON_ROUND_SIZE: f32 = BUTTON_ROUND_HOLE + BUTTON_SHADOW_PAD * 2.0;
+pub const BUTTON_RECT_HEIGHT: f32 = BUTTON_RECT_HOLE_HEIGHT + BUTTON_SHADOW_PAD * 2.0;
+pub const BUTTON_TINY_RECT_HEIGHT: f32 = BUTTON_TINY.rect_hole_height + BUTTON_TINY.shadow_pad * 2.0;
+
+/// Complete design-token theme for the widget kit.
+///
+/// Stored by value (`Copy`) in each widget, defaulting to [`Theme::DEFAULT`],
+/// and overridable per widget via `.theme(...)` or via the factory methods on
+/// [`Theme`] (`theme.panel(...)`, `theme.button(...)`, `theme.knob(...)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Theme {
+    pub palette: Palette,
+    pub space: Space,
+    pub radii: Radii,
+    pub typography: Typography,
+    pub panel_stroke: f32,
+    pub panel_stroke_fade: f32,
+    pub fine_per_px: f32,
+    pub knob_small: KnobMetrics,
+    pub knob_medium: KnobMetrics,
+    pub knob_large: KnobMetrics,
+    pub button_regular: ButtonMetrics,
+    pub button_tiny: ButtonMetrics,
+}
+
+impl Theme {
+    /// Default Sonomori dark hardware theme.
+    pub const DEFAULT: Self = Self {
+        palette: PALETTE,
+        space: SPACE,
+        radii: RADII,
+        typography: TYPOGRAPHY,
+        panel_stroke: PANEL_STROKE,
+        panel_stroke_fade: PANEL_STROKE_FADE,
+        fine_per_px: FINE_PER_PX,
+        knob_small: KNOB_SMALL,
+        knob_medium: KNOB_MEDIUM,
+        knob_large: KNOB_LARGE,
+        button_regular: BUTTON_REGULAR,
+        button_tiny: BUTTON_TINY,
+    };
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -324,8 +372,13 @@ mod tests {
         BUTTON_RING, BUTTON_ROUND_HOLE, BUTTON_SHADOW_PAD, BUTTON_TINY, FIGMA_FACE,
         FIGMA_FACE_STROKE, FIGMA_HOLE, FIGMA_INDICATOR_DISTANCE, FIGMA_INDICATOR_LENGTH,
         FIGMA_INDICATOR_THICKNESS, FIGMA_RING_GAP, FIGMA_SHADOW_BLUR, FIGMA_SHADOW_OFFSET_Y,
-        KNOB_LARGE, KNOB_MEDIUM, KNOB_SMALL, metrics_fit,
+        KNOB_LARGE, KNOB_MEDIUM, KNOB_SMALL, Theme, metrics_fit,
     };
+
+    #[test]
+    fn default_theme_matches_const_default() {
+        assert_eq!(Theme::default(), Theme::DEFAULT);
+    }
 
     #[test]
     fn the_three_sizes_grow_and_each_holds_its_ring() {
@@ -404,9 +457,7 @@ mod tests {
             }
             assert!(metrics.rect_radius > metrics.ring);
         }
-        assert!(
-            BUTTON_TINY.rect_hole_height + BUTTON_TINY.shadow_pad * 2.0
-                <= crate::editor::LANE_HEIGHT
-        );
+        // Tiny button fits comfortably within a 30 px inline lane row.
+        assert!(BUTTON_TINY.rect_hole_height + BUTTON_TINY.shadow_pad * 2.0 <= 30.0);
     }
 }

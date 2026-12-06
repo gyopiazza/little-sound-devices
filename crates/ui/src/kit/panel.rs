@@ -3,6 +3,9 @@
 //! The stroke is what gives the card its height: solid along the top edge,
 //! gone partway down the sides. Both layers are quads, so the card stays in
 //! the same draw as the rest of the chrome.
+//!
+//! Supports Tier 1 theming via [`Panel::theme`] and Tier 2 per-widget style
+//! overrides via [`Panel::style`].
 
 use nice_plug_iced::iced::advanced::layout::{self, Layout};
 use nice_plug_iced::iced::advanced::overlay;
@@ -12,59 +15,115 @@ use nice_plug_iced::iced::advanced::{Clipboard, Shell};
 use nice_plug_iced::iced::alignment;
 use nice_plug_iced::iced::widget::container;
 use nice_plug_iced::iced::{
-    self, Background, Border, Element, Event, Length, Padding, Radians, Rectangle, Renderer,
-    Shadow, Size, Theme, Vector,
+    self, Background, Border, Color, Element, Event, Length, Padding, Radians, Rectangle, Renderer,
+    Shadow, Size, Vector,
 };
 
-use super::tokens::{PALETTE, PANEL_STROKE, PANEL_STROKE_FADE, RADII, SPACE};
+use super::theme::Theme;
 
-/// Wraps `content` in a panel that fills the width and pads by [`SPACE`].
-pub(in crate::ui::iced) fn panel<'a, Message>(
-    content: impl Into<Element<'a, Message, Theme, Renderer>>,
-) -> Element<'a, Message, Theme, Renderer>
-where
-    Message: 'a,
-{
-    Panel::new(content).into()
+/// Visual style of a [`Panel`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Style {
+    pub background: Color,
+    pub stroke_color: Color,
+    pub stroke_width: f32,
+    pub stroke_fade: f32,
+    pub radius: f32,
+}
+
+/// Default panel style derived from a [`Theme`].
+pub fn default_style(theme: &Theme) -> Style {
+    Style {
+        background: theme.palette.surface,
+        stroke_color: theme.palette.panel_stroke,
+        stroke_width: theme.panel_stroke,
+        stroke_fade: theme.panel_stroke_fade,
+        radius: theme.radii.panel,
+    }
+}
+
+/// Wraps `content` in a panel that fills the width and shrinks to content height.
+pub fn panel<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message, iced::Theme, Renderer>>,
+) -> Panel<'a, Message> {
+    Panel::new(content)
 }
 
 /// Wraps `content` in a panel with explicit width and height sizing for bento tiles.
-pub(in crate::ui::iced) fn panel_sized<'a, Message>(
-    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+pub fn panel_sized<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message, iced::Theme, Renderer>>,
     width: Length,
     height: Length,
-) -> Element<'a, Message, Theme, Renderer>
-where
-    Message: 'a,
-{
-    Panel {
-        content: content.into(),
-        width,
-        height,
-        padding: Padding::new(SPACE.panel),
-    }
-    .into()
+) -> Panel<'a, Message> {
+    Panel::new(content).width(width).height(height)
 }
 
-struct Panel<'a, Message> {
-    content: Element<'a, Message, Theme, Renderer>,
+enum StyleFn<'a> {
+    Default,
+    Custom(Box<dyn Fn(&Theme) -> Style + 'a>),
+}
+
+/// A rounded bento card widget with a top-fading inside stroke.
+pub struct Panel<'a, Message> {
+    content: Element<'a, Message, iced::Theme, Renderer>,
     width: Length,
     height: Length,
-    padding: Padding,
+    padding: Option<Padding>,
+    theme: Theme,
+    style: StyleFn<'a>,
 }
 
 impl<'a, Message> Panel<'a, Message> {
-    pub(super) fn new(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
+    pub fn new(content: impl Into<Element<'a, Message, iced::Theme, Renderer>>) -> Self {
         Self {
             content: content.into(),
             width: Length::Fill,
             height: Length::Shrink,
-            padding: Padding::new(SPACE.panel),
+            padding: None,
+            theme: Theme::DEFAULT,
+            style: StyleFn::Default,
+        }
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
+        self
+    }
+
+    pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
+        self.padding = Some(padding.into());
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    pub fn style(mut self, style: impl Fn(&Theme) -> Style + 'a) -> Self {
+        self.style = StyleFn::Custom(Box::new(style));
+        self
+    }
+
+    fn resolved_padding(&self) -> Padding {
+        self.padding
+            .unwrap_or_else(|| Padding::new(self.theme.space.panel))
+    }
+
+    fn resolved_style(&self) -> Style {
+        match &self.style {
+            StyleFn::Default => default_style(&self.theme),
+            StyleFn::Custom(f) => f(&self.theme),
         }
     }
 }
 
-impl<'a, Message> Widget<Message, Theme, Renderer> for Panel<'a, Message>
+impl<'a, Message> Widget<Message, iced::Theme, Renderer> for Panel<'a, Message>
 where
     Message: 'a,
 {
@@ -103,7 +162,7 @@ where
             self.height,
             f32::INFINITY,
             f32::INFINITY,
-            self.padding,
+            self.resolved_padding(),
             alignment::Horizontal::Left,
             alignment::Vertical::Top,
             |limits| self.content.as_widget_mut().layout(tree, renderer, limits),
@@ -172,7 +231,7 @@ where
         &self,
         tree: &Tree,
         renderer: &mut Renderer,
-        theme: &Theme,
+        theme: &iced::Theme,
         style: &renderer::Style,
         layout: Layout<'_>,
         cursor: iced::mouse::Cursor,
@@ -182,7 +241,7 @@ where
         let Some(_visible) = bounds.intersection(viewport) else {
             return;
         };
-        paint(renderer, bounds);
+        paint(renderer, bounds, self.resolved_style());
         self.content.as_widget().draw(
             tree,
             renderer,
@@ -201,7 +260,7 @@ where
         renderer: &Renderer,
         viewport: &Rectangle,
         translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, Renderer>> {
         self.content.as_widget_mut().overlay(
             tree,
             layout.children().next().unwrap(),
@@ -212,7 +271,7 @@ where
     }
 }
 
-impl<'a, Message> From<Panel<'a, Message>> for Element<'a, Message, Theme, Renderer>
+impl<'a, Message> From<Panel<'a, Message>> for Element<'a, Message, iced::Theme, Renderer>
 where
     Message: 'a,
 {
@@ -221,21 +280,21 @@ where
     }
 }
 
-fn paint(renderer: &mut Renderer, bounds: Rectangle) {
+fn paint(renderer: &mut Renderer, bounds: Rectangle, style: Style) {
     // The outer quad is the inside stroke composited over the fill. A
     // transparent stroke pixel has to show the fill, not the window, so the
     // gradient runs from the stroke color to the fill color. The inner quad
-    // then covers everything except that 1 px ring.
+    // then covers everything except that stroke ring.
     renderer.fill_quad(
-        rounded(bounds, RADII.panel),
-        Background::Gradient(iced::Gradient::Linear(panel_shell())),
+        rounded(bounds, style.radius),
+        Background::Gradient(iced::Gradient::Linear(panel_shell(style))),
     );
-    let Some(inner) = inner_fill(bounds) else {
+    let Some(inner) = inner_fill(bounds, style.stroke_width) else {
         return;
     };
     renderer.fill_quad(
-        rounded(inner, inner_radius()),
-        Background::Color(PALETTE.surface),
+        rounded(inner, inner_radius(style.radius, style.stroke_width)),
+        Background::Color(style.background),
     );
 }
 
@@ -250,8 +309,8 @@ fn rounded(bounds: Rectangle, radius: f32) -> renderer::Quad {
 
 /// The card with the stroke eaten out of it. A card thinner than the stroke
 /// keeps the shell only.
-pub(super) fn inner_fill(bounds: Rectangle) -> Option<Rectangle> {
-    let inset = PANEL_STROKE;
+pub(super) fn inner_fill(bounds: Rectangle, stroke_width: f32) -> Option<Rectangle> {
+    let inset = stroke_width.max(0.0);
     let width = bounds.width - inset * 2.0;
     let height = bounds.height - inset * 2.0;
     if width <= 0.0 || height <= 0.0 {
@@ -265,24 +324,25 @@ pub(super) fn inner_fill(bounds: Rectangle) -> Option<Rectangle> {
     })
 }
 
-pub(super) fn inner_radius() -> f32 {
-    (RADII.panel - PANEL_STROKE).max(0.0)
+pub(super) fn inner_radius(radius: f32, stroke_width: f32) -> f32 {
+    (radius - stroke_width.max(0.0)).max(0.0)
 }
 
-/// Top to bottom. Offset 0 is the stroke. By [`PANEL_STROKE_FADE`] it is the fill.
-pub(super) fn panel_shell() -> iced::gradient::Linear {
+/// Top to bottom. Offset 0 is the stroke. By `style.stroke_fade` it is the fill.
+pub(super) fn panel_shell(style: Style) -> iced::gradient::Linear {
+    let fade = style.stroke_fade.clamp(0.0, 1.0);
     iced::gradient::Linear::new(Radians(std::f32::consts::PI))
-        .add_stop(0.0, PALETTE.panel_stroke)
-        .add_stop(PANEL_STROKE_FADE, PALETTE.surface)
-        .add_stop(1.0, PALETTE.surface)
+        .add_stop(0.0, style.stroke_color)
+        .add_stop(fade, style.background)
+        .add_stop(1.0, style.background)
 }
 
 #[cfg(test)]
 mod tests {
     use nice_plug_iced::iced::{Radians, Rectangle};
 
-    use super::{inner_fill, inner_radius, panel_shell};
-    use crate::ui::iced::kit::tokens::{PALETTE, PANEL_STROKE, PANEL_STROKE_FADE, RADII};
+    use super::{default_style, inner_fill, inner_radius, panel_shell};
+    use crate::kit::theme::{PALETTE, PANEL_STROKE, PANEL_STROKE_FADE, RADII, Theme};
 
     #[test]
     fn the_fill_sits_inside_the_stroke_and_the_corner_shrinks_with_it() {
@@ -292,12 +352,15 @@ mod tests {
             width: 200.0,
             height: 80.0,
         };
-        let inner = inner_fill(bounds).unwrap();
+        let inner = inner_fill(bounds, PANEL_STROKE).unwrap();
         assert_eq!(inner.x, bounds.x + PANEL_STROKE);
         assert_eq!(inner.y, bounds.y + PANEL_STROKE);
         assert_eq!(inner.width, bounds.width - PANEL_STROKE * 2.0);
         assert_eq!(inner.height, bounds.height - PANEL_STROKE * 2.0);
-        assert_eq!(inner_radius(), RADII.panel - PANEL_STROKE);
+        assert_eq!(
+            inner_radius(RADII.panel, PANEL_STROKE),
+            RADII.panel - PANEL_STROKE
+        );
     }
 
     #[test]
@@ -308,12 +371,13 @@ mod tests {
             width: PANEL_STROKE,
             height: 40.0,
         };
-        assert!(inner_fill(bounds).is_none());
+        assert!(inner_fill(bounds, PANEL_STROKE).is_none());
     }
 
     #[test]
     fn the_stroke_is_the_light_at_the_top_and_the_fill_further_down() {
-        let gradient = panel_shell();
+        let style = default_style(&Theme::DEFAULT);
+        let gradient = panel_shell(style);
         let stops: Vec<_> = gradient.stops.iter().flatten().collect();
         assert_eq!(stops.len(), 3);
         assert_eq!(stops[0].offset, 0.0);

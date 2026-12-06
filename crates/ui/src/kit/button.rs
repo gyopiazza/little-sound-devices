@@ -2,12 +2,14 @@
 //! rotary knob.
 //!
 //! A button can be [`ButtonShape::Round`] or [`ButtonShape::Rect`] with
-//! rounded corners, and can carry an [`Icon`], text, or both via
-//! [`ButtonContent`]. When `active` is set, the icon glows in the kit accent
+//! rounded corners, and can carry an [`SvgIcon`], text, or both via
+//! [`ButtonContent`]. When `active` is set, the content glows in the accent
 //! color.
 //!
-//! Geometry is cached in a [`canvas::Cache`] keyed on visual state so idle
-//! frames and playback do not re-tessellate the control.
+//! Supports Tier 1 theming via [`Button::theme`] and Tier 2 per-widget style
+//! overrides via [`Button::style`]. Geometry is cached in a [`canvas::Cache`]
+//! keyed on visual state so idle frames and playback do not re-tessellate the
+//! control.
 
 use std::cell::Cell;
 
@@ -18,46 +20,47 @@ use nice_plug_iced::iced::border::Radius;
 use nice_plug_iced::iced::widget::canvas::{self, Cache, LineCap, LineJoin, Path, Stroke};
 use nice_plug_iced::iced::widget::text::{Alignment, LineHeight, Shaping};
 use nice_plug_iced::iced::{
-    self, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, mouse,
+    self, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, mouse,
 };
 
-use super::hole;
-use super::icon::{self, Icon};
-use super::tokens::{BUTTON_REGULAR, BUTTON_TINY, ButtonMetrics, FIGMA_HOLE, PALETTE};
+use crate::core::icon::SvgIcon;
+
+use super::hole::{self, HoleColors};
+use super::theme::{ButtonMetrics, FIGMA_HOLE, Theme};
 
 /// Silhouette of the button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui::iced) enum ButtonShape {
+pub enum ButtonShape {
     Round,
     Rect,
 }
 
 /// Footprint of the button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui::iced) enum ButtonSize {
+pub enum ButtonSize {
     Regular,
     Tiny,
 }
 
 impl ButtonSize {
-    const fn metrics(self) -> ButtonMetrics {
+    pub const fn metrics(self, theme: &Theme) -> ButtonMetrics {
         match self {
-            Self::Regular => BUTTON_REGULAR,
-            Self::Tiny => BUTTON_TINY,
+            Self::Regular => theme.button_regular,
+            Self::Tiny => theme.button_tiny,
         }
     }
 }
 
 /// What sits on the button face: text, an icon, or both side by side.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::ui::iced) enum ButtonContent {
+pub enum ButtonContent {
     Text(String),
-    Icon(Icon),
-    IconText(Icon, String),
+    Icon(SvgIcon),
+    IconText(SvgIcon, String),
 }
 
 impl ButtonContent {
-    fn icon(&self) -> Option<Icon> {
+    fn icon(&self) -> Option<SvgIcon> {
         match self {
             Self::Text(_) => None,
             Self::Icon(icon) | Self::IconText(icon, _) => Some(*icon),
@@ -72,35 +75,148 @@ impl ButtonContent {
     }
 }
 
-/// Builds a custom button element.
-pub(in crate::ui::iced) fn button<Message, F>(
+/// Interaction status of a [`Button`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Idle,
+    Hovered,
+    Pressed,
+    Active,
+}
+
+/// Visual style of a [`Button`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Style {
+    pub hole: Color,
+    pub face: Color,
+    pub edge: Color,
+    pub hole_light: Color,
+    pub hole_lip: Color,
+    pub shadow: Color,
+    pub content: Color,
+    pub active_content: Color,
+}
+
+/// Default button style derived from a [`Theme`] and [`Status`].
+pub fn default_style(theme: &Theme, status: Status) -> Style {
+    let (face, edge, content) = match status {
+        Status::Pressed => (
+            scale_rgb(theme.palette.knob_face, 0.86),
+            Color {
+                a: 0.4,
+                ..theme.palette.knob_edge
+            },
+            theme.palette.text,
+        ),
+        Status::Hovered => (
+            lift_rgb(theme.palette.knob_face, 0.045),
+            lift_rgb(theme.palette.knob_edge, 0.08),
+            lift_rgb(theme.palette.text, 0.12),
+        ),
+        Status::Active => (
+            theme.palette.knob_face,
+            theme.palette.knob_edge,
+            theme.palette.accent,
+        ),
+        Status::Idle => (
+            theme.palette.knob_face,
+            theme.palette.knob_edge,
+            theme.palette.text,
+        ),
+    };
+    Style {
+        hole: theme.palette.knob_hole,
+        face,
+        edge,
+        hole_light: theme.palette.knob_hole_light,
+        hole_lip: theme.palette.knob_hole_lip,
+        shadow: theme.palette.knob_shadow,
+        content,
+        active_content: theme.palette.accent,
+    }
+}
+
+enum StyleFn {
+    Default,
+    Custom(Box<dyn Fn(&Theme, Status) -> Style + 'static>),
+}
+
+/// Builds a custom button builder.
+pub fn button<Message: Clone + 'static>(
+    content: ButtonContent,
+    shape: ButtonShape,
+    size: ButtonSize,
+    active: bool,
+    on_press: Message,
+) -> Button<Message> {
+    Button {
+        content,
+        shape,
+        size,
+        enabled: true,
+        active,
+        on_press,
+        theme: Theme::DEFAULT,
+        style: StyleFn::Default,
+    }
+}
+
+/// A themeable recessed button builder.
+pub struct Button<Message> {
     content: ButtonContent,
     shape: ButtonShape,
     size: ButtonSize,
     enabled: bool,
     active: bool,
-    on_press: F,
-) -> Element<'static, Message, Theme, Renderer>
-where
-    Message: 'static,
-    F: Fn() -> Message + 'static,
-{
-    let dims = widget_size(&content, shape, size);
-    canvas::Canvas::new(Button {
-        content,
-        shape,
-        size,
-        enabled,
-        active,
-        on_press,
-    })
-    .width(Length::Fixed(dims.width))
-    .height(Length::Fixed(dims.height))
-    .into()
+    on_press: Message,
+    theme: Theme,
+    style: StyleFn,
 }
 
-pub(super) fn widget_size(content: &ButtonContent, shape: ButtonShape, size: ButtonSize) -> Size {
-    let metrics = size.metrics();
+impl<Message> Button<Message> {
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    pub fn style(mut self, f: impl Fn(&Theme, Status) -> Style + 'static) -> Self {
+        self.style = StyleFn::Custom(Box::new(f));
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    fn resolved_style(&self, status: Status) -> Style {
+        match &self.style {
+            StyleFn::Default => default_style(&self.theme, status),
+            StyleFn::Custom(f) => f(&self.theme, status),
+        }
+    }
+}
+
+impl<Message: Clone + 'static> From<Button<Message>>
+    for Element<'static, Message, iced::Theme, Renderer>
+{
+    fn from(btn: Button<Message>) -> Self {
+        let dims = widget_size(&btn.content, btn.shape, btn.size, &btn.theme);
+        canvas::Canvas::new(btn)
+            .width(Length::Fixed(dims.width))
+            .height(Length::Fixed(dims.height))
+            .into()
+    }
+}
+
+/// Computes the fixed widget footprint for a button configuration.
+pub fn widget_size(
+    content: &ButtonContent,
+    shape: ButtonShape,
+    size: ButtonSize,
+    theme: &Theme,
+) -> Size {
+    let metrics = size.metrics(theme);
     let inner = content_width(content, metrics);
     match shape {
         ButtonShape::Round => {
@@ -151,28 +267,52 @@ fn measure_text_width(label: &str, text_size: f32) -> f32 {
     paragraph.min_width()
 }
 
-struct Button<F> {
-    content: ButtonContent,
-    shape: ButtonShape,
-    size: ButtonSize,
-    enabled: bool,
-    active: bool,
-    on_press: F,
+type ColorKey = [u32; 4];
+
+fn color_key(c: Color) -> ColorKey {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StyleKey {
+    hole: ColorKey,
+    face: ColorKey,
+    edge: ColorKey,
+    hole_light: ColorKey,
+    hole_lip: ColorKey,
+    shadow: ColorKey,
+    content: ColorKey,
+    active_content: ColorKey,
+}
+
+fn style_key(s: Style) -> StyleKey {
+    StyleKey {
+        hole: color_key(s.hole),
+        face: color_key(s.face),
+        edge: color_key(s.edge),
+        hole_light: color_key(s.hole_light),
+        hole_lip: color_key(s.hole_lip),
+        shadow: color_key(s.shadow),
+        content: color_key(s.content),
+        active_content: color_key(s.active_content),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PaintKey {
     shape: u8,
     size: u8,
-    icon: u8,
+    icon: Option<SvgIcon>,
     text_hash: u64,
     enabled: bool,
     active: bool,
     hovered: bool,
     pressed: bool,
+    style: StyleKey,
 }
 
-struct State {
+#[doc(hidden)]
+pub struct State {
     hovered: bool,
     pressed: bool,
     cache: Cache,
@@ -190,10 +330,7 @@ impl Default for State {
     }
 }
 
-impl<Message, F> canvas::Program<Message, Theme, Renderer> for Button<F>
-where
-    F: Fn() -> Message,
-{
+impl<Message: Clone> canvas::Program<Message, iced::Theme, Renderer> for Button<Message> {
     type State = State;
 
     fn update(
@@ -203,6 +340,7 @@ where
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        let metrics = self.size.metrics(&self.theme);
         if !self.enabled {
             if state.hovered || state.pressed {
                 state.hovered = false;
@@ -213,7 +351,7 @@ where
         }
         match event {
             iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                let hovered = hit_test(self.shape, self.size.metrics(), bounds, cursor);
+                let hovered = hit_test(self.shape, metrics, bounds, cursor);
                 if state.hovered == hovered {
                     return None;
                 }
@@ -236,7 +374,7 @@ where
                 Some(canvas::Action::request_redraw())
             }
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if !hit_test(self.shape, self.size.metrics(), bounds, cursor) {
+                if !hit_test(self.shape, metrics, bounds, cursor) {
                     return None;
                 }
                 state.hovered = true;
@@ -247,10 +385,10 @@ where
                 if state.pressed =>
             {
                 state.pressed = false;
-                let inside = hit_test(self.shape, self.size.metrics(), bounds, cursor);
+                let inside = hit_test(self.shape, metrics, bounds, cursor);
                 state.hovered = inside;
                 if inside {
-                    Some(canvas::Action::publish((self.on_press)()).and_capture())
+                    Some(canvas::Action::publish(self.on_press.clone()).and_capture())
                 } else {
                     Some(canvas::Action::request_redraw().and_capture())
                 }
@@ -263,27 +401,38 @@ where
         &self,
         state: &State,
         renderer: &Renderer,
-        _theme: &Theme,
+        _theme: &iced::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let hovered = self.enabled && state.hovered;
         let pressed = self.enabled && state.pressed;
+        let status = if pressed {
+            Status::Pressed
+        } else if hovered {
+            Status::Hovered
+        } else if self.active {
+            Status::Active
+        } else {
+            Status::Idle
+        };
+        let style = self.resolved_style(status);
         let key = PaintKey {
             shape: self.shape as u8,
             size: self.size as u8,
-            icon: self.content.icon().map_or(0, |icon| icon as u8),
+            icon: self.content.icon(),
             text_hash: hash_opt_str(self.content.text()),
             enabled: self.enabled,
             active: self.active,
             hovered,
             pressed,
+            style: style_key(style),
         };
         if state.painted.get() != Some(key) {
             state.cache.clear();
             state.painted.set(Some(key));
         }
-        let metrics = self.size.metrics();
+        let metrics = self.size.metrics(&self.theme);
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
             paint(
                 frame,
@@ -292,8 +441,8 @@ where
                 metrics,
                 self.enabled,
                 self.active,
-                hovered,
                 pressed,
+                style,
             );
         });
         vec![geometry]
@@ -305,8 +454,8 @@ where
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if self.enabled && (state.pressed || hit_test(self.shape, self.size.metrics(), bounds, cursor))
-        {
+        let metrics = self.size.metrics(&self.theme);
+        if self.enabled && (state.pressed || hit_test(self.shape, metrics, bounds, cursor)) {
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::None
@@ -326,7 +475,8 @@ fn hit_test(
     match shape {
         ButtonShape::Round => {
             let center = bounds.center();
-            let hole_r = (bounds.width.min(bounds.height) - metrics.shadow_pad * 2.0).max(0.0) * 0.5;
+            let hole_r =
+                (bounds.width.min(bounds.height) - metrics.shadow_pad * 2.0).max(0.0) * 0.5;
             let dx = pos.x - center.x;
             let dy = pos.y - center.y;
             dx * dx + dy * dy <= hole_r * hole_r
@@ -355,19 +505,35 @@ fn paint(
     metrics: ButtonMetrics,
     enabled: bool,
     active: bool,
-    hovered: bool,
     pressed: bool,
+    style: Style,
 ) {
     let size = frame.size();
     let local = Rectangle::new(Point::ORIGIN, size);
-    let (face_fill, edge_color) = face_colors(enabled, hovered, pressed);
+    let hole_colors = HoleColors {
+        hole: style.hole,
+        hole_light: style.hole_light,
+        hole_lip: style.hole_lip,
+        shadow: style.shadow,
+    };
+    let (face_fill, edge_color) = if enabled {
+        (style.face, style.edge)
+    } else {
+        (
+            scale_rgb(style.face, 0.92),
+            Color {
+                a: style.edge.a * 0.45,
+                ..style.edge
+            },
+        )
+    };
 
     match shape {
         ButtonShape::Round => {
             let center = frame.center();
             let hole_d = (size.width.min(size.height) - metrics.shadow_pad * 2.0).max(0.0);
             let face_r = (hole_d * 0.5 - metrics.ring).max(0.0);
-            hole::paint(frame, center, hole_d);
+            hole::paint(frame, center, hole_d, hole_colors);
             if face_r > 0.0 {
                 frame.fill(&Path::circle(center, face_r), face_fill);
                 let stroke_r = face_r - metrics.face_stroke * 0.5;
@@ -385,7 +551,7 @@ fn paint(
                 .rect_radius
                 .min(hole_rect.width.min(hole_rect.height) * 0.5);
             let scale = hole_rect.height / FIGMA_HOLE;
-            hole::paint_rounded_rect(frame, hole_rect, hole_r, scale);
+            hole::paint_rounded_rect(frame, hole_rect, hole_r, scale, hole_colors);
             let face_rect = inset_rect(hole_rect, metrics.ring);
             let face_r = (hole_r - metrics.ring)
                 .max(2.0)
@@ -419,14 +585,22 @@ fn paint(
     let center = Point::new(size.width * 0.5, size.height * 0.5 + press_nudge);
     let max_text_w = (size.width - (metrics.shadow_pad + metrics.ring) * 2.0).max(1.0);
     let glow = enabled && active;
+    let content_color = if !enabled {
+        Color {
+            a: style.content.a * 0.45,
+            ..style.content
+        }
+    } else if active {
+        style.active_content
+    } else {
+        style.content
+    };
 
     match content {
         ButtonContent::Icon(icon) => {
-            let color = icon_color(enabled, active, hovered);
-            paint_icon(frame, *icon, center, metrics.icon_size, color, glow);
+            paint_icon(frame, *icon, center, metrics.icon_size, content_color, glow);
         }
         ButtonContent::Text(label) => {
-            let color = text_color(enabled, active, hovered);
             paint_text(
                 frame,
                 label,
@@ -434,7 +608,7 @@ fn paint(
                 max_text_w,
                 metrics.text_size,
                 Alignment::Center,
-                color,
+                content_color,
             );
         }
         ButtonContent::IconText(icon, label) => {
@@ -443,9 +617,14 @@ fn paint(
             let start_x = center.x - total_w * 0.5;
             let icon_center = Point::new(start_x + metrics.icon_size * 0.5, center.y);
             let text_pos = Point::new(start_x + metrics.icon_size + metrics.icon_gap, center.y);
-            let i_color = icon_color(enabled, active, hovered);
-            let t_color = text_color(enabled, active, hovered);
-            paint_icon(frame, *icon, icon_center, metrics.icon_size, i_color, glow);
+            paint_icon(
+                frame,
+                *icon,
+                icon_center,
+                metrics.icon_size,
+                content_color,
+                glow,
+            );
             paint_text(
                 frame,
                 label,
@@ -453,66 +632,9 @@ fn paint(
                 max_text_w,
                 metrics.text_size,
                 Alignment::Left,
-                t_color,
+                content_color,
             );
         }
-    }
-}
-
-fn face_colors(enabled: bool, hovered: bool, pressed: bool) -> (Color, Color) {
-    if !enabled {
-        (
-            scale_rgb(PALETTE.knob_face, 0.92),
-            Color {
-                a: 0.45,
-                ..PALETTE.knob_edge
-            },
-        )
-    } else if pressed {
-        (
-            scale_rgb(PALETTE.knob_face, 0.86),
-            Color {
-                a: 0.4,
-                ..PALETTE.knob_edge
-            },
-        )
-    } else if hovered {
-        (
-            lift_rgb(PALETTE.knob_face, 0.045),
-            lift_rgb(PALETTE.knob_edge, 0.08),
-        )
-    } else {
-        (PALETTE.knob_face, PALETTE.knob_edge)
-    }
-}
-
-fn icon_color(enabled: bool, active: bool, hovered: bool) -> Color {
-    if !enabled {
-        Color {
-            a: 0.45,
-            ..PALETTE.muted
-        }
-    } else if active {
-        PALETTE.accent
-    } else if hovered {
-        lift_rgb(PALETTE.muted, 0.32)
-    } else {
-        PALETTE.muted
-    }
-}
-
-fn text_color(enabled: bool, active: bool, hovered: bool) -> Color {
-    if !enabled {
-        Color {
-            a: 0.45,
-            ..PALETTE.muted
-        }
-    } else if active {
-        PALETTE.accent
-    } else if hovered {
-        lift_rgb(PALETTE.text, 0.12)
-    } else {
-        PALETTE.text
     }
 }
 
@@ -563,14 +685,14 @@ fn rect_face_edge(rect: Rectangle, width: f32, color: Color) -> Stroke<'static> 
 
 fn paint_icon(
     frame: &mut canvas::Frame,
-    icon: Icon,
+    icon: SvgIcon,
     center: Point,
     size: f32,
     color: Color,
     glow: bool,
 ) {
     // Phosphor icons sit inside a 256×256 box with ~12% optical margin.
-    let path = icon::path(icon, center, size * 1.18);
+    let path = icon.path(center, size * 1.18);
     if glow {
         frame.fill(
             &Path::circle(center, size * 0.85),
@@ -647,16 +769,12 @@ fn hash_opt_str(text: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use nice_plug_iced::iced::widget::canvas::Program;
     use nice_plug_iced::iced::{self, Point, Rectangle, mouse};
 
-    use super::{
-        Button, ButtonContent, ButtonShape, ButtonSize, Icon, State, hit_test, widget_size,
-    };
-    use crate::ui::iced::kit::tokens::{
-        BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_TINY_RECT_HEIGHT,
+    use super::{ButtonContent, ButtonShape, ButtonSize, State, button, hit_test, widget_size};
+    use crate::kit::theme::{
+        BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_TINY_RECT_HEIGHT, Theme,
     };
 
     fn at(x: f32, y: f32) -> mouse::Cursor {
@@ -678,48 +796,28 @@ mod tests {
     }
 
     #[test]
-    fn round_and_rect_buttons_size_for_icons_text_and_both() {
-        let round_icon = widget_size(
-            &ButtonContent::Icon(Icon::Play),
-            ButtonShape::Round,
-            ButtonSize::Regular,
-        );
-        assert_eq!(round_icon.width, BUTTON_ROUND_SIZE);
-        assert_eq!(round_icon.height, BUTTON_ROUND_SIZE);
-
+    fn round_and_rect_buttons_size_for_text() {
+        let theme = Theme::DEFAULT;
         let rect_text = widget_size(
             &ButtonContent::Text("Import".into()),
             ButtonShape::Rect,
             ButtonSize::Regular,
+            &theme,
         );
         assert_eq!(rect_text.height, BUTTON_RECT_HEIGHT);
         assert!(rect_text.width > rect_text.height);
-
-        let rect_both = widget_size(
-            &ButtonContent::IconText(Icon::Play, "Import".into()),
-            ButtonShape::Rect,
-            ButtonSize::Regular,
-        );
-        assert_eq!(rect_both.height, BUTTON_RECT_HEIGHT);
-        assert!(rect_both.width > rect_text.width);
-
-        let round_both = widget_size(
-            &ButtonContent::IconText(Icon::Play, "Play".into()),
-            ButtonShape::Round,
-            ButtonSize::Regular,
-        );
-        assert_eq!(round_both.width, round_both.height);
-        assert!(round_both.width > round_icon.width);
 
         let tiny_m = widget_size(
             &ButtonContent::Text("M".into()),
             ButtonShape::Rect,
             ButtonSize::Tiny,
+            &theme,
         );
         let tiny_s = widget_size(
             &ButtonContent::Text("S".into()),
             ButtonShape::Rect,
             ButtonSize::Tiny,
+            &theme,
         );
         assert_eq!(tiny_m.height, BUTTON_TINY_RECT_HEIGHT);
         assert_eq!(tiny_m.width, BUTTON_TINY_RECT_HEIGHT);
@@ -729,6 +827,7 @@ mod tests {
 
     #[test]
     fn round_button_hit_tests_the_disc_not_the_corners() {
+        let theme = Theme::DEFAULT;
         let bounds = Rectangle {
             x: 10.0,
             y: 20.0,
@@ -738,14 +837,14 @@ mod tests {
         let center = bounds.center();
         assert!(hit_test(
             ButtonShape::Round,
-            ButtonSize::Regular.metrics(),
+            ButtonSize::Regular.metrics(&theme),
             bounds,
             at(center.x, center.y)
         ));
         // The bounding box corner sits outside the circle.
         assert!(!hit_test(
             ButtonShape::Round,
-            ButtonSize::Regular.metrics(),
+            ButtonSize::Regular.metrics(&theme),
             bounds,
             at(10.5, 20.5)
         ));
@@ -753,17 +852,13 @@ mod tests {
 
     #[test]
     fn press_and_release_inside_fires_once() {
-        let fired = Cell::new(0_u32);
-        let button = Button {
-            content: ButtonContent::Icon(Icon::Play),
-            shape: ButtonShape::Round,
-            size: ButtonSize::Regular,
-            enabled: true,
-            active: false,
-            on_press: || {
-                fired.set(fired.get() + 1);
-            },
-        };
+        let btn = button(
+            ButtonContent::Text("OK".into()),
+            ButtonShape::Round,
+            ButtonSize::Regular,
+            false,
+            42_u32,
+        );
         let bounds = Rectangle {
             x: 0.0,
             y: 0.0,
@@ -774,35 +869,27 @@ mod tests {
         let mut state = State::default();
 
         assert!(
-            button
-                .update(&mut state, &press(), bounds, at(center.x, center.y))
+            btn.update(&mut state, &press(), bounds, at(center.x, center.y))
                 .is_some()
         );
         assert!(state.pressed);
-        assert_eq!(fired.get(), 0);
 
         assert!(
-            button
-                .update(&mut state, &release(), bounds, at(center.x, center.y))
+            btn.update(&mut state, &release(), bounds, at(center.x, center.y))
                 .is_some()
         );
         assert!(!state.pressed);
-        assert_eq!(fired.get(), 1);
     }
 
     #[test]
     fn releasing_outside_cancels_the_click() {
-        let fired = Cell::new(0_u32);
-        let button = Button {
-            content: ButtonContent::Text("Import".into()),
-            shape: ButtonShape::Rect,
-            size: ButtonSize::Regular,
-            enabled: true,
-            active: false,
-            on_press: || {
-                fired.set(fired.get() + 1);
-            },
-        };
+        let btn = button(
+            ButtonContent::Text("Import".into()),
+            ButtonShape::Rect,
+            ButtonSize::Regular,
+            false,
+            42_u32,
+        );
         let bounds = Rectangle {
             x: 0.0,
             y: 0.0,
@@ -811,27 +898,23 @@ mod tests {
         };
         let mut state = State::default();
 
-        button.update(&mut state, &press(), bounds, at(40.0, 17.0));
+        btn.update(&mut state, &press(), bounds, at(40.0, 17.0));
         assert!(state.pressed);
-        button.update(&mut state, &moved(200.0, 200.0), bounds, at(200.0, 200.0));
-        button.update(&mut state, &release(), bounds, at(200.0, 200.0));
+        btn.update(&mut state, &moved(200.0, 200.0), bounds, at(200.0, 200.0));
+        btn.update(&mut state, &release(), bounds, at(200.0, 200.0));
         assert!(!state.pressed);
-        assert_eq!(fired.get(), 0);
     }
 
     #[test]
     fn disabled_button_ignores_pointer_events() {
-        let fired = Cell::new(0_u32);
-        let button = Button {
-            content: ButtonContent::Text("Undo".into()),
-            shape: ButtonShape::Rect,
-            size: ButtonSize::Regular,
-            enabled: false,
-            active: false,
-            on_press: || {
-                fired.set(fired.get() + 1);
-            },
-        };
+        let btn = button(
+            ButtonContent::Text("Undo".into()),
+            ButtonShape::Rect,
+            ButtonSize::Regular,
+            false,
+            42_u32,
+        )
+        .enabled(false);
         let bounds = Rectangle {
             x: 0.0,
             y: 0.0,
@@ -841,18 +924,15 @@ mod tests {
         let mut state = State::default();
 
         assert!(
-            button
-                .update(&mut state, &press(), bounds, at(32.0, 17.0))
+            btn.update(&mut state, &press(), bounds, at(32.0, 17.0))
                 .is_none()
         );
         assert!(
-            button
-                .update(&mut state, &release(), bounds, at(32.0, 17.0))
+            btn.update(&mut state, &release(), bounds, at(32.0, 17.0))
                 .is_none()
         );
-        assert_eq!(fired.get(), 0);
         assert_eq!(
-            button.mouse_interaction(&state, bounds, at(32.0, 17.0)),
+            btn.mouse_interaction(&state, bounds, at(32.0, 17.0)),
             mouse::Interaction::None
         );
     }

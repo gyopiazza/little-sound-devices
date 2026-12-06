@@ -6,11 +6,11 @@ use std::sync::OnceLock;
 
 use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::{self, Length, Rectangle, Renderer, Theme};
+use ui::core::scene::{self, HAlign, VAlign};
 
 use crate::ui::{Color, MUTED};
 
-use super::scene::{self, HAlign, VAlign};
-use super::{El, Message, TEXT};
+use super::{El, Message, TEXT, ui_color};
 
 const LOGO_SVG: &str = include_str!("../../../assets/sonomori-logo.svg");
 
@@ -111,7 +111,7 @@ impl canvas::Program<Message, Theme, Renderer> for Plate {
             y,
             bounds.width,
             self.size,
-            self.color,
+            ui_color(self.color),
             align,
             self.valign,
             1.2,
@@ -146,7 +146,7 @@ impl canvas::Program<Message, Theme, Renderer> for HeaderPlate {
                 y,
                 bounds.width,
                 self.size,
-                TEXT,
+                ui_color(TEXT),
                 HAlign::Left,
                 VAlign::Middle,
                 1.2,
@@ -159,7 +159,7 @@ impl canvas::Program<Message, Theme, Renderer> for HeaderPlate {
                 y,
                 bounds.width,
                 self.meta_size,
-                MUTED,
+                ui_color(MUTED),
                 HAlign::Right,
                 VAlign::Middle,
                 1.2,
@@ -191,7 +191,7 @@ impl canvas::Program<Message, Theme, Renderer> for LaneTagPlate {
         let bar_h = 12.0_f32.min((bounds.height - 8.0).max(4.0));
         let bar_x = bounds.x + 9.0;
         let bar_y = bounds.y + (bounds.height - bar_h) * 0.5;
-        scene::quad(bar_x, bar_y, bar_w, bar_h, bar_w * 0.5, self.color);
+        scene::quad(bar_x, bar_y, bar_w, bar_h, bar_w * 0.5, ui_color(self.color));
         let text_x = bar_x + bar_w + 7.0;
         let text_w = (bounds.x + bounds.width - text_x - 4.0).max(1.0);
         scene::text(
@@ -199,7 +199,7 @@ impl canvas::Program<Message, Theme, Renderer> for LaneTagPlate {
             bounds.y + bounds.height * 0.5,
             text_w,
             self.size,
-            TEXT,
+            ui_color(TEXT),
             HAlign::Left,
             VAlign::Middle,
             1.2,
@@ -234,6 +234,7 @@ impl canvas::Program<Message, Theme, Renderer> for LogoPlate {
         let draw_h = logo.height * scale;
         let origin_x = bounds.x + bounds.width - draw_w;
         let origin_y = bounds.y + (bounds.height - draw_h) * 0.5;
+        let color = ui_color(self.color);
         for &[x0, y0, x1, y1] in &logo.rects {
             scene::quad(
                 origin_x + x0 * scale,
@@ -241,7 +242,7 @@ impl canvas::Program<Message, Theme, Renderer> for LogoPlate {
                 (x1 - x0) * scale,
                 (y1 - y0) * scale,
                 0.0,
-                self.color,
+                color,
             );
         }
         Vec::new()
@@ -471,7 +472,7 @@ mod tests {
     #[test]
     fn sonomori_svg_decomposes_without_slivers_and_keeps_counter_holes() {
         let logo = logo();
-        assert!((logo.width - 177.3).abs() < 0.01);
+        assert!((logo.width - 189.9).abs() < 0.01);
         assert!((logo.height - 22.5).abs() < 0.01);
         assert!(!logo.rects.is_empty());
 
@@ -487,10 +488,10 @@ mod tests {
         assert!(!hit(logo, 32.4, 11.25));
 
         // 'R' top loop stroke is filled; its counter hole is open.
-        assert!(hit(logo, 151.5, 6.75));
-        assert!(!hit(logo, 158.0, 6.75));
+        assert!(hit(logo, 162.0, 6.75));
+        assert!(!hit(logo, 169.0, 6.75));
 
         // Final 'I' vertical stem is filled.
-        assert!(hit(logo, 175.0, 11.25));
+        assert!(hit(logo, 187.5, 11.25));
     }
 }

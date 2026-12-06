@@ -1,16 +1,31 @@
-//! Host side of a parameter drag. A knob calls [`begin`], [`end`],
-//! [`set_snapped`], [`reset`], and [`restore`]. [`apply_slider`] is the same
-//! open and close for a horizontal drag, which the tests still drive.
+//! Host side of a parameter gesture or drag.
+//!
+//! Knobs call [`begin`], [`end`], [`set_snapped`], [`reset`], and [`restore`].
+//! [`apply_slider`] performs the same open/close lifecycle for horizontal drags.
+
+use std::cell::Cell;
 
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::ParamPtr;
 
-use super::Chrome;
-
 const GRANULAR_DRAG: f32 = 0.0015;
 
-#[derive(Clone, Copy)]
-pub(super) struct DragMem {
+/// Pointer gesture emitted by a rotary or linear control.
+///
+/// The control itself does not know what a parameter is; the host maps this
+/// onto [`begin`], [`set_snapped`], [`end`], [`reset`], and [`restore`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gesture {
+    Started,
+    /// Normalized, clamped to `0.0..=1.0`.
+    Changed(f32),
+    Ended,
+    Reset,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DragMem {
     ptr: ParamPtr,
     origin_norm: f32,
     origin_x: f32,
@@ -18,12 +33,8 @@ pub(super) struct DragMem {
     start_norm: f32,
 }
 
-/// Tests drive these through [`apply_slider`]. A knob calls [`begin`], [`end`],
-/// [`set_snapped`], [`reset`], and [`restore`] on its own, so a non-test build
-/// never constructs a variant.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
-pub(in crate::ui::iced) enum SliderEvent {
+pub enum SliderEvent {
     Down {
         ptr: ParamPtr,
         x: f32,
@@ -38,9 +49,6 @@ pub(in crate::ui::iced) enum SliderEvent {
         x: f32,
         width: f32,
     },
-    /// Double-click on the old track. Nothing constructs it now. The match
-    /// stays so a reset still closes the host gesture if one arrives.
-    #[allow(dead_code)]
     Reset {
         ptr: ParamPtr,
     },
@@ -59,30 +67,36 @@ fn drag_norm(origin_norm: f32, origin_x: f32, x: f32, width: f32, shift: bool) -
     }
 }
 
-pub(super) fn apply_slider(gui: &GuiContext, chrome: &Chrome, event: SliderEvent) {
+pub fn apply_slider(
+    gui: &GuiContext,
+    drag: &Cell<Option<DragMem>>,
+    shift: bool,
+    command: bool,
+    event: SliderEvent,
+) {
     match event {
         SliderEvent::Down { ptr, x } => {
-            if chrome.command.get() {
+            if command {
                 begin(gui, ptr);
                 reset(gui, ptr);
                 end(gui, ptr);
-                chrome.drag.set(None);
+                drag.set(None);
                 return;
             }
             let start = normalized(ptr);
-            chrome.drag.set(Some(DragMem {
+            drag.set(Some(DragMem {
                 ptr,
                 origin_norm: start,
                 origin_x: x,
-                shift: chrome.shift.get(),
+                shift,
                 start_norm: start,
             }));
             begin(gui, ptr);
         }
-        SliderEvent::Move { ptr, x, width } => drag_to(gui, chrome, ptr, x, width, false),
-        SliderEvent::Up { ptr, x, width } => drag_to(gui, chrome, ptr, x, width, true),
+        SliderEvent::Move { ptr, x, width } => drag_to(gui, drag, shift, ptr, x, width, false),
+        SliderEvent::Up { ptr, x, width } => drag_to(gui, drag, shift, ptr, x, width, true),
         SliderEvent::Reset { ptr } => {
-            let open = chrome.drag.get().is_some_and(|memory| memory.ptr == ptr);
+            let open = drag.get().is_some_and(|memory| memory.ptr == ptr);
             if !open {
                 begin(gui, ptr);
             }
@@ -92,7 +106,7 @@ pub(super) fn apply_slider(gui: &GuiContext, chrome: &Chrome, event: SliderEvent
             }
         }
         SliderEvent::Cancel { ptr } => {
-            let Some(memory) = chrome.drag.get() else {
+            let Some(memory) = drag.get() else {
                 return;
             };
             if memory.ptr != ptr {
@@ -100,19 +114,26 @@ pub(super) fn apply_slider(gui: &GuiContext, chrome: &Chrome, event: SliderEvent
             }
             restore(gui, ptr, memory.start_norm);
             end(gui, ptr);
-            chrome.drag.set(None);
+            drag.set(None);
         }
     }
 }
 
-fn drag_to(gui: &GuiContext, chrome: &Chrome, ptr: ParamPtr, x: f32, width: f32, finish: bool) {
-    let Some(mut memory) = chrome.drag.get() else {
+fn drag_to(
+    gui: &GuiContext,
+    drag: &Cell<Option<DragMem>>,
+    shift: bool,
+    ptr: ParamPtr,
+    x: f32,
+    width: f32,
+    finish: bool,
+) {
+    let Some(mut memory) = drag.get() else {
         return;
     };
     if memory.ptr != ptr {
         return;
     }
-    let shift = chrome.shift.get();
     if shift != memory.shift {
         if shift {
             memory.origin_norm = normalized(ptr);
@@ -124,27 +145,32 @@ fn drag_to(gui: &GuiContext, chrome: &Chrome, ptr: ParamPtr, x: f32, width: f32,
     set_snapped(gui, ptr, norm);
     if finish {
         end(gui, ptr);
-        chrome.drag.set(None);
+        drag.set(None);
     } else {
-        chrome.drag.set(Some(memory));
+        drag.set(Some(memory));
     }
 }
 
-/// `ptr` addresses a field of the editor's `SonomoriParams`. The gesture runs
-/// on the GUI thread while that object is alive.
-pub(super) fn begin(gui: &GuiContext, ptr: ParamPtr) {
+/// Begin a host automation gesture for `ptr`.
+///
+/// # Safety contract
+/// `ptr` must address a live parameter owned by the plugin's `Params` object.
+pub fn begin(gui: &GuiContext, ptr: ParamPtr) {
     unsafe { gui.raw_begin_set_parameter(ptr) }
 }
 
-pub(super) fn end(gui: &GuiContext, ptr: ParamPtr) {
+/// End a host automation gesture for `ptr`.
+pub fn end(gui: &GuiContext, ptr: ParamPtr) {
     unsafe { gui.raw_end_set_parameter(ptr) }
 }
 
-pub(super) fn normalized(ptr: ParamPtr) -> f32 {
+/// Read the current modulated normalized value for `ptr`.
+pub fn normalized(ptr: ParamPtr) -> f32 {
     unsafe { ptr.modulated_normalized_value() }
 }
 
-pub(super) fn set_snapped(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
+/// Snap `norm` to the parameter's plain domain and send it only if changed.
+pub fn set_snapped(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
     unsafe {
         let plain = ptr.preview_plain(norm);
         if plain != ptr.modulated_plain_value() {
@@ -154,13 +180,15 @@ pub(super) fn set_snapped(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
     }
 }
 
-pub(super) fn reset(gui: &GuiContext, ptr: ParamPtr) {
+/// Reset `ptr` to its default plain value.
+pub fn reset(gui: &GuiContext, ptr: ParamPtr) {
     unsafe {
         let plain = ptr.default_plain_value();
         gui.raw_set_parameter_normalized(ptr, ptr.preview_normalized(plain));
     }
 }
 
-pub(super) fn restore(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
+/// Restore `ptr` to a previously captured normalized value.
+pub fn restore(gui: &GuiContext, ptr: ParamPtr, norm: f32) {
     unsafe { gui.raw_set_parameter_normalized(ptr, norm) }
 }

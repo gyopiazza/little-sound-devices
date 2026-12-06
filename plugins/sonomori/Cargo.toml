@@ -1,0 +1,26 @@
+[package]
+name = "sonomori"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Slice an imported sound into a tempo-synced loop"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+arc-swap.workspace = true
+atomic_float.workspace = true
+nice-plug.workspace = true
+nice-plug-iced.workspace = true
+parking_lot.workspace = true
+rfd.workspace = true
+rtrb.workspace = true
+symphonia.workspace = true
+triple_buffer.workspace = true
+ui.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2.workspace = true
