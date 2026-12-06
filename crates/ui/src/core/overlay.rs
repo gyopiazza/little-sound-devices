@@ -248,7 +248,7 @@ mod mac {
         CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
     };
     use objc2_foundation::{
-        NSDictionary, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSValue,
+        NSDictionary, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSValue, ns_string,
     };
     use objc2_quartz_core::{
         CAAction, CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATextLayer,
@@ -323,6 +323,8 @@ mod mac {
         /// Points per physical pixel. Frames are snapped to this grid so a
         /// playhead that crawls by a fraction of a point does not commit.
         scale: f64,
+        /// Cached linear timing function so ticks never allocate one.
+        linear: Retained<CAMediaTimingFunction>,
         /// A transaction is open. Commit it at the end of the tick, and only
         /// if a layer property actually changed.
         batch: bool,
@@ -462,7 +464,7 @@ mod mac {
                 return;
             };
             if let Some(engine) = slot.as_ref() {
-                engine.state.repaint.notify();
+                super::super::shell::request_repaint(&engine.state.repaint);
             }
         });
     }
@@ -536,6 +538,8 @@ mod mac {
             parent.addSublayer(&root);
             root.setFrame(parent.bounds());
             let scale = host.backingScaleFactor();
+            let linear =
+                CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionLinear });
 
             Some(Self {
                 repaint,
@@ -547,6 +551,7 @@ mod mac {
                 active: false,
                 bounds: Vec::new(),
                 scale,
+                linear,
                 batch: false,
                 root_at: None,
             })
@@ -586,7 +591,7 @@ mod mac {
             if self.root_at == Some(bounds) {
                 return;
             }
-            begin_batch(&mut self.batch);
+            begin_batch(&mut self.batch, &self.linear);
             CATransaction::setDisableActions(true);
             self.root.setFrame(bounds);
             CATransaction::setDisableActions(false);
@@ -605,13 +610,13 @@ mod mac {
 
         fn hide_all(&mut self) {
             for entry in self.layers.values_mut() {
-                conceal(&mut self.batch, &entry.layer, &mut entry.slot);
+                conceal(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot);
             }
         }
 
         pub(super) fn hide(&mut self, id: u32) {
             if let Some(entry) = self.layers.get_mut(&id) {
-                conceal(&mut self.batch, &entry.layer, &mut entry.slot);
+                conceal(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot);
             }
         }
 
@@ -680,14 +685,14 @@ mod mac {
                 && kind != LayerKind::Label
             {
                 if entry.color != color {
-                    begin_batch(&mut self.batch);
+                    begin_batch(&mut self.batch, &self.linear);
                     CATransaction::setDisableActions(true);
                     paint(&entry.layer, color);
                     CATransaction::setDisableActions(false);
                     entry.color = color;
                 }
                 if (entry.radius - radius).abs() > 0.01 {
-                    begin_batch(&mut self.batch);
+                    begin_batch(&mut self.batch, &self.linear);
                     CATransaction::setDisableActions(true);
                     entry.layer.setCornerRadius(radius as f64);
                     CATransaction::setDisableActions(false);
@@ -709,9 +714,9 @@ mod mac {
                 return;
             };
             if snap {
-                place_snap(&mut self.batch, &entry.layer, &mut entry.slot, frame);
+                place_snap(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot, frame);
             } else {
-                place_glide(&mut self.batch, &entry.layer, &mut entry.slot, frame);
+                place_glide(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot, frame);
             }
         }
 
@@ -728,7 +733,7 @@ mod mac {
             let Some(entry) = self.layers.get_mut(&id) else {
                 return;
             };
-            place_from(&mut self.batch, &entry.layer, &mut entry.slot, start, frame);
+            place_from(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot, start, frame);
         }
 
         pub(super) fn step_cell(
@@ -743,7 +748,7 @@ mod mac {
             let Some(entry) = self.layers.get_mut(&id) else {
                 return;
             };
-            place(&mut self.batch, &entry.layer, &mut entry.slot, frame);
+            place(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot, frame);
         }
 
         pub(super) fn bar(&mut self, id: u32, bounds: Rectangle, radius: f32, color: Color) {
@@ -756,7 +761,7 @@ mod mac {
             let Some(entry) = self.layers.get_mut(&id) else {
                 return;
             };
-            place_meter(&mut self.batch, &entry.layer, &mut entry.slot, frame);
+            place_meter(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot, frame);
         }
 
         pub(super) fn label(
@@ -787,7 +792,7 @@ mod mac {
                 if cache.last_key != text_key && due {
                     cache.last_key = text_key;
                     cache.last_at = Some(Instant::now());
-                    begin_batch(&mut self.batch);
+                    begin_batch(&mut self.batch, &self.linear);
                     CATransaction::setDisableActions(true);
                     let points_w = bounds.width.ceil().max(1.0) as f64;
                     let points_h = (font_size * 1.3).ceil().max(bounds.height.ceil()).max(1.0)
@@ -806,32 +811,36 @@ mod mac {
                     CATransaction::setDisableActions(false);
                 }
             }
-            place(&mut self.batch, &entry.layer, &mut entry.slot, frame);
+            place(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot, frame);
         }
     }
 
     /// Open the tick's transaction on the first real change. An empty commit
     /// still walks the layer tree, which is what made a still frame expensive.
-    fn begin_batch(batch: &mut bool) {
+    fn begin_batch(batch: &mut bool, linear: &CAMediaTimingFunction) {
         if *batch {
             return;
         }
         CATransaction::begin();
         CATransaction::setDisableActions(false);
         CATransaction::setAnimationDuration(TICK);
-        let linear =
-            CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionLinear });
-        CATransaction::setAnimationTimingFunction(Some(&linear));
+        CATransaction::setAnimationTimingFunction(Some(linear));
         *batch = true;
     }
 
     /// `slot` is the frame last sent to the layer. Comparing against
     /// `layer.frame()` does not work: the getter does not return that value.
-    fn place(batch: &mut bool, layer: &CALayer, slot: &mut Option<CGRect>, frame: CGRect) {
+    fn place(
+        batch: &mut bool,
+        linear: &CAMediaTimingFunction,
+        layer: &CALayer,
+        slot: &mut Option<CGRect>,
+        frame: CGRect,
+    ) {
         if *slot == Some(frame) {
             return;
         }
-        begin_batch(batch);
+        begin_batch(batch, linear);
         CATransaction::setDisableActions(true);
         if slot.is_none() {
             layer.setHidden(false);
@@ -842,13 +851,19 @@ mod mac {
     }
 
     /// Snap a playhead line immediately, cancelling any in-flight glide.
-    fn place_snap(batch: &mut bool, layer: &CALayer, slot: &mut Option<CGRect>, frame: CGRect) {
+    fn place_snap(
+        batch: &mut bool,
+        linear: &CAMediaTimingFunction,
+        layer: &CALayer,
+        slot: &mut Option<CGRect>,
+        frame: CGRect,
+    ) {
         if *slot == Some(frame) {
             return;
         }
-        begin_batch(batch);
+        begin_batch(batch, linear);
         CATransaction::setDisableActions(true);
-        layer.removeAnimationForKey(&NSString::from_str("position"));
+        layer.removeAnimationForKey(ns_string!("position"));
         if slot.is_none() {
             layer.setHidden(false);
         }
@@ -861,24 +876,25 @@ mod mac {
     /// animating from a previous slice.
     fn place_from(
         batch: &mut bool,
+        linear: &CAMediaTimingFunction,
         layer: &CALayer,
         slot: &mut Option<CGRect>,
         start: CGRect,
         frame: CGRect,
     ) {
         if frame.origin.x <= start.origin.x + 0.5 {
-            place_snap(batch, layer, slot, frame);
+            place_snap(batch, linear, layer, slot, frame);
             return;
         }
-        begin_batch(batch);
+        begin_batch(batch, linear);
         CATransaction::setDisableActions(true);
-        let key = NSString::from_str("position");
-        layer.removeAnimationForKey(&key);
+        let key = ns_string!("position");
+        layer.removeAnimationForKey(key);
         if slot.is_none() {
             layer.setHidden(false);
         }
         layer.setFrame(frame);
-        let animation = CABasicAnimation::animationWithKeyPath(Some(&key));
+        let animation = CABasicAnimation::animationWithKeyPath(Some(key));
         let from_val = unsafe { NSValue::valueWithPoint(rect_center(start)) };
         let to_val = unsafe { NSValue::valueWithPoint(rect_center(frame)) };
         unsafe {
@@ -886,10 +902,8 @@ mod mac {
             animation.setToValue(Some(to_val.as_ref()));
         }
         animation.setDuration(TICK);
-        let linear =
-            CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionLinear });
-        animation.setTimingFunction(Some(&linear));
-        layer.addAnimation_forKey(&animation, Some(&key));
+        animation.setTimingFunction(Some(linear));
+        layer.addAnimation_forKey(&animation, Some(key));
         CATransaction::setDisableActions(false);
         *slot = Some(frame);
     }
@@ -903,18 +917,24 @@ mod mac {
 
     /// Move a playhead line. Forward motion glides across the tick. A loop
     /// wrap snaps, so the line does not travel backwards across the wave.
-    fn place_glide(batch: &mut bool, layer: &CALayer, slot: &mut Option<CGRect>, frame: CGRect) {
+    fn place_glide(
+        batch: &mut bool,
+        linear: &CAMediaTimingFunction,
+        layer: &CALayer,
+        slot: &mut Option<CGRect>,
+        frame: CGRect,
+    ) {
         let forward = slot
             .map(|previous| frame.origin.x + 0.5 >= previous.origin.x)
             .unwrap_or(false);
         if !forward {
-            place_snap(batch, layer, slot, frame);
+            place_snap(batch, linear, layer, slot, frame);
             return;
         }
         if *slot == Some(frame) {
             return;
         }
-        begin_batch(batch);
+        begin_batch(batch, linear);
         CATransaction::setDisableActions(false);
         layer.setFrame(frame);
         *slot = Some(frame);
@@ -922,25 +942,36 @@ mod mac {
 
     /// Ease a meter bar across the tick. The first frame snaps so the bar does
     /// not travel in from the origin when playback starts.
-    fn place_meter(batch: &mut bool, layer: &CALayer, slot: &mut Option<CGRect>, frame: CGRect) {
+    fn place_meter(
+        batch: &mut bool,
+        linear: &CAMediaTimingFunction,
+        layer: &CALayer,
+        slot: &mut Option<CGRect>,
+        frame: CGRect,
+    ) {
         if slot.is_none() {
-            place(batch, layer, slot, frame);
+            place(batch, linear, layer, slot, frame);
             return;
         }
         if *slot == Some(frame) {
             return;
         }
-        begin_batch(batch);
+        begin_batch(batch, linear);
         CATransaction::setDisableActions(false);
         layer.setFrame(frame);
         *slot = Some(frame);
     }
 
-    fn conceal(batch: &mut bool, layer: &CALayer, slot: &mut Option<CGRect>) {
+    fn conceal(
+        batch: &mut bool,
+        linear: &CAMediaTimingFunction,
+        layer: &CALayer,
+        slot: &mut Option<CGRect>,
+    ) {
         if slot.is_none() {
             return;
         }
-        begin_batch(batch);
+        begin_batch(batch, linear);
         CATransaction::setDisableActions(true);
         layer.setHidden(true);
         CATransaction::setDisableActions(false);

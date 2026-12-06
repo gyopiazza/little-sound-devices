@@ -103,7 +103,7 @@ mod mac {
             {
                 if !event.isARepeat() {
                     on_space();
-                    repaint.notify();
+                    super::super::shell::request_repaint(&repaint);
                 }
                 return null_mut();
             }

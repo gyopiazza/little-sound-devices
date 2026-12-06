@@ -24,7 +24,7 @@ use nice_plug_iced::iced::{
 use nice_plug_iced::{IcedNiceContext, PersistentState};
 use ui::core::param::{DragMem, SliderEvent, apply_slider};
 use ui::core::perf::PerfCounters;
-use ui::core::{drop as ui_drop, keys as ui_keys, overlay, scene};
+use ui::core::{drop as ui_drop, keys as ui_keys, overlay, scene, shell};
 use ui::kit;
 
 use crate::editor::SonomoriEditor;
@@ -88,6 +88,7 @@ pub(super) struct Screen {
     chrome: Chrome,
     drop_key: Cell<usize>,
     space_key: Cell<usize>,
+    wake_key: Cell<usize>,
 }
 
 struct Chrome {
@@ -119,6 +120,7 @@ pub(super) enum Message {
     WindowAttached {
         drop_key: usize,
         space_key: usize,
+        wake_key: usize,
     },
     Resized,
     Mods(iced::keyboard::Modifiers),
@@ -151,6 +153,7 @@ impl Screen {
         repaint: PollSubNotifier,
     ) -> (Self, Task<Message>) {
         persistent.attach_gui(ctx.nice_context.clone());
+        persistent.attach_repaint(repaint.clone());
         ctx.sync_window_size();
         let screen = Self {
             editor: RefCell::new(persistent),
@@ -159,6 +162,7 @@ impl Screen {
             chrome: Chrome::new(),
             drop_key: Cell::new(0),
             space_key: Cell::new(0),
+            wake_key: Cell::new(0),
         };
         // The playhead clock is not an iced frame. Attach it once the view exists.
         let shared = screen.editor.borrow().shared();
@@ -174,6 +178,7 @@ impl Screen {
         let drop_repaint = screen.repaint.clone();
         let space_repaint = screen.repaint.clone();
         let task = iced::window::run(iced::window::Id::unique(), move |window| {
+            let wake_key = shell::attach_wake(window);
             overlay::attach(window);
             let drop_key = ui_drop::attach_with_hover(
                 window,
@@ -192,11 +197,12 @@ impl Screen {
                 move || space_shared.request_space_toggle(),
                 space_repaint.clone(),
             );
-            (drop_key, space_key)
+            (drop_key, space_key, wake_key)
         })
-        .map(|(drop_key, space_key)| Message::WindowAttached {
+        .map(|(drop_key, space_key, wake_key)| Message::WindowAttached {
             drop_key,
             space_key,
+            wake_key,
         });
         (screen, task)
     }
@@ -208,9 +214,11 @@ impl Screen {
             Message::WindowAttached {
                 drop_key,
                 space_key,
+                wake_key,
             } => {
                 self.drop_key.set(drop_key);
                 self.space_key.set(space_key);
+                self.wake_key.set(wake_key);
             }
             Message::Resized => self.ctx.sync_window_size(),
             Message::Mods(mods) => {
@@ -219,7 +227,7 @@ impl Screen {
             }
             Message::Space => {
                 if self.editor.borrow_mut().toggle_standalone_play() {
-                    self.repaint.notify();
+                    shell::request_repaint(&self.repaint);
                 }
             }
             Message::Slider(event) => {
@@ -264,7 +272,7 @@ impl Screen {
         if pump {
             // Loading and the file panel need another look. Playback does not:
             // the meter keeps the frame pump running without a message.
-            self.repaint.notify();
+            shell::request_repaint(&self.repaint);
         }
 
         // Playback does not reach this function. `lazy` keeps the toolbar,
@@ -333,7 +341,7 @@ impl Screen {
         // the click latched until the top has read it, then drop it here.
         self.chrome.end_input();
         if self.chrome.wants_frame.get() {
-            self.repaint.notify();
+            shell::request_repaint(&self.repaint);
         }
         column([
             kit::panel(toolbar.into_column()).into(),
@@ -402,6 +410,7 @@ impl Drop for Screen {
         ui_keys::shutdown(self.space_key.get());
         ui_drop::shutdown(self.drop_key.get());
         overlay::shutdown();
+        shell::shutdown_wake(self.wake_key.get());
         self.editor.borrow_mut().detach_gui();
         write_stats();
     }
@@ -545,7 +554,7 @@ impl Chrome {
 
     fn finish_frame(&self, repaint: &PollSubNotifier) {
         if self.wants_frame.get() {
-            repaint.notify();
+            shell::request_repaint(repaint);
         }
     }
 

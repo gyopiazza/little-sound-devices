@@ -231,7 +231,7 @@ mod mac {
         });
         if let Some((on_hover, repaint)) = changed {
             on_hover(hovered);
-            repaint.notify();
+            super::super::shell::request_repaint(&repaint);
         }
     }
 
@@ -409,7 +409,7 @@ mod mac {
             });
             if let Some((on_drop, repaint)) = callbacks {
                 on_drop(path);
-                repaint.notify();
+                super::super::shell::request_repaint(&repaint);
             }
             return Bool::YES;
         }
@@ -436,7 +436,7 @@ mod mac {
                     let url = unsafe { url.as_ref() };
                     if let Some(path_str) = url.path() {
                         on_drop(PathBuf::from(path_str.to_string()));
-                        repaint.notify();
+                        super::super::shell::request_repaint(&repaint);
                     }
                 });
                 let options: Retained<NSDictionary> = NSDictionary::new();

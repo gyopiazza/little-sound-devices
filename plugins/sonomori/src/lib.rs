@@ -450,34 +450,45 @@ impl Plugin for Sonomori {
         self.beats.commit(&block, advanced);
 
         let held = self.shared.meter.load(Ordering::Relaxed);
-        let decay = 0.25f32.powf(frames as f32 / (sample_rate * 0.15).max(1.0));
-        let next_meter = if peak > held { peak } else { held * decay };
-        self.shared.meter.store(next_meter, Ordering::Relaxed);
+        let next_meter = if peak > held {
+            self.shared.meter.store(peak, Ordering::Relaxed);
+            peak
+        } else if held > 0.0 {
+            let decay = 0.25f32.powf(frames as f32 / (sample_rate * 0.15).max(1.0));
+            let decayed = held * decay;
+            let next = if decayed < 1.0e-7 { 0.0 } else { decayed };
+            self.shared.meter.store(next, Ordering::Relaxed);
+            next
+        } else {
+            0.0
+        };
 
         let steps = self.pattern.steps.clamp(1, MAX_STEPS);
         let per_quarter = self.pattern.steps_per_quarter();
-        let cursor = if playing {
-            cursor_f32(step_cursor(
-                start_beats + advanced,
-                swing as f64,
-                steps,
-                per_quarter,
-            ))
-        } else {
-            -1.0
-        };
-        self.shared
-            .cursor
-            .store(cursor.to_bits(), Ordering::Relaxed);
-        self.shared.playing.store(playing, Ordering::Relaxed);
-        let frames_loaded = sample.map(|loaded| loaded.len()).unwrap_or(0);
-        for (slot, playhead) in self
-            .shared
-            .lanes
-            .iter()
-            .zip(self.engine.lane_playheads(frames_loaded))
-        {
-            slot.store(LanePlayhead::pack_option(playhead), Ordering::Relaxed);
+        if playing || self.ui_hot {
+            let cursor = if playing {
+                cursor_f32(step_cursor(
+                    start_beats + advanced,
+                    swing as f64,
+                    steps,
+                    per_quarter,
+                ))
+            } else {
+                -1.0
+            };
+            self.shared
+                .cursor
+                .store(cursor.to_bits(), Ordering::Relaxed);
+            self.shared.playing.store(playing, Ordering::Relaxed);
+            let frames_loaded = sample.map(|loaded| loaded.len()).unwrap_or(0);
+            for (slot, playhead) in self
+                .shared
+                .lanes
+                .iter()
+                .zip(self.engine.lane_playheads(frames_loaded))
+            {
+                slot.store(LanePlayhead::pack_option(playhead), Ordering::Relaxed);
+            }
         }
 
         let next_view = UiView {

@@ -145,7 +145,7 @@ impl UiWakeGate {
     ) -> bool {
         let changed = self.should_wake(epoch, active);
         if changed && is_open {
-            repaint.notify();
+            super::shell::request_repaint(repaint);
         }
         changed
     }

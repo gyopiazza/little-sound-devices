@@ -106,6 +106,7 @@ enum PatternMsg {
 
 pub struct SonomoriEditor {
     gui: Option<GuiContext>,
+    repaint: Option<crate::ui::Repaint>,
     params: Arc<SonomoriParams>,
     shared: Shared,
     preview_tx: rtrb::Producer<Preview>,
@@ -151,6 +152,7 @@ impl SonomoriEditor {
         let held_groove = params.groove.value();
         Self {
             gui: None,
+            repaint: None,
             params,
             shared,
             preview_tx,
@@ -185,8 +187,13 @@ impl SonomoriEditor {
         self.gui = Some(gui);
     }
 
+    pub(crate) fn attach_repaint(&mut self, repaint: crate::ui::Repaint) {
+        self.repaint = Some(repaint);
+    }
+
     pub(crate) fn detach_gui(&mut self) {
         self.gui = None;
+        self.repaint = None;
     }
 
     pub(crate) fn gui(&self) -> Option<GuiContext> {
@@ -266,9 +273,13 @@ impl SonomoriEditor {
         self.next_load_id = self.next_load_id.wrapping_add(1);
         self.active_load_id = id;
         let tx = self.load_tx.clone();
+        let repaint = self.repaint.clone();
         std::thread::spawn(move || {
             let result = crate::sample::load(&path);
             let _ = tx.send(LoadFinished { id, result });
+            if let Some(repaint) = repaint {
+                crate::ui::request_repaint(&repaint);
+            }
         });
     }
 
@@ -426,10 +437,7 @@ impl SonomoriEditor {
     }
 
     pub(crate) fn wants_pump(&self) -> bool {
-        self.import_open
-            || self.pattern_open
-            || self.pending_load.is_some()
-            || matches!(*self.shared.status.lock(), LoadStatus::Loading { .. })
+        self.pending_load.is_some()
     }
 
     /// Whole-screen paint. A backend can paint the pieces below instead, so a
@@ -536,7 +544,7 @@ impl SonomoriEditor {
         if request_import {
             self.import_open = true;
             ui.request_repaint();
-            open_import_dialog(self.import_tx.clone());
+            open_import_dialog(self.import_tx.clone(), self.repaint.clone());
             // Outside macOS the panel runs before this returns. On macOS it is
             // queued, and a later frame reads the chosen path.
             self.poll_import();
@@ -544,13 +552,13 @@ impl SonomoriEditor {
         if let Some(json) = save_json {
             self.pattern_open = true;
             ui.request_repaint();
-            open_save_dialog(self.pattern_tx.clone(), json);
+            open_save_dialog(self.pattern_tx.clone(), json, self.repaint.clone());
             self.poll_pattern();
         }
         if request_pattern_load {
             self.pattern_open = true;
             ui.request_repaint();
-            open_load_dialog(self.pattern_tx.clone());
+            open_load_dialog(self.pattern_tx.clone(), self.repaint.clone());
             self.poll_pattern();
         }
     }
@@ -762,17 +770,20 @@ fn format_bpm(bpm: f32) -> String {
 ///
 /// macOS aborts if `NSSavePanel.runModal` is called from the display-link
 /// callback that paints this window.
-fn open_import_dialog(tx: Sender<Option<PathBuf>>) {
+fn open_import_dialog(tx: Sender<Option<PathBuf>>, repaint: Option<crate::ui::Repaint>) {
     off_display_link(move || {
         let path = rfd::FileDialog::new()
             .set_title("Import a sound")
             .add_filter("Audio", IMPORT_EXTENSIONS)
             .pick_file();
         let _ = tx.send(path);
+        if let Some(repaint) = repaint {
+            crate::ui::request_repaint(&repaint);
+        }
     });
 }
 
-fn open_save_dialog(tx: Sender<PatternMsg>, json: String) {
+fn open_save_dialog(tx: Sender<PatternMsg>, json: String, repaint: Option<crate::ui::Repaint>) {
     off_display_link(move || {
         let path = rfd::FileDialog::new()
             .set_title("Save pattern")
@@ -794,10 +805,13 @@ fn open_save_dialog(tx: Sender<PatternMsg>, json: String) {
             }
         };
         let _ = tx.send(message);
+        if let Some(repaint) = repaint {
+            crate::ui::request_repaint(&repaint);
+        }
     });
 }
 
-fn open_load_dialog(tx: Sender<PatternMsg>) {
+fn open_load_dialog(tx: Sender<PatternMsg>, repaint: Option<crate::ui::Repaint>) {
     off_display_link(move || {
         let path = rfd::FileDialog::new()
             .set_title("Load pattern")
@@ -819,6 +833,9 @@ fn open_load_dialog(tx: Sender<PatternMsg>) {
             }
         };
         let _ = tx.send(message);
+        if let Some(repaint) = repaint {
+            crate::ui::request_repaint(&repaint);
+        }
     });
 }
 

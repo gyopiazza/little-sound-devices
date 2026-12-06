@@ -93,7 +93,7 @@ impl DcBlock {
 
     /// `frames` samples of silence, matching `process(0.0)` called that many times.
     fn silence(&mut self, frames: u32) {
-        if frames == 0 {
+        if frames == 0 || (self.x1 == 0.0 && self.y1 == 0.0) {
             return;
         }
         let first = -self.x1 + COEFFICIENT * self.y1;
@@ -341,6 +341,8 @@ impl Engine {
         W: FnMut(usize, f32, f32),
         L: FnMut(usize, usize, f32, f32),
     {
+        const CHUNK: usize = 64;
+
         let steps = pattern.steps.clamp(1, MAX_STEPS);
         let per_quarter = pattern.steps_per_quarter();
         let mut frame = 0;
@@ -370,23 +372,161 @@ impl Engine {
                 }
                 count
             } else {
-                1
+                frames - frame
             };
-            for offset in 0..count {
-                let index = frame + offset;
-                let preview = if index == 0 { preview.take() } else { None };
-                let gain = gain_at(index);
-                let ((left, right), lane_out) =
-                    self.render_sample(audio, playing, audible_mask, aux_mask, preview, gain);
-                peak = peak.max(left.abs()).max(right.abs());
-                write_master(index, left, right);
-                if aux_mask != 0 {
-                    for (lane, &(lane_l, lane_r)) in lane_out.iter().enumerate() {
-                        if (aux_mask & (1 << lane)) != 0 {
-                            write_lane(lane, index, lane_l, lane_r);
+
+            if frame == 0
+                && let Some(p) = preview.take()
+            {
+                self.trigger_preview(audio, p);
+            }
+
+            let mut offset = 0;
+            while offset < count {
+                let n = (count - offset).min(CHUNK);
+                let base = frame + offset;
+
+                // Steady playback (stop_env == 1.0) takes the chunked fast path;
+                // stop/start ramps fall back to exact per-sample rendering.
+                if playing && self.stop_env == 1.0 {
+                    let mut gains = [0.0f32; CHUNK];
+                    for i in 0..n {
+                        gains[i] = gain_at(base + i);
+                    }
+                    let mut mix_l = [0.0f32; CHUNK];
+                    let mut mix_r = [0.0f32; CHUNK];
+                    if let Some(audio) = audio {
+                        let fade_step = self.fade_step;
+                        if aux_mask == 0 {
+                            for (lane, pool) in self.voices.iter_mut().enumerate() {
+                                let audible = (audible_mask & (1 << lane)) != 0;
+                                for voice in pool.iter_mut() {
+                                    if voice.active {
+                                        voice.render_chunk(
+                                            audio,
+                                            audible,
+                                            fade_step,
+                                            &mut mix_l[..n],
+                                            &mut mix_r[..n],
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut lane_l = [0.0f32; CHUNK];
+                            let mut lane_r = [0.0f32; CHUNK];
+                            for (lane, pool) in self.voices.iter_mut().enumerate() {
+                                let audible = (audible_mask & (1 << lane)) != 0;
+                                if (aux_mask & (1 << lane)) != 0 {
+                                    lane_l[..n].fill(0.0);
+                                    lane_r[..n].fill(0.0);
+                                    for voice in pool.iter_mut() {
+                                        if voice.active {
+                                            voice.render_chunk(
+                                                audio,
+                                                audible,
+                                                fade_step,
+                                                &mut lane_l[..n],
+                                                &mut lane_r[..n],
+                                            );
+                                        }
+                                    }
+                                    for i in 0..n {
+                                        mix_l[i] += lane_l[i];
+                                        mix_r[i] += lane_r[i];
+                                    }
+                                    // Process lane aux DC + soft_clip
+                                    let dc_l = &mut self.lane_dc_l[lane];
+                                    let dc_r = &mut self.lane_dc_r[lane];
+                                    for i in 0..n {
+                                        let g = gains[i];
+                                        lane_l[i] = dc_l.process(lane_l[i]) * g;
+                                        lane_r[i] = dc_r.process(lane_r[i]) * g;
+                                    }
+                                    for i in 0..n {
+                                        let l = soft_clip(lane_l[i]);
+                                        let r = soft_clip(lane_r[i]);
+                                        write_lane(lane, base + i, l, r);
+                                    }
+                                } else {
+                                    for voice in pool.iter_mut() {
+                                        if voice.active {
+                                            voice.render_chunk(
+                                                audio,
+                                                audible,
+                                                fade_step,
+                                                &mut mix_l[..n],
+                                                &mut mix_r[..n],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if self.preview.active {
+                            self.preview.render_chunk(
+                                audio,
+                                true,
+                                fade_step,
+                                &mut mix_l[..n],
+                                &mut mix_r[..n],
+                            );
+                        }
+                    }
+
+                    // Master DC block + gain (tight scalar loop)
+                    let mut dc_l_x1 = self.dc_l.x1;
+                    let mut dc_l_y1 = self.dc_l.y1;
+                    let mut dc_r_x1 = self.dc_r.x1;
+                    let mut dc_r_y1 = self.dc_r.y1;
+                    for i in 0..n {
+                        let g = gains[i];
+                        let in_l = mix_l[i];
+                        let out_l = in_l - dc_l_x1 + COEFFICIENT * dc_l_y1;
+                        dc_l_x1 = in_l;
+                        dc_l_y1 = out_l;
+                        mix_l[i] = out_l * g;
+
+                        let in_r = mix_r[i];
+                        let out_r = in_r - dc_r_x1 + COEFFICIENT * dc_r_y1;
+                        dc_r_x1 = in_r;
+                        dc_r_y1 = out_r;
+                        mix_r[i] = out_r * g;
+                    }
+                    self.dc_l.x1 = dc_l_x1;
+                    self.dc_l.y1 = if dc_l_y1.abs() < 1.0e-20 { 0.0 } else { dc_l_y1 };
+                    self.dc_r.x1 = dc_r_x1;
+                    self.dc_r.y1 = if dc_r_y1.abs() < 1.0e-20 { 0.0 } else { dc_r_y1 };
+
+                    // Vectorizable soft_clip pass (branchless Padé [7/6])
+                    for i in 0..n {
+                        mix_l[i] = soft_clip(mix_l[i]);
+                        mix_r[i] = soft_clip(mix_r[i]);
+                    }
+                    for i in 0..n {
+                        let l = mix_l[i];
+                        let r = mix_r[i];
+                        peak = peak.max(l.abs()).max(r.abs());
+                        write_master(base + i, l, r);
+                    }
+                } else {
+                    for i in 0..n {
+                        let index = base + i;
+                        let gain = gain_at(index);
+                        let ((left, right), lane_out) =
+                            self.render_sample(audio, playing, audible_mask, aux_mask, None, gain);
+                        peak = peak.max(left.abs()).max(right.abs());
+                        write_master(index, left, right);
+                        if aux_mask != 0 {
+                            for (lane, &(lane_l, lane_r)) in lane_out.iter().enumerate() {
+                                if (aux_mask & (1 << lane)) != 0 {
+                                    write_lane(lane, index, lane_l, lane_r);
+                                }
+                            }
                         }
                     }
                 }
+                offset += n;
             }
             if playing {
                 self.advance_flams(audio, pattern, audible_mask, count as u32);
@@ -722,6 +862,212 @@ impl Voice {
         self.active = true;
     }
 
+    /// Accumulate `dst_l.len()` samples of this voice into `dst_l`/`dst_r`.
+    /// Assumes `stop_env == 1.0`. Uses branch-free interior fast paths when
+    /// away from slice boundaries, attack, and mute fades, falling back to
+    /// exact per-sample rendering for edge chunks.
+    #[inline]
+    fn render_chunk(
+        &mut self,
+        audio: Audio<'_>,
+        audible: bool,
+        fade_step: f32,
+        dst_l: &mut [f32],
+        dst_r: &mut [f32],
+    ) {
+        let n = dst_l.len();
+        if !self.active || n == 0 {
+            return;
+        }
+        let limit = self.end.min(audio.left.len()).min(audio.right.len());
+        if limit <= self.start + 1 {
+            self.active = false;
+            return;
+        }
+
+        if audible && self.mute_env == 1.0 && self.attack_left == 0 {
+            let decay = self.decay;
+            let env_end = self.env * decay.powi(n as i32);
+            if env_end >= 0.0008 {
+                let inc = self.increment;
+                let start_f = self.start as f64;
+                let limit_f = limit as f64;
+                let low_bound = if self.extend && self.in_tail {
+                    (self.loop_start as f64 + self.loop_fade).max(start_f + 1.0)
+                } else {
+                    start_f + 1.0
+                };
+                let high_bound = if self.extend {
+                    (limit_f - 1.0 - self.loop_fade).min(limit_f - 3.0)
+                } else {
+                    (limit_f - END_FADE_SAMPLES).min(limit_f - 3.0)
+                };
+                let step = if self.reverse { -inc } else { inc };
+                let pos_last = self.pos + step * (n - 1) as f64;
+                let pos_next = self.pos + step * n as f64;
+                let min_pos = self.pos.min(pos_last);
+                let max_pos = self.pos.max(pos_last);
+
+                if min_pos >= low_bound && max_pos <= high_bound {
+                    let sign = if self.reverse { -1.0f32 } else { 1.0f32 };
+                    let gl = self.gain * 0.48 * self.pan_l * sign;
+                    let gr = self.gain * 0.48 * self.pan_r * sign;
+                    let frac0 = self.pos - self.pos.floor();
+
+                    // Unpitched 1:1 fast path (forward or ping-pong reverse; no Catmull-Rom).
+                    if (inc - 1.0).abs() <= 1.0e-4 && frac0 <= 1.0e-5 {
+                        let mut env_l = self.env * gl;
+                        let mut env_r = self.env * gr;
+                        if !self.reverse {
+                            let idx0 = self.pos as usize;
+                            let sl = &audio.left[idx0..idx0 + n];
+                            let sr = &audio.right[idx0..idx0 + n];
+                            if self.lp_a == 1.0 {
+                                for i in 0..n {
+                                    env_l *= decay;
+                                    env_r *= decay;
+                                    dst_l[i] += sl[i] * env_l;
+                                    dst_r[i] += sr[i] * env_r;
+                                }
+                                self.lp_l = sl[n - 1];
+                                self.lp_r = sr[n - 1];
+                            } else {
+                                let lp_a = self.lp_a;
+                                let lp_b = 1.0 - lp_a;
+                                let mut lp_l = self.lp_l;
+                                let mut lp_r = self.lp_r;
+                                for i in 0..n {
+                                    env_l *= decay;
+                                    env_r *= decay;
+                                    lp_l = lp_a * sl[i] + lp_b * lp_l;
+                                    lp_r = lp_a * sr[i] + lp_b * lp_r;
+                                    dst_l[i] += lp_l * env_l;
+                                    dst_r[i] += lp_r * env_r;
+                                }
+                                self.lp_l = if lp_l.abs() < 1.0e-20 { 0.0 } else { lp_l };
+                                self.lp_r = if lp_r.abs() < 1.0e-20 { 0.0 } else { lp_r };
+                            }
+                        } else {
+                            let idx_hi = self.pos as usize;
+                            let idx_lo = idx_hi + 1 - n;
+                            let sl = &audio.left[idx_lo..idx_hi + 1];
+                            let sr = &audio.right[idx_lo..idx_hi + 1];
+                            if self.lp_a == 1.0 {
+                                for i in 0..n {
+                                    env_l *= decay;
+                                    env_r *= decay;
+                                    let j = n - 1 - i;
+                                    dst_l[i] += sl[j] * env_l;
+                                    dst_r[i] += sr[j] * env_r;
+                                }
+                                self.lp_l = -sl[0];
+                                self.lp_r = -sr[0];
+                            } else {
+                                let lp_a = self.lp_a;
+                                let lp_b = 1.0 - lp_a;
+                                let mut lp_l = self.lp_l;
+                                let mut lp_r = self.lp_r;
+                                // Note: for reverse with lowpass, sign is applied to input
+                                // before the filter, so env_l/env_r use unsigned gain.
+                                let mut uenv_l = self.env * (self.gain * 0.48 * self.pan_l);
+                                let mut uenv_r = self.env * (self.gain * 0.48 * self.pan_r);
+                                for i in 0..n {
+                                    uenv_l *= decay;
+                                    uenv_r *= decay;
+                                    let j = n - 1 - i;
+                                    lp_l = lp_b * lp_l - lp_a * sl[j];
+                                    lp_r = lp_b * lp_r - lp_a * sr[j];
+                                    dst_l[i] += lp_l * uenv_l;
+                                    dst_r[i] += lp_r * uenv_r;
+                                }
+                                self.lp_l = if lp_l.abs() < 1.0e-20 { 0.0 } else { lp_l };
+                                self.lp_r = if lp_r.abs() < 1.0e-20 { 0.0 } else { lp_r };
+                            }
+                        }
+                        self.env = env_end;
+                        self.pos = pos_next;
+                        return;
+                    }
+
+                    // Pitched / resampled Catmull-Rom interior fast path:
+                    // 32.32 fixed-point phase + shared weights for L & R.
+                    const SCALE_FP: f64 = 4_294_967_296.0;
+                    const INV_FP: f32 = 1.0 / 4_294_967_296.0;
+                    let base_idx = (min_pos as usize) - 1;
+                    let end_idx = (max_pos as usize) + 3;
+                    let sl = &audio.left[base_idx..end_idx];
+                    let sr = &audio.right[base_idx..end_idx];
+                    let mut pos_fp = ((self.pos - base_idx as f64) * SCALE_FP) as u64;
+                    let step_fp = (step * SCALE_FP).round() as i64;
+                    if self.lp_a == 1.0 {
+                        let mut env_l = self.env * gl;
+                        let mut env_r = self.env * gr;
+                        let mut last_l = self.lp_l;
+                        let mut last_r = self.lp_r;
+                        for i in 0..n {
+                            let rel = (pos_fp >> 32) as usize;
+                            let t = (pos_fp as u32) as f32 * INV_FP;
+                            pos_fp = pos_fp.wrapping_add_signed(step_fp);
+                            let (l, r) = catmull_rom_stereo_interior(sl, sr, rel, t);
+                            env_l *= decay;
+                            env_r *= decay;
+                            dst_l[i] += l * env_l;
+                            dst_r[i] += r * env_r;
+                            last_l = l;
+                            last_r = r;
+                        }
+                        self.lp_l = last_l * sign;
+                        self.lp_r = last_r * sign;
+                    } else {
+                        let lp_a = self.lp_a;
+                        let lp_b = 1.0 - lp_a;
+                        let lp_a_signed = lp_a * sign;
+                        let mut lp_l = self.lp_l;
+                        let mut lp_r = self.lp_r;
+                        let mut env_l = self.env * (self.gain * 0.48 * self.pan_l);
+                        let mut env_r = self.env * (self.gain * 0.48 * self.pan_r);
+                        for i in 0..n {
+                            let rel = (pos_fp >> 32) as usize;
+                            let t = (pos_fp as u32) as f32 * INV_FP;
+                            pos_fp = pos_fp.wrapping_add_signed(step_fp);
+                            let (l, r) = catmull_rom_stereo_interior(sl, sr, rel, t);
+                            env_l *= decay;
+                            env_r *= decay;
+                            lp_l = lp_a_signed * l + lp_b * lp_l;
+                            lp_r = lp_a_signed * r + lp_b * lp_r;
+                            dst_l[i] += lp_l * env_l;
+                            dst_r[i] += lp_r * env_r;
+                        }
+                        self.lp_l = if lp_l.abs() < 1.0e-20 { 0.0 } else { lp_l };
+                        self.lp_r = if lp_r.abs() < 1.0e-20 { 0.0 } else { lp_r };
+                    }
+                    self.env = env_end;
+                    self.pos = pos_next;
+                    return;
+                }
+            }
+        }
+
+        // Edge / attack / mute-fade / dying-voice fallback: exact per-sample path.
+        for i in 0..n {
+            if !self.active {
+                break;
+            }
+            if audible {
+                self.mute_env = (self.mute_env + fade_step).min(1.0);
+            } else {
+                self.mute_env = (self.mute_env - fade_step).max(0.0);
+                if self.mute_env == 0.0 {
+                    self.active = false;
+                    break;
+                }
+            }
+            let (vl, vr) = self.render(audio);
+            dst_l[i] += vl * self.mute_env;
+            dst_r[i] += vr * self.mute_env;
+        }
+    }
+
     #[inline]
     fn render(&mut self, audio: Audio<'_>) -> (f32, f32) {
         if !self.active {
@@ -821,6 +1167,22 @@ impl Voice {
     }
 }
 
+/// Interior stereo 4-point Catmull-Rom with shared basis weights for L & R.
+#[inline(always)]
+fn catmull_rom_stereo_interior(sl: &[f32], sr: &[f32], rel: usize, t: f32) -> (f32, f32) {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let w0 = 0.5 * (-t + 2.0 * t2 - t3);
+    let w1 = 1.0 - 2.5 * t2 + 1.5 * t3;
+    let w2 = 0.5 * (t + 4.0 * t2 - 3.0 * t3);
+    let w3 = 0.5 * (-t2 + t3);
+    let wl = &sl[rel - 1..rel + 3];
+    let wr = &sr[rel - 1..rel + 3];
+    let l = w0 * wl[0] + w1 * wl[1] + w2 * wl[2] + w3 * wl[3];
+    let r = w0 * wr[0] + w1 * wr[1] + w2 * wr[2] + w3 * wr[3];
+    (l, r)
+}
+
 /// 4-point Catmull-Rom cubic interpolation (matching Life's `batchSampleMonoRead`).
 #[inline]
 fn catmull_rom(samples: &[f32], start: usize, limit: usize, index: usize, t: f32) -> f32 {
@@ -854,17 +1216,15 @@ fn fade_step(sample_rate: f32) -> f32 {
 
 /// `tanh(sample * 1.15)` via a Padé approximant. Past the knee the two agree
 /// to well under a thousandth, which is the soft clip already saturating.
+/// Branchless select lets LLVM auto-vectorize 4-wide on NEON/SSE.
 #[inline]
 fn soft_clip(sample: f32) -> f32 {
     let x = sample * 1.15;
-    let ax = x.abs();
-    if ax >= 5.0 {
-        return x.signum();
-    }
     let x2 = x * x;
     let numerator = x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)));
     let denominator = 135135.0 + x2 * (62370.0 + x2 * (3150.0 + x2 * 28.0));
-    numerator / denominator
+    let approx = numerator / denominator;
+    if x.abs() >= 5.0 { x.signum() } else { approx }
 }
 
 #[cfg(test)]
@@ -1581,5 +1941,102 @@ mod tests {
             prev_pos = head.pos;
         }
         assert!(saw_end, "expected playhead to reach and hold at slice end");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_render_block_cpu() {
+        let sample_rate = 44_100.0;
+        let total = 44_100 * 4;
+        let left: Vec<f32> = (0..total)
+            .map(|i| (i as f32 * 0.03).sin() * 0.6)
+            .collect();
+        let right: Vec<f32> = (0..total)
+            .map(|i| (i as f32 * 0.031).cos() * 0.6)
+            .collect();
+        let audio = Audio {
+            sample_rate,
+            left: &left,
+            right: &right,
+        };
+
+        for (label, pitch, tone) in [
+            ("unpitched_bright", 0.0f32, 1.0f32),
+            ("unpitched_filtered", 0.0f32, 0.55f32),
+            ("pitched_filtered", 3.0f32, 0.65f32),
+        ] {
+            let mut pattern = Pattern::default();
+            for lane in 0..LANES {
+                pattern.lanes[lane].set_primary(crate::score::SliceSlot {
+                    slice: lane,
+                    start: lane * 20_000,
+                    end: lane * 20_000 + 18_000,
+                    norm_gain: 1.0,
+                });
+                pattern.lanes[lane].pitch = pitch;
+                pattern.lanes[lane].tone = tone;
+                pattern.lanes[lane].decay = 0.75;
+                for step in (0..16).step_by(2) {
+                    pattern.lanes[lane].velocity[(step + lane) % 16] = 0.9;
+                }
+            }
+            let mut engine = Engine::new(sample_rate);
+            let bps = 120.0 / 60.0 / sample_rate as f64;
+            let block = 512usize;
+            let blocks = 860usize; // ~10 seconds of audio
+            let mut out_l = vec![0.0f32; block];
+            let mut out_r = vec![0.0f32; block];
+            let audible = LaneMix::default().audible_mask();
+
+            // Warmup
+            for b in 0..20 {
+                let start_beats = (b * block) as f64 * bps;
+                engine.render_block(
+                    Some(audio),
+                    &pattern,
+                    true,
+                    audible,
+                    start_beats,
+                    bps,
+                    0.5,
+                    None,
+                    block,
+                    |_| 1.0,
+                    |i, l, r| {
+                        out_l[i] = l;
+                        out_r[i] = r;
+                    },
+                );
+            }
+
+            let t0 = std::time::Instant::now();
+            let mut acc = 0.0f32;
+            for b in 20..(20 + blocks) {
+                let start_beats = (b * block) as f64 * bps;
+                acc += engine.render_block(
+                    Some(audio),
+                    &pattern,
+                    true,
+                    audible,
+                    start_beats,
+                    bps,
+                    0.5,
+                    None,
+                    block,
+                    |_| 1.0,
+                    |i, l, r| {
+                        out_l[i] = l;
+                        out_r[i] = r;
+                    },
+                );
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let audio_secs = (blocks * block) as f64 / sample_rate as f64;
+            let cpu_pct = (dt / audio_secs) * 100.0;
+            println!(
+                "BENCH {label:20}: {cpu_pct:.4}% CPU ({:.2} us/block, acc={acc:.2})",
+                dt * 1e6 / blocks as f64
+            );
+        }
     }
 }
