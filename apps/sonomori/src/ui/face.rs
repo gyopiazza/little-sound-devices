@@ -150,7 +150,7 @@ pub enum ButtonShape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonSize {
     Regular,
-    Tiny,
+    Small,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,10 +206,10 @@ impl<'a> Button<'a> {
         }
     }
 
-    pub const fn tiny_rect(label: &'a str) -> Self {
+    pub const fn small_rect(label: &'a str) -> Self {
         Self {
             shape: ButtonShape::Rect,
-            size: ButtonSize::Tiny,
+            size: ButtonSize::Small,
             content: ButtonContent::Text(label),
             enabled: true,
             active: false,

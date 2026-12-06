@@ -7,6 +7,7 @@ use nice_plug::prelude::ResizeHint;
 use ui::core::shell::{
     self, EditorState, PluginEditor, Repaint, attach_wake, open_editor, shutdown_wake,
 };
+use ui::kit::skins::{ALL as SKINS, SkinPreset, flat_arc_knob_painter, ring_dot_knob_painter};
 use ui::kit::{
     ButtonContent, ButtonShape, ButtonSize, Gesture, KnobSize, KnobVariant, Palette, Radii, Skin,
     Theme, Track, button, caption, knob, panel, recessed_knob_painter,
@@ -25,7 +26,6 @@ use ui::nice_plug_iced::iced::{
 use ui::nice_plug_iced::{IcedNiceContext, PersistentState};
 
 use crate::icons;
-use crate::skins::{SKINS, SkinEntry, flat_arc_knob_painter, ring_dot_knob_painter};
 
 type El<'a> = Element<'a, Message, iced::Theme, Renderer>;
 
@@ -117,12 +117,12 @@ impl Default for DemoState {
 }
 
 impl DemoState {
-    pub fn skin_entry(&self) -> &'static SkinEntry {
+    pub fn skin_preset(&self) -> &'static SkinPreset {
         &SKINS[self.skin_index % SKINS.len()]
     }
 
     pub fn skin(&self) -> Skin {
-        self.skin_entry().skin
+        self.skin_preset().skin
     }
 
     pub fn apply(&mut self, message: &Message) {
@@ -287,11 +287,11 @@ pub fn open(
 /// Renders the complete Storybook view for `state`. Exposed as a pure function
 /// so tests can construct and verify the element tree directly.
 pub fn render_storybook(state: &DemoState) -> El<'_> {
-    let entry = state.skin_entry();
-    let skin = entry.skin;
+    let preset = state.skin_preset();
+    let skin = preset.skin;
     let theme = skin.theme;
 
-    let header = render_header(state, entry, skin);
+    let header = render_header(state, preset, skin);
 
     let mut sections: Vec<El<'_>> = Vec::new();
     if state.section.shows(Section::Buttons) {
@@ -331,14 +331,14 @@ pub fn render_storybook(state: &DemoState) -> El<'_> {
     .into()
 }
 
-fn render_header<'a>(state: &'a DemoState, entry: &'static SkinEntry, skin: Skin) -> El<'a> {
+fn render_header<'a>(state: &'a DemoState, preset: &'static SkinPreset, skin: Skin) -> El<'a> {
     let theme = skin.theme;
 
     let title_block = column![
         text("UI KIT STORYBOOK")
             .size(14.0)
             .color(theme.palette.text),
-        text(format!("{} — {}", entry.name, entry.subtitle))
+        text(format!("{} — {}", preset.name, preset.subtitle))
             .size(11.5)
             .color(theme.palette.muted),
     ]
@@ -347,7 +347,7 @@ fn render_header<'a>(state: &'a DemoState, entry: &'static SkinEntry, skin: Skin
     let reset_btn = skin.button(
         ButtonContent::IconText(icons::reset(), "Reset".into()),
         ButtonShape::Rect,
-        ButtonSize::Tiny,
+        ButtonSize::Small,
         false,
         Message::ResetAll,
     );
@@ -355,7 +355,7 @@ fn render_header<'a>(state: &'a DemoState, entry: &'static SkinEntry, skin: Skin
     let top_row = row![
         title_block,
         space::horizontal(),
-        text(entry.tier_summary)
+        text(format!("ui::kit::skins · {}", preset.id))
             .size(11.0)
             .color(theme.palette.muted),
         space::horizontal().width(10.0),
@@ -368,7 +368,7 @@ fn render_header<'a>(state: &'a DemoState, entry: &'static SkinEntry, skin: Skin
         skin.button(
             ButtonContent::Text(s.name.into()),
             ButtonShape::Rect,
-            ButtonSize::Tiny,
+            ButtonSize::Small,
             state.skin_index == i,
             Message::SelectSkin(i),
         )
@@ -381,7 +381,7 @@ fn render_header<'a>(state: &'a DemoState, entry: &'static SkinEntry, skin: Skin
         skin.button(
             ButtonContent::Text(sec.label().into()),
             ButtonShape::Rect,
-            ButtonSize::Tiny,
+            ButtonSize::Small,
             state.section == sec,
             Message::SelectSection(sec),
         )
@@ -483,16 +483,16 @@ fn render_buttons_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
     ]
     .spacing(8.0);
 
-    let round_tiny = column![
-        section_sublabel("Round · Tiny", &theme),
+    let round_small = column![
+        section_sublabel("Round · Small", &theme),
         row![
             labeled_item(
                 skin.button(
                     ButtonContent::Icon(icons::lock()),
                     ButtonShape::Round,
-                    ButtonSize::Tiny,
+                    ButtonSize::Small,
                     state.buttons[4],
-                    Message::ToggleButton(4, "Round Tiny Lock"),
+                    Message::ToggleButton(4, "Round Small Lock"),
                 ),
                 "Icon (Idle)",
                 &theme,
@@ -501,9 +501,9 @@ fn render_buttons_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
                 skin.button(
                     ButtonContent::Icon(icons::plus()),
                     ButtonShape::Round,
-                    ButtonSize::Tiny,
+                    ButtonSize::Small,
                     state.buttons[5],
-                    Message::ToggleButton(5, "Round Tiny Plus"),
+                    Message::ToggleButton(5, "Round Small Plus"),
                 ),
                 "Icon (Active)",
                 &theme,
@@ -512,9 +512,9 @@ fn render_buttons_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
                 skin.button(
                     ButtonContent::Text("A".into()),
                     ButtonShape::Round,
-                    ButtonSize::Tiny,
+                    ButtonSize::Small,
                     state.buttons[6],
-                    Message::ToggleButton(6, "Round Tiny A"),
+                    Message::ToggleButton(6, "Round Small A"),
                 ),
                 "Text (Idle)",
                 &theme,
@@ -523,9 +523,9 @@ fn render_buttons_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
                 skin.button(
                     ButtonContent::Text("B".into()),
                     ButtonShape::Round,
-                    ButtonSize::Tiny,
+                    ButtonSize::Small,
                     state.buttons[7],
-                    Message::ToggleButton(7, "Round Tiny B"),
+                    Message::ToggleButton(7, "Round Small B"),
                 ),
                 "Text (Active)",
                 &theme,
@@ -573,29 +573,29 @@ fn render_buttons_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
     ]
     .spacing(8.0);
 
-    let rect_tiny = column![
-        section_sublabel("Rect · Tiny", &theme),
+    let rect_small = column![
+        section_sublabel("Rect · Small", &theme),
         row![
             skin.button(
                 ButtonContent::Text("MUTE".into()),
                 ButtonShape::Rect,
-                ButtonSize::Tiny,
+                ButtonSize::Small,
                 state.buttons[12],
-                Message::ToggleButton(12, "Rect Tiny Mute"),
+                Message::ToggleButton(12, "Rect Small Mute"),
             ),
             skin.button(
                 ButtonContent::IconText(icons::lock(), "LOCK".into()),
                 ButtonShape::Rect,
-                ButtonSize::Tiny,
+                ButtonSize::Small,
                 state.buttons[13],
-                Message::ToggleButton(13, "Rect Tiny Lock"),
+                Message::ToggleButton(13, "Rect Small Lock"),
             ),
             skin.button(
                 ButtonContent::Icon(icons::power()),
                 ButtonShape::Rect,
-                ButtonSize::Tiny,
+                ButtonSize::Small,
                 state.buttons[1],
-                Message::ToggleButton(1, "Rect Tiny Power"),
+                Message::ToggleButton(1, "Rect Small Power"),
             ),
         ]
         .spacing(10.0)
@@ -606,11 +606,11 @@ fn render_buttons_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
     let content = column![
         section_header(
             "BUTTONS",
-            "All shapes (Round, Rect) × sizes (Regular, Tiny) × content (Text, Icon, IconText). Click any button to toggle Active.",
+            "All shapes (Round, Rect) × sizes (Regular, Small) × content (Text, Icon, IconText). Click any button to toggle Active.",
             &theme,
         ),
-        cull(row![round_regular, space::horizontal().width(28.0), round_tiny].align_y(Vertical::Top)),
-        cull(row![rect_regular, space::horizontal().width(28.0), rect_tiny].align_y(Vertical::Top)),
+        cull(row![round_regular, space::horizontal().width(28.0), round_small].align_y(Vertical::Top)),
+        cull(row![rect_regular, space::horizontal().width(28.0), rect_small].align_y(Vertical::Top)),
     ]
     .spacing(14.0);
 
@@ -736,8 +736,8 @@ fn render_large_knob_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
 
     let content = column![
         section_header(
-            "KNOB — LARGE (FIGMA 1:1)",
-            "299 px hole reference dial — culled off-screen when scrolled away.",
+            "KNOB — LARGE",
+            "150 px hole (half-scale Figma dial) — culled off-screen when scrolled away.",
             &theme,
         ),
         cull(skin.knob(
@@ -850,18 +850,17 @@ fn render_panels_section<'a>(skin: Skin) -> El<'a> {
     .spacing(theme.space.gap.max(6.0))
     .width(Length::Fill);
 
-    let content = column![
-        section_header(
-            "PANELS",
-            "Bento card container with top-fading inside stroke, explicit panel_sized layouts, and Tier 2 style overrides.",
-            &theme,
-        ),
-        bento_row,
-        shape_row,
-    ]
-    .spacing(10.0);
+    let header = container(section_header(
+        "PANELS",
+        "Rendered directly on the window canvas so borders, radii, and borderless cards stand out cleanly.",
+        &theme,
+    ))
+    .padding(Padding::from([4.0, theme.space.panel]));
 
-    skin.panel(content).into()
+    column![header, bento_row, shape_row]
+        .spacing(theme.space.gap.max(6.0))
+        .width(Length::Fill)
+        .into()
 }
 
 fn render_tokens_section<'a>(skin: Skin) -> El<'a> {
@@ -1075,21 +1074,24 @@ fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
         Length::Shrink,
     );
 
-    let content = column![
-        section_header(
-            "3-TIER CUSTOMIZATION",
-            "Side-by-side comparison of Tier 1 Theme tokens, Tier 2 per-widget .style(), and Tier 3 KnobPainterFn.",
-            &theme,
-        ),
+    let header = container(section_header(
+        "3-TIER CUSTOMIZATION",
+        "Side-by-side comparison of Tier 1 Theme tokens, Tier 2 per-widget .style(), and Tier 3 KnobPainterFn.",
+        &theme,
+    ))
+    .padding(Padding::from([4.0, theme.space.panel]));
+
+    column![
+        header,
         cull(
             row![tier1_card, tier2_card, tier3_card]
                 .spacing(theme.space.gap.max(8.0))
                 .width(Length::Fill),
         ),
     ]
-    .spacing(10.0);
-
-    skin.panel(content).into()
+    .spacing(theme.space.gap.max(6.0))
+    .width(Length::Fill)
+    .into()
 }
 
 fn section_header<'a>(title: &'a str, subtitle: &'a str, theme: &Theme) -> El<'a> {
@@ -1335,7 +1337,7 @@ mod tests {
         // Switch skin
         state.apply(&Message::SelectSkin(2));
         assert_eq!(state.skin_index, 2);
-        assert_eq!(state.skin_entry().id, "teal-synth");
+        assert_eq!(state.skin_preset().id, "teal-synth");
 
         // Switch section
         state.apply(&Message::SelectSection(Section::Knobs));

@@ -13,7 +13,9 @@ pub mod hole;
 pub mod knob;
 pub mod panel;
 pub mod skin;
+pub mod skins;
 pub mod theme;
+pub mod themes;
 
 use nice_plug_iced::iced::{self, Element, Length, Renderer};
 
@@ -25,7 +27,7 @@ pub use knob::{
 pub use panel::{Panel, panel, panel_sized};
 pub use skin::Skin;
 pub use theme::{
-    BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_TINY_RECT_HEIGHT, ButtonMetrics, CAPTION_GAP,
+    BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_SMALL_RECT_HEIGHT, ButtonMetrics, CAPTION_GAP,
     CAPTION_LINE, CAPTION_SIZE, FIGMA_HOLE, KnobMetrics, PALETTE, Palette, RADII, Radii, SPACE,
     Space, Theme, Typography, metrics_fit,
 };

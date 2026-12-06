@@ -720,7 +720,7 @@ impl Surface for Face<'_> {
         };
         let size = match spec.size {
             ButtonSize::Regular => kit::ButtonSize::Regular,
-            ButtonSize::Tiny => kit::ButtonSize::Tiny,
+            ButtonSize::Small => kit::ButtonSize::Small,
         };
         self.push(
             kit::button(content, shape, size, spec.active, Message::Press(id))
@@ -1197,14 +1197,14 @@ mod tests {
                 (super::ButtonShape::Rect, super::ButtonSize::Regular),
                 (super::ButtonShape::Rect, super::ButtonSize::Regular),
                 (super::ButtonShape::Rect, super::ButtonSize::Regular),
-                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
-                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
-                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
-                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
-                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
-                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
-                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
-                (super::ButtonShape::Rect, super::ButtonSize::Tiny),
+                (super::ButtonShape::Rect, super::ButtonSize::Small),
+                (super::ButtonShape::Rect, super::ButtonSize::Small),
+                (super::ButtonShape::Rect, super::ButtonSize::Small),
+                (super::ButtonShape::Rect, super::ButtonSize::Small),
+                (super::ButtonShape::Rect, super::ButtonSize::Small),
+                (super::ButtonShape::Rect, super::ButtonSize::Small),
+                (super::ButtonShape::Rect, super::ButtonSize::Small),
+                (super::ButtonShape::Rect, super::ButtonSize::Small),
             ]
         );
         drop(log);

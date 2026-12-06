@@ -39,14 +39,14 @@ pub enum ButtonShape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonSize {
     Regular,
-    Tiny,
+    Small,
 }
 
 impl ButtonSize {
     pub const fn metrics(self, theme: &Theme) -> ButtonMetrics {
         match self {
             Self::Regular => theme.button_regular,
-            Self::Tiny => theme.button_tiny,
+            Self::Small => theme.button_small,
         }
     }
 }
@@ -694,20 +694,13 @@ fn paint_icon(
     // Phosphor icons sit inside a 256×256 box with ~12% optical margin.
     let path = icon.path(center, size * 1.18);
     if glow {
-        frame.fill(
-            &Path::circle(center, size * 0.85),
-            Color { a: 0.08, ..color },
-        );
-        for (halo_width, alpha) in [(4.6, 0.14), (2.4, 0.28)] {
-            frame.stroke(
-                &path,
-                Stroke {
-                    style: canvas::Style::Solid(Color { a: alpha, ..color }),
-                    width: halo_width,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    line_dash: canvas::LineDash::default(),
-                },
+        // Soft radial ambient spill behind the icon only — never stroke the
+        // icon path itself, which would bleed into interior cutouts (keyholes,
+        // shackle gaps) and blur small glyphs.
+        for (radius_scale, alpha) in [(0.92, 0.025), (0.72, 0.035), (0.52, 0.045)] {
+            frame.fill(
+                &Path::circle(center, size * radius_scale),
+                Color { a: alpha, ..color },
             );
         }
     }
@@ -774,7 +767,7 @@ mod tests {
 
     use super::{ButtonContent, ButtonShape, ButtonSize, State, button, hit_test, widget_size};
     use crate::kit::theme::{
-        BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_TINY_RECT_HEIGHT, Theme,
+        BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_SMALL_RECT_HEIGHT, Theme,
     };
 
     fn at(x: f32, y: f32) -> mouse::Cursor {
@@ -807,22 +800,22 @@ mod tests {
         assert_eq!(rect_text.height, BUTTON_RECT_HEIGHT);
         assert!(rect_text.width > rect_text.height);
 
-        let tiny_m = widget_size(
+        let small_m = widget_size(
             &ButtonContent::Text("M".into()),
             ButtonShape::Rect,
-            ButtonSize::Tiny,
+            ButtonSize::Small,
             &theme,
         );
-        let tiny_s = widget_size(
+        let small_s = widget_size(
             &ButtonContent::Text("S".into()),
             ButtonShape::Rect,
-            ButtonSize::Tiny,
+            ButtonSize::Small,
             &theme,
         );
-        assert_eq!(tiny_m.height, BUTTON_TINY_RECT_HEIGHT);
-        assert_eq!(tiny_m.width, BUTTON_TINY_RECT_HEIGHT);
-        assert_eq!(tiny_s, tiny_m);
-        assert!(tiny_m.height < rect_text.height);
+        assert_eq!(small_m.height, BUTTON_SMALL_RECT_HEIGHT);
+        assert_eq!(small_m.width, BUTTON_SMALL_RECT_HEIGHT);
+        assert_eq!(small_s, small_m);
+        assert!(small_m.height < rect_text.height);
     }
 
     #[test]

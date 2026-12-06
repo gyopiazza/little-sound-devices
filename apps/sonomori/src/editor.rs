@@ -629,11 +629,11 @@ impl SonomoriEditor {
             ui.row(|ui| {
                 ui.lane_tag(lane_color(lane), lane_name(lane), |ui| {
                     let muted = mix.is_muted(lane);
-                    if ui.button(Button::tiny_rect("M").active(muted)) {
+                    if ui.button(Button::small_rect("M").active(muted)) {
                         set_bool(setter, self.params.lane_mute(lane), !muted);
                     }
                     let soloed = mix.is_soloed(lane);
-                    if ui.button(Button::tiny_rect("S").active(soloed)) {
+                    if ui.button(Button::small_rect("S").active(soloed)) {
                         set_bool(setter, self.params.lane_solo(lane), !soloed);
                     }
                 });

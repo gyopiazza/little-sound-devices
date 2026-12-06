@@ -2,7 +2,6 @@
 //! variants, themes, and skins in standalone or DAW host windows.
 
 pub mod icons;
-pub mod skins;
 pub mod ui;
 
 use std::num::NonZeroU32;

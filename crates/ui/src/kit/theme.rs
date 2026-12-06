@@ -140,9 +140,10 @@ pub(super) const FIGMA_INDICATOR_THICKNESS: f32 = 20.0;
 /// The rectangle sits at `(190, 114)` with size `60×20` before its rotation,
 /// so its center is `(220, 124)`. The hole center is `(149.5, 149.5)`.
 pub(super) const FIGMA_INDICATOR_DISTANCE: f32 = 74.96999;
-/// Inner shadow on the hole: offset `(0, -4)`, spread `-1`, blur `0`.
-pub(super) const FIGMA_HOLE_LIGHT_OFFSET_Y: f32 = -4.0;
-pub(super) const FIGMA_HOLE_LIGHT_SPREAD: f32 = -1.0;
+/// Bottom rim catch-light just below the hole: offset `(0, 2)`, blur `0`.
+/// Painted behind the black well so the hole itself stays perfectly concentric
+/// with the knob/button face.
+pub(super) const FIGMA_HOLE_LIGHT_OFFSET_Y: f32 = 2.0;
 /// Drop shadow on the hole: offset `(0, 3)`, blur `6`, spread `0`.
 pub(super) const FIGMA_SHADOW_OFFSET_Y: f32 = 3.0;
 pub(super) const FIGMA_SHADOW_BLUR: f32 = 6.0;
@@ -197,11 +198,11 @@ pub const KNOB_SMALL: KnobMetrics = KnobMetrics {
     travel: 96.0,
 };
 
-/// Half-scale of the Figma knob, with the medium dash set.
-pub const KNOB_MEDIUM: KnobMetrics = scaled_knob(150.0, 25, 6.0, 1.5, 130.0);
+/// Midpoint between [`KNOB_SMALL`] and [`KNOB_LARGE`], scaled from the Figma knob.
+pub const KNOB_MEDIUM: KnobMetrics = scaled_knob(90.0, 21, 5.0, 1.25, 114.0);
 
-/// The Figma knob. The hole is 299 px. Our dashes sit in the 21.5 px gap.
-pub const KNOB_LARGE: KnobMetrics = scaled_knob(FIGMA_HOLE, 31, 9.0, 2.0, 170.0);
+/// Half-scale of the Figma knob (`150 px` hole).
+pub const KNOB_LARGE: KnobMetrics = scaled_knob(150.0, 25, 6.0, 1.5, 130.0);
 
 const fn scaled_knob(
     hole: f32,
@@ -302,7 +303,7 @@ pub const BUTTON_REGULAR: ButtonMetrics = ButtonMetrics {
 
 /// Compact button variant for inline controls such as lane mute/solo toggles.
 /// Total footprint is 26×26 px (24 px hole + 1 px shadow pad each side).
-pub const BUTTON_TINY: ButtonMetrics = ButtonMetrics {
+pub const BUTTON_SMALL: ButtonMetrics = ButtonMetrics {
     ring: 2.0,
     face_stroke: 1.0,
     shadow_pad: 1.0,
@@ -318,7 +319,8 @@ pub const BUTTON_TINY: ButtonMetrics = ButtonMetrics {
 /// Widget footprints, including [`BUTTON_SHADOW_PAD`].
 pub const BUTTON_ROUND_SIZE: f32 = BUTTON_ROUND_HOLE + BUTTON_SHADOW_PAD * 2.0;
 pub const BUTTON_RECT_HEIGHT: f32 = BUTTON_RECT_HOLE_HEIGHT + BUTTON_SHADOW_PAD * 2.0;
-pub const BUTTON_TINY_RECT_HEIGHT: f32 = BUTTON_TINY.rect_hole_height + BUTTON_TINY.shadow_pad * 2.0;
+pub const BUTTON_SMALL_RECT_HEIGHT: f32 =
+    BUTTON_SMALL.rect_hole_height + BUTTON_SMALL.shadow_pad * 2.0;
 
 /// Complete design-token theme for the widget kit.
 ///
@@ -338,7 +340,7 @@ pub struct Theme {
     pub knob_medium: KnobMetrics,
     pub knob_large: KnobMetrics,
     pub button_regular: ButtonMetrics,
-    pub button_tiny: ButtonMetrics,
+    pub button_small: ButtonMetrics,
 }
 
 impl Theme {
@@ -355,7 +357,7 @@ impl Theme {
         knob_medium: KNOB_MEDIUM,
         knob_large: KNOB_LARGE,
         button_regular: BUTTON_REGULAR,
-        button_tiny: BUTTON_TINY,
+        button_small: BUTTON_SMALL,
     };
 }
 
@@ -369,7 +371,7 @@ impl Default for Theme {
 mod tests {
     use super::{
         BUTTON_FACE_STROKE, BUTTON_RECT_HOLE_HEIGHT, BUTTON_RECT_RADIUS, BUTTON_REGULAR,
-        BUTTON_RING, BUTTON_ROUND_HOLE, BUTTON_SHADOW_PAD, BUTTON_TINY, FIGMA_FACE,
+        BUTTON_RING, BUTTON_ROUND_HOLE, BUTTON_SHADOW_PAD, BUTTON_SMALL, FIGMA_FACE,
         FIGMA_FACE_STROKE, FIGMA_HOLE, FIGMA_INDICATOR_DISTANCE, FIGMA_INDICATOR_LENGTH,
         FIGMA_INDICATOR_THICKNESS, FIGMA_RING_GAP, FIGMA_SHADOW_BLUR, FIGMA_SHADOW_OFFSET_Y,
         KNOB_LARGE, KNOB_MEDIUM, KNOB_SMALL, Theme, metrics_fit,
@@ -392,18 +394,21 @@ mod tests {
     }
 
     #[test]
-    fn the_large_knob_is_the_figma_component() {
-        assert_eq!(KNOB_LARGE.hole, FIGMA_HOLE);
-        assert_eq!(KNOB_LARGE.face, FIGMA_FACE);
-        assert_eq!(KNOB_LARGE.face_stroke, FIGMA_FACE_STROKE);
-        assert_eq!(KNOB_LARGE.indicator_length, FIGMA_INDICATOR_LENGTH);
-        assert_eq!(KNOB_LARGE.indicator_thickness, FIGMA_INDICATOR_THICKNESS);
-        assert!((KNOB_LARGE.indicator_distance - FIGMA_INDICATOR_DISTANCE).abs() < 1.0e-3);
+    fn the_large_knob_is_half_scale_of_the_figma_component() {
+        let scale = 150.0 / FIGMA_HOLE;
+        assert_eq!(KNOB_LARGE.hole, 150.0);
+        assert!((KNOB_LARGE.face - FIGMA_FACE * scale).abs() < 1.0e-3);
+        assert!((KNOB_LARGE.face_stroke - FIGMA_FACE_STROKE * scale).abs() < 1.0e-3);
+        assert!((KNOB_LARGE.indicator_length - FIGMA_INDICATOR_LENGTH * scale).abs() < 1.0e-3);
+        assert!(
+            (KNOB_LARGE.indicator_thickness - FIGMA_INDICATOR_THICKNESS * scale).abs() < 1.0e-3
+        );
+        assert!((KNOB_LARGE.indicator_distance - FIGMA_INDICATOR_DISTANCE * scale).abs() < 1.0e-3);
         let dx = 220.0_f32 - 149.5;
         let dy = 124.0_f32 - 149.5;
         let distance = (dx * dx + dy * dy).sqrt();
         assert!((FIGMA_INDICATOR_DISTANCE - distance).abs() < 1.0e-3);
-        assert!((KNOB_LARGE.tick_gap - FIGMA_RING_GAP).abs() < 1.0e-3);
+        assert!((KNOB_LARGE.tick_gap - FIGMA_RING_GAP * scale).abs() < 1.0e-3);
     }
 
     #[test]
@@ -444,7 +449,7 @@ mod tests {
             assert!(hole > BUTTON_RING * 2.0);
         }
         assert!(BUTTON_RECT_RADIUS > BUTTON_RING);
-        for metrics in [BUTTON_REGULAR, BUTTON_TINY] {
+        for metrics in [BUTTON_REGULAR, BUTTON_SMALL] {
             for hole in [metrics.round_hole, metrics.rect_hole_height] {
                 let scale = hole / FIGMA_HOLE;
                 let overhang = (FIGMA_SHADOW_OFFSET_Y + FIGMA_SHADOW_BLUR) * scale;
@@ -457,7 +462,7 @@ mod tests {
             }
             assert!(metrics.rect_radius > metrics.ring);
         }
-        // Tiny button fits comfortably within a 30 px inline lane row.
-        assert!(BUTTON_TINY.rect_hole_height + BUTTON_TINY.shadow_pad * 2.0 <= 30.0);
+        // Small button fits comfortably within a 30 px inline lane row.
+        assert!(BUTTON_SMALL.rect_hole_height + BUTTON_SMALL.shadow_pad * 2.0 <= 30.0);
     }
 }
