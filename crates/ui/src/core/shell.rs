@@ -161,11 +161,18 @@ mod mac {
 
     use block2::RcBlock;
     use nice_plug_iced::iced::window::Window;
-    use objc2::MainThreadMarker;
     use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2_app_kit::{NSEvent, NSEventMask, NSView};
-    use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
+    use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+    use objc2::{MainThreadMarker, msg_send};
+    use objc2_app_kit::{
+        NSEvent, NSEventMask, NSView, NSWindowDidEndLiveResizeNotification,
+        NSWindowWillStartLiveResizeNotification,
+    };
+    use objc2_foundation::{
+        NSDictionary, NSNotification, NSNotificationCenter, NSNull, NSObjectProtocol, NSRunLoop,
+        NSRunLoopCommonModes, NSString, NSTimer,
+    };
+    use objc2_quartz_core::{CALayer, kCAGravityBottomLeft, kCAGravityTopLeft};
     use raw_window_handle::RawWindowHandle;
 
     type CFRunLoopRef = *mut c_void;
@@ -213,6 +220,8 @@ mod mac {
     struct WakeEntry {
         view: Retained<NSView>,
         monitor: Retained<AnyObject>,
+        resize_start_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+        resize_end_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     }
 
     thread_local! {
@@ -313,6 +322,66 @@ mod mac {
         }
     }
 
+    fn find_metal_layers(view: &NSView) -> Vec<Retained<CALayer>> {
+        let Some(metal_cls) = AnyClass::get(c"CAMetalLayer") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(root) = view.layer() {
+            let is_metal: bool = unsafe { msg_send![&root, isKindOfClass: metal_cls] };
+            if is_metal {
+                out.push(root.clone());
+            }
+            if let Some(subs) = unsafe { root.sublayers() } {
+                for sub in subs.iter() {
+                    let is_metal: bool = unsafe { msg_send![&sub, isKindOfClass: metal_cls] };
+                    if is_metal {
+                        out.push(sub.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Prevent Core Animation from stretching or implicitly animating wgpu's
+    /// `CAMetalLayer` during window resize.
+    fn configure_metal_layers(view: &NSView) {
+        let null = NSNull::null();
+        let keys = [
+            NSString::from_str("bounds"),
+            NSString::from_str("position"),
+            NSString::from_str("frame"),
+            NSString::from_str("contents"),
+            NSString::from_str("contentsScale"),
+            NSString::from_str("drawableSize"),
+        ];
+        let key_refs: Vec<&NSString> = keys.iter().map(|k| k.as_ref()).collect();
+        let val_refs: Vec<&AnyObject> = vec![null.as_ref(); key_refs.len()];
+        let actions = NSDictionary::from_slices(&key_refs, &val_refs);
+
+        for layer in find_metal_layers(view) {
+            // Core Animation vertical gravity constants follow `contentsAreFlipped`
+            // (which inherits the flipped coordinate space of AppKit's root layer),
+            // not the sublayer's own `isGeometryFlipped` flag.
+            let gravity = unsafe {
+                if layer.contentsAreFlipped() {
+                    kCAGravityBottomLeft
+                } else {
+                    kCAGravityTopLeft
+                }
+            };
+            layer.setContentsGravity(gravity);
+            let _: () = unsafe { msg_send![&layer, setActions: &*actions] };
+        }
+    }
+
+    fn set_presents_with_transaction(view: &NSView, sync: bool) {
+        for layer in find_metal_layers(view) {
+            let _: () = unsafe { msg_send![&layer, setPresentsWithTransaction: sync] };
+        }
+    }
+
     pub(super) fn attach_wake(window: &dyn Window) -> usize {
         let Ok(handle) = window.window_handle() else {
             return 0;
@@ -329,6 +398,7 @@ mod mac {
         };
         let host_ptr = Retained::as_ptr(&host) as usize;
 
+        configure_metal_layers(&view);
         ensure_source();
 
         let key = NEXT_KEY.with(|next| {
@@ -336,6 +406,44 @@ mod mac {
             next.set(id.wrapping_add(1).max(1));
             id
         });
+
+        let center = NSNotificationCenter::defaultCenter();
+        let start_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+            ENTRIES.with(|map| {
+                if let Ok(map) = map.try_borrow()
+                    && let Some(entry) = map.get(&key)
+                {
+                    configure_metal_layers(&entry.view);
+                    set_presents_with_transaction(&entry.view, true);
+                }
+            });
+        });
+        let resize_start_observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWindowWillStartLiveResizeNotification),
+                Some(&host),
+                None,
+                &start_block,
+            )
+        };
+
+        let end_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+            ENTRIES.with(|map| {
+                if let Ok(map) = map.try_borrow()
+                    && let Some(entry) = map.get(&key)
+                {
+                    set_presents_with_transaction(&entry.view, false);
+                }
+            });
+        });
+        let resize_end_observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWindowDidEndLiveResizeNotification),
+                Some(&host),
+                None,
+                &end_block,
+            )
+        };
 
         let mask = NSEventMask::LeftMouseDown
             | NSEventMask::LeftMouseUp
@@ -374,6 +482,10 @@ mod mac {
         let Some(monitor) = (unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block)
         }) else {
+            unsafe {
+                center.removeObserver(&*Retained::as_ptr(&resize_start_observer).cast::<AnyObject>());
+                center.removeObserver(&*Retained::as_ptr(&resize_end_observer).cast::<AnyObject>());
+            }
             return 0;
         };
 
@@ -381,7 +493,15 @@ mod mac {
         view.setNeedsDisplay(true);
 
         ENTRIES.with(|map| {
-            map.borrow_mut().insert(key, WakeEntry { view, monitor });
+            map.borrow_mut().insert(
+                key,
+                WakeEntry {
+                    view,
+                    monitor,
+                    resize_start_observer,
+                    resize_end_observer,
+                },
+            );
         });
         arm_followup();
         key
@@ -397,7 +517,14 @@ mod mac {
             (removed, map.is_empty())
         });
         if let Some(entry) = removed {
+            let center = NSNotificationCenter::defaultCenter();
             unsafe {
+                center.removeObserver(
+                    &*Retained::as_ptr(&entry.resize_start_observer).cast::<AnyObject>(),
+                );
+                center.removeObserver(
+                    &*Retained::as_ptr(&entry.resize_end_observer).cast::<AnyObject>(),
+                );
                 NSEvent::removeMonitor(&entry.monitor);
             }
         }

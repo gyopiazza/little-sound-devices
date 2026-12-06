@@ -1,0 +1,1383 @@
+//! Interactive Storybook UI built on `ui::core::shell` and `ui::kit`.
+
+use std::cell::Cell;
+use std::sync::Arc;
+
+use nice_plug::prelude::ResizeHint;
+use ui::core::shell::{
+    self, EditorState, PluginEditor, Repaint, attach_wake, open_editor, shutdown_wake,
+};
+use ui::kit::{
+    ButtonContent, ButtonShape, ButtonSize, Gesture, KnobSize, KnobVariant, Palette, Radii, Skin,
+    Theme, Track, button, caption, knob, panel, recessed_knob_painter,
+};
+use ui::nice_plug_iced::iced::advanced::layout::{self, Layout};
+use ui::nice_plug_iced::iced::advanced::overlay;
+use ui::nice_plug_iced::iced::advanced::renderer;
+use ui::nice_plug_iced::iced::advanced::widget::{Operation, Tree, Widget};
+use ui::nice_plug_iced::iced::advanced::{Clipboard, Shell};
+use ui::nice_plug_iced::iced::alignment::{Horizontal, Vertical};
+use ui::nice_plug_iced::iced::widget::{column, container, row, scrollable, space, text};
+use ui::nice_plug_iced::iced::{
+    self, Background, Border, Color, Element, Event, Length, Padding, Rectangle, Renderer, Size,
+    Subscription, Task, Vector, mouse,
+};
+use ui::nice_plug_iced::{IcedNiceContext, PersistentState};
+
+use crate::icons;
+use crate::skins::{SKINS, SkinEntry, flat_arc_knob_painter, ring_dot_knob_painter};
+
+type El<'a> = Element<'a, Message, iced::Theme, Renderer>;
+
+/// Navigation tabs for filtering the Storybook canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    All,
+    Buttons,
+    Knobs,
+    Panels,
+    Tokens,
+    Tiers,
+}
+
+impl Section {
+    pub const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Buttons,
+        Self::Knobs,
+        Self::Panels,
+        Self::Tokens,
+        Self::Tiers,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Buttons => "Buttons",
+            Self::Knobs => "Knobs",
+            Self::Panels => "Panels",
+            Self::Tokens => "Tokens",
+            Self::Tiers => "3 Tiers",
+        }
+    }
+
+    pub const fn shows(self, target: Self) -> bool {
+        matches!(self, Self::All) || matches!((self, target), (a, b) if a as u8 == b as u8)
+    }
+}
+
+/// Persistent interactive state for all demo buttons and knobs.
+#[derive(Clone, Debug)]
+pub struct DemoState {
+    pub skin_index: usize,
+    pub section: Section,
+    /// Interactive toggle states for the button showcase.
+    pub buttons: [bool; 14],
+    /// Interactive normalized values (0.0..=1.0) for the knob showcase.
+    pub knobs: [f32; 12],
+    /// Default normalized values for double-click / Cmd-click reset.
+    pub knob_defaults: [f32; 12],
+    /// Value captured on `Gesture::Started` so `Gesture::Cancelled` restores it.
+    pub knob_drag_origin: [f32; 12],
+    /// Human-readable description of the most recent user interaction.
+    pub last_event: String,
+    pub interaction_count: u64,
+}
+
+impl Default for DemoState {
+    fn default() -> Self {
+        let knob_defaults = [
+            0.0,  // 0: Small 0%
+            0.25, // 1: Small 25%
+            0.50, // 2: Small 50%
+            0.75, // 3: Small 75%
+            1.0,  // 4: Small 100%
+            0.62, // 5: Medium Default
+            0.40, // 6: Large Default
+            0.68, // 7: Tier 3 Recessed comparison
+            0.68, // 8: Tier 3 Flat Arc comparison
+            0.68, // 9: Tier 3 Ring Dot comparison
+            0.55, // 10: Tier 2 Styled knob
+            0.72, // 11: Tier 1 Local Theme knob
+        ];
+        Self {
+            skin_index: 0,
+            section: Section::All,
+            buttons: [
+                false, true, false, true, false, true, false, true, false, true, false, true,
+                false, true,
+            ],
+            knobs: knob_defaults,
+            knob_defaults,
+            knob_drag_origin: knob_defaults,
+            last_event: "Ready — interact with any control or switch skins above".into(),
+            interaction_count: 0,
+        }
+    }
+}
+
+impl DemoState {
+    pub fn skin_entry(&self) -> &'static SkinEntry {
+        &SKINS[self.skin_index % SKINS.len()]
+    }
+
+    pub fn skin(&self) -> Skin {
+        self.skin_entry().skin
+    }
+
+    pub fn apply(&mut self, message: &Message) {
+        match *message {
+            Message::SelectSkin(index) => {
+                if index < SKINS.len() {
+                    self.skin_index = index;
+                    self.interaction_count += 1;
+                    self.last_event = format!("Skin -> {}", SKINS[index].name);
+                }
+            }
+            Message::SelectSection(section) => {
+                self.section = section;
+                self.interaction_count += 1;
+                self.last_event = format!("Section -> {}", section.label());
+            }
+            Message::ToggleButton(index, label) => {
+                if let Some(slot) = self.buttons.get_mut(index) {
+                    *slot = !*slot;
+                    self.interaction_count += 1;
+                    self.last_event = format!(
+                        "Button \"{label}\" -> {}",
+                        if *slot { "active" } else { "idle" }
+                    );
+                }
+            }
+            Message::KnobGesture(index, label, gesture) => {
+                if index >= self.knobs.len() {
+                    return;
+                }
+                self.interaction_count += 1;
+                match gesture {
+                    Gesture::Started => {
+                        self.knob_drag_origin[index] = self.knobs[index];
+                        self.last_event =
+                            format!("Knob \"{label}\" Started ({:.2})", self.knobs[index]);
+                    }
+                    Gesture::Changed(val) => {
+                        let clamped = val.clamp(0.0, 1.0);
+                        self.knobs[index] = clamped;
+                        self.last_event = format!("Knob \"{label}\" Changed ({clamped:.3})");
+                    }
+                    Gesture::Ended => {
+                        self.last_event =
+                            format!("Knob \"{label}\" Ended ({:.3})", self.knobs[index]);
+                    }
+                    Gesture::Reset => {
+                        let def = self.knob_defaults[index];
+                        self.knobs[index] = def;
+                        self.last_event = format!("Knob \"{label}\" Reset -> {def:.2}");
+                    }
+                    Gesture::Cancelled => {
+                        let orig = self.knob_drag_origin[index];
+                        self.knobs[index] = orig;
+                        self.last_event = format!("Knob \"{label}\" Cancelled -> {orig:.2}");
+                    }
+                }
+            }
+            Message::ResetAll => {
+                let skin_index = self.skin_index;
+                let section = self.section;
+                *self = Self {
+                    skin_index,
+                    section,
+                    last_event: "Reset all interactive controls to defaults".into(),
+                    interaction_count: self.interaction_count + 1,
+                    ..Self::default()
+                };
+            }
+            Message::WindowAttached(_) | Message::Resized | Message::Poll => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    SelectSkin(usize),
+    SelectSection(Section),
+    ToggleButton(usize, &'static str),
+    KnobGesture(usize, &'static str, Gesture),
+    ResetAll,
+    WindowAttached(usize),
+    Resized,
+    Poll,
+}
+
+pub struct Screen {
+    state: DemoState,
+    ctx: IcedNiceContext,
+    wake_key: Cell<usize>,
+}
+
+impl Screen {
+    fn boot(
+        _persistent: PersistentState<()>,
+        ctx: IcedNiceContext,
+        _repaint: Repaint,
+    ) -> (Self, Task<Message>) {
+        ctx.sync_window_size();
+        let screen = Self {
+            state: DemoState::default(),
+            ctx,
+            wake_key: Cell::new(0),
+        };
+        let task = iced::window::run(iced::window::Id::unique(), attach_wake)
+            .map(Message::WindowAttached);
+        (screen, task)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::WindowAttached(key) => self.wake_key.set(key),
+            Message::Resized => self.ctx.sync_window_size(),
+            Message::Poll => {}
+            other => self.state.apply(&other),
+        }
+        Task::none()
+    }
+
+    fn subscription(_state: &Self) -> Subscription<Message> {
+        Subscription::batch([
+            iced::poll_events().map(|()| Message::Poll),
+            iced::window_resized().map(|()| Message::Resized),
+        ])
+    }
+
+    fn window_style(state: &Self, _theme: &iced::Theme) -> iced::theme::Style {
+        state.state.skin().window_style()
+    }
+
+    fn view(&self) -> El<'_> {
+        render_storybook(&self.state)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        shutdown_wake(self.wake_key.get());
+    }
+}
+
+pub fn open(
+    state: Arc<EditorState>,
+    repaint: Repaint,
+    title: &str,
+    resize: ResizeHint,
+) -> Option<PluginEditor> {
+    open_editor(
+        state,
+        (),
+        repaint,
+        title,
+        resize,
+        Screen::boot,
+        Screen::update,
+        Screen::view,
+        Screen::subscription,
+        Screen::window_style,
+    )
+}
+
+/// Renders the complete Storybook view for `state`. Exposed as a pure function
+/// so tests can construct and verify the element tree directly.
+pub fn render_storybook(state: &DemoState) -> El<'_> {
+    let entry = state.skin_entry();
+    let skin = entry.skin;
+    let theme = skin.theme;
+
+    let header = render_header(state, entry, skin);
+
+    let mut sections: Vec<El<'_>> = Vec::new();
+    if state.section.shows(Section::Buttons) {
+        sections.push(render_buttons_section(state, skin));
+    }
+    if state.section.shows(Section::Knobs) {
+        sections.push(render_knobs_section(state, skin));
+        sections.push(render_large_knob_section(state, skin));
+    }
+    if state.section.shows(Section::Panels) {
+        sections.push(render_panels_section(skin));
+    }
+    if state.section.shows(Section::Tokens) {
+        sections.push(render_tokens_section(skin));
+    }
+    if state.section.shows(Section::Tiers) {
+        sections.push(render_tiers_section(state, skin));
+    }
+
+    let body = scrollable(
+        column(sections)
+            .spacing(theme.space.gap.max(6.0))
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    container(
+        column![header, body]
+            .spacing(theme.space.gap.max(6.0))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .padding(Padding::new(theme.space.page.max(8.0)))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn render_header<'a>(state: &'a DemoState, entry: &'static SkinEntry, skin: Skin) -> El<'a> {
+    let theme = skin.theme;
+
+    let title_block = column![
+        text("UI KIT STORYBOOK")
+            .size(14.0)
+            .color(theme.palette.text),
+        text(format!("{} — {}", entry.name, entry.subtitle))
+            .size(11.5)
+            .color(theme.palette.muted),
+    ]
+    .spacing(2.0);
+
+    let reset_btn = skin.button(
+        ButtonContent::IconText(icons::reset(), "Reset".into()),
+        ButtonShape::Rect,
+        ButtonSize::Tiny,
+        false,
+        Message::ResetAll,
+    );
+
+    let top_row = row![
+        title_block,
+        space::horizontal(),
+        text(entry.tier_summary)
+            .size(11.0)
+            .color(theme.palette.muted),
+        space::horizontal().width(10.0),
+        reset_btn,
+    ]
+    .align_y(Vertical::Center)
+    .width(Length::Fill);
+
+    let skin_buttons = row(SKINS.iter().enumerate().map(|(i, s)| {
+        skin.button(
+            ButtonContent::Text(s.name.into()),
+            ButtonShape::Rect,
+            ButtonSize::Tiny,
+            state.skin_index == i,
+            Message::SelectSkin(i),
+        )
+        .into()
+    }))
+    .spacing(6.0)
+    .align_y(Vertical::Center);
+
+    let section_buttons = row(Section::ALL.iter().copied().map(|sec| {
+        skin.button(
+            ButtonContent::Text(sec.label().into()),
+            ButtonShape::Rect,
+            ButtonSize::Tiny,
+            state.section == sec,
+            Message::SelectSection(sec),
+        )
+        .into()
+    }))
+    .spacing(6.0)
+    .align_y(Vertical::Center);
+
+    let skin_row = row![
+        text("SKIN").size(10.5).color(theme.palette.muted),
+        skin_buttons,
+    ]
+    .spacing(8.0)
+    .align_y(Vertical::Center);
+
+    let section_row = row![
+        text("VIEW").size(10.5).color(theme.palette.muted),
+        section_buttons,
+    ]
+    .spacing(8.0)
+    .align_y(Vertical::Center);
+
+    let controls_row = row![skin_row, space::horizontal(), section_row]
+        .spacing(12.0)
+        .align_y(Vertical::Center)
+        .width(Length::Fill);
+
+    let status_row = row![
+        text("LAST EVENT:").size(10.5).color(theme.palette.muted),
+        text(state.last_event.as_str())
+            .size(11.5)
+            .color(theme.palette.accent),
+        space::horizontal(),
+        text(format!("Interactions: {}", state.interaction_count))
+            .size(11.0)
+            .color(theme.palette.muted),
+    ]
+    .spacing(6.0)
+    .align_y(Vertical::Center)
+    .width(Length::Fill);
+
+    skin.panel(column![top_row, controls_row, status_row].spacing(8.0))
+        .into()
+}
+
+fn render_buttons_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
+    let theme = skin.theme;
+
+    let round_regular = column![
+        section_sublabel("Round · Regular", &theme),
+        row![
+            labeled_item(
+                skin.button(
+                    ButtonContent::Icon(icons::play()),
+                    ButtonShape::Round,
+                    ButtonSize::Regular,
+                    state.buttons[0],
+                    Message::ToggleButton(0, "Round Reg Play"),
+                ),
+                "Icon (Play)",
+                &theme,
+            ),
+            labeled_item(
+                skin.button(
+                    ButtonContent::Icon(icons::power()),
+                    ButtonShape::Round,
+                    ButtonSize::Regular,
+                    state.buttons[1],
+                    Message::ToggleButton(1, "Round Reg Power"),
+                ),
+                "Icon (Active)",
+                &theme,
+            ),
+            labeled_item(
+                skin.button(
+                    ButtonContent::Text("M".into()),
+                    ButtonShape::Round,
+                    ButtonSize::Regular,
+                    state.buttons[2],
+                    Message::ToggleButton(2, "Round Reg M"),
+                ),
+                "Text (Idle)",
+                &theme,
+            ),
+            labeled_item(
+                skin.button(
+                    ButtonContent::Text("S".into()),
+                    ButtonShape::Round,
+                    ButtonSize::Regular,
+                    state.buttons[3],
+                    Message::ToggleButton(3, "Round Reg S"),
+                ),
+                "Text (Active)",
+                &theme,
+            ),
+        ]
+        .spacing(14.0)
+        .align_y(Vertical::Center),
+    ]
+    .spacing(8.0);
+
+    let round_tiny = column![
+        section_sublabel("Round · Tiny", &theme),
+        row![
+            labeled_item(
+                skin.button(
+                    ButtonContent::Icon(icons::lock()),
+                    ButtonShape::Round,
+                    ButtonSize::Tiny,
+                    state.buttons[4],
+                    Message::ToggleButton(4, "Round Tiny Lock"),
+                ),
+                "Icon (Idle)",
+                &theme,
+            ),
+            labeled_item(
+                skin.button(
+                    ButtonContent::Icon(icons::plus()),
+                    ButtonShape::Round,
+                    ButtonSize::Tiny,
+                    state.buttons[5],
+                    Message::ToggleButton(5, "Round Tiny Plus"),
+                ),
+                "Icon (Active)",
+                &theme,
+            ),
+            labeled_item(
+                skin.button(
+                    ButtonContent::Text("A".into()),
+                    ButtonShape::Round,
+                    ButtonSize::Tiny,
+                    state.buttons[6],
+                    Message::ToggleButton(6, "Round Tiny A"),
+                ),
+                "Text (Idle)",
+                &theme,
+            ),
+            labeled_item(
+                skin.button(
+                    ButtonContent::Text("B".into()),
+                    ButtonShape::Round,
+                    ButtonSize::Tiny,
+                    state.buttons[7],
+                    Message::ToggleButton(7, "Round Tiny B"),
+                ),
+                "Text (Active)",
+                &theme,
+            ),
+        ]
+        .spacing(14.0)
+        .align_y(Vertical::Center),
+    ]
+    .spacing(8.0);
+
+    let rect_regular = column![
+        section_sublabel("Rect · Regular", &theme),
+        row![
+            skin.button(
+                ButtonContent::Text("BYPASS".into()),
+                ButtonShape::Rect,
+                ButtonSize::Regular,
+                state.buttons[8],
+                Message::ToggleButton(8, "Rect Reg Bypass"),
+            ),
+            skin.button(
+                ButtonContent::Text("SYNC".into()),
+                ButtonShape::Rect,
+                ButtonSize::Regular,
+                state.buttons[9],
+                Message::ToggleButton(9, "Rect Reg Sync"),
+            ),
+            skin.button(
+                ButtonContent::Icon(icons::stop()),
+                ButtonShape::Rect,
+                ButtonSize::Regular,
+                state.buttons[10],
+                Message::ToggleButton(10, "Rect Reg Stop"),
+            ),
+            skin.button(
+                ButtonContent::IconText(icons::play(), "AUDITION".into()),
+                ButtonShape::Rect,
+                ButtonSize::Regular,
+                state.buttons[11],
+                Message::ToggleButton(11, "Rect Reg Audition"),
+            ),
+        ]
+        .spacing(10.0)
+        .align_y(Vertical::Center),
+    ]
+    .spacing(8.0);
+
+    let rect_tiny = column![
+        section_sublabel("Rect · Tiny", &theme),
+        row![
+            skin.button(
+                ButtonContent::Text("MUTE".into()),
+                ButtonShape::Rect,
+                ButtonSize::Tiny,
+                state.buttons[12],
+                Message::ToggleButton(12, "Rect Tiny Mute"),
+            ),
+            skin.button(
+                ButtonContent::IconText(icons::lock(), "LOCK".into()),
+                ButtonShape::Rect,
+                ButtonSize::Tiny,
+                state.buttons[13],
+                Message::ToggleButton(13, "Rect Tiny Lock"),
+            ),
+            skin.button(
+                ButtonContent::Icon(icons::power()),
+                ButtonShape::Rect,
+                ButtonSize::Tiny,
+                state.buttons[1],
+                Message::ToggleButton(1, "Rect Tiny Power"),
+            ),
+        ]
+        .spacing(10.0)
+        .align_y(Vertical::Center),
+    ]
+    .spacing(8.0);
+
+    let content = column![
+        section_header(
+            "BUTTONS",
+            "All shapes (Round, Rect) × sizes (Regular, Tiny) × content (Text, Icon, IconText). Click any button to toggle Active.",
+            &theme,
+        ),
+        cull(row![round_regular, space::horizontal().width(28.0), round_tiny].align_y(Vertical::Top)),
+        cull(row![rect_regular, space::horizontal().width(28.0), rect_tiny].align_y(Vertical::Top)),
+    ]
+    .spacing(14.0);
+
+    skin.panel(content).into()
+}
+
+fn render_knobs_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
+    let theme = skin.theme;
+
+    let small_row = cull(
+        column![
+            section_sublabel("KnobSize::Small · Default & Disabled", &theme),
+            row![
+                skin.knob(
+                    state.knobs[0],
+                    format!("{:.0}%", state.knobs[0] * 100.0),
+                    "ZERO",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(0, "Zero", g),
+                ),
+                skin.knob(
+                    state.knobs[1],
+                    format!("{:.0} Hz", 40.0 + state.knobs[1] * 12_000.0),
+                    "CUTOFF",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(1, "Cutoff", g),
+                ),
+                skin.knob(
+                    state.knobs[2],
+                    format!("{:+.1} dB", (state.knobs[2] - 0.5) * 24.0),
+                    "GAIN",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(2, "Gain", g),
+                ),
+                skin.knob(
+                    state.knobs[3],
+                    format!("{:+.0} st", (state.knobs[3] - 0.5) * 24.0),
+                    "PITCH",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(3, "Pitch", g),
+                ),
+                skin.knob(
+                    state.knobs[4],
+                    format!("{:.0} ms", 5.0 + state.knobs[4] * 495.0),
+                    "DECAY",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(4, "Decay", g),
+                ),
+                skin.knob_variant(
+                    0.0,
+                    "OFF",
+                    "DIS 0%",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    KnobVariant::Disabled,
+                    |g| Message::KnobGesture(0, "Disabled 0%", g),
+                ),
+                skin.knob_variant(
+                    0.65,
+                    "65%",
+                    "DIS 65%",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    KnobVariant::Disabled,
+                    |g| Message::KnobGesture(0, "Disabled 65%", g),
+                ),
+            ]
+            .spacing(12.0)
+            .align_y(Vertical::Bottom),
+        ]
+        .spacing(8.0),
+    );
+
+    let medium_row = cull(
+        column![
+            section_sublabel("KnobSize::Medium · Default & Disabled", &theme),
+            row![
+                skin.knob(
+                    state.knobs[5],
+                    format!("{:.0}%", state.knobs[5] * 100.0),
+                    "MACRO",
+                    KnobSize::Medium,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(5, "Macro (Medium)", g),
+                ),
+                skin.knob_variant(
+                    0.42,
+                    "42%",
+                    "LOCKED",
+                    KnobSize::Medium,
+                    Track::Ticks,
+                    KnobVariant::Disabled,
+                    |g| Message::KnobGesture(5, "Locked (Medium)", g),
+                ),
+            ]
+            .spacing(24.0)
+            .align_y(Vertical::Bottom),
+        ]
+        .spacing(8.0),
+    );
+
+    let content = column![
+        section_header(
+            "KNOBS — SMALL & MEDIUM",
+            "Drag up/down · Shift = fine · Double-click / Cmd-click = reset · Esc = cancel drag",
+            &theme,
+        ),
+        small_row,
+        medium_row,
+    ]
+    .spacing(16.0);
+
+    skin.panel(content).into()
+}
+
+fn render_large_knob_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
+    let theme = skin.theme;
+
+    let content = column![
+        section_header(
+            "KNOB — LARGE (FIGMA 1:1)",
+            "299 px hole reference dial — culled off-screen when scrolled away.",
+            &theme,
+        ),
+        cull(skin.knob(
+            state.knobs[6],
+            format!("{:.1}%", state.knobs[6] * 100.0),
+            "MASTER",
+            KnobSize::Large,
+            Track::Ticks,
+            |g| Message::KnobGesture(6, "Master (Large)", g),
+        )),
+    ]
+    .spacing(12.0);
+
+    skin.panel(content).into()
+}
+
+fn render_panels_section<'a>(skin: Skin) -> El<'a> {
+    let theme = skin.theme;
+
+    let bento_row = row![
+        skin.panel_sized(
+            column![
+                text("Default Skin Panel").size(12.5).color(theme.palette.text),
+                text(format!(
+                    "radius {:.1} · stroke {:.1} · fade {:.2}",
+                    (skin.panel_style)(&theme).radius,
+                    (skin.panel_style)(&theme).stroke_width,
+                    (skin.panel_style)(&theme).stroke_fade,
+                ))
+                .size(11.0)
+                .color(theme.palette.muted),
+            ]
+            .spacing(4.0),
+            Length::FillPortion(2),
+            Length::Fixed(78.0),
+        ),
+        skin.panel_sized(
+            column![
+                text("Borderless (Tier 2)").size(12.5).color(theme.palette.text),
+                text("stroke_width = 0.0").size(11.0).color(theme.palette.muted),
+            ]
+            .spacing(4.0),
+            Length::FillPortion(1),
+            Length::Fixed(78.0),
+        )
+        .style(|t| panel::Style {
+            stroke_width: 0.0,
+            ..panel::default_style(t)
+        }),
+        skin.panel_sized(
+            column![
+                text("Accent Stroke (Tier 2)").size(12.5).color(theme.palette.text),
+                text("stroke_width = 2.0 · accent").size(11.0).color(theme.palette.muted),
+            ]
+            .spacing(4.0),
+            Length::FillPortion(1),
+            Length::Fixed(78.0),
+        )
+        .style(|t| panel::Style {
+            stroke_color: t.palette.accent,
+            stroke_width: 2.0,
+            stroke_fade: 0.55,
+            ..panel::default_style(t)
+        }),
+    ]
+    .spacing(theme.space.gap.max(6.0))
+    .width(Length::Fill);
+
+    let shape_row = row![
+        skin.panel_sized(
+            column![
+                text("Sharp Corners").size(12.5).color(theme.palette.text),
+                text("radius = 0.0").size(11.0).color(theme.palette.muted),
+            ]
+            .spacing(4.0),
+            Length::FillPortion(1),
+            Length::Fixed(68.0),
+        )
+        .style(|t| panel::Style {
+            radius: 0.0,
+            ..panel::default_style(t)
+        }),
+        skin.panel_sized(
+            column![
+                text("Rounded Card").size(12.5).color(theme.palette.text),
+                text("radius = 14.0").size(11.0).color(theme.palette.muted),
+            ]
+            .spacing(4.0),
+            Length::FillPortion(1),
+            Length::Fixed(68.0),
+        )
+        .style(|t| panel::Style {
+            radius: 14.0,
+            ..panel::default_style(t)
+        }),
+        skin.panel_sized(
+            column![
+                text("Full-Height Stroke").size(12.5).color(theme.palette.text),
+                text("stroke_fade = 1.0").size(11.0).color(theme.palette.muted),
+            ]
+            .spacing(4.0),
+            Length::FillPortion(1),
+            Length::Fixed(68.0),
+        )
+        .style(|t| panel::Style {
+            stroke_fade: 1.0,
+            ..panel::default_style(t)
+        }),
+    ]
+    .spacing(theme.space.gap.max(6.0))
+    .width(Length::Fill);
+
+    let content = column![
+        section_header(
+            "PANELS",
+            "Bento card container with top-fading inside stroke, explicit panel_sized layouts, and Tier 2 style overrides.",
+            &theme,
+        ),
+        bento_row,
+        shape_row,
+    ]
+    .spacing(10.0);
+
+    skin.panel(content).into()
+}
+
+fn render_tokens_section<'a>(skin: Skin) -> El<'a> {
+    let theme = skin.theme;
+    let p = theme.palette;
+
+    let swatches: [(&str, Color); 14] = [
+        ("canvas", p.canvas),
+        ("surface", p.surface),
+        ("panel_stroke", p.panel_stroke),
+        ("text", p.text),
+        ("muted", p.muted),
+        ("accent", p.accent),
+        ("knob_hole", p.knob_hole),
+        ("knob_face", p.knob_face),
+        ("knob_edge", p.knob_edge),
+        ("knob_hole_light", p.knob_hole_light),
+        ("knob_hole_lip", p.knob_hole_lip),
+        ("knob_mark", p.knob_mark),
+        ("knob_shadow", p.knob_shadow),
+        ("tick", p.tick),
+    ];
+
+    let row1 = row(swatches[..7].iter().map(|(name, color)| swatch_tile(name, *color, &theme)))
+        .spacing(8.0)
+        .width(Length::Fill);
+    let row2 = row(swatches[7..].iter().map(|(name, color)| swatch_tile(name, *color, &theme)))
+        .spacing(8.0)
+        .width(Length::Fill);
+
+    let captions_demo = row![
+        caption_box("caption::label", caption::label("CUTOFF", &theme), &theme),
+        caption_box(
+            "caption::label_disabled",
+            caption::label_disabled("CUTOFF", &theme),
+            &theme,
+        ),
+        caption_box("caption::value", caption::value("4.2 kHz", &theme), &theme),
+        caption_box(
+            "caption::value_disabled",
+            caption::value_disabled("4.2 kHz", &theme),
+            &theme,
+        ),
+    ]
+    .spacing(12.0)
+    .width(Length::Fill);
+
+    let metrics_text = text(format!(
+        "Space(page={}, gap={}, panel={}, control={})  ·  Radii(panel={})  ·  Typography(size={}, line={}, gap={})  ·  Stroke(width={}, fade={:.2})",
+        theme.space.page,
+        theme.space.gap,
+        theme.space.panel,
+        theme.space.control,
+        theme.radii.panel,
+        theme.typography.caption_size,
+        theme.typography.caption_line,
+        theme.typography.caption_gap,
+        theme.panel_stroke,
+        theme.panel_stroke_fade,
+    ))
+    .size(11.0)
+    .color(theme.palette.muted);
+
+    let content = column![
+        section_header(
+            "CAPTIONS & DESIGN TOKENS",
+            "Live inspection of all Palette colors, caption styles, and numeric Theme tokens for the active skin.",
+            &theme,
+        ),
+        cull(captions_demo),
+        cull(row1),
+        cull(row2),
+        metrics_text,
+    ]
+    .spacing(10.0);
+
+    skin.panel(content).into()
+}
+
+fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
+    let theme = skin.theme;
+
+    // Tier 1 local Theme override (independent of active skin).
+    const VIOLET_THEME: Theme = Theme {
+        palette: Palette {
+            accent: Color::from_rgba8(168, 112, 255, 1.0),
+            ..Theme::DEFAULT.palette
+        },
+        radii: Radii { panel: 10.0 },
+        ..Theme::DEFAULT
+    };
+
+    let tier1_card = VIOLET_THEME.panel_sized(
+        column![
+            text("Tier 1 · Local Theme")
+                .size(12.5)
+                .color(VIOLET_THEME.palette.text),
+            text("Struct-update Palette + Radii")
+                .size(11.0)
+                .color(VIOLET_THEME.palette.muted),
+            row![
+                VIOLET_THEME.knob(
+                    state.knobs[11],
+                    format!("{:.0}%", state.knobs[11] * 100.0),
+                    "VIOLET",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(11, "Tier 1 Violet", g),
+                ),
+                VIOLET_THEME.button(
+                    ButtonContent::Text("ACTIVE".into()),
+                    ButtonShape::Rect,
+                    ButtonSize::Regular,
+                    true,
+                    Message::ToggleButton(9, "Tier 1 Button"),
+                ),
+            ]
+            .spacing(12.0)
+            .align_y(Vertical::Center),
+        ]
+        .spacing(8.0),
+        Length::FillPortion(1),
+        Length::Shrink,
+    );
+
+    let tier2_card = skin.panel_sized(
+        column![
+            text("Tier 2 · Per-Widget .style()")
+                .size(12.5)
+                .color(theme.palette.text),
+            text("Override single widget colors")
+                .size(11.0)
+                .color(theme.palette.muted),
+            row![
+                skin.knob(
+                    state.knobs[10],
+                    format!("{:.0}%", state.knobs[10] * 100.0),
+                    "CUSTOM",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(10, "Tier 2 Styled", g),
+                )
+                .style(|t, status| knob::Style {
+                    accent: Color::from_rgba8(92, 184, 255, 1.0),
+                    mark: Color::from_rgba8(92, 184, 255, 1.0),
+                    ..knob::default_style(t, status)
+                }),
+                skin.button(
+                    ButtonContent::Text("TINTED".into()),
+                    ButtonShape::Rect,
+                    ButtonSize::Regular,
+                    true,
+                    Message::ToggleButton(8, "Tier 2 Button"),
+                )
+                .style(|t, status| button::Style {
+                    active_content: Color::from_rgba8(92, 184, 255, 1.0),
+                    edge: Color::from_rgba8(92, 184, 255, 1.0),
+                    ..button::default_style(t, status)
+                }),
+            ]
+            .spacing(12.0)
+            .align_y(Vertical::Center),
+        ]
+        .spacing(8.0),
+        Length::FillPortion(1),
+        Length::Shrink,
+    );
+
+    let tier3_card = skin.panel_sized(
+        column![
+            text("Tier 3 · Swappable .painter()")
+                .size(12.5)
+                .color(theme.palette.text),
+            text("Same drag/reset logic, 3 painters")
+                .size(11.0)
+                .color(theme.palette.muted),
+            row![
+                skin.knob(
+                    state.knobs[7],
+                    format!("{:.0}%", state.knobs[7] * 100.0),
+                    "RECESSED",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(7, "Painter Recessed", g),
+                )
+                .painter(recessed_knob_painter),
+                skin.knob(
+                    state.knobs[8],
+                    format!("{:.0}%", state.knobs[8] * 100.0),
+                    "FLAT ARC",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(8, "Painter Flat Arc", g),
+                )
+                .painter(flat_arc_knob_painter),
+                skin.knob(
+                    state.knobs[9],
+                    format!("{:.0}%", state.knobs[9] * 100.0),
+                    "RING DOT",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(9, "Painter Ring Dot", g),
+                )
+                .painter(ring_dot_knob_painter),
+            ]
+            .spacing(12.0)
+            .align_y(Vertical::Center),
+        ]
+        .spacing(8.0),
+        Length::FillPortion(2),
+        Length::Shrink,
+    );
+
+    let content = column![
+        section_header(
+            "3-TIER CUSTOMIZATION",
+            "Side-by-side comparison of Tier 1 Theme tokens, Tier 2 per-widget .style(), and Tier 3 KnobPainterFn.",
+            &theme,
+        ),
+        cull(
+            row![tier1_card, tier2_card, tier3_card]
+                .spacing(theme.space.gap.max(8.0))
+                .width(Length::Fill),
+        ),
+    ]
+    .spacing(10.0);
+
+    skin.panel(content).into()
+}
+
+fn section_header<'a>(title: &'a str, subtitle: &'a str, theme: &Theme) -> El<'a> {
+    row![
+        text(title).size(12.5).color(theme.palette.text),
+        space::horizontal().width(8.0),
+        text(subtitle).size(11.0).color(theme.palette.muted),
+    ]
+    .align_y(Vertical::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn section_sublabel<'a>(label: &'a str, theme: &Theme) -> El<'a> {
+    text(label).size(11.0).color(theme.palette.muted).into()
+}
+
+fn labeled_item<'a>(
+    widget: impl Into<El<'a>>,
+    label: &'a str,
+    theme: &Theme,
+) -> El<'a> {
+    column![
+        widget.into(),
+        text(label).size(10.5).color(theme.palette.muted),
+    ]
+    .spacing(4.0)
+    .align_x(Horizontal::Center)
+    .into()
+}
+
+fn caption_box<'a>(title: &'a str, content: El<'a>, theme: &Theme) -> El<'a> {
+    let border_color = theme.palette.panel_stroke;
+    let bg = theme.palette.canvas;
+    container(
+        column![
+            text(title).size(10.0).color(theme.palette.muted),
+            content,
+        ]
+        .spacing(4.0)
+        .align_x(Horizontal::Center)
+        .width(Length::Fill),
+    )
+    .padding(Padding::new(6.0))
+    .width(Length::FillPortion(1))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn swatch_tile<'a>(name: &'a str, color: Color, theme: &Theme) -> El<'a> {
+    let border_color = theme.palette.panel_stroke;
+    let chip = container(space::horizontal().width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fixed(22.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let hex = format_color(color);
+    column![
+        chip,
+        text(name).size(10.0).color(theme.palette.text),
+        text(hex).size(9.5).color(theme.palette.muted),
+    ]
+    .spacing(2.0)
+    .width(Length::FillPortion(1))
+    .into()
+}
+
+pub fn format_color(color: Color) -> String {
+    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if (color.a - 1.0).abs() < 0.005 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X} · {:.0}%", color.a * 100.0)
+    }
+}
+
+/// Zero-cost viewport culling wrapper: skips `draw()` for any child whose
+/// bounds lie completely outside the visible scroll viewport.
+fn cull<'a>(content: impl Into<El<'a>>) -> El<'a> {
+    Element::new(ViewportCull {
+        content: content.into(),
+    })
+}
+
+struct ViewportCull<'a> {
+    content: El<'a>,
+}
+
+impl<'a> Widget<Message, iced::Theme, Renderer> for ViewportCull<'a> {
+    fn tag(&self) -> ui::nice_plug_iced::iced::advanced::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> ui::nice_plug_iced::iced::advanced::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if layout.bounds().intersection(viewport).is_none() {
+            return mouse::Interaction::None;
+        }
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if layout.bounds().intersection(viewport).is_none() {
+            return;
+        }
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
+pub fn new_state(size: nice_plug::editor::dpi::LogicalSize<f32>) -> Arc<EditorState> {
+    shell::new_state(size)
+}
+
+pub fn new_repaint() -> Repaint {
+    shell::new_repaint()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_storybook_builds_for_every_skin_and_section() {
+        for skin_index in 0..SKINS.len() {
+            for &section in Section::ALL {
+                let state = DemoState {
+                    skin_index,
+                    section,
+                    ..DemoState::default()
+                };
+                let _el = render_storybook(&state);
+            }
+        }
+    }
+
+    #[test]
+    fn interactive_state_transitions_work() {
+        let mut state = DemoState::default();
+
+        // Switch skin
+        state.apply(&Message::SelectSkin(2));
+        assert_eq!(state.skin_index, 2);
+        assert_eq!(state.skin_entry().id, "teal-synth");
+
+        // Switch section
+        state.apply(&Message::SelectSection(Section::Knobs));
+        assert_eq!(state.section, Section::Knobs);
+        assert!(state.section.shows(Section::Knobs));
+        assert!(!state.section.shows(Section::Buttons));
+
+        // Toggle button
+        let before = state.buttons[0];
+        state.apply(&Message::ToggleButton(0, "Play"));
+        assert_eq!(state.buttons[0], !before);
+
+        // Knob drag + cancel restores origin
+        let origin = state.knobs[1];
+        state.apply(&Message::KnobGesture(1, "Cutoff", Gesture::Started));
+        state.apply(&Message::KnobGesture(1, "Cutoff", Gesture::Changed(0.91)));
+        assert!((state.knobs[1] - 0.91).abs() < 1e-6);
+        state.apply(&Message::KnobGesture(1, "Cutoff", Gesture::Cancelled));
+        assert!((state.knobs[1] - origin).abs() < 1e-6);
+
+        // Knob drag + end + reset restores default
+        state.apply(&Message::KnobGesture(1, "Cutoff", Gesture::Started));
+        state.apply(&Message::KnobGesture(1, "Cutoff", Gesture::Changed(0.85)));
+        state.apply(&Message::KnobGesture(1, "Cutoff", Gesture::Ended));
+        assert!((state.knobs[1] - 0.85).abs() < 1e-6);
+        state.apply(&Message::KnobGesture(1, "Cutoff", Gesture::Reset));
+        assert!((state.knobs[1] - state.knob_defaults[1]).abs() < 1e-6);
+
+        // ResetAll preserves active skin and section while resetting controls
+        state.apply(&Message::KnobGesture(2, "Gain", Gesture::Changed(0.99)));
+        state.apply(&Message::ResetAll);
+        assert_eq!(state.skin_index, 2);
+        assert_eq!(state.section, Section::Knobs);
+        assert!((state.knobs[2] - state.knob_defaults[2]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn format_color_handles_opaque_and_translucent() {
+        assert_eq!(format_color(Color::from_rgba8(255, 90, 36, 1.0)), "#FF5A24");
+        assert_eq!(
+            format_color(Color::from_rgba(0.0, 0.0, 0.0, 0.35)),
+            "#000000 · 35%"
+        );
+    }
+}

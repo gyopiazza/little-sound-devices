@@ -1,0 +1,16 @@
+[package]
+name = "storybook"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Internal visual testing tool for ui::kit components, variants, themes, and skins"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+nice-plug.workspace = true
+nice-plug-iced.workspace = true
+ui.workspace = true

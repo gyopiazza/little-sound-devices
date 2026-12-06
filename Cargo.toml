@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ui",
     "apps/sonomori",
+    "apps/storybook",
 ]
 default-members = ["apps/sonomori"]
 
@@ -78,8 +79,11 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "block2",
     "NSArray",
     "NSDate",
+    "NSDictionary",
     "NSError",
     "NSGeometry",
+    "NSNotification",
+    "NSNull",
     "NSObjCRuntime",
     "NSOperation",
     "NSRunLoop",
