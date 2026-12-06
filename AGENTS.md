@@ -4,7 +4,7 @@ This is a Cargo workspace monorepo for CLAP/VST3/standalone audio plugins sharin
 
 See crate-specific instructions before editing:
 - Shared UI runtime & widget kit: [crates/ui/AGENTS.md](crates/ui/AGENTS.md)
-- Sonomori plugin: [plugins/sonomori/AGENTS.md](plugins/sonomori/AGENTS.md)
+- Sonomori plugin: [apps/sonomori/AGENTS.md](apps/sonomori/AGENTS.md)
 
 ## Commands
 
@@ -17,7 +17,7 @@ See crate-specific instructions before editing:
 ## Workspace Conventions
 
 - **Centralized dependencies**: Pin shared crates (`nice-plug`, `nice-plug-iced`, `objc2-*`, etc.) in root `Cargo.toml` under `[workspace.dependencies]` so every plugin and `crates/ui` stay on a single version.
-- **No OS/AppKit code in plugins**: macOS Core Animation compositing, `NSDraggingDestination` file drops, and standalone Spacebar key monitoring belong in `crates/ui/src/core/`, not duplicated into individual plugins.
+- **No OS/AppKit code in apps**: macOS Core Animation compositing, `NSDraggingDestination` file drops, and standalone Spacebar key monitoring belong in `crates/ui/src/core/`, not duplicated into individual apps.
 - **Keep `tiny-skia` and `resvg` out**: `nice-plug-iced` is built with `default-features = false` and `wgpu` only. Never re-enable `tiny-skia` or add `resvg` (software rasterization spikes CPU on retina displays).
 
 ## Performance Is Paramount

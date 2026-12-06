@@ -10,7 +10,7 @@ A Cargo workspace monorepo for audio plugins (CLAP, VST3, and standalone) built 
 ├── bundler.toml                # nice-plug bundle metadata
 ├── crates/
 │   └── ui/                     # Shared GUI runtime (`ui::core`) + 3-tier themeable widget kit (`ui::kit`)
-├── plugins/
+├── apps/
 │   └── sonomori/               # Tempo-synced slice instrument plugin
 └── scripts/                    # Profiling helpers
 ```
@@ -19,9 +19,9 @@ A Cargo workspace monorepo for audio plugins (CLAP, VST3, and standalone) built 
 
 - **[`ui`](crates/ui/README.md)** — Zero-present `iced` (`wgpu`) editor shell, single instanced quad batch + cached text/icon scene, generic macOS Core Animation live-motion overlay, drag-and-drop import, zero-rasterizer SVG path icons, and a 3-tier customizable widget kit (`Theme` tokens, per-widget `Style` overrides, and swappable painters).
 
-### Plugins
+### Apps
 
-- **[Sonomori](plugins/sonomori/README.md)** — Instrument plugin that slices an imported sound into a tempo-synced four-lane loop.
+- **[Sonomori](apps/sonomori/README.md)** — Instrument plugin that slices an imported sound into a tempo-synced four-lane loop.
 
 ## Build & Test
 

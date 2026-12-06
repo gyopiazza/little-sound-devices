@@ -2,9 +2,9 @@
 resolver = "2"
 members = [
     "crates/ui",
-    "plugins/sonomori",
+    "apps/sonomori",
 ]
-default-members = ["plugins/sonomori"]
+default-members = ["apps/sonomori"]
 
 [workspace.package]
 edition = "2024"
