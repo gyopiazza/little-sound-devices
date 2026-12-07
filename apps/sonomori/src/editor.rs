@@ -26,10 +26,10 @@ use crate::ui::{
 
 pub(crate) fn lane_color(lane: Lane) -> Color {
     match lane {
-        Lane::Low => Color::rgb(242, 188, 102),
-        Lane::Mid => Color::rgb(244, 156, 108),
-        Lane::High => Color::rgb(138, 182, 162),
-        Lane::Extra => Color::rgb(218, 198, 174),
+        Lane::Low => Color::rgb(112, 212, 196),
+        Lane::Mid => Color::rgb(122, 186, 224),
+        Lane::High => Color::rgb(228, 184, 128),
+        Lane::Extra => Color::rgb(196, 218, 216),
     }
 }
 
@@ -100,18 +100,18 @@ const BADGE_HIT: f32 = 20.0;
 /// Badge inset from the card's top and right edges.
 const BADGE_INSET: f32 = 3.0;
 
-pub(crate) const WAVE_WELL: Color = Color::rgb(172, 100, 62);
-const WAVE_CARD: Color = Color::rgb(186, 110, 70);
-/// An excluded slice keeps its outline but recedes into the terracotta well.
-const WAVE_CARD_OFF: Color = Color::rgb(142, 82, 52);
-const WAVE_INK: Color = Color::rgb(82, 38, 16);
-const WAVE_INK_ON: Color = Color::rgb(36, 18, 8);
-const WAVE_INK_OFF: Color = Color::rgb(116, 64, 38);
-const WAVE_PROMPT: Color = Color::rgb(64, 32, 16);
-pub(crate) const LANE_WELL: Color = Color::rgb(26, 24, 24);
-const LANE_CELL: Color = Color::rgb(42, 38, 37);
-const LANE_CELL_BEAT: Color = Color::rgb(52, 47, 45);
-const LANE_CELL_BAR: Color = Color::rgb(64, 57, 54);
+pub(crate) const WAVE_WELL: Color = Color::rgb(76, 133, 131);
+const WAVE_CARD: Color = Color::rgb(85, 144, 143);
+/// An excluded slice keeps its outline but recedes into the verdigris well.
+const WAVE_CARD_OFF: Color = Color::rgb(63, 109, 108);
+const WAVE_INK: Color = Color::rgb(23, 59, 57);
+const WAVE_INK_ON: Color = Color::rgb(12, 26, 26);
+const WAVE_INK_OFF: Color = Color::rgb(47, 88, 86);
+const WAVE_PROMPT: Color = Color::rgb(22, 47, 46);
+pub(crate) const LANE_WELL: Color = Color::rgb(23, 25, 24);
+const LANE_CELL: Color = Color::rgb(36, 40, 39);
+const LANE_CELL_BEAT: Color = Color::rgb(44, 50, 49);
+const LANE_CELL_BAR: Color = Color::rgb(52, 61, 60);
 
 struct LoadFinished {
     id: u64,
@@ -785,7 +785,7 @@ impl SonomoriEditor {
         }
     }
 
-    /// Tactile terracotta control deck organized into 4 distinct musical modules:
+    /// Tactile verdigris control deck organized into 4 distinct musical modules:
     /// SLICE (hero dial + sensitivity + shift stepper), GROOVE (2×2 sculptors),
     /// TIMING (BPM/Swing + Bars segmented toggle + Beat stepper), and SOUND
     /// (5-channel vertical fader bank).

@@ -119,7 +119,7 @@ impl Default for DemoState {
             0.68, // 9: Tier 3 Ring Dot comparison
             0.55, // 10: Tier 2 Styled knob
             0.72, // 11: Tier 1 Local Theme knob
-            0.68, // 12: Tier 3 Line Dial comparison (Terracotta)
+            0.68, // 12: Tier 3 Line Dial comparison (Verdigris)
         ];
         let fader_defaults = [
             0.0,  // 0: Unipolar 0%
@@ -1596,8 +1596,8 @@ mod tests {
         state.apply(&Message::FaderGesture(1, "Attack", Gesture::Reset));
         assert!((state.faders[1] - state.fader_defaults[1]).abs() < 1e-6);
 
-        // Terracotta skin preset is selectable
-        assert!(SKINS.iter().any(|s| s.id == "terracotta"));
+        // Verdigris skin preset is selectable
+        assert!(SKINS.iter().any(|s| s.id == "verdigris"));
 
         // ResetAll preserves active skin and section while resetting controls
         state.apply(&Message::KnobGesture(2, "Gain", Gesture::Changed(0.99)));

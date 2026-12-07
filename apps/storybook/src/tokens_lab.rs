@@ -261,7 +261,7 @@ const ACCENT_CHIPS: &[(&str, Color)] = &[
     ("Rose", Color::from_rgba8(240, 88, 122, 1.0)),
     ("Sky", Color::from_rgba8(92, 184, 255, 1.0)),
     ("Yellow", Color::from_rgba8(255, 230, 0, 1.0)),
-    ("Espresso", Color::from_rgba8(68, 36, 18, 1.0)),
+    ("Deep Pine", Color::from_rgba8(25, 51, 50, 1.0)),
 ];
 
 const SURFACE_CHIPS: &[(&str, Color)] = &[
@@ -270,7 +270,7 @@ const SURFACE_CHIPS: &[(&str, Color)] = &[
     ("Walnut", Color::from_rgba8(48, 40, 34, 1.0)),
     ("Black", Color::from_rgba8(20, 20, 20, 1.0)),
     ("Aluminum", Color::from_rgba8(232, 234, 238, 1.0)),
-    ("Terracotta", Color::from_rgba8(232, 124, 78, 1.0)),
+    ("Verdigris", Color::from_rgba8(91, 175, 168, 1.0)),
 ];
 
 const WELL_CHIPS: &[(&str, Color)] = &[
@@ -279,7 +279,7 @@ const WELL_CHIPS: &[(&str, Color)] = &[
     ("Walnut", Color::from_rgba8(29, 25, 22, 1.0)),
     ("Black", Color::from_rgba8(8, 8, 10, 1.0)),
     ("Aluminum", Color::from_rgba8(220, 223, 229, 1.0)),
-    ("Terracotta", Color::from_rgba8(214, 110, 67, 1.0)),
+    ("Verdigris", Color::from_rgba8(79, 159, 153, 1.0)),
 ];
 
 const CANVAS_CHIPS: &[(&str, Color)] = &[
@@ -297,7 +297,7 @@ const TEXT_CHIPS: &[(&str, Color)] = &[
     ("Warm Cream", Color::from_rgba8(242, 232, 218, 1.0)),
     ("Ice", Color::from_rgba8(226, 240, 244, 1.0)),
     ("Ink", Color::from_rgba8(28, 30, 34, 1.0)),
-    ("Espresso", Color::from_rgba8(34, 20, 12, 1.0)),
+    ("Deep Pine", Color::from_rgba8(15, 26, 26, 1.0)),
 ];
 
 const MUTED_CHIPS: &[(&str, Color)] = &[
@@ -306,7 +306,7 @@ const MUTED_CHIPS: &[(&str, Color)] = &[
     ("Warm Gray", Color::from_rgba8(158, 142, 126, 1.0)),
     ("Silver", Color::from_rgba8(184, 184, 184, 1.0)),
     ("Aluminum Ink", Color::from_rgba8(102, 106, 114, 1.0)),
-    ("Rust Ink", Color::from_rgba8(92, 48, 26, 1.0)),
+    ("Pine Ink", Color::from_rgba8(34, 68, 67, 1.0)),
 ];
 
 pub fn font_family_label(family: Family) -> &'static str {

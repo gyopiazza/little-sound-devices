@@ -16,7 +16,7 @@ pub mod hardware_dark;
 pub mod high_contrast;
 pub mod studio_light;
 pub mod teal_synth;
-pub mod terracotta;
+pub mod verdigris;
 
 use nice_plug_iced::iced::{Color, Font};
 
@@ -25,7 +25,7 @@ pub use hardware_dark::TOKENS as HARDWARE_DARK;
 pub use high_contrast::TOKENS as HIGH_CONTRAST;
 pub use studio_light::TOKENS as STUDIO_LIGHT;
 pub use teal_synth::TOKENS as TEAL_SYNTH;
-pub use terracotta::TOKENS as TERRACOTTA;
+pub use verdigris::TOKENS as VERDIGRIS;
 
 /// Descriptor for one built-in Tier 1 design-token preset.
 #[derive(Clone, Copy)]
@@ -70,10 +70,10 @@ pub const ALL: &[TokenPreset] = &[
         tokens: HIGH_CONTRAST,
     },
     TokenPreset {
-        id: "terracotta",
-        name: "Terracotta",
-        subtitle: "Warm terracotta & charcoal architectural palette",
-        tokens: TERRACOTTA,
+        id: "verdigris",
+        name: "Verdigris",
+        subtitle: "Cool verdigris & charcoal architectural palette",
+        tokens: VERDIGRIS,
     },
 ];
 

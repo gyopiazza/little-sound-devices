@@ -16,7 +16,7 @@ use ui::core::scene::{self, HAlign, VAlign};
 use crate::ui::Color;
 
 use super::{
-    DOCK_MUTED_TEXT, DOCK_TEXT, El, Message, WARM_MUTED, WARM_TEXT, ui_color,
+    DECK_MUTED, DECK_TEXT, DOCK_MUTED_TEXT, DOCK_TEXT, El, Message, ui_color,
 };
 
 const LOGO_SVG: &str = include_str!("../../../assets/sonomori-logo.svg");
@@ -47,8 +47,8 @@ pub(super) fn header(title: &str, meta: &str, size: f32, meta_size: f32) -> El<'
         meta: meta.to_owned(),
         size,
         meta_size,
-        title_color: WARM_TEXT,
-        meta_color: WARM_MUTED,
+        title_color: DECK_TEXT,
+        meta_color: DECK_MUTED,
     })
     .width(Length::Fill)
     .height(Length::Fixed(height))
@@ -252,7 +252,7 @@ impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
             bounds.y + 7.0,
             bounds.width,
             9.5,
-            ui_color(WARM_MUTED),
+            ui_color(DECK_MUTED),
             HAlign::Left,
             VAlign::Middle,
             1.1,
@@ -270,7 +270,7 @@ impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
             bounds.y + 21.0,
             f32::INFINITY,
             SUBTITLE_SIZE,
-            ui_color(WARM_TEXT),
+            ui_color(DECK_TEXT),
             HAlign::Left,
             VAlign::Middle,
             1.1,

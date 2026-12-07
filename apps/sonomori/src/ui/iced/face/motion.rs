@@ -24,9 +24,9 @@ use crate::ui::Color;
 
 use super::{METER_TEXT, Message, ui_color};
 
-const METER_TRACK: Color = Color::rgb(174, 108, 70);
-const METER_FILL: Color = Color::rgb(58, 30, 16);
-const METER_INK: Color = Color::rgb(252, 232, 214);
+const METER_TRACK: Color = Color::rgb(85, 137, 137);
+const METER_FILL: Color = Color::rgb(21, 43, 42);
+const METER_INK: Color = Color::rgb(223, 240, 243);
 
 /// Sample position is below this when the lane is silent.
 const SILENT: f32 = 0.0;

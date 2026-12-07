@@ -15,7 +15,7 @@ Designed to hold a **~2% CPU playing / ~0% CPU idle** budget on release standalo
   - `icon`: Zero-rasterizer `OnceLock`-cached SVG `<path d="...">` parser (`SvgAsset`, `SvgIcon`).
   - `param`: Host parameter gesture helpers (`Gesture`, `DragMem`, `apply_slider`).
   - `perf`: `PerfCounters` (`present_hz` / `overlay_hz`) and `UiWakeGate`.
-- **`ui::kit`** — Optional, 3-tier customizable widget kit (`Panel`, `Knob`, `Fader`, `Button`, `Caption`, `Tokens`, `Skin`), plus built-in presets in `ui::kit::tokens` (`ALL`, `HARDWARE_DARK`, `STUDIO_LIGHT`, `TEAL_SYNTH`, `AMBER_CONSOLE`, `HIGH_CONTRAST`, `TERRACOTTA`) and `ui::kit::skins` (`ALL`, `HARDWARE_DARK`, `STUDIO_LIGHT`, `TEAL_SYNTH`, `AMBER_CONSOLE`, `HIGH_CONTRAST`, `TERRACOTTA`).
+- **`ui::kit`** — Optional, 3-tier customizable widget kit (`Panel`, `Knob`, `Fader`, `Button`, `Caption`, `Tokens`, `Skin`), plus built-in presets in `ui::kit::tokens` (`ALL`, `HARDWARE_DARK`, `STUDIO_LIGHT`, `TEAL_SYNTH`, `AMBER_CONSOLE`, `HIGH_CONTRAST`, `VERDIGRIS`) and `ui::kit::skins` (`ALL`, `HARDWARE_DARK`, `STUDIO_LIGHT`, `TEAL_SYNTH`, `AMBER_CONSOLE`, `HIGH_CONTRAST`, `VERDIGRIS`).
 
 ## 3-Tier Customization
 

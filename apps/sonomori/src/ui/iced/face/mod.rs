@@ -42,7 +42,7 @@ mod plate;
 use marks::{Mark, MarkPainter, marks_canvas};
 use motion::{Live, Meter, SonomoriOverlay};
 
-const SKIN: kit::Skin = kit::skins::TERRACOTTA;
+const SKIN: kit::Skin = kit::skins::VERDIGRIS;
 
 const COLUMN_GAP: f32 = 6.0;
 const ROW_GAP: f32 = 8.0;
@@ -60,10 +60,10 @@ const CARD_TITLE: f32 = 11.5;
 const CARD_META: f32 = 11.0;
 const LOGO_HEIGHT: f32 = 12.0;
 
-pub(super) const WARM_TEXT: Color = Color::rgb(34, 20, 12);
-pub(super) const WARM_MUTED: Color = Color::rgb(92, 48, 26);
-pub(super) const DOCK_TEXT: Color = Color::rgb(230, 224, 218);
-pub(super) const DOCK_MUTED_TEXT: Color = Color::rgb(146, 142, 138);
+pub(super) const DECK_TEXT: Color = Color::rgb(15, 26, 26);
+pub(super) const DECK_MUTED: Color = Color::rgb(34, 68, 67);
+pub(super) const DOCK_TEXT: Color = Color::rgb(218, 227, 229);
+pub(super) const DOCK_MUTED_TEXT: Color = Color::rgb(138, 144, 146);
 
 type El<'a> = Element<'a, Message, Theme, Renderer>;
 
@@ -349,7 +349,7 @@ impl Screen {
                 container(controls)
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .style(terracotta_deck)
+                    .style(verdigris_deck)
                     .into(),
                 pattern_dock.into(),
                 container(footer)
@@ -790,7 +790,7 @@ impl Surface for Face<'_> {
         })
         .width(Length::FillPortion(66))
         .height(Length::Fill)
-        .style(header_warm);
+        .style(header_light);
 
         let right_band = container(
             row(right_face.children)
@@ -905,7 +905,7 @@ impl Surface for Face<'_> {
                             left: 0.0,
                         })
                         .height(Length::Fill)
-                        .style(warm_divider)
+                        .style(light_divider)
                         .into(),
                 );
             }
@@ -1036,12 +1036,12 @@ impl Surface for Face<'_> {
         if inc_btn.1 {
             delta += 1;
         }
-        let readout = plate::centered_label(value, 11.0, WARM_TEXT, Length::Fixed(38.0));
+        let readout = plate::centered_label(value, 11.0, DECK_TEXT, Length::Fixed(38.0));
         let pill = row([dec_btn.0, readout, inc_btn.0])
             .spacing(1.0)
             .width(Length::Shrink)
             .align_y(iced::alignment::Vertical::Center);
-        let caption = plate::centered_label(label, 11.0, WARM_MUTED, Length::Fill);
+        let caption = plate::centered_label(label, 11.0, DECK_MUTED, Length::Fill);
         self.push_interactive(
             column([pill.into(), caption])
                 .spacing(4.0)
@@ -1061,7 +1061,7 @@ impl Surface for Face<'_> {
         if inc_btn.1 {
             delta += 1;
         }
-        let readout = plate::centered_label(value, 11.5, WARM_TEXT, Length::Fixed(64.0));
+        let readout = plate::centered_label(value, 11.5, DECK_TEXT, Length::Fixed(64.0));
         self.push_interactive(
             row([dec_btn.0, readout, inc_btn.0])
                 .spacing(2.0)
@@ -1086,7 +1086,7 @@ impl Surface for Face<'_> {
             .spacing(4.0)
             .width(Length::Shrink)
             .align_y(iced::alignment::Vertical::Center);
-        let caption = plate::centered_label(label, 11.0, WARM_MUTED, Length::Fill);
+        let caption = plate::centered_label(label, 11.0, DECK_MUTED, Length::Fill);
         self.push_interactive(
             column([bar.into(), caption])
                 .spacing(4.0)
@@ -1268,10 +1268,10 @@ fn paper(_theme: &Theme) -> iced::widget::container::Style {
     }
 }
 
-fn header_warm(_theme: &Theme) -> iced::widget::container::Style {
+fn header_light(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
         background: Some(iced::Background::Color(
-            kit::tokens::terracotta::HEADER_WARM,
+            kit::tokens::verdigris::HEADER_LIGHT,
         )),
         ..iced::widget::container::Style::default()
     }
@@ -1279,22 +1279,22 @@ fn header_warm(_theme: &Theme) -> iced::widget::container::Style {
 
 fn header_dark(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
-        background: Some(iced::Background::Color(kit::tokens::terracotta::DOCK_DARK)),
+        background: Some(iced::Background::Color(kit::tokens::verdigris::DOCK_DARK)),
         ..iced::widget::container::Style::default()
     }
 }
 
-fn terracotta_deck(_theme: &Theme) -> iced::widget::container::Style {
+fn verdigris_deck(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
         background: Some(iced::Background::Color(SKIN.tokens.palette.surface)),
         ..iced::widget::container::Style::default()
     }
 }
 
-fn warm_divider(_theme: &Theme) -> iced::widget::container::Style {
+fn light_divider(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
         background: Some(iced::Background::Color(
-            kit::tokens::terracotta::DIVIDER_WARM,
+            kit::tokens::verdigris::DIVIDER_LIGHT,
         )),
         ..iced::widget::container::Style::default()
     }
@@ -1302,7 +1302,7 @@ fn warm_divider(_theme: &Theme) -> iced::widget::container::Style {
 
 fn dark_dock(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
-        background: Some(iced::Background::Color(kit::tokens::terracotta::DOCK_DARK)),
+        background: Some(iced::Background::Color(kit::tokens::verdigris::DOCK_DARK)),
         ..iced::widget::container::Style::default()
     }
 }
@@ -1310,7 +1310,7 @@ fn dark_dock(_theme: &Theme) -> iced::widget::container::Style {
 fn footer_style(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
         background: Some(iced::Background::Color(
-            kit::tokens::terracotta::FOOTER_DARK,
+            kit::tokens::verdigris::FOOTER_DARK,
         )),
         ..iced::widget::container::Style::default()
     }
@@ -1502,7 +1502,7 @@ mod tests {
 
     #[test]
     fn the_minimum_window_holds_every_panel() {
-        // Upper bound of the loaded 4-band Terracotta screen at the minimum window height.
+        // Upper bound of the loaded 4-band Verdigris screen at the minimum window height.
         let line = |size: f32| (size * 1.35).ceil();
         let gaps = |count: u32| count as f32 * super::COLUMN_GAP;
         let header = super::HEADER_HEIGHT;

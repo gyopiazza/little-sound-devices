@@ -1,26 +1,26 @@
-//! Warm terracotta-and-charcoal palette with thin-line vector controls and
+//! Cool verdigris-and-charcoal palette with thin-line vector controls and
 //! flush architectural bands.
 
 use nice_plug_iced::iced::Color;
 
 use crate::kit::{ButtonMetrics, KnobMetrics, Palette, Radii, Space, Tokens};
 
-/// Warm apricot-peach header band (left active section).
-pub const HEADER_WARM: Color = Color::from_rgba8(242, 160, 110, 1.0);
-/// Full-bleed terracotta-rust display well (waveform / visual deck).
-pub const DISPLAY_WARM: Color = Color::from_rgba8(198, 120, 78, 1.0);
-/// Deep roasted espresso ink for waveform strokes and high-contrast pills.
-pub const ESPRESSO: Color = Color::from_rgba8(68, 36, 18, 1.0);
+/// Light seafoam-verdigris header band (left active section).
+pub const HEADER_LIGHT: Color = Color::from_rgba8(131, 196, 197, 1.0);
+/// Full-bleed slate-verdigris display well (waveform / visual deck).
+pub const DISPLAY_WELL: Color = Color::from_rgba8(94, 155, 154, 1.0);
+/// Deep abyssal pine ink for waveform strokes and high-contrast pills.
+pub const DEEP_INK: Color = Color::from_rgba8(25, 51, 50, 1.0);
 /// Deep matte charcoal lower dock / right header band.
 pub const DOCK_DARK: Color = Color::from_rgba8(34, 34, 37, 1.0);
 /// Darker footer strip beneath the lower dock.
 pub const FOOTER_DARK: Color = Color::from_rgba8(24, 24, 27, 1.0);
-/// Light warm-white ink for controls on the dark charcoal dock.
-pub const DOCK_TEXT: Color = Color::from_rgba8(230, 224, 218, 1.0);
-/// Muted warm-gray ink for secondary labels on the dark charcoal dock.
-pub const DOCK_MUTED: Color = Color::from_rgba8(146, 142, 138, 1.0);
-/// Subtle vertical divider on the warm terracotta deck.
-pub const DIVIDER_WARM: Color = Color::from_rgba(0.18, 0.09, 0.04, 0.18);
+/// Light mist-white ink for controls on the dark charcoal dock.
+pub const DOCK_TEXT: Color = Color::from_rgba8(218, 227, 229, 1.0);
+/// Muted cool-gray ink for secondary labels on the dark charcoal dock.
+pub const DOCK_MUTED: Color = Color::from_rgba8(138, 144, 146, 1.0);
+/// Subtle vertical divider on the verdigris deck.
+pub const DIVIDER_LIGHT: Color = Color::from_rgba(0.04, 0.14, 0.14, 0.18);
 /// Subtle vertical divider on the dark charcoal dock.
 pub const DIVIDER_DARK: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.08);
 
@@ -69,20 +69,20 @@ pub const BUTTON_FLAT_SMALL: ButtonMetrics = ButtonMetrics {
 pub const TOKENS: Tokens = Tokens {
     palette: Palette {
         canvas: DOCK_DARK,
-        surface: Color::from_rgba8(232, 124, 78, 1.0),
-        well: Color::from_rgba8(214, 110, 67, 1.0),
-        panel_stroke: DIVIDER_WARM,
-        text: Color::from_rgba8(34, 20, 12, 1.0),
-        muted: Color::from_rgba8(92, 48, 26, 1.0),
-        accent: ESPRESSO,
-        knob_hole: Color::from_rgba(0.18, 0.09, 0.04, 0.14),
-        knob_face: Color::from_rgba8(232, 124, 78, 1.0),
-        knob_edge: Color::from_rgba8(38, 22, 14, 0.88),
-        knob_hole_light: Color::from_rgba(1.0, 0.88, 0.78, 0.18),
-        knob_mark: Color::from_rgba8(32, 18, 10, 1.0),
+        surface: Color::from_rgba8(91, 175, 168, 1.0),
+        well: Color::from_rgba8(79, 159, 153, 1.0),
+        panel_stroke: DIVIDER_LIGHT,
+        text: Color::from_rgba8(15, 26, 26, 1.0),
+        muted: Color::from_rgba8(34, 68, 67, 1.0),
+        accent: DEEP_INK,
+        knob_hole: Color::from_rgba(0.04, 0.14, 0.14, 0.14),
+        knob_face: Color::from_rgba8(91, 175, 168, 1.0),
+        knob_edge: Color::from_rgba8(17, 29, 29, 0.88),
+        knob_hole_light: Color::from_rgba(0.78, 0.96, 0.96, 0.18),
+        knob_mark: Color::from_rgba8(13, 24, 24, 1.0),
         knob_shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.0),
         knob_hole_lip: Color::from_rgba(0.0, 0.0, 0.0, 0.0),
-        tick: Color::from_rgba(0.28, 0.14, 0.07, 0.28),
+        tick: Color::from_rgba(0.06, 0.22, 0.22, 0.28),
     },
     space: Space {
         page: 0.0,

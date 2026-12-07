@@ -1,11 +1,11 @@
-//! Terracotta skin: warm terracotta faceplate, crisp thin-line vector dials,
+//! Verdigris skin: matte blue-green faceplate, crisp thin-line vector dials,
 //! flat tactile pill buttons, and sleek ring-thumb vertical faders.
 
 use nice_plug_iced::iced::widget::canvas::{self, LineCap, Path, Stroke};
 use nice_plug_iced::iced::{Color, Point, Radians, Size};
 
 use crate::kit::knob::{SWEEP, SWEEP_START};
-use crate::kit::tokens::terracotta;
+use crate::kit::tokens::verdigris;
 use crate::kit::{
     KnobPaintState, Skin, Tokens, button, fader, flat_button_painter, knob, panel,
     ring_fader_painter,
@@ -13,7 +13,7 @@ use crate::kit::{
 
 use super::SkinPreset;
 
-pub fn terracotta_panel_style(tokens: &Tokens) -> panel::Style {
+pub fn verdigris_panel_style(tokens: &Tokens) -> panel::Style {
     panel::Style {
         stroke_width: 0.0,
         radius: 0.0,
@@ -21,35 +21,35 @@ pub fn terracotta_panel_style(tokens: &Tokens) -> panel::Style {
     }
 }
 
-pub fn terracotta_button_style(tokens: &Tokens, status: button::Status) -> button::Style {
+pub fn verdigris_button_style(tokens: &Tokens, status: button::Status) -> button::Style {
     let base = button::default_style(tokens, status);
     match status {
         button::Status::Active => button::Style {
-            face: terracotta::ESPRESSO,
-            edge: terracotta::ESPRESSO,
-            content: terracotta::HEADER_WARM,
-            active_content: terracotta::HEADER_WARM,
+            face: verdigris::DEEP_INK,
+            edge: verdigris::DEEP_INK,
+            content: verdigris::HEADER_LIGHT,
+            active_content: verdigris::HEADER_LIGHT,
             ..base
         },
         button::Status::Pressed => button::Style {
-            face: Color::from_rgba(0.22, 0.11, 0.05, 0.34),
-            edge: Color::from_rgba(0.22, 0.11, 0.05, 0.45),
+            face: Color::from_rgba(0.05, 0.18, 0.18, 0.34),
+            edge: Color::from_rgba(0.05, 0.18, 0.18, 0.45),
             content: tokens.palette.text,
-            active_content: terracotta::HEADER_WARM,
+            active_content: verdigris::HEADER_LIGHT,
             ..base
         },
         button::Status::Hovered => button::Style {
-            face: Color::from_rgba(0.26, 0.13, 0.06, 0.22),
-            edge: Color::from_rgba(0.22, 0.11, 0.05, 0.35),
+            face: Color::from_rgba(0.06, 0.20, 0.20, 0.22),
+            edge: Color::from_rgba(0.05, 0.18, 0.18, 0.35),
             content: tokens.palette.text,
-            active_content: terracotta::HEADER_WARM,
+            active_content: verdigris::HEADER_LIGHT,
             ..base
         },
         button::Status::Idle => button::Style {
-            face: Color::from_rgba(0.26, 0.13, 0.06, 0.13),
-            edge: Color::from_rgba(0.22, 0.11, 0.05, 0.18),
+            face: Color::from_rgba(0.06, 0.20, 0.20, 0.13),
+            edge: Color::from_rgba(0.05, 0.18, 0.18, 0.18),
             content: tokens.palette.text,
-            active_content: terracotta::HEADER_WARM,
+            active_content: verdigris::HEADER_LIGHT,
             ..base
         },
     }
@@ -57,44 +57,44 @@ pub fn terracotta_button_style(tokens: &Tokens, status: button::Status) -> butto
 
 /// Dark-dock button style for buttons placed on the matte charcoal dock/header.
 pub fn dark_dock_button_style(_tokens: &Tokens, status: button::Status) -> button::Style {
-    let base = button::default_style(&terracotta::TOKENS, status);
+    let base = button::default_style(&verdigris::TOKENS, status);
     match status {
         button::Status::Active => button::Style {
-            face: Color::from_rgba8(232, 124, 78, 1.0),
-            edge: Color::from_rgba8(242, 160, 110, 1.0),
-            content: Color::from_rgba8(32, 18, 10, 1.0),
-            active_content: Color::from_rgba8(32, 18, 10, 1.0),
+            face: Color::from_rgba8(91, 175, 168, 1.0),
+            edge: Color::from_rgba8(131, 196, 197, 1.0),
+            content: Color::from_rgba8(13, 24, 24, 1.0),
+            active_content: Color::from_rgba8(13, 24, 24, 1.0),
             ..base
         },
         button::Status::Pressed => button::Style {
             face: Color::from_rgba8(54, 54, 60, 1.0),
             edge: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-            content: terracotta::DOCK_TEXT,
-            active_content: Color::from_rgba8(32, 18, 10, 1.0),
+            content: verdigris::DOCK_TEXT,
+            active_content: Color::from_rgba8(13, 24, 24, 1.0),
             ..base
         },
         button::Status::Hovered => button::Style {
             face: Color::from_rgba8(48, 48, 53, 1.0),
             edge: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
-            content: terracotta::DOCK_TEXT,
-            active_content: Color::from_rgba8(32, 18, 10, 1.0),
+            content: verdigris::DOCK_TEXT,
+            active_content: Color::from_rgba8(13, 24, 24, 1.0),
             ..base
         },
         button::Status::Idle => button::Style {
             face: Color::from_rgba8(42, 42, 46, 1.0),
             edge: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-            content: terracotta::DOCK_MUTED,
-            active_content: Color::from_rgba8(32, 18, 10, 1.0),
+            content: verdigris::DOCK_MUTED,
+            active_content: Color::from_rgba8(13, 24, 24, 1.0),
             ..base
         },
     }
 }
 
-pub fn terracotta_knob_style(tokens: &Tokens, status: knob::Status) -> knob::Style {
+pub fn verdigris_knob_style(tokens: &Tokens, status: knob::Status) -> knob::Style {
     let base = knob::default_style(tokens, status);
     match status {
         knob::Status::Hovered | knob::Status::Dragging => knob::Style {
-            face: Color::from_rgba(0.24, 0.12, 0.05, 0.10),
+            face: Color::from_rgba(0.05, 0.18, 0.18, 0.10),
             edge: tokens.palette.text,
             mark: tokens.palette.text,
             ..base
@@ -126,7 +126,7 @@ pub fn terracotta_knob_style(tokens: &Tokens, status: knob::Status) -> knob::Sty
     }
 }
 
-pub fn terracotta_fader_style(tokens: &Tokens, status: fader::Status) -> fader::Style {
+pub fn verdigris_fader_style(tokens: &Tokens, status: fader::Status) -> fader::Style {
     match status {
         fader::Status::Disabled => fader::Style {
             track: Color {
@@ -148,18 +148,18 @@ pub fn terracotta_fader_style(tokens: &Tokens, status: fader::Status) -> fader::
             },
         },
         fader::Status::Idle => fader::Style {
-            track: Color::from_rgba(0.24, 0.12, 0.06, 0.32),
+            track: Color::from_rgba(0.06, 0.18, 0.18, 0.32),
             active: tokens.palette.text,
             thumb_fill: tokens.palette.surface,
             thumb_ring: tokens.palette.text,
-            center_mark: Color::from_rgba(0.24, 0.12, 0.06, 0.45),
+            center_mark: Color::from_rgba(0.06, 0.18, 0.18, 0.45),
         },
         fader::Status::Hovered | fader::Status::Dragging => fader::Style {
-            track: Color::from_rgba(0.24, 0.12, 0.06, 0.38),
+            track: Color::from_rgba(0.06, 0.18, 0.18, 0.38),
             active: tokens.palette.text,
-            thumb_fill: terracotta::HEADER_WARM,
+            thumb_fill: verdigris::HEADER_LIGHT,
             thumb_ring: tokens.palette.text,
-            center_mark: Color::from_rgba(0.24, 0.12, 0.06, 0.55),
+            center_mark: Color::from_rgba(0.06, 0.18, 0.18, 0.55),
         },
     }
 }
@@ -249,19 +249,19 @@ pub fn line_dial_knob_painter(
 }
 
 pub const SKIN: Skin = Skin {
-    tokens: terracotta::TOKENS,
-    panel_style: terracotta_panel_style,
-    button_style: terracotta_button_style,
+    tokens: verdigris::TOKENS,
+    panel_style: verdigris_panel_style,
+    button_style: verdigris_button_style,
     button_painter: flat_button_painter,
-    knob_style: terracotta_knob_style,
+    knob_style: verdigris_knob_style,
     knob_painter: line_dial_knob_painter,
-    fader_style: terracotta_fader_style,
+    fader_style: verdigris_fader_style,
     fader_painter: ring_fader_painter,
 };
 
 pub const PRESET: SkinPreset = SkinPreset {
-    id: "terracotta",
-    name: "Terracotta",
-    subtitle: "Warm terracotta faceplate, thin-line vector dials, and matte charcoal dock",
+    id: "verdigris",
+    name: "Verdigris",
+    subtitle: "Matte blue-green faceplate, thin-line vector dials, and matte charcoal dock",
     skin: SKIN,
 };
