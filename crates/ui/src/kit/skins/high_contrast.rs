@@ -33,6 +33,7 @@ pub const SKIN: Skin = Skin {
     button_style: high_contrast_button_style,
     knob_style: knob::default_style,
     knob_painter: recessed_knob_painter,
+    ..Skin::DEFAULT
 };
 
 pub const PRESET: SkinPreset = SkinPreset {

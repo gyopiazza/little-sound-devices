@@ -15,13 +15,13 @@ Designed to hold a **~2% CPU playing / ~0% CPU idle** budget on release standalo
   - `icon`: Zero-rasterizer `OnceLock`-cached SVG `<path d="...">` parser (`SvgAsset`, `SvgIcon`).
   - `param`: Host parameter gesture helpers (`Gesture`, `DragMem`, `apply_slider`).
   - `perf`: `PerfCounters` (`present_hz` / `overlay_hz`) and `UiWakeGate`.
-- **`ui::kit`** — Optional, 3-tier customizable widget kit (`Panel`, `Knob`, `Button`, `Caption`, `Theme`, `Skin`), plus built-in presets in `ui::kit::themes` (`HARDWARE_DARK`, `STUDIO_LIGHT`, `TEAL_SYNTH`, `AMBER_CONSOLE`, `HIGH_CONTRAST`) and `ui::kit::skins` (`ALL`, `HARDWARE_DARK`, `STUDIO_LIGHT`, `TEAL_SYNTH`, `AMBER_CONSOLE`, `HIGH_CONTRAST`).
+- **`ui::kit`** — Optional, 3-tier customizable widget kit (`Panel`, `Knob`, `Fader`, `Button`, `Caption`, `Theme`, `Skin`), plus built-in presets in `ui::kit::themes` (`HARDWARE_DARK`, `STUDIO_LIGHT`, `TEAL_SYNTH`, `AMBER_CONSOLE`, `HIGH_CONTRAST`, `TERRACOTTA`) and `ui::kit::skins` (`ALL`, `HARDWARE_DARK`, `STUDIO_LIGHT`, `TEAL_SYNTH`, `AMBER_CONSOLE`, `HIGH_CONTRAST`, `TERRACOTTA`).
 
 ## 3-Tier Customization
 
 ### Tier 1 — App-Wide Design Tokens (`Theme`)
 
-`Theme` is a `Copy` struct (`Palette`, `Space`, `Radii`, `Typography`, `KnobMetrics`, `ButtonMetrics`). Override only what you want via struct update syntax:
+`Theme` is a `Copy` struct (`Palette`, `Space`, `Radii`, `Typography`, `KnobMetrics`, `ButtonMetrics`, `FaderMetrics`). Override only what you want via struct update syntax:
 
 ```rust
 use ui::kit::{Palette, Radii, Theme};

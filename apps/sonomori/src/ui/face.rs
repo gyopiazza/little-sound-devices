@@ -59,8 +59,11 @@ impl Color {
     }
 }
 
+#[allow(dead_code)]
 pub const ACCENT: Color = Color::rgb(86, 196, 184);
+#[allow(dead_code)]
 pub const MUTED: Color = Color::rgb(140, 144, 150);
+#[allow(dead_code)]
 pub const TRACK: Color = Color::rgb(38, 40, 46);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -236,6 +239,27 @@ impl<'a> Button<'a> {
         }
     }
 
+    #[allow(dead_code)]
+    pub const fn small_icon(icon: Icon) -> Self {
+        Self {
+            shape: ButtonShape::Rect,
+            size: ButtonSize::Small,
+            content: ButtonContent::Icon(icon),
+            enabled: true,
+            active: false,
+        }
+    }
+
+    pub const fn rect_icon(icon: Icon) -> Self {
+        Self {
+            shape: ButtonShape::Rect,
+            size: ButtonSize::Regular,
+            content: ButtonContent::Icon(icon),
+            enabled: true,
+            active: false,
+        }
+    }
+
     pub const fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
@@ -277,32 +301,56 @@ pub trait Surface: Sized {
 
     fn status_right(&mut self, text: &str);
     fn brand_right(&mut self);
+    fn header_split(&mut self, left: impl FnOnce(&mut Self), right: impl FnOnce(&mut Self));
+    fn sample_title(&mut self, title: &str, subtitle: &str);
+    fn header_meter(&mut self, fraction: f32, text: &str);
     fn lane_tag(&mut self, color: Color, name: &str, body: impl FnOnce(&mut Self));
     fn button(&mut self, button: Button<'_>) -> bool;
+    fn dark_button(&mut self, button: Button<'_>) -> bool;
     fn row(&mut self, body: impl FnOnce(&mut Self));
+    fn col(&mut self, body: impl FnOnce(&mut Self));
 
-    /// One horizontal row of bento tiles, filling its share of the grid height.
-    fn bento_row(&mut self, body: impl FnOnce(&mut Self));
+    /// One horizontal deck of columnar control modules separated by vertical hairlines.
+    fn deck_row(&mut self, body: impl FnOnce(&mut Self));
 
-    /// One bento card with a top-left `title` and optional top-right `meta`.
-    /// Takes `portion` of its parent row's width and fills the row height.
-    fn bento_card(&mut self, portion: u16, title: &str, meta: &str, body: impl FnOnce(&mut Self));
+    /// One columnar module in the control deck with uppercase header and optional meta.
+    fn deck_section(&mut self, portion: u16, title: &str, meta: &str, body: impl FnOnce(&mut Self));
 
-    /// Groups bento cards inside a single row slot so their combined width
-    /// aligns with a card of the same `portion` in another row.
-    fn bento_group(&mut self, portion: u16, body: impl FnOnce(&mut Self));
-
-    /// One horizontal row of knobs inside a bento card.
+    /// One horizontal row of knobs inside a control section.
     fn knob_row(&mut self, body: impl FnOnce(&mut Self));
+
+    /// One horizontal bank of vertical faders inside a control section.
+    fn fader_row(&mut self, body: impl FnOnce(&mut Self));
 
     /// Rotary control for one parameter. The name and the readout belong to
     /// the control. The readout is centered under the dial. A gesture opens
     /// and closes on the host.
     fn param_knob<P: Param>(&mut self, label: &str, param: &P, setter: &ParamSetter<'_>);
 
+    /// Large focal rotary control for a primary parameter.
+    fn hero_knob<P: Param>(&mut self, label: &str, param: &P, setter: &ParamSetter<'_>);
+
+    /// Vertical fader for one parameter.
+    fn param_fader<P: Param>(
+        &mut self,
+        label: &str,
+        param: &P,
+        bipolar: bool,
+        setter: &ParamSetter<'_>,
+    );
+
+    /// Discrete `< value >` stepper with a label underneath. Returns -1, 0, or +1.
+    fn stepper(&mut self, label: &str, value: &str, can_dec: bool, can_inc: bool) -> i32;
+
+    /// Compact inline `< value >` stepper for the header bar. Returns -1, 0, or +1.
+    fn inline_stepper(&mut self, value: &str, can_dec: bool, can_inc: bool) -> i32;
+
+    /// Segmented toggle pill group with a label underneath. Returns clicked index.
+    fn segmented(&mut self, label: &str, options: &[&str], active: usize) -> Option<usize>;
+
     /// Read-only disabled rotary control (e.g. BPM synced to the DAW host).
     fn disabled_knob(&mut self, label: &str, fraction: f32, readout: &str);
-    fn progress(&mut self, fraction: f32, text: &str);
+    fn footer(&mut self, left: &str, center: &str, right: &str);
 
     /// The next `canvas` is the waveform. `frames` is the loaded sample length.
     /// A backend can redraw playheads over a cached waveform.

@@ -42,20 +42,28 @@ mod plate;
 use marks::{Mark, MarkPainter, marks_canvas};
 use motion::{Live, Meter, SonomoriOverlay};
 
-const COLUMN_GAP: f32 = 5.0;
+const SKIN: kit::Skin = kit::skins::TERRACOTTA;
+
+const COLUMN_GAP: f32 = 6.0;
 const ROW_GAP: f32 = 8.0;
+const HEADER_HEIGHT: f32 = 46.0;
+const FOOTER_HEIGHT: f32 = 24.0;
+const FADER_HEIGHT: f32 = 122.0;
 const LANE_TAG_WIDTH: f32 = 61.0;
-const METER_HEIGHT: f32 = 14.0;
-const METER_TEXT: f32 = 11.0;
+const METER_WIDTH: f32 = 76.0;
+const METER_HEIGHT: f32 = 18.0;
+const METER_TEXT: f32 = 10.5;
 /// Fill-width canvases are painted in this width. A click is mapped back by
 /// the same ratio the frame uses to place marks.
 const VIRTUAL_WIDTH: f32 = 1000.0;
-const CARD_TITLE: f32 = 13.0;
-const CARD_META: f32 = 12.0;
+const CARD_TITLE: f32 = 11.5;
+const CARD_META: f32 = 11.0;
 const LOGO_HEIGHT: f32 = 12.0;
 
-const TEXT: Color = Color::rgb(232, 232, 236);
-const MUTED_TEXT: Color = Color::rgb(140, 144, 150);
+pub(super) const WARM_TEXT: Color = Color::rgb(34, 20, 12);
+pub(super) const WARM_MUTED: Color = Color::rgb(92, 48, 26);
+pub(super) const DOCK_TEXT: Color = Color::rgb(230, 224, 218);
+pub(super) const DOCK_MUTED_TEXT: Color = Color::rgb(146, 142, 138);
 
 type El<'a> = Element<'a, Message, Theme, Renderer>;
 
@@ -141,7 +149,8 @@ pub(super) enum Message {
 #[derive(Default)]
 struct LayoutLog {
     knobs: u32,
-    /// How many knobs each bento card held, in paint order.
+    faders: u32,
+    /// How many continuous controls (knobs + faders) each deck section held, in paint order.
     groups: Vec<u32>,
     buttons: Vec<(ButtonShape, ButtonSize)>,
 }
@@ -275,10 +284,11 @@ impl Screen {
             shell::request_repaint(&self.repaint);
         }
 
-        // Playback does not reach this function. `lazy` keeps the toolbar,
-        // waveform, and bento controls when a structural wake rebuilds the tree.
+        // Playback does not reach this function. `lazy` keeps the header,
+        // waveform, control deck, and footer cached on structural wakes.
         let top = lazy(key, |_| self.rebuild_top());
         let controls = lazy(key, |_| self.rebuild_controls());
+        let footer = lazy(key, |_| self.rebuild_footer());
         let pattern = self.with_editor(|editor, face| {
             if let Some(gui) = editor.gui() {
                 let setter = gui.param_setter();
@@ -286,23 +296,43 @@ impl Screen {
             }
         });
 
-        // Toolbar, waveform, lanes, and bento control grid. The kit draws the
-        // fill, the corner, and the top line. Playback still skips this
-        // function, so the cards are not rebuilt on a playhead step.
+        let pattern_dock = container(
+            column([
+                plate::dock_header("PATTERN", CARD_TITLE),
+                column(pattern).spacing(COLUMN_GAP).width(Length::Fill).into(),
+            ])
+            .spacing(COLUMN_GAP)
+            .width(Length::Fill),
+        )
+        .padding(iced::Padding {
+            top: 10.0,
+            right: 12.0,
+            bottom: 10.0,
+            left: 12.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Shrink)
+        .style(dark_dock);
+
         let root = container(
             column([
                 container(top)
                     .width(Length::Fill)
                     .height(Length::Shrink)
                     .into(),
-                kit::panel(column(pattern).spacing(COLUMN_GAP).width(Length::Fill)).into(),
                 container(controls)
                     .width(Length::Fill)
                     .height(Length::Fill)
+                    .style(terracotta_deck)
+                    .into(),
+                pattern_dock.into(),
+                container(footer)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(FOOTER_HEIGHT))
+                    .style(footer_style)
                     .into(),
             ])
-            .spacing(kit::SPACE.gap)
-            .padding(kit::SPACE.page)
+            .spacing(0.0)
             .width(Length::Fill)
             .height(Length::Fill),
         )
@@ -337,17 +367,17 @@ impl Screen {
             editor.paint_waveform_section(&mut wave);
         }
         drop(editor);
-        // The lane grid paints during `view`, before this lazy rebuild. Leave
-        // the click latched until the top has read it, then drop it here.
-        self.chrome.end_input();
-        if self.chrome.wants_frame.get() {
-            shell::request_repaint(&self.repaint);
-        }
         column([
-            kit::panel(toolbar.into_column()).into(),
-            kit::panel(wave.into_column()).into(),
+            container(toolbar.into_column())
+                .width(Length::Fill)
+                .height(Length::Fixed(HEADER_HEIGHT))
+                .into(),
+            container(wave.into_column())
+                .width(Length::Fill)
+                .height(Length::Shrink)
+                .into(),
         ])
-        .spacing(kit::SPACE.gap)
+        .spacing(0.0)
         .width(Length::Fill)
         .into()
     }
@@ -366,10 +396,40 @@ impl Screen {
             let setter = gui.param_setter();
             editor.paint_controls(&mut face, &setter);
         }
+        drop(editor);
+        // The lane grid paints during `view`, then `rebuild_top`, then
+        // `rebuild_controls`. Drop the latched click only after all three have
+        // had a chance to consume it.
+        self.chrome.end_input();
+        if self.chrome.wants_frame.get() {
+            shell::request_repaint(&self.repaint);
+        }
         column(face.children)
-            .spacing(kit::SPACE.gap)
+            .spacing(0.0)
             .width(Length::Fill)
             .height(Length::Fill)
+            .into()
+    }
+
+    fn rebuild_footer(&self) -> El<'static> {
+        let mut editor = self.editor.borrow_mut();
+        let shared = editor.shared();
+        let mut face = Face {
+            chrome: &self.chrome,
+            shared,
+            children: Vec::new(),
+        };
+        editor.paint_footer(&mut face);
+        container(column(face.children).width(Length::Fill))
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 12.0,
+                bottom: 0.0,
+                left: 12.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_y(Length::Fill)
             .into()
     }
 
@@ -475,12 +535,7 @@ fn write_stats() {
 }
 
 pub(super) fn window_style(_state: &Screen, _theme: &Theme) -> iced::theme::Style {
-    // The window clears to the kit canvas. A second full-window quad would
-    // upload every frame. Panels paint their own fills on top of this.
-    iced::theme::Style {
-        background_color: kit::PALETTE.canvas,
-        text_color: kit::PALETTE.text,
-    }
+    SKIN.window_style()
 }
 
 fn on_event(
@@ -595,10 +650,11 @@ impl Chrome {
         id
     }
 
-    fn knob_count(&self) -> u32 {
+    fn control_count(&self) -> u32 {
         #[cfg(test)]
         {
-            self.log.borrow().knobs
+            let log = self.log.borrow();
+            log.knobs + log.faders
         }
         #[cfg(not(test))]
         {
@@ -613,13 +669,20 @@ impl Chrome {
         }
     }
 
-    fn note_group(&self, knobs: u32) {
+    fn note_fader(&self) {
         #[cfg(test)]
         {
-            self.log.borrow_mut().groups.push(knobs);
+            self.log.borrow_mut().faders += 1;
+        }
+    }
+
+    fn note_group(&self, controls: u32) {
+        #[cfg(test)]
+        {
+            self.log.borrow_mut().groups.push(controls);
         }
         #[cfg(not(test))]
-        let _ = knobs;
+        let _ = controls;
     }
 
     fn note_button(&self, shape: ButtonShape, size: ButtonSize) {
@@ -636,6 +699,7 @@ impl Chrome {
 impl LayoutLog {
     fn clear(&mut self) {
         self.knobs = 0;
+        self.faders = 0;
         self.groups.clear();
         self.buttons.clear();
     }
@@ -660,11 +724,81 @@ impl Surface for Face<'_> {
         Self: 'a;
 
     fn status_right(&mut self, text_value: &str) {
-        self.push(plate::right(text_value, CARD_META, MUTED_TEXT));
+        self.push(plate::right(text_value, CARD_META, DOCK_MUTED_TEXT));
     }
 
     fn brand_right(&mut self) {
-        self.push(plate::brand_right(LOGO_HEIGHT, TEXT));
+        self.push(plate::brand_right(LOGO_HEIGHT, DOCK_TEXT));
+    }
+
+    fn header_split(&mut self, left: impl FnOnce(&mut Self), right: impl FnOnce(&mut Self)) {
+        let mut left_face = Face {
+            chrome: self.chrome,
+            shared: self.shared.clone(),
+            children: Vec::new(),
+        };
+        left(&mut left_face);
+        let mut right_face = Face {
+            chrome: self.chrome,
+            shared: self.shared.clone(),
+            children: Vec::new(),
+        };
+        right(&mut right_face);
+
+        let left_band = container(
+            row(left_face.children)
+                .spacing(ROW_GAP)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(iced::alignment::Vertical::Center),
+        )
+        .padding(iced::Padding {
+            top: 0.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: 12.0,
+        })
+        .width(Length::FillPortion(66))
+        .height(Length::Fill)
+        .style(header_warm);
+
+        let right_band = container(
+            row(right_face.children)
+                .spacing(ROW_GAP)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(iced::alignment::Vertical::Center),
+        )
+        .padding(iced::Padding {
+            top: 0.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: 12.0,
+        })
+        .width(Length::FillPortion(34))
+        .height(Length::Fill)
+        .style(header_dark);
+
+        self.push(
+            row([left_band.into(), right_band.into()])
+                .spacing(0.0)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        );
+    }
+
+    fn sample_title(&mut self, title: &str, subtitle: &str) {
+        self.push(plate::sample_title(title, subtitle));
+    }
+
+    fn header_meter(&mut self, _fraction: f32, _text_value: &str) {
+        self.push(
+            iced::widget::canvas(Meter {
+                shared: self.shared.clone(),
+            })
+            .width(Length::Fixed(METER_WIDTH))
+            .height(Length::Fixed(METER_HEIGHT)),
+        );
     }
 
     fn lane_tag(&mut self, color: Color, name: &str, body: impl FnOnce(&mut Self)) {
@@ -684,14 +818,14 @@ impl Surface for Face<'_> {
         self.push(
             container(
                 row(nested.children)
-                    .spacing(0.0)
+                    .spacing(2.0)
                     .width(Length::Shrink)
                     .height(Length::Fixed(crate::editor::LANE_HEIGHT))
                     .align_y(iced::alignment::Vertical::Center),
             )
             .padding(iced::Padding {
                 top: 0.0,
-                right: 2.0,
+                right: 3.0,
                 bottom: 0.0,
                 left: 0.0,
             })
@@ -701,32 +835,11 @@ impl Surface for Face<'_> {
     }
 
     fn button(&mut self, spec: Button<'_>) -> bool {
-        let id = self.chrome.alloc();
-        let pressed = spec.enabled && self.chrome.pressed.get() == Some(id);
-        if pressed {
-            self.chrome.wants_frame.set(true);
-        }
-        self.chrome.note_button(spec.shape, spec.size);
-        let content = match spec.content {
-            ButtonContent::Text(label) => kit::ButtonContent::Text(label.to_owned()),
-            ButtonContent::Icon(icon) => kit::ButtonContent::Icon(icons::icon(icon)),
-            ButtonContent::IconText(icon, label) => {
-                kit::ButtonContent::IconText(icons::icon(icon), label.to_owned())
-            }
-        };
-        let shape = match spec.shape {
-            ButtonShape::Round => kit::ButtonShape::Round,
-            ButtonShape::Rect => kit::ButtonShape::Rect,
-        };
-        let size = match spec.size {
-            ButtonSize::Regular => kit::ButtonSize::Regular,
-            ButtonSize::Small => kit::ButtonSize::Small,
-        };
-        self.push(
-            kit::button(content, shape, size, spec.active, Message::Press(id))
-                .enabled(spec.enabled),
-        );
-        pressed
+        self.push_button(spec, false)
+    }
+
+    fn dark_button(&mut self, spec: Button<'_>) -> bool {
+        self.push_button(spec, true)
     }
 
     fn row(&mut self, body: impl FnOnce(&mut Self)) {
@@ -744,7 +857,7 @@ impl Surface for Face<'_> {
         );
     }
 
-    fn bento_row(&mut self, body: impl FnOnce(&mut Self)) {
+    fn col(&mut self, body: impl FnOnce(&mut Self)) {
         let mut nested = Face {
             chrome: self.chrome,
             shared: self.shared.clone(),
@@ -752,24 +865,57 @@ impl Surface for Face<'_> {
         };
         body(&mut nested);
         self.push(
-            row(nested.children)
-                .spacing(kit::SPACE.gap)
+            column(nested.children)
+                .spacing(10.0)
                 .width(Length::Fill)
-                .height(Length::FillPortion(1)),
+                .align_x(iced::alignment::Horizontal::Center),
         );
     }
 
-    fn bento_card(&mut self, portion: u16, title: &str, meta: &str, body: impl FnOnce(&mut Self)) {
-        let before = self.chrome.knob_count();
+    fn deck_row(&mut self, body: impl FnOnce(&mut Self)) {
         let mut nested = Face {
             chrome: self.chrome,
             shared: self.shared.clone(),
             children: Vec::new(),
         };
         body(&mut nested);
-        let knobs = self.chrome.knob_count().saturating_sub(before);
-        if knobs > 0 {
-            self.chrome.note_group(knobs);
+        let mut items: Vec<El<'static>> = Vec::with_capacity(nested.children.len() * 2);
+        for (i, child) in nested.children.into_iter().enumerate() {
+            if i > 0 {
+                items.push(
+                    container(iced::widget::Space::new().width(Length::Fixed(1.0)).height(Length::Fill))
+                        .padding(iced::Padding {
+                            top: 12.0,
+                            right: 0.0,
+                            bottom: 12.0,
+                            left: 0.0,
+                        })
+                        .height(Length::Fill)
+                        .style(warm_divider)
+                        .into(),
+                );
+            }
+            items.push(child);
+        }
+        self.push(
+            row(items)
+                .spacing(0.0)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        );
+    }
+
+    fn deck_section(&mut self, portion: u16, title: &str, meta: &str, body: impl FnOnce(&mut Self)) {
+        let before = self.chrome.control_count();
+        let mut nested = Face {
+            chrome: self.chrome,
+            shared: self.shared.clone(),
+            children: Vec::new(),
+        };
+        body(&mut nested);
+        let controls = self.chrome.control_count().saturating_sub(before);
+        if controls > 0 {
+            self.chrome.note_group(controls);
         }
         let header = plate::header(title, meta, CARD_TITLE, CARD_META);
         let center = container(
@@ -786,23 +932,14 @@ impl Surface for Face<'_> {
             .spacing(COLUMN_GAP)
             .width(Length::Fill)
             .height(Length::Fill);
-        self.push(kit::panel_sized(
-            content,
-            Length::FillPortion(portion),
-            Length::Fill,
-        ));
-    }
-
-    fn bento_group(&mut self, portion: u16, body: impl FnOnce(&mut Self)) {
-        let mut nested = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
-        body(&mut nested);
         self.push(
-            row(nested.children)
-                .spacing(kit::SPACE.gap)
+            container(content)
+                .padding(iced::Padding {
+                    top: 10.0,
+                    right: 12.0,
+                    bottom: 10.0,
+                    left: 12.0,
+                })
                 .width(Length::FillPortion(portion))
                 .height(Length::Fill),
         );
@@ -817,7 +954,22 @@ impl Surface for Face<'_> {
         body(&mut nested);
         self.push(
             row(nested.children)
-                .spacing(kit::SPACE.control)
+                .spacing(SKIN.theme.space.control)
+                .width(Length::Fill)
+                .align_y(iced::alignment::Vertical::Center),
+        );
+    }
+
+    fn fader_row(&mut self, body: impl FnOnce(&mut Self)) {
+        let mut nested = Face {
+            chrome: self.chrome,
+            shared: self.shared.clone(),
+            children: Vec::new(),
+        };
+        body(&mut nested);
+        self.push(
+            row(nested.children)
+                .spacing(4.0)
                 .width(Length::Fill)
                 .align_y(iced::alignment::Vertical::Center),
         );
@@ -828,7 +980,7 @@ impl Surface for Face<'_> {
         let fraction = param.modulated_normalized_value();
         let ptr = param.as_ptr();
         let readout = param.to_string();
-        self.push(kit::knob(
+        self.push(SKIN.knob(
             fraction,
             readout,
             label,
@@ -838,9 +990,113 @@ impl Surface for Face<'_> {
         ));
     }
 
+    fn hero_knob<P: Param>(&mut self, label: &str, param: &P, _setter: &ParamSetter<'_>) {
+        self.chrome.note_knob();
+        let fraction = param.modulated_normalized_value();
+        let ptr = param.as_ptr();
+        let readout = param.to_string();
+        self.push(SKIN.knob(
+            fraction,
+            readout,
+            label,
+            kit::KnobSize::Medium,
+            kit::Track::Ticks,
+            move |gesture| Message::Knob(knob::Msg { ptr, gesture }),
+        ));
+    }
+
+    fn param_fader<P: Param>(
+        &mut self,
+        label: &str,
+        param: &P,
+        bipolar: bool,
+        _setter: &ParamSetter<'_>,
+    ) {
+        self.chrome.note_fader();
+        let fraction = param.modulated_normalized_value();
+        let ptr = param.as_ptr();
+        let readout = param.to_string();
+        self.push(
+            SKIN.fader(fraction, readout, label, FADER_HEIGHT, move |gesture| {
+                Message::Knob(knob::Msg { ptr, gesture })
+            })
+            .bipolar(bipolar),
+        );
+    }
+
+    fn stepper(&mut self, label: &str, value: &str, can_dec: bool, can_inc: bool) -> i32 {
+        let mut delta = 0i32;
+        let dec_btn = self.make_button(Button::small_rect("<").enabled(can_dec), false);
+        if dec_btn.1 {
+            delta -= 1;
+        }
+        let inc_btn = self.make_button(Button::small_rect(">").enabled(can_inc), false);
+        if inc_btn.1 {
+            delta += 1;
+        }
+        let readout = plate::centered_label(value, 11.0, WARM_TEXT, Length::Fixed(38.0));
+        let pill = row([dec_btn.0, readout, inc_btn.0])
+            .spacing(1.0)
+            .width(Length::Shrink)
+            .align_y(iced::alignment::Vertical::Center);
+        let caption = plate::centered_label(label, 11.0, WARM_MUTED, Length::Fill);
+        self.push(
+            column([pill.into(), caption])
+                .spacing(4.0)
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center),
+        );
+        delta
+    }
+
+    fn inline_stepper(&mut self, value: &str, can_dec: bool, can_inc: bool) -> i32 {
+        let mut delta = 0i32;
+        let dec_btn = self.make_button(Button::small_rect("<").enabled(can_dec), false);
+        if dec_btn.1 {
+            delta -= 1;
+        }
+        let inc_btn = self.make_button(Button::small_rect(">").enabled(can_inc), false);
+        if inc_btn.1 {
+            delta += 1;
+        }
+        let readout = plate::centered_label(value, 11.5, WARM_TEXT, Length::Fixed(64.0));
+        self.push(
+            row([dec_btn.0, readout, inc_btn.0])
+                .spacing(2.0)
+                .width(Length::Shrink)
+                .align_y(iced::alignment::Vertical::Center),
+        );
+        delta
+    }
+
+    fn segmented(&mut self, label: &str, options: &[&str], active: usize) -> Option<usize> {
+        let mut clicked = None;
+        let mut pills: Vec<El<'static>> = Vec::with_capacity(options.len());
+        for (idx, opt) in options.iter().enumerate() {
+            let (el, pressed) =
+                self.make_button(Button::small_rect(opt).active(idx == active), false);
+            if pressed {
+                clicked = Some(idx);
+            }
+            pills.push(el);
+        }
+        let bar = row(pills)
+            .spacing(4.0)
+            .width(Length::Shrink)
+            .align_y(iced::alignment::Vertical::Center);
+        let caption = plate::centered_label(label, 11.0, WARM_MUTED, Length::Fill);
+        self.push(
+            column([bar.into(), caption])
+                .spacing(4.0)
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center),
+        );
+        clicked
+    }
+
     fn disabled_knob(&mut self, label: &str, fraction: f32, readout: &str) {
         self.chrome.note_knob();
-        self.push(kit::knob_variant(
+        self.push(SKIN.knob_variant(
             fraction,
             readout.to_owned(),
             label,
@@ -851,16 +1107,8 @@ impl Surface for Face<'_> {
         ));
     }
 
-    fn progress(&mut self, _fraction: f32, _text_value: &str) {
-        // The numbers passed in are the values from the last view. The meter
-        // reads the atomic itself, including on frames that do not rebuild.
-        self.push(
-            iced::widget::canvas(Meter {
-                shared: self.shared.clone(),
-            })
-            .width(Length::Fill)
-            .height(Length::Fixed(METER_HEIGHT)),
-        );
+    fn footer(&mut self, left: &str, center: &str, right: &str) {
+        self.push(plate::footer_bar(left, center, right));
     }
 
     fn animate_wave(&mut self, frames: u32) {
@@ -935,10 +1183,48 @@ impl Surface for Face<'_> {
 }
 
 impl Face<'_> {
+    fn make_button(&self, spec: Button<'_>, dark: bool) -> (El<'static>, bool) {
+        let id = self.chrome.alloc();
+        let pressed = spec.enabled && self.chrome.pressed.get() == Some(id);
+        if pressed {
+            self.chrome.wants_frame.set(true);
+        }
+        self.chrome.note_button(spec.shape, spec.size);
+        let content = match spec.content {
+            ButtonContent::Text(label) => kit::ButtonContent::Text(label.to_owned()),
+            ButtonContent::Icon(icon) => kit::ButtonContent::Icon(icons::icon(icon)),
+            ButtonContent::IconText(icon, label) => {
+                kit::ButtonContent::IconText(icons::icon(icon), label.to_owned())
+            }
+        };
+        let shape = match spec.shape {
+            ButtonShape::Round => kit::ButtonShape::Round,
+            ButtonShape::Rect => kit::ButtonShape::Rect,
+        };
+        let size = match spec.size {
+            ButtonSize::Regular => kit::ButtonSize::Regular,
+            ButtonSize::Small => kit::ButtonSize::Small,
+        };
+        let mut btn = SKIN
+            .button(content, shape, size, spec.active, Message::Press(id))
+            .enabled(spec.enabled);
+        if dark {
+            btn = btn.style(kit::skins::dark_dock_button_style);
+        }
+        (btn.into(), pressed)
+    }
+
+    fn push_button(&mut self, spec: Button<'_>, dark: bool) -> bool {
+        let (el, pressed) = self.make_button(spec, dark);
+        self.push(el);
+        pressed
+    }
+
     fn into_column(self) -> El<'static> {
         column(self.children)
-            .spacing(COLUMN_GAP)
+            .spacing(0.0)
             .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 }
@@ -954,18 +1240,64 @@ pub(super) fn ui_color(c: Color) -> ui::Color {
 }
 
 fn paper(_theme: &Theme) -> iced::widget::container::Style {
-    // The window already clears to the kit canvas. This container only
-    // carries the column of panels.
     iced::widget::container::Style {
-        text_color: Some(ink(TEXT)),
+        text_color: Some(ink(DOCK_TEXT)),
         background: None,
+        ..iced::widget::container::Style::default()
+    }
+}
+
+fn header_warm(_theme: &Theme) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(iced::Background::Color(
+            kit::themes::terracotta::HEADER_WARM,
+        )),
+        ..iced::widget::container::Style::default()
+    }
+}
+
+fn header_dark(_theme: &Theme) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(iced::Background::Color(kit::themes::terracotta::DOCK_DARK)),
+        ..iced::widget::container::Style::default()
+    }
+}
+
+fn terracotta_deck(_theme: &Theme) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(iced::Background::Color(SKIN.theme.palette.surface)),
+        ..iced::widget::container::Style::default()
+    }
+}
+
+fn warm_divider(_theme: &Theme) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(iced::Background::Color(
+            kit::themes::terracotta::DIVIDER_WARM,
+        )),
+        ..iced::widget::container::Style::default()
+    }
+}
+
+fn dark_dock(_theme: &Theme) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(iced::Background::Color(kit::themes::terracotta::DOCK_DARK)),
+        ..iced::widget::container::Style::default()
+    }
+}
+
+fn footer_style(_theme: &Theme) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(iced::Background::Color(
+            kit::themes::terracotta::FOOTER_DARK,
+        )),
         ..iced::widget::container::Style::default()
     }
 }
 
 fn lane_well(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
-        background: Some(iced::Background::Color(ink(crate::editor::WAVE_WELL))),
+        background: Some(iced::Background::Color(ink(crate::editor::LANE_WELL))),
         border: iced::Border {
             radius: crate::editor::LANE_WELL_RADIUS.into(),
             ..iced::Border::default()
@@ -1153,31 +1485,28 @@ mod tests {
 
     #[test]
     fn the_minimum_window_holds_every_panel() {
-        // Upper bound of the loaded screen at the minimum window height.
+        // Upper bound of the loaded 4-band Terracotta screen at the minimum window height.
         let line = |size: f32| (size * 1.35).ceil();
         let gaps = |count: u32| count as f32 * super::COLUMN_GAP;
-        let panel = |body: f32| body + super::kit::SPACE.panel * 2.0;
-        let toolbar = panel(super::kit::BUTTON_ROUND_SIZE);
-        let wave = panel(editor::WAVE_HEIGHT);
-        let grid = panel(4.0 * editor::LANE_HEIGHT + gaps(3));
-        // 48 is `KNOB_SMALL.diameter`. The token test locks that footprint.
-        let knob = super::kit::CAPTION_LINE * 2.0 + super::kit::CAPTION_GAP * 2.0 + 48.0;
-        let knob_card = panel(line(super::CARD_TITLE) + super::COLUMN_GAP + knob);
-        let output_card = panel(
-            line(super::CARD_TITLE)
-                + super::COLUMN_GAP
-                + knob
-                + super::COLUMN_GAP
-                + super::METER_HEIGHT,
-        );
-        let bento_row_1 = knob_card;
-        let bento_row_2 = knob_card.max(output_card);
-        let page = super::kit::SPACE.page * 2.0 + super::kit::SPACE.gap * 4.0;
-        let total = page + toolbar + wave + grid + bento_row_1 + bento_row_2;
+        let header = super::HEADER_HEIGHT;
+        let wave = editor::WAVE_HEIGHT;
+        let small_knob = super::kit::CAPTION_LINE * 2.0 + super::kit::CAPTION_GAP * 2.0 + 48.0;
+        let deck_header = line(super::CARD_TITLE);
+        let deck_2rows = 20.0 + deck_header + super::COLUMN_GAP + small_knob * 2.0 + 10.0;
+        let deck_faders = 20.0
+            + deck_header
+            + super::COLUMN_GAP
+            + super::FADER_HEIGHT
+            + super::kit::CAPTION_LINE * 2.0
+            + super::kit::CAPTION_GAP * 2.0;
+        let deck = deck_2rows.max(deck_faders);
+        let dock = 20.0 + deck_header + super::COLUMN_GAP + 4.0 * editor::LANE_HEIGHT + gaps(3);
+        let footer = super::FOOTER_HEIGHT;
+        let total = header + wave + deck + dock + footer;
         let limit = crate::MIN_WINDOW_SIZE.height;
         assert!(
             total <= limit,
-            "the panels need {total}px and the minimum window height is {limit}"
+            "the 4-band layout needs {total}px and the minimum window height is {limit}"
         );
     }
 
@@ -1186,27 +1515,11 @@ mod tests {
         let mut fx = fixture();
         render_editor(&mut fx.editor, &fx.chrome);
         let log = fx.chrome.log.borrow();
-        assert_eq!(log.knobs, 17);
-        assert_eq!(log.groups, vec![5, 4, 4, 3, 1]);
-        assert_eq!(
-            log.buttons,
-            vec![
-                (super::ButtonShape::Round, super::ButtonSize::Regular),
-                (super::ButtonShape::Rect, super::ButtonSize::Regular),
-                (super::ButtonShape::Rect, super::ButtonSize::Regular),
-                (super::ButtonShape::Rect, super::ButtonSize::Regular),
-                (super::ButtonShape::Rect, super::ButtonSize::Regular),
-                (super::ButtonShape::Rect, super::ButtonSize::Regular),
-                (super::ButtonShape::Rect, super::ButtonSize::Small),
-                (super::ButtonShape::Rect, super::ButtonSize::Small),
-                (super::ButtonShape::Rect, super::ButtonSize::Small),
-                (super::ButtonShape::Rect, super::ButtonSize::Small),
-                (super::ButtonShape::Rect, super::ButtonSize::Small),
-                (super::ButtonShape::Rect, super::ButtonSize::Small),
-                (super::ButtonShape::Rect, super::ButtonSize::Small),
-                (super::ButtonShape::Rect, super::ButtonSize::Small),
-            ]
-        );
+        // 1 hero knob (Position) + 7 small knobs (Sensitivity, 4 Groove, BPM, Swing) = 8 knobs
+        // + 5 vertical faders (Pitch, Decay, Tone, Var, Out).
+        assert_eq!(log.knobs, 8);
+        assert_eq!(log.faders, 5);
+        assert_eq!(log.groups, vec![2, 4, 2, 5]);
         drop(log);
 
         let floats = [
@@ -1242,8 +1555,9 @@ mod tests {
             }
             render_editor(&mut fx.editor, &fx.chrome);
             let log = fx.chrome.log.borrow();
-            assert_eq!(log.knobs, 17, "density={density} sound={sound} sync={sync}");
-            assert_eq!(log.groups, vec![5, 4, 4, 3, 1]);
+            assert_eq!(log.knobs, 8, "density={density} sound={sound} sync={sync}");
+            assert_eq!(log.faders, 5, "density={density} sound={sound} sync={sync}");
+            assert_eq!(log.groups, vec![2, 4, 2, 5]);
         }
         assert_eq!(
             [

@@ -7,10 +7,13 @@ use nice_plug::prelude::ResizeHint;
 use ui::core::shell::{
     self, EditorState, PluginEditor, Repaint, attach_wake, open_editor, shutdown_wake,
 };
-use ui::kit::skins::{ALL as SKINS, SkinPreset, flat_arc_knob_painter, ring_dot_knob_painter};
+use ui::kit::skins::{
+    ALL as SKINS, SkinPreset, flat_arc_knob_painter, line_dial_knob_painter, ring_dot_knob_painter,
+};
 use ui::kit::{
     ButtonContent, ButtonShape, ButtonSize, Gesture, KnobSize, KnobVariant, Palette, Radii, Skin,
-    Theme, Track, button, caption, knob, panel, recessed_knob_painter,
+    Theme, Track, button, caption, fader, knob, panel, recessed_fader_painter,
+    recessed_knob_painter, ring_fader_painter,
 };
 use ui::nice_plug_iced::iced::advanced::layout::{self, Layout};
 use ui::nice_plug_iced::iced::advanced::overlay;
@@ -35,6 +38,7 @@ pub enum Section {
     All,
     Buttons,
     Knobs,
+    Faders,
     Panels,
     Tokens,
     Tiers,
@@ -45,6 +49,7 @@ impl Section {
         Self::All,
         Self::Buttons,
         Self::Knobs,
+        Self::Faders,
         Self::Panels,
         Self::Tokens,
         Self::Tiers,
@@ -55,6 +60,7 @@ impl Section {
             Self::All => "All",
             Self::Buttons => "Buttons",
             Self::Knobs => "Knobs",
+            Self::Faders => "Faders",
             Self::Panels => "Panels",
             Self::Tokens => "Tokens",
             Self::Tiers => "3 Tiers",
@@ -74,11 +80,17 @@ pub struct DemoState {
     /// Interactive toggle states for the button showcase.
     pub buttons: [bool; 14],
     /// Interactive normalized values (0.0..=1.0) for the knob showcase.
-    pub knobs: [f32; 12],
+    pub knobs: [f32; 13],
     /// Default normalized values for double-click / Cmd-click reset.
-    pub knob_defaults: [f32; 12],
+    pub knob_defaults: [f32; 13],
     /// Value captured on `Gesture::Started` so `Gesture::Cancelled` restores it.
-    pub knob_drag_origin: [f32; 12],
+    pub knob_drag_origin: [f32; 13],
+    /// Interactive normalized values (0.0..=1.0) for the fader showcase.
+    pub faders: [f32; 11],
+    /// Default normalized values for fader double-click / Cmd-click reset.
+    pub fader_defaults: [f32; 11],
+    /// Value captured on `Gesture::Started` so `Gesture::Cancelled` restores it.
+    pub fader_drag_origin: [f32; 11],
     /// Human-readable description of the most recent user interaction.
     pub last_event: String,
     pub interaction_count: u64,
@@ -99,6 +111,20 @@ impl Default for DemoState {
             0.68, // 9: Tier 3 Ring Dot comparison
             0.55, // 10: Tier 2 Styled knob
             0.72, // 11: Tier 1 Local Theme knob
+            0.68, // 12: Tier 3 Line Dial comparison (Terracotta)
+        ];
+        let fader_defaults = [
+            0.0,  // 0: Unipolar 0%
+            0.35, // 1: Unipolar 35% (Attack)
+            0.68, // 2: Unipolar 68% (Decay)
+            1.0,  // 3: Unipolar 100% (Level)
+            0.25, // 4: Bipolar -50% (Pan)
+            0.50, // 5: Bipolar 0 st (Pitch)
+            0.80, // 6: Bipolar +60% (Tune)
+            0.72, // 7: Tier 1 Local Theme fader
+            0.55, // 8: Tier 2 Styled fader
+            0.65, // 9: Tier 3 Recessed painter fader
+            0.65, // 10: Tier 3 Ring painter fader
         ];
         Self {
             skin_index: 0,
@@ -110,6 +136,9 @@ impl Default for DemoState {
             knobs: knob_defaults,
             knob_defaults,
             knob_drag_origin: knob_defaults,
+            faders: fader_defaults,
+            fader_defaults,
+            fader_drag_origin: fader_defaults,
             last_event: "Ready — interact with any control or switch skins above".into(),
             interaction_count: 0,
         }
@@ -181,6 +210,38 @@ impl DemoState {
                     }
                 }
             }
+            Message::FaderGesture(index, label, gesture) => {
+                if index >= self.faders.len() {
+                    return;
+                }
+                self.interaction_count += 1;
+                match gesture {
+                    Gesture::Started => {
+                        self.fader_drag_origin[index] = self.faders[index];
+                        self.last_event =
+                            format!("Fader \"{label}\" Started ({:.2})", self.faders[index]);
+                    }
+                    Gesture::Changed(val) => {
+                        let clamped = val.clamp(0.0, 1.0);
+                        self.faders[index] = clamped;
+                        self.last_event = format!("Fader \"{label}\" Changed ({clamped:.3})");
+                    }
+                    Gesture::Ended => {
+                        self.last_event =
+                            format!("Fader \"{label}\" Ended ({:.3})", self.faders[index]);
+                    }
+                    Gesture::Reset => {
+                        let def = self.fader_defaults[index];
+                        self.faders[index] = def;
+                        self.last_event = format!("Fader \"{label}\" Reset -> {def:.2}");
+                    }
+                    Gesture::Cancelled => {
+                        let orig = self.fader_drag_origin[index];
+                        self.faders[index] = orig;
+                        self.last_event = format!("Fader \"{label}\" Cancelled -> {orig:.2}");
+                    }
+                }
+            }
             Message::ResetAll => {
                 let skin_index = self.skin_index;
                 let section = self.section;
@@ -203,6 +264,7 @@ pub enum Message {
     SelectSection(Section),
     ToggleButton(usize, &'static str),
     KnobGesture(usize, &'static str, Gesture),
+    FaderGesture(usize, &'static str, Gesture),
     ResetAll,
     WindowAttached(usize),
     Resized,
@@ -300,6 +362,9 @@ pub fn render_storybook(state: &DemoState) -> El<'_> {
     if state.section.shows(Section::Knobs) {
         sections.push(render_knobs_section(state, skin));
         sections.push(render_large_knob_section(state, skin));
+    }
+    if state.section.shows(Section::Faders) {
+        sections.push(render_faders_section(state, skin));
     }
     if state.section.shows(Section::Panels) {
         sections.push(render_panels_section(skin));
@@ -754,6 +819,113 @@ fn render_large_knob_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
     skin.panel(content).into()
 }
 
+fn render_faders_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
+    let theme = skin.theme;
+
+    let unipolar_row = cull(
+        column![
+            section_sublabel("Unipolar · Default & Disabled", &theme),
+            row![
+                skin.fader(
+                    state.faders[0],
+                    format!("{:.0}%", state.faders[0] * 100.0),
+                    "ZERO",
+                    96.0,
+                    |g| Message::FaderGesture(0, "Zero", g),
+                ),
+                skin.fader(
+                    state.faders[1],
+                    format!("{:.0} ms", 1.0 + state.faders[1] * 249.0),
+                    "ATTACK",
+                    96.0,
+                    |g| Message::FaderGesture(1, "Attack", g),
+                ),
+                skin.fader(
+                    state.faders[2],
+                    format!("{:.0} ms", 5.0 + state.faders[2] * 495.0),
+                    "DECAY",
+                    96.0,
+                    |g| Message::FaderGesture(2, "Decay", g),
+                ),
+                skin.fader(
+                    state.faders[3],
+                    format!("{:.1} dB", -24.0 + state.faders[3] * 24.0),
+                    "LEVEL",
+                    96.0,
+                    |g| Message::FaderGesture(3, "Level", g),
+                ),
+                skin.fader(0.30, "30%", "DIS 30%", 96.0, |g| {
+                    Message::FaderGesture(0, "Disabled Unipolar", g)
+                })
+                .disabled(true),
+            ]
+            .spacing(12.0)
+            .align_y(Vertical::Bottom),
+        ]
+        .spacing(8.0),
+    );
+
+    let bipolar_row = cull(
+        column![
+            section_sublabel("Bipolar · Disabled · Compact Height", &theme),
+            row![
+                skin.fader(
+                    state.faders[4],
+                    format!("{:+.0}%", (state.faders[4] - 0.5) * 200.0),
+                    "PAN",
+                    96.0,
+                    |g| Message::FaderGesture(4, "Pan", g),
+                )
+                .bipolar(true),
+                skin.fader(
+                    state.faders[5],
+                    format!("{:+.0} st", (state.faders[5] - 0.5) * 24.0),
+                    "PITCH",
+                    96.0,
+                    |g| Message::FaderGesture(5, "Pitch", g),
+                )
+                .bipolar(true),
+                skin.fader(
+                    state.faders[6],
+                    format!("{:+.0} ct", (state.faders[6] - 0.5) * 100.0),
+                    "TUNE",
+                    96.0,
+                    |g| Message::FaderGesture(6, "Tune", g),
+                )
+                .bipolar(true),
+                skin.fader(0.50, "0%", "DIS BIP", 96.0, |g| {
+                    Message::FaderGesture(5, "Disabled Bipolar", g)
+                })
+                .bipolar(true)
+                .disabled(true),
+                skin.fader(
+                    state.faders[2],
+                    format!("{:.0}%", state.faders[2] * 100.0),
+                    "COMPACT",
+                    64.0,
+                    |g| Message::FaderGesture(2, "Compact", g),
+                ),
+            ]
+            .spacing(12.0)
+            .align_y(Vertical::Bottom),
+        ]
+        .spacing(8.0),
+    );
+
+    let content = column![
+        section_header(
+            "FADERS (VERTICAL SLIDERS)",
+            "Unipolar, bipolar, disabled, and custom heights · Drag up/down · Shift = fine · Double-click / Cmd-click = reset · Esc = cancel",
+            &theme,
+        ),
+        unipolar_row,
+        bipolar_row,
+    ]
+    .spacing(16.0);
+
+    skin.panel(content).into()
+}
+
 fn render_panels_section<'a>(skin: Skin) -> El<'a> {
     let theme = skin.theme;
 
@@ -970,6 +1142,13 @@ fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
                     Track::Ticks,
                     |g| Message::KnobGesture(11, "Tier 1 Violet", g),
                 ),
+                VIOLET_THEME.fader(
+                    state.faders[7],
+                    format!("{:.0}%", state.faders[7] * 100.0),
+                    "FADER",
+                    72.0,
+                    |g| Message::FaderGesture(7, "Tier 1 Violet Fader", g),
+                ),
                 VIOLET_THEME.button(
                     ButtonContent::Text("ACTIVE".into()),
                     ButtonShape::Rect,
@@ -1008,6 +1187,18 @@ fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
                     mark: Color::from_rgba8(92, 184, 255, 1.0),
                     ..knob::default_style(t, status)
                 }),
+                skin.fader(
+                    state.faders[8],
+                    format!("{:.0}%", state.faders[8] * 100.0),
+                    "TINTED",
+                    72.0,
+                    |g| Message::FaderGesture(8, "Tier 2 Styled Fader", g),
+                )
+                .style(|t, status| fader::Style {
+                    active: Color::from_rgba8(92, 184, 255, 1.0),
+                    thumb_ring: Color::from_rgba8(92, 184, 255, 1.0),
+                    ..fader::default_style(t, status)
+                }),
                 skin.button(
                     ButtonContent::Text("TINTED".into()),
                     ButtonShape::Rect,
@@ -1034,7 +1225,7 @@ fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
             text("Tier 3 · Swappable .painter()")
                 .size(12.5)
                 .color(theme.palette.text),
-            text("Same drag/reset logic, 3 painters")
+            text("Same drag/reset logic across knob & fader painters")
                 .size(11.0)
                 .color(theme.palette.muted),
             row![
@@ -1065,6 +1256,31 @@ fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
                     |g| Message::KnobGesture(9, "Painter Ring Dot", g),
                 )
                 .painter(ring_dot_knob_painter),
+                skin.knob(
+                    state.knobs[12],
+                    format!("{:.0}%", state.knobs[12] * 100.0),
+                    "LINE DIAL",
+                    KnobSize::Small,
+                    Track::Ticks,
+                    |g| Message::KnobGesture(12, "Painter Line Dial", g),
+                )
+                .painter(line_dial_knob_painter),
+                skin.fader(
+                    state.faders[9],
+                    format!("{:.0}%", state.faders[9] * 100.0),
+                    "RECESSED",
+                    72.0,
+                    |g| Message::FaderGesture(9, "Painter Recessed Fader", g),
+                )
+                .painter(recessed_fader_painter),
+                skin.fader(
+                    state.faders[10],
+                    format!("{:.0}%", state.faders[10] * 100.0),
+                    "RING",
+                    72.0,
+                    |g| Message::FaderGesture(10, "Painter Ring Fader", g),
+                )
+                .painter(ring_fader_painter),
             ]
             .spacing(12.0)
             .align_y(Vertical::Center),
@@ -1076,7 +1292,7 @@ fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
 
     let header = container(section_header(
         "3-TIER CUSTOMIZATION",
-        "Side-by-side comparison of Tier 1 Theme tokens, Tier 2 per-widget .style(), and Tier 3 KnobPainterFn.",
+        "Side-by-side comparison of Tier 1 Theme tokens, Tier 2 per-widget .style(), and Tier 3 KnobPainterFn / FaderPainterFn.",
         &theme,
     ))
     .padding(Padding::from([4.0, theme.space.panel]));
@@ -1366,12 +1582,33 @@ mod tests {
         state.apply(&Message::KnobGesture(1, "Cutoff", Gesture::Reset));
         assert!((state.knobs[1] - state.knob_defaults[1]).abs() < 1e-6);
 
+        // Fader drag + cancel restores origin
+        let fader_origin = state.faders[1];
+        state.apply(&Message::FaderGesture(1, "Attack", Gesture::Started));
+        state.apply(&Message::FaderGesture(1, "Attack", Gesture::Changed(0.88)));
+        assert!((state.faders[1] - 0.88).abs() < 1e-6);
+        state.apply(&Message::FaderGesture(1, "Attack", Gesture::Cancelled));
+        assert!((state.faders[1] - fader_origin).abs() < 1e-6);
+
+        // Fader drag + end + reset restores default
+        state.apply(&Message::FaderGesture(1, "Attack", Gesture::Started));
+        state.apply(&Message::FaderGesture(1, "Attack", Gesture::Changed(0.77)));
+        state.apply(&Message::FaderGesture(1, "Attack", Gesture::Ended));
+        assert!((state.faders[1] - 0.77).abs() < 1e-6);
+        state.apply(&Message::FaderGesture(1, "Attack", Gesture::Reset));
+        assert!((state.faders[1] - state.fader_defaults[1]).abs() < 1e-6);
+
+        // Terracotta skin preset is selectable
+        assert!(SKINS.iter().any(|s| s.id == "terracotta"));
+
         // ResetAll preserves active skin and section while resetting controls
         state.apply(&Message::KnobGesture(2, "Gain", Gesture::Changed(0.99)));
+        state.apply(&Message::FaderGesture(2, "Decay", Gesture::Changed(0.11)));
         state.apply(&Message::ResetAll);
         assert_eq!(state.skin_index, 2);
         assert_eq!(state.section, Section::Knobs);
         assert!((state.knobs[2] - state.knob_defaults[2]).abs() < 1e-6);
+        assert!((state.faders[2] - state.fader_defaults[2]).abs() < 1e-6);
     }
 
     #[test]

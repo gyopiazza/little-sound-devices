@@ -74,6 +74,7 @@ pub const SKIN: Skin = Skin {
     button_style: button::default_style,
     knob_style: knob::default_style,
     knob_painter: ring_dot_knob_painter,
+    ..Skin::DEFAULT
 };
 
 pub const PRESET: SkinPreset = SkinPreset {

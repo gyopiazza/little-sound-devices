@@ -9,6 +9,7 @@ pub mod hardware_dark;
 pub mod high_contrast;
 pub mod studio_light;
 pub mod teal_synth;
+pub mod terracotta;
 
 use crate::kit::Skin;
 
@@ -17,6 +18,7 @@ pub use hardware_dark::SKIN as HARDWARE_DARK;
 pub use high_contrast::SKIN as HIGH_CONTRAST;
 pub use studio_light::SKIN as STUDIO_LIGHT;
 pub use teal_synth::{SKIN as TEAL_SYNTH, flat_arc_knob_painter};
+pub use terracotta::{SKIN as TERRACOTTA, dark_dock_button_style, line_dial_knob_painter};
 
 /// Descriptor for one built-in skin preset.
 #[derive(Clone, Copy)]
@@ -34,6 +36,7 @@ pub const ALL: &[SkinPreset] = &[
     teal_synth::PRESET,
     amber_console::PRESET,
     high_contrast::PRESET,
+    terracotta::PRESET,
 ];
 
 #[cfg(test)]

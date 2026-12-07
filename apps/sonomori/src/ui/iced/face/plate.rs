@@ -8,9 +8,11 @@ use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::{self, Length, Rectangle, Renderer, Theme};
 use ui::core::scene::{self, HAlign, VAlign};
 
-use crate::ui::{Color, MUTED};
+use crate::ui::Color;
 
-use super::{El, Message, TEXT, ui_color};
+use super::{
+    DOCK_MUTED_TEXT, DOCK_TEXT, El, Message, WARM_MUTED, WARM_TEXT, ui_color,
+};
 
 const LOGO_SVG: &str = include_str!("../../../assets/sonomori-logo.svg");
 
@@ -40,9 +42,59 @@ pub(super) fn header(title: &str, meta: &str, size: f32, meta_size: f32) -> El<'
         meta: meta.to_owned(),
         size,
         meta_size,
+        title_color: WARM_TEXT,
+        meta_color: WARM_MUTED,
     })
     .width(Length::Fill)
     .height(Length::Fixed(height))
+    .into()
+}
+
+pub(super) fn dock_header(title: &str, size: f32) -> El<'static> {
+    let height = (size * 1.35).ceil();
+    iced::widget::canvas(HeaderPlate {
+        title: title.to_owned(),
+        meta: String::new(),
+        size,
+        meta_size: size,
+        title_color: DOCK_MUTED_TEXT,
+        meta_color: DOCK_MUTED_TEXT,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(height))
+    .into()
+}
+
+pub(super) fn sample_title(title: &str, subtitle: &str) -> El<'static> {
+    iced::widget::canvas(SampleTitlePlate {
+        title: title.to_owned(),
+        subtitle: subtitle.to_owned(),
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(30.0))
+    .into()
+}
+
+pub(super) fn centered_label(text: &str, size: f32, color: Color, width: Length) -> El<'static> {
+    widget(
+        text,
+        size,
+        color,
+        HAlign::Center,
+        VAlign::Middle,
+        (size * 1.35).ceil(),
+        width,
+    )
+}
+
+pub(super) fn footer_bar(left: &str, center: &str, right: &str) -> El<'static> {
+    iced::widget::canvas(FooterPlate {
+        left: left.to_owned(),
+        center: center.to_owned(),
+        right: right.to_owned(),
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(24.0))
     .into()
 }
 
@@ -126,6 +178,8 @@ struct HeaderPlate {
     meta: String,
     size: f32,
     meta_size: f32,
+    title_color: Color,
+    meta_color: Color,
 }
 
 impl canvas::Program<Message, Theme, Renderer> for HeaderPlate {
@@ -146,7 +200,7 @@ impl canvas::Program<Message, Theme, Renderer> for HeaderPlate {
                 y,
                 bounds.width,
                 self.size,
-                ui_color(TEXT),
+                ui_color(self.title_color),
                 HAlign::Left,
                 VAlign::Middle,
                 1.2,
@@ -159,11 +213,116 @@ impl canvas::Program<Message, Theme, Renderer> for HeaderPlate {
                 y,
                 bounds.width,
                 self.meta_size,
-                ui_color(MUTED),
+                ui_color(self.meta_color),
                 HAlign::Right,
                 VAlign::Middle,
                 1.2,
                 &self.meta,
+            );
+        }
+        Vec::new()
+    }
+}
+
+struct SampleTitlePlate {
+    title: String,
+    subtitle: String,
+}
+
+impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        _renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        scene::text(
+            bounds.x,
+            bounds.y + 7.0,
+            bounds.width,
+            9.5,
+            ui_color(WARM_MUTED),
+            HAlign::Left,
+            VAlign::Middle,
+            1.1,
+            &self.title,
+        );
+        scene::text(
+            bounds.x,
+            bounds.y + 21.0,
+            bounds.width,
+            12.5,
+            ui_color(WARM_TEXT),
+            HAlign::Left,
+            VAlign::Middle,
+            1.1,
+            &self.subtitle,
+        );
+        Vec::new()
+    }
+}
+
+struct FooterPlate {
+    left: String,
+    center: String,
+    right: String,
+}
+
+impl canvas::Program<Message, Theme, Renderer> for FooterPlate {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        _renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let y = bounds.y + bounds.height * 0.5;
+        let color = ui_color(DOCK_MUTED_TEXT);
+        let size = 10.5;
+        if !self.left.is_empty() {
+            scene::text(
+                bounds.x,
+                y,
+                bounds.width * 0.34,
+                size,
+                color,
+                HAlign::Left,
+                VAlign::Middle,
+                1.2,
+                &self.left,
+            );
+        }
+        if !self.center.is_empty() {
+            scene::text(
+                bounds.x + bounds.width * 0.5,
+                y,
+                bounds.width * 0.34,
+                size,
+                ui_color(DOCK_TEXT),
+                HAlign::Center,
+                VAlign::Middle,
+                1.2,
+                &self.center,
+            );
+        }
+        if !self.right.is_empty() {
+            scene::text(
+                bounds.x + bounds.width,
+                y,
+                bounds.width * 0.36,
+                size,
+                color,
+                HAlign::Right,
+                VAlign::Middle,
+                1.2,
+                &self.right,
             );
         }
         Vec::new()
@@ -199,7 +358,7 @@ impl canvas::Program<Message, Theme, Renderer> for LaneTagPlate {
             bounds.y + bounds.height * 0.5,
             text_w,
             self.size,
-            ui_color(TEXT),
+            ui_color(DOCK_TEXT),
             HAlign::Left,
             VAlign::Middle,
             1.2,

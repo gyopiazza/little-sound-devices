@@ -141,6 +141,21 @@ enum StyleFn {
     Custom(Box<dyn Fn(&Theme, Status) -> Style + 'static>),
 }
 
+/// Snapshot passed to a Tier 3 [`ButtonPainterFn`].
+#[derive(Clone, Copy, Debug)]
+pub struct ButtonPaintState {
+    pub shape: ButtonShape,
+    pub size: ButtonSize,
+    pub enabled: bool,
+    pub active: bool,
+    pub pressed: bool,
+    pub metrics: ButtonMetrics,
+}
+
+/// Tier 3 swappable button background painter function pointer. Zero-cost,
+/// `Copy`, `PartialEq`, and compatible with [`canvas::Cache`].
+pub type ButtonPainterFn = fn(&mut canvas::Frame, Size, ButtonPaintState, &Theme, Style);
+
 /// Builds a custom button builder.
 pub fn button<Message: Clone + 'static>(
     content: ButtonContent,
@@ -158,10 +173,11 @@ pub fn button<Message: Clone + 'static>(
         on_press,
         theme: Theme::DEFAULT,
         style: StyleFn::Default,
+        painter: recessed_button_painter,
     }
 }
 
-/// A themeable recessed button builder.
+/// A themeable button builder.
 pub struct Button<Message> {
     content: ButtonContent,
     shape: ButtonShape,
@@ -171,6 +187,7 @@ pub struct Button<Message> {
     on_press: Message,
     theme: Theme,
     style: StyleFn,
+    painter: ButtonPainterFn,
 }
 
 impl<Message> Button<Message> {
@@ -181,6 +198,11 @@ impl<Message> Button<Message> {
 
     pub fn style(mut self, f: impl Fn(&Theme, Status) -> Style + 'static) -> Self {
         self.style = StyleFn::Custom(Box::new(f));
+        self
+    }
+
+    pub fn painter(mut self, painter: ButtonPainterFn) -> Self {
+        self.painter = painter;
         self
     }
 
@@ -308,6 +330,7 @@ struct PaintKey {
     active: bool,
     hovered: bool,
     pressed: bool,
+    painter: usize,
     style: StyleKey,
 }
 
@@ -426,6 +449,7 @@ impl<Message: Clone> canvas::Program<Message, iced::Theme, Renderer> for Button<
             active: self.active,
             hovered,
             pressed,
+            painter: self.painter as usize,
             style: style_key(style),
         };
         if state.painted.get() != Some(key) {
@@ -433,11 +457,19 @@ impl<Message: Clone> canvas::Program<Message, iced::Theme, Renderer> for Button<
             state.painted.set(Some(key));
         }
         let metrics = self.size.metrics(&self.theme);
+        let paint_state = ButtonPaintState {
+            shape: self.shape,
+            size: self.size,
+            enabled: self.enabled,
+            active: self.active,
+            pressed,
+            metrics,
+        };
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            paint(
+            (self.painter)(frame, bounds.size(), paint_state, &self.theme, style);
+            paint_content(
                 frame,
                 &self.content,
-                self.shape,
                 metrics,
                 self.enabled,
                 self.active,
@@ -497,18 +529,15 @@ fn inset_rect(rect: Rectangle, inset: f32) -> Rectangle {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint(
+/// Default Tier 3 recessed hardware button background painter.
+pub fn recessed_button_painter(
     frame: &mut canvas::Frame,
-    content: &ButtonContent,
-    shape: ButtonShape,
-    metrics: ButtonMetrics,
-    enabled: bool,
-    active: bool,
-    pressed: bool,
+    size: Size,
+    state: ButtonPaintState,
+    _theme: &Theme,
     style: Style,
 ) {
-    let size = frame.size();
+    let metrics = state.metrics;
     let local = Rectangle::new(Point::ORIGIN, size);
     let hole_colors = HoleColors {
         hole: style.hole,
@@ -516,7 +545,7 @@ fn paint(
         hole_lip: style.hole_lip,
         shadow: style.shadow,
     };
-    let (face_fill, edge_color) = if enabled {
+    let (face_fill, edge_color) = if state.enabled {
         (style.face, style.edge)
     } else {
         (
@@ -528,7 +557,7 @@ fn paint(
         )
     };
 
-    match shape {
+    match state.shape {
         ButtonShape::Round => {
             let center = frame.center();
             let hole_d = (size.width.min(size.height) - metrics.shadow_pad * 2.0).max(0.0);
@@ -580,7 +609,90 @@ fn paint(
             }
         }
     }
+}
 
+/// Flat tactile Tier 3 button background painter (no recessed black bezel or
+/// drop shadow; crisp fill and hairline border).
+pub fn flat_button_painter(
+    frame: &mut canvas::Frame,
+    size: Size,
+    state: ButtonPaintState,
+    _theme: &Theme,
+    style: Style,
+) {
+    let metrics = state.metrics;
+    let local = Rectangle::new(Point::ORIGIN, size);
+    let fill = if state.enabled {
+        style.face
+    } else {
+        Color {
+            a: style.face.a * 0.55,
+            ..style.face
+        }
+    };
+    let border = if state.enabled {
+        style.edge
+    } else {
+        Color {
+            a: style.edge.a * 0.35,
+            ..style.edge
+        }
+    };
+    let stroke_w = metrics.face_stroke.min(1.25);
+
+    match state.shape {
+        ButtonShape::Round => {
+            let center = frame.center();
+            let radius = (size.width.min(size.height) - metrics.shadow_pad * 2.0).max(0.0) * 0.5;
+            if radius > 0.0 {
+                frame.fill(&Path::circle(center, radius), fill);
+                if border.a > 0.01 {
+                    frame.stroke(
+                        &Path::circle(center, (radius - stroke_w * 0.5).max(0.5)),
+                        Stroke::default().with_color(border).with_width(stroke_w),
+                    );
+                }
+            }
+        }
+        ButtonShape::Rect => {
+            let rect = inset_rect(local, metrics.shadow_pad);
+            let radius = metrics
+                .rect_radius
+                .min(rect.width.min(rect.height) * 0.5);
+            if rect.width > 0.0 && rect.height > 0.0 {
+                frame.fill(
+                    &Path::rounded_rectangle(rect.position(), rect.size(), Radius::new(radius)),
+                    fill,
+                );
+                if border.a > 0.01 {
+                    let stroke_rect = inset_rect(rect, stroke_w * 0.5);
+                    if stroke_rect.width > 0.0 && stroke_rect.height > 0.0 {
+                        let sr = (radius - stroke_w * 0.5).max(0.0);
+                        frame.stroke(
+                            &Path::rounded_rectangle(
+                                stroke_rect.position(),
+                                stroke_rect.size(),
+                                Radius::new(sr),
+                            ),
+                            Stroke::default().with_color(border).with_width(stroke_w),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn paint_content(
+    frame: &mut canvas::Frame,
+    content: &ButtonContent,
+    metrics: ButtonMetrics,
+    enabled: bool,
+    active: bool,
+    pressed: bool,
+    style: Style,
+) {
+    let size = frame.size();
     let press_nudge = if pressed && enabled { 0.5 } else { 0.0 };
     let center = Point::new(size.width * 0.5, size.height * 0.5 + press_nudge);
     let max_text_w = (size.width - (metrics.shadow_pad + metrics.ring) * 2.0).max(1.0);

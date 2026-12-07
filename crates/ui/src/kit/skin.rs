@@ -10,8 +10,11 @@
 
 use nice_plug_iced::iced::{self, Element, Length, Renderer};
 
-use super::button::{self, Button, ButtonContent, ButtonShape, ButtonSize};
+use super::button::{
+    self, Button, ButtonContent, ButtonPainterFn, ButtonShape, ButtonSize, recessed_button_painter,
+};
 use super::caption;
+use super::fader::{self, Fader, FaderPainterFn, recessed_fader_painter};
 use super::knob::{
     self, Gesture, Knob, KnobPainterFn, KnobSize, KnobVariant, Track, recessed_knob_painter,
 };
@@ -25,8 +28,11 @@ pub struct Skin {
     pub theme: Theme,
     pub panel_style: fn(&Theme) -> panel::Style,
     pub button_style: fn(&Theme, button::Status) -> button::Style,
+    pub button_painter: ButtonPainterFn,
     pub knob_style: fn(&Theme, knob::Status) -> knob::Style,
     pub knob_painter: KnobPainterFn,
+    pub fader_style: fn(&Theme, fader::Status) -> fader::Style,
+    pub fader_painter: FaderPainterFn,
 }
 
 impl Skin {
@@ -36,8 +42,11 @@ impl Skin {
         theme: Theme::DEFAULT,
         panel_style: panel::default_style,
         button_style: button::default_style,
+        button_painter: recessed_button_painter,
         knob_style: knob::default_style,
         knob_painter: recessed_knob_painter,
+        fader_style: fader::default_style,
+        fader_painter: recessed_fader_painter,
     };
 
     /// Wraps a custom [`Theme`] with the built-in default widget styles and
@@ -79,7 +88,7 @@ impl Skin {
             .style(style_fn)
     }
 
-    /// Builds a [`Button`] with this skin's theme and default button style.
+    /// Builds a [`Button`] with this skin's theme, style, and painter.
     pub fn button<Message: Clone + 'static>(
         &self,
         content: ButtonContent,
@@ -92,6 +101,26 @@ impl Skin {
         button::button(content, shape, size, active, on_press)
             .theme(self.theme)
             .style(style_fn)
+            .painter(self.button_painter)
+    }
+
+    /// Builds a vertical [`Fader`] with this skin's theme, style, and painter.
+    pub fn fader<Message, F>(
+        &self,
+        value: f32,
+        readout: impl Into<String>,
+        name: impl Into<String>,
+        height: f32,
+        on_gesture: F,
+    ) -> Fader<Message, F>
+    where
+        Message: 'static,
+        F: Fn(Gesture) -> Message + 'static,
+    {
+        fader::fader(value, readout, name, height, on_gesture)
+            .theme(self.theme)
+            .style_fn(self.fader_style)
+            .painter(self.fader_painter)
     }
 
     /// Builds a [`Knob`] with this skin's theme, style, and painter.
@@ -219,6 +248,9 @@ mod tests {
             .into();
         let _k: Element<'static, (), iced::Theme, Renderer> = FLAT_SKIN
             .knob(0.5, "50%", "CUTOFF", KnobSize::Small, Track::Ticks, |_| ())
+            .into();
+        let _f: Element<'static, (), iced::Theme, Renderer> = FLAT_SKIN
+            .fader(0.5, "50%", "DECAY", 88.0, |_| ())
             .into();
     }
 

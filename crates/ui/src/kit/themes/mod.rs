@@ -10,9 +10,11 @@ pub mod hardware_dark;
 pub mod high_contrast;
 pub mod studio_light;
 pub mod teal_synth;
+pub mod terracotta;
 
 pub use amber_console::THEME as AMBER_CONSOLE;
 pub use hardware_dark::THEME as HARDWARE_DARK;
 pub use high_contrast::THEME as HIGH_CONTRAST;
 pub use studio_light::THEME as STUDIO_LIGHT;
 pub use teal_synth::THEME as TEAL_SYNTH;
+pub use terracotta::THEME as TERRACOTTA;

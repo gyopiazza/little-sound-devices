@@ -37,5 +37,15 @@ A full retina `wgpu` present costs ~1 ms of CPU (8–10% at 60 Hz), so steady pl
 ## Widget Kit Performance Rules (`src/kit/`)
 
 - `Theme` and all widget `Style` structs must remain small and `Copy` (zero heap allocation per `view()`/`draw()`).
-- `Button` and `Knob` cache geometry in `canvas::Cache` keyed on visual state + resolved `Style` so idle/hover frames without visual changes do not re-tessellate.
-- Tier 3 painters (`KnobPainterFn`) are `fn` pointers (`Copy`, `PartialEq`) so they participate cleanly in cache keys without trait-object allocations.
+- `Button`, `Knob`, and `Fader` cache geometry in `canvas::Cache` keyed on visual state + resolved `Style` + painter pointer so idle/hover frames without visual changes do not re-tessellate.
+- Tier 3 painters (`ButtonPainterFn`, `KnobPainterFn`, `FaderPainterFn`) are `fn` pointers (`Copy`, `PartialEq`) so they participate cleanly in cache keys without trait-object allocations.
+
+## Adding New Components
+
+- **Generic and reusable by default**: New reusable UI components belong in `crates/ui/src/kit/` and must be generic and cleanly abstracted so any plugin or app in the workspace can adopt them without plugin-specific assumptions (no hardcoded plugin parameters, domain labels, or fixed app layouts).
+- **Complete 3-tier abstraction**: Every new `ui::kit` control should integrate across all applicable customization tiers:
+  - **Tier 1 (`Theme`)**: Add sizing/geometry metrics to `Theme` (e.g. `FaderMetrics`) and expose a factory method on `Theme`.
+  - **Tier 2 (`.style(...)`)**: Provide a `Copy` `Style` struct, `Status` enum, `default_style(&Theme, Status) -> Style`, and a `.style(...)` builder method.
+  - **Tier 3 (`.painter(...)` & `Skin`)**: For canvas-drawn controls, provide a `*PaintState` (`Copy`) and `fn`-pointer `*PainterFn` with at least one default painter, include the painter pointer in the `canvas::Cache` `PaintKey`, and wire `<widget>_style`, `<widget>_painter`, and `Skin::<widget>(...)` into `Skin` (plus re-exports in `crates/ui/src/kit/mod.rs`).
+- **Add to Storybook (`apps/storybook`)**: Every new `ui::kit` component — and any new built-in `Skin` or Tier 3 painter — must be added to `apps/storybook` with interactive demos covering its variants, states (including disabled), and 3-tier customization, along with unit test coverage.
+- **App-specific exceptions**: Components that are tightly coupled to a single app's domain, audio model, or bespoke visualization (for example, Sonomori's slice waveform editor or groove sequencer) should remain in that app crate (`apps/<plugin>/`) rather than being forced into `crates/ui` or `apps/storybook`.

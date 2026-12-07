@@ -322,11 +322,38 @@ pub const BUTTON_RECT_HEIGHT: f32 = BUTTON_RECT_HOLE_HEIGHT + BUTTON_SHADOW_PAD 
 pub const BUTTON_SMALL_RECT_HEIGHT: f32 =
     BUTTON_SMALL.rect_hole_height + BUTTON_SMALL.shadow_pad * 2.0;
 
+/// Geometry of a vertical [`super::fader::Fader`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaderMetrics {
+    /// Fixed width of the fader track canvas in logical pixels.
+    pub width: f32,
+    /// Radius of the thumb (or half-height of a rectangular cap).
+    pub thumb_radius: f32,
+    /// Clear vertical padding above and below the track endpoints.
+    pub track_pad: f32,
+    /// Stroke width of the inactive background track.
+    pub track_width: f32,
+    /// Stroke width of the active value segment.
+    pub active_width: f32,
+    /// Stroke width of the thumb outline/ring.
+    pub thumb_stroke: f32,
+}
+
+pub const FADER_METRICS: FaderMetrics = FaderMetrics {
+    width: 28.0,
+    thumb_radius: 5.5,
+    track_pad: 7.5,
+    track_width: 1.5,
+    active_width: 2.2,
+    thumb_stroke: 1.6,
+};
+
 /// Complete design-token theme for the widget kit.
 ///
 /// Stored by value (`Copy`) in each widget, defaulting to [`Theme::DEFAULT`],
 /// and overridable per widget via `.theme(...)` or via the factory methods on
-/// [`Theme`] (`theme.panel(...)`, `theme.button(...)`, `theme.knob(...)`).
+/// [`Theme`] (`theme.panel(...)`, `theme.button(...)`, `theme.knob(...)`,
+/// `theme.fader(...)`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub palette: Palette,
@@ -341,6 +368,7 @@ pub struct Theme {
     pub knob_large: KnobMetrics,
     pub button_regular: ButtonMetrics,
     pub button_small: ButtonMetrics,
+    pub fader: FaderMetrics,
 }
 
 impl Theme {
@@ -358,6 +386,7 @@ impl Theme {
         knob_large: KNOB_LARGE,
         button_regular: BUTTON_REGULAR,
         button_small: BUTTON_SMALL,
+        fader: FADER_METRICS,
     };
 }
 

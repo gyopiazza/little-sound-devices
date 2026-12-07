@@ -20,9 +20,13 @@ use crate::editor::{
 };
 use crate::score::{LANES, Lane};
 use crate::session::{LanePlayhead, METER_ACTIVE, Shared};
-use crate::ui::{ACCENT, TRACK};
+use crate::ui::Color;
 
-use super::{METER_TEXT, Message, TEXT, ui_color};
+use super::{METER_TEXT, Message, ui_color};
+
+const METER_TRACK: Color = Color::rgb(174, 108, 70);
+const METER_FILL: Color = Color::rgb(58, 30, 16);
+const METER_INK: Color = Color::rgb(252, 232, 214);
 
 /// Sample position is below this when the lane is silent.
 const SILENT: f32 = 0.0;
@@ -164,7 +168,7 @@ impl SonomoriOverlay {
                 width: bar_w,
                 height: bounds.height,
             };
-            ctx.bar(LAYER_METER_BAR, bar_rect, 3.0, ui_color(ACCENT));
+            ctx.bar(LAYER_METER_BAR, bar_rect, 3.0, ui_color(METER_FILL));
         }
         let text_h = METER_TEXT;
         let text_y = bounds.y + (bounds.height - text_h) * 0.5;
@@ -184,7 +188,7 @@ impl SonomoriOverlay {
             label_rect,
             tenth as i32,
             &self.cached_label,
-            ui_color(TEXT),
+            ui_color(METER_INK),
             METER_TEXT,
         );
     }
@@ -360,7 +364,7 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
             bounds.width,
             bounds.height,
             3.0,
-            ui_color(TRACK),
+            ui_color(METER_TRACK),
         );
         // The moving bar is a layer. Baking one here would sit under it.
         if overlay::ready() && hot {
@@ -375,7 +379,7 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
                 bar_w,
                 bounds.height,
                 3.0,
-                ui_color(ACCENT),
+                ui_color(METER_FILL),
             );
         }
         scene::live_text(
@@ -383,7 +387,7 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
             bounds.y + bounds.height * 0.5,
             bounds.width,
             METER_TEXT,
-            ui_color(TEXT),
+            ui_color(METER_INK),
             HAlign::Center,
             VAlign::Middle,
             1.0,

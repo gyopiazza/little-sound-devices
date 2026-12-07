@@ -21,15 +21,15 @@ use crate::sample::{IMPORT_EXTENSIONS, SampleData};
 use crate::score::{Lane, Pattern};
 use crate::session::{LoadStatus, Shared, Snapshot};
 use crate::ui::{
-    ACCENT, BadgeIcon, Breadth, Button, Color, Icon, MUTED, Painter, Point, Rect, Sense, Surface,
+    BadgeIcon, Breadth, Button, Color, Icon, Painter, Point, Rect, Sense, Surface,
 };
 
 pub(crate) fn lane_color(lane: Lane) -> Color {
     match lane {
-        Lane::Low => Color::rgb(232, 168, 74),
-        Lane::Mid => Color::rgb(224, 92, 78),
-        Lane::High => Color::rgb(96, 170, 236),
-        Lane::Extra => Color::rgb(164, 124, 214),
+        Lane::Low => Color::rgb(242, 188, 102),
+        Lane::Mid => Color::rgb(244, 156, 108),
+        Lane::High => Color::rgb(138, 182, 162),
+        Lane::Extra => Color::rgb(218, 198, 174),
     }
 }
 
@@ -43,22 +43,22 @@ fn lane_name(lane: Lane) -> &'static str {
 }
 
 /// Waveform canvas height, shared by the loaded and empty states so loading a
-/// sound does not shift the bento cards underneath it.
-pub(crate) const WAVE_HEIGHT: f32 = 120.0;
+/// sound does not shift the controls underneath it.
+pub(crate) const WAVE_HEIGHT: f32 = 132.0;
 pub(crate) const LANE_HEIGHT: f32 = 30.0;
 /// Inset of lane step cells from every edge of their recessed well, in points.
 /// Top and bottom are applied in `paint_lane`; left and right are applied in
 /// points by the canvas so all four sides match at any window width.
 pub(crate) const LANE_PAD: f32 = 3.0;
 /// Corner radius of a lane's recessed well and its matching tag pill.
-pub(crate) const LANE_WELL_RADIUS: f32 = 7.0;
+pub(crate) const LANE_WELL_RADIUS: f32 = 6.0;
 /// Corner radius of a lane step cell. Distinct from `SLICE_RADIUS` and the
 /// well radius so the canvas recognizes cells for hover lift and click flash.
-pub(crate) const LANE_CELL_RADIUS: f32 = 5.0;
+pub(crate) const LANE_CELL_RADIUS: f32 = 3.5;
 /// Gap between adjacent step cells, as a fraction of the inner track width.
 /// Shared by `paint_lane` (virtual space) and the playhead layers (points).
 const LANE_GAP_FRAC: f32 = 0.003;
-pub(crate) const LANE_PLAYHEAD: Color = Color::rgba(255, 255, 255, 64);
+pub(crate) const LANE_PLAYHEAD: Color = Color::rgba(255, 255, 255, 72);
 
 /// Space between slice cards, in the fill canvas's virtual width. X is scaled
 /// to the laid-out width, so this lands a little under two points.
@@ -69,12 +69,12 @@ const SLICE_GAP: f32 = 2.0;
 pub(crate) const WAVE_PAD: f32 = 6.0;
 /// Corner radius of a slice card, in points. The quad radius is not scaled.
 /// The canvas uses this to tell a slice card from the well behind it.
-pub(crate) const SLICE_RADIUS: f32 = 8.0;
+pub(crate) const SLICE_RADIUS: f32 = 5.0;
 /// Distance between waveform strokes, in the virtual width. A 1px stroke at
 /// this pitch still leaves a visible gap, so the strokes do not merge.
 const WAVE_PITCH: f32 = 2.5;
 /// Half-height of the loudest stroke, as a fraction of the card height.
-const WAVE_REACH: f32 = 0.36;
+const WAVE_REACH: f32 = 0.38;
 /// Shortest stroke, in points, so silence still reads as a line of dots.
 const WAVE_MIN_STROKE: f32 = 3.0;
 /// Side of a slice card's badge hit area: canvas units across, points down.
@@ -82,16 +82,18 @@ const BADGE_HIT: f32 = 20.0;
 /// Badge inset from the card's top and right edges.
 const BADGE_INSET: f32 = 3.0;
 
-pub(crate) const WAVE_WELL: Color = Color::rgb(22, 24, 28);
-const WAVE_CARD: Color = Color::rgb(42, 41, 46);
-/// An excluded slice keeps its outline but recedes into the well.
-const WAVE_CARD_OFF: Color = Color::rgb(29, 30, 34);
-const WAVE_INK: Color = Color::rgb(186, 188, 194);
-const WAVE_INK_ON: Color = Color::rgb(255, 255, 255);
-const WAVE_INK_OFF: Color = Color::rgb(78, 80, 86);
-const LANE_CELL: Color = Color::rgb(37, 37, 41);
-const LANE_CELL_BEAT: Color = Color::rgb(46, 45, 50);
-const LANE_CELL_BAR: Color = Color::rgb(54, 53, 59);
+pub(crate) const WAVE_WELL: Color = Color::rgb(172, 100, 62);
+const WAVE_CARD: Color = Color::rgb(186, 110, 70);
+/// An excluded slice keeps its outline but recedes into the terracotta well.
+const WAVE_CARD_OFF: Color = Color::rgb(142, 82, 52);
+const WAVE_INK: Color = Color::rgb(82, 38, 16);
+const WAVE_INK_ON: Color = Color::rgb(36, 18, 8);
+const WAVE_INK_OFF: Color = Color::rgb(116, 64, 38);
+const WAVE_PROMPT: Color = Color::rgb(64, 32, 16);
+pub(crate) const LANE_WELL: Color = Color::rgb(26, 24, 24);
+const LANE_CELL: Color = Color::rgb(42, 38, 37);
+const LANE_CELL_BEAT: Color = Color::rgb(52, 47, 45);
+const LANE_CELL_BAR: Color = Color::rgb(64, 57, 54);
 
 struct LoadFinished {
     id: u64,
@@ -447,8 +449,9 @@ impl SonomoriEditor {
         self.prepare();
         self.paint_toolbar(ui, setter);
         self.paint_waveform_section(ui);
-        self.paint_grid(ui, setter);
         self.paint_controls(ui, setter);
+        self.paint_grid(ui, setter);
+        self.paint_footer(ui);
         if self.wants_pump() {
             ui.request_repaint();
         }
@@ -477,76 +480,127 @@ impl SonomoriEditor {
         }
 
         let snapshot = *self.snapshot.read();
+        let sample = self.shared.sample.load_full();
+        let sample_name = sample
+            .as_ref()
+            .map(|s| s.name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Drop audio or Import");
         let mut request_import = false;
         let mut save_json = None;
         let mut request_pattern_load = false;
         let dialog = self.import_open || self.pattern_open;
 
-        ui.row(|ui| {
-            let audition = self.params.audition.value();
-            let playing = snapshot.clock.running(audition);
-            let icon = if playing { Icon::Stop } else { Icon::Play };
-            if ui.button(Button::round_icon(icon).active(playing)) && !snapshot.clock.host_playing {
-                set_bool(setter, &self.params.audition, !audition);
-            }
-            if ui.button(Button::rect_icon_text(Icon::Import, "Import").enabled(!dialog)) {
-                request_import = true;
-            }
-            if ui.button(Button::rect_icon_text(Icon::Randomize, "Randomize")) {
-                self.undo_edits = Some(self.edits.clone());
-                self.edits.clear();
-                self.store_edits();
-                randomize_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
-            }
-            if ui.button(Button::rect_icon_text(Icon::Undo, "Undo").enabled(self.undo.is_some()))
-                && let Some(saved) = self.undo.take()
-            {
-                if let Some(edits) = self.undo_edits.take() {
-                    self.edits = edits;
-                    self.store_edits();
-                }
-                set_int(setter, &self.params.seed, saved.seed);
-                set_int(setter, &self.params.groove, saved.groove);
-                set_float(setter, &self.params.density, saved.density);
-                set_float(setter, &self.params.syncopation, saved.syncopation);
-                set_float(setter, &self.params.symmetry, saved.symmetry);
-                self.held_groove = saved.groove;
-            }
-            if ui.button(Button::rect_icon_text(Icon::Save, "Save").enabled(!dialog)) {
-                match document::to_json(&self.shown_pattern(), &ParamValues::capture(&self.params))
+        let groove_val = self.params.groove.value();
+        let groove_max = grooves::COUNT as i32;
+        let groove_label = if groove_val <= 0 {
+            "Free".to_string()
+        } else {
+            format!("Groove #{groove_val}")
+        };
+        let meter = self.shared.meter.load(Ordering::Relaxed);
+        let db = if meter > 1.0e-8 {
+            20.0 * meter.log10()
+        } else {
+            -80.0
+        };
+        let meter_norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let meter_text = format!("{db:.1} dB");
+
+        let load_note = match &*self.shared.status.lock() {
+            LoadStatus::Loading { name } => Some(format!("Loading {name}...")),
+            LoadStatus::Failed { message } => Some(message.clone()),
+            LoadStatus::Idle => None,
+        };
+        let status = if let Some(note) = load_note {
+            Some(note)
+        } else if !self.pattern_note.is_empty() {
+            Some(self.pattern_note.clone())
+        } else {
+            None
+        };
+
+        let mut groove_step = 0i32;
+        let mut do_randomize = false;
+        let mut do_undo = false;
+        let mut do_save = false;
+
+        ui.header_split(
+            |ui| {
+                let audition = self.params.audition.value();
+                let playing = snapshot.clock.running(audition);
+                let icon = if playing { Icon::Stop } else { Icon::Play };
+                if ui.button(Button::round_icon(icon).active(playing))
+                    && !snapshot.clock.host_playing
                 {
-                    Ok(json) => save_json = Some(json),
-                    Err(error) => self.pattern_note = error.message().to_string(),
+                    set_bool(setter, &self.params.audition, !audition);
                 }
+                if ui.button(Button::rect_icon(Icon::Import).enabled(!dialog)) {
+                    request_import = true;
+                }
+                ui.sample_title("SAMPLE", sample_name);
+
+                groove_step = ui.inline_stepper(
+                    &groove_label,
+                    groove_val > 0,
+                    groove_val < groove_max,
+                );
+                if ui.button(Button::rect_icon(Icon::Randomize)) {
+                    do_randomize = true;
+                }
+                if ui.button(Button::rect_icon(Icon::Undo).enabled(self.undo.is_some())) {
+                    do_undo = true;
+                }
+                ui.header_meter(meter_norm, &meter_text);
+            },
+            |ui| {
+                if ui.dark_button(Button::rect_icon_text(Icon::Save, "Save").enabled(!dialog)) {
+                    do_save = true;
+                }
+                if ui.dark_button(Button::rect_icon_text(Icon::Load, "Load").enabled(!dialog)) {
+                    request_pattern_load = true;
+                }
+                if let Some(status) = status.as_deref() {
+                    ui.status_right(status);
+                } else {
+                    ui.brand_right();
+                }
+            },
+        );
+
+        if groove_step != 0 {
+            let next = (groove_val + groove_step).clamp(0, groove_max);
+            set_int(setter, &self.params.groove, next);
+        }
+        if do_randomize {
+            self.undo_edits = Some(self.edits.clone());
+            self.edits.clear();
+            self.store_edits();
+            randomize_groove(setter, &self.params, &mut self.undo, &mut self.held_groove);
+        }
+        if do_undo && let Some(saved) = self.undo.take() {
+            if let Some(edits) = self.undo_edits.take() {
+                self.edits = edits;
+                self.store_edits();
             }
-            if ui.button(Button::rect_icon_text(Icon::Load, "Load").enabled(!dialog)) {
-                request_pattern_load = true;
+            set_int(setter, &self.params.seed, saved.seed);
+            set_int(setter, &self.params.groove, saved.groove);
+            set_float(setter, &self.params.density, saved.density);
+            set_float(setter, &self.params.syncopation, saved.syncopation);
+            set_float(setter, &self.params.symmetry, saved.symmetry);
+            self.held_groove = saved.groove;
+        }
+        if do_save {
+            match document::to_json(&self.shown_pattern(), &ParamValues::capture(&self.params)) {
+                Ok(json) => save_json = Some(json),
+                Err(error) => self.pattern_note = error.message().to_string(),
             }
-            let load_note = match &*self.shared.status.lock() {
-                LoadStatus::Loading { name } => Some(format!("Loading {name}...")),
-                LoadStatus::Failed { message } => Some(message.clone()),
-                LoadStatus::Idle => None,
-            };
-            let status = if let Some(note) = load_note {
-                Some(note)
-            } else if !self.pattern_note.is_empty() {
-                Some(self.pattern_note.clone())
-            } else {
-                None
-            };
-            if let Some(status) = status {
-                ui.status_right(&status);
-            } else {
-                ui.brand_right();
-            }
-        });
+        }
 
         if request_import {
             self.import_open = true;
             ui.request_repaint();
             open_import_dialog(self.import_tx.clone(), self.repaint.clone());
-            // Outside macOS the panel runs before this returns. On macOS it is
-            // queued, and a later frame reads the chosen path.
             self.poll_import();
         }
         if let Some(json) = save_json {
@@ -602,15 +656,15 @@ impl SonomoriEditor {
                 Sense::Hover,
                 |rect, painter, _| {
                     let fill = if drag_hover {
-                        WAVE_WELL.mix(ACCENT, 0.14)
+                        WAVE_WELL.mix(WAVE_INK_ON, 0.14)
                     } else {
                         WAVE_WELL
                     };
-                    painter.fill(rect, 4.0, fill);
+                    painter.fill(rect, 0.0, fill);
                     let (label, color) = if drag_hover {
-                        ("Drop audio to import", ACCENT)
+                        ("Drop audio to import", WAVE_INK_ON)
                     } else {
-                        ("Drop an audio file or click Import", MUTED)
+                        ("Drop an audio file or click Import", WAVE_PROMPT)
                     };
                     painter.text_centered(rect.center(), label, 14.0, color);
                 },
@@ -629,11 +683,11 @@ impl SonomoriEditor {
             ui.row(|ui| {
                 ui.lane_tag(lane_color(lane), lane_name(lane), |ui| {
                     let muted = mix.is_muted(lane);
-                    if ui.button(Button::small_rect("M").active(muted)) {
+                    if ui.dark_button(Button::small_rect("M").active(muted)) {
                         set_bool(setter, self.params.lane_mute(lane), !muted);
                     }
                     let soloed = mix.is_soloed(lane);
-                    if ui.button(Button::small_rect("S").active(soloed)) {
+                    if ui.dark_button(Button::small_rect("S").active(soloed)) {
                         set_bool(setter, self.params.lane_solo(lane), !soloed);
                     }
                 });
@@ -686,75 +740,149 @@ impl SonomoriEditor {
         }
     }
 
-    /// Bento grid of logical parameter groups and the output level meter.
+    /// Tactile terracotta control deck organized into 4 distinct musical modules:
+    /// SLICE (hero dial + sensitivity + shift stepper), GROOVE (2×2 sculptors),
+    /// TIMING (BPM/Swing + Bars segmented toggle + Beat stepper), and SOUND
+    /// (5-channel vertical fader bank).
     pub(crate) fn paint_controls(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
         self.settle_groove(setter);
         let snapshot = *self.snapshot.read();
+        let sample = self.shared.sample.load_full();
         let params = &self.params;
+
+        let slice_meta = sample
+            .as_ref()
+            .map(|s| format!("{} slices", s.slices(params.sensitivity.value()).len()))
+            .unwrap_or_default();
         let groove = params.groove.value();
         let groove_meta = if groove <= 0 {
             format!("Seed {}", params.seed.value())
         } else {
             format!("#{groove}")
         };
+        let timing_meta = if snapshot.clock.host_tempo {
+            "HOST"
+        } else {
+            ""
+        };
 
-        ui.bento_row(|ui| {
-            ui.bento_card(5, "Groove", &groove_meta, |ui| {
-                ui.knob_row(|ui| {
-                    ui.param_knob("Groove", &params.groove, setter);
-                    ui.param_knob("Density", &params.density, setter);
-                    ui.param_knob("Syncopation", &params.syncopation, setter);
-                    ui.param_knob("Symmetry", &params.symmetry, setter);
-                    ui.param_knob("Variation", &params.pattern_var, setter);
-                });
-            });
-            ui.bento_card(4, "Timing", "", |ui| {
-                ui.knob_row(|ui| {
-                    if snapshot.clock.host_tempo {
-                        let bpm = snapshot.clock.bpm;
-                        let fraction = params.tempo.preview_normalized(bpm);
-                        let readout = format_bpm(bpm);
-                        ui.disabled_knob("BPM", fraction, &readout);
-                    } else {
-                        ui.param_knob("BPM", &params.tempo, setter);
-                    }
-                    ui.param_knob("Beat", &params.beat, setter);
-                    ui.param_knob("Bars", &params.bars, setter);
-                    ui.param_knob("Swing", &params.swing, setter);
-                });
-            });
-        });
+        let shift_val = params.slice_shift.value();
+        let shift_text = if shift_val == 0 {
+            "0".to_string()
+        } else {
+            format!("+{shift_val}")
+        };
+        let bars_val = params.bars.value();
+        let bars_idx = if bars_val <= 1 { 0 } else { 1 };
+        let beat_idx = params.beat.value();
+        let beat_label = crate::score::Beat::from_index(beat_idx).label();
 
-        ui.bento_row(|ui| {
-            ui.bento_card(4, "Sound", "", |ui| {
-                ui.knob_row(|ui| {
-                    ui.param_knob("Pitch", &params.pitch, setter);
-                    ui.param_knob("Decay", &params.decay, setter);
-                    ui.param_knob("Tone", &params.tone, setter);
-                    ui.param_knob("Variation", &params.sound_var, setter);
-                });
-            });
-            ui.bento_group(5, |ui| {
-                ui.bento_card(3, "Slice", "", |ui| {
-                    ui.knob_row(|ui| {
+        let mut shift_step = 0i32;
+        let mut bars_click = None;
+        let mut beat_step = 0i32;
+
+        ui.deck_row(|ui| {
+            ui.deck_section(3, "SLICE", &slice_meta, |ui| {
+                ui.row(|ui| {
+                    ui.hero_knob("Position", &params.slice_position, setter);
+                    ui.col(|ui| {
                         ui.param_knob("Sensitivity", &params.sensitivity, setter);
-                        ui.param_knob("Position", &params.slice_position, setter);
-                        ui.param_knob("Shift", &params.slice_shift, setter);
+                        shift_step = ui.stepper(
+                            "Shift",
+                            &shift_text,
+                            shift_val > 0,
+                            shift_val < crate::params::SLICE_SHIFT_MAX,
+                        );
                     });
                 });
-                ui.bento_card(2, "Output", "", |ui| {
-                    ui.param_knob("Gain", &params.output, setter);
-                    let meter = self.shared.meter.load(Ordering::Relaxed);
-                    let db = if meter > 1.0e-8 {
-                        20.0 * meter.log10()
-                    } else {
-                        -80.0
-                    };
-                    let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-                    ui.progress(normalized, &format!("{db:.1} dB"));
+            });
+
+            ui.deck_section(3, "GROOVE", &groove_meta, |ui| {
+                ui.col(|ui| {
+                    ui.knob_row(|ui| {
+                        ui.param_knob("Density", &params.density, setter);
+                        ui.param_knob("Syncopation", &params.syncopation, setter);
+                    });
+                    ui.knob_row(|ui| {
+                        ui.param_knob("Symmetry", &params.symmetry, setter);
+                        ui.param_knob("Variation", &params.pattern_var, setter);
+                    });
+                });
+            });
+
+            ui.deck_section(3, "TIMING", timing_meta, |ui| {
+                ui.col(|ui| {
+                    ui.knob_row(|ui| {
+                        if snapshot.clock.host_tempo {
+                            let bpm = snapshot.clock.bpm;
+                            let fraction = params.tempo.preview_normalized(bpm);
+                            let readout = format_bpm(bpm);
+                            ui.disabled_knob("BPM", fraction, &readout);
+                        } else {
+                            ui.param_knob("BPM", &params.tempo, setter);
+                        }
+                        ui.param_knob("Swing", &params.swing, setter);
+                    });
+                    ui.row(|ui| {
+                        bars_click = ui.segmented("Bars", &["1", "2"], bars_idx);
+                        beat_step = ui.stepper(
+                            "Beat",
+                            beat_label,
+                            beat_idx > 0,
+                            beat_idx < crate::score::Beat::COUNT - 1,
+                        );
+                    });
+                });
+            });
+
+            ui.deck_section(4, "SOUND", "", |ui| {
+                ui.fader_row(|ui| {
+                    ui.param_fader("Pitch", &params.pitch, true, setter);
+                    ui.param_fader("Decay", &params.decay, false, setter);
+                    ui.param_fader("Tone", &params.tone, false, setter);
+                    ui.param_fader("Var", &params.sound_var, false, setter);
+                    ui.param_fader("Out", &params.output, false, setter);
                 });
             });
         });
+
+        if shift_step != 0 {
+            let next = (shift_val + shift_step).clamp(0, crate::params::SLICE_SHIFT_MAX);
+            set_int(setter, &params.slice_shift, next);
+        }
+        if let Some(idx) = bars_click {
+            let next = if idx == 0 { 1 } else { 2 };
+            set_int(setter, &params.bars, next);
+        }
+        if beat_step != 0 {
+            let next = (beat_idx + beat_step).clamp(0, crate::score::Beat::COUNT - 1);
+            set_int(setter, &params.beat, next);
+        }
+    }
+
+    pub(crate) fn paint_footer(&mut self, ui: &mut impl Surface) {
+        let snapshot = *self.snapshot.read();
+        let sample = self.shared.sample.load_full();
+        let left = match sample.as_ref() {
+            Some(s) => {
+                let count = s.slices(self.params.sensitivity.value()).len();
+                format!("{count} Slices  ·  {:.1}s", s.seconds)
+            }
+            None => "No sample loaded".to_string(),
+        };
+        let beat_label = snapshot.pattern.beat.label();
+        let bpm = if snapshot.clock.host_tempo {
+            snapshot.clock.bpm
+        } else {
+            self.params.tempo.value()
+        };
+        let center = format!(
+            "{} Steps  ·  {}  ·  {}",
+            snapshot.pattern.steps,
+            beat_label,
+            format_bpm(bpm)
+        );
+        ui.footer(&left, &center, "Click: velocity  ·  Shift: flam  ·  Space: play");
     }
 }
 
@@ -979,7 +1107,7 @@ fn paint_waveform(
         WAVE_HEIGHT,
         Sense::Click,
         |rect, painter, click| {
-            painter.fill(rect, 4.0, WAVE_WELL);
+            painter.fill(rect, 0.0, WAVE_WELL);
             if sample.len() == 0 || rect.width() < 2.0 {
                 return None;
             }
@@ -993,8 +1121,8 @@ fn paint_waveform(
                 other => other,
             };
             if drag_hover {
-                painter.fill(rect, 4.0, WAVE_WELL.fade(0.75));
-                painter.text_centered(rect.center(), "Drop audio to replace", 14.0, ACCENT);
+                painter.fill(rect, 0.0, WAVE_WELL.fade(0.75));
+                painter.text_centered(rect.center(), "Drop audio to replace", 14.0, WAVE_INK_ON);
             }
             result
         },
@@ -1416,7 +1544,7 @@ fn paint_lane(
     playhead: Option<usize>,
     audible: bool,
 ) {
-    painter.fill(rect, LANE_WELL_RADIUS, WAVE_WELL);
+    painter.fill(rect, LANE_WELL_RADIUS, LANE_WELL);
     let steps = pattern.steps.max(1);
     let top = rect.top() + LANE_PAD;
     let height = (rect.height() - LANE_PAD * 2.0).max(1.0);
@@ -1458,7 +1586,7 @@ fn paint_lane(
                     bar_w,
                     (height - 4.0).max(1.0),
                 );
-                painter.fill(notch, 0.5, WAVE_WELL);
+                painter.fill(notch, 0.5, LANE_WELL);
             }
         }
         if playhead == Some(step) {
@@ -1833,7 +1961,7 @@ mod tests {
         assert_eq!(ink.highlights.len(), 1);
         let well = &ink.fills[0];
         assert_eq!(well.1, super::LANE_WELL_RADIUS);
-        assert_eq!(well.2, super::WAVE_WELL);
+        assert_eq!(well.2, super::LANE_WELL);
 
         let bar_cell = &ink.fills[1];
         let off_cell = &ink.fills[2];
