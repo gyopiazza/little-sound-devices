@@ -76,6 +76,10 @@ pub struct SliceInfo {
     pub brightness: f32,
     pub punch: f32,
     pub norm_gain: f32,
+    /// Perceptual short-term peak loudness in LUFS (K-weighted 50 Hz HPF + 1.5 kHz shelf,
+    /// matching Life's `computeLoudness`). Used for perceptual gain leveling and multi-velocity
+    /// slice matching.
+    pub lufs: f32,
     /// Attack-window RMS level. Lets the picker favor prominent musical hits over quiet bleed.
     pub rms: f32,
     /// Percussive transient sharpness in `0..=1` (early 15 ms attack vs trailing body).
@@ -179,10 +183,15 @@ pub fn measure(
     let zcr = crossings as f32 / hit_len.max(1) as f32;
     let brightness = (0.65 * high_ratio + 0.35 * (zcr / 0.08).clamp(0.0, 1.0)).clamp(0.0, 1.0);
     let punch = if rms > 1.0e-6 { peak / rms } else { 1.0 };
-    let norm_gain = if peak < 1.0e-4 {
+    let lufs = compute_loudness_lufs(&left[start..end], &right[start..end], rate);
+    // Perceptual loudness normalization targeting -12 LUFS (like Life's loudness-leveled
+    // sampler slots), softly capped so spiky transients never over-drive past 1.35 peak.
+    let norm_gain = if peak < 1.0e-4 || lufs <= -90.0 {
         1.0
     } else {
-        (0.9 / peak).clamp(0.2, 4.0)
+        let lufs_gain = 10.0f32.powf((-12.0 - lufs) / 20.0);
+        let peak_cap = 1.35 / peak;
+        lufs_gain.min(peak_cap).clamp(0.25, 5.0)
     };
     SliceInfo {
         start,
@@ -190,6 +199,7 @@ pub fn measure(
         brightness,
         punch,
         norm_gain,
+        lufs,
         rms: attack_rms,
         transient,
         low_ratio,
@@ -197,6 +207,87 @@ pub fn measure(
         high_ratio,
         seconds: span as f32 / rate,
         attack: half_amp_seconds(left, right, start, end, rate),
+    }
+}
+
+/// K-weighted short-term peak loudness in LUFS, matching XLN Life's `computeLoudness`
+/// (`0x10030dcac`): 50 Hz 2nd-order Butterworth HPF + 1500 Hz `+0.5 dB` RBJ high-shelf
+/// followed by peak leaky-integrated energy (`tau = 80 ms`).
+fn compute_loudness_lufs(left: &[f32], right: &[f32], sample_rate: f32) -> f32 {
+    let n = left.len().min(right.len());
+    if n == 0 || sample_rate <= 0.0 {
+        return -300.0;
+    }
+
+    // Stage 1: 2nd-order Butterworth HPF at 50 Hz (Q = 1/sqrt(2))
+    let w0_hp = (std::f32::consts::TAU * 50.0 / sample_rate).min(std::f32::consts::PI * 0.99);
+    let cos_hp = w0_hp.cos();
+    let alpha_hp = w0_hp.sin() / std::f32::consts::SQRT_2;
+    let a0_hp = 1.0 + alpha_hp;
+    let hp_b0 = (1.0 + cos_hp) * 0.5 / a0_hp;
+    let hp_b1 = -(1.0 + cos_hp) / a0_hp;
+    let hp_b2 = hp_b0;
+    let hp_a1 = -2.0 * cos_hp / a0_hp;
+    let hp_a2 = (1.0 - alpha_hp) / a0_hp;
+
+    // Stage 2: 2nd-order RBJ High-Shelf at 1500 Hz, +0.5 dB (S = 1)
+    let w0_hs = (std::f32::consts::TAU * 1500.0 / sample_rate).min(std::f32::consts::PI * 0.99);
+    let cos_hs = w0_hs.cos();
+    let sin_hs = w0_hs.sin();
+    let a_lin = 10.0f32.powf(0.5 / 40.0);
+    let alpha_hs = sin_hs / std::f32::consts::SQRT_2;
+    let two_sqrt_a_alpha = 2.0 * a_lin.sqrt() * alpha_hs;
+    let a0_hs = (a_lin + 1.0) - (a_lin - 1.0) * cos_hs + two_sqrt_a_alpha;
+    let hs_b0 = (a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_hs + two_sqrt_a_alpha)) / a0_hs;
+    let hs_b1 = (-2.0 * a_lin * ((a_lin - 1.0) + (a_lin + 1.0) * cos_hs)) / a0_hs;
+    let hs_b2 = (a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_hs - two_sqrt_a_alpha)) / a0_hs;
+    let hs_a1 = (2.0 * ((a_lin - 1.0) - (a_lin + 1.0) * cos_hs)) / a0_hs;
+    let hs_a2 = ((a_lin + 1.0) - (a_lin - 1.0) * cos_hs - two_sqrt_a_alpha) / a0_hs;
+
+    let mut hp_l = [0.0f32; 2];
+    let mut hp_r = [0.0f32; 2];
+    let mut hs_l = [0.0f32; 2];
+    let mut hs_r = [0.0f32; 2];
+
+    let tau = (sample_rate * 0.080).max(1.0);
+    let decay = (-1.0 / tau).exp() as f64;
+    let mut energy = 1.0e-25f64;
+    let mut peak_energy = 0.0f64;
+
+    for i in 0..n {
+        // Direct Form II Transposed for L
+        let xl = left[i];
+        let yl1 = hp_b0 * xl + hp_l[0];
+        hp_l[0] = hp_b1 * xl - hp_a1 * yl1 + hp_l[1];
+        hp_l[1] = hp_b2 * xl - hp_a2 * yl1;
+
+        let yl = hs_b0 * yl1 + hs_l[0];
+        hs_l[0] = hs_b1 * yl1 - hs_a1 * yl + hs_l[1];
+        hs_l[1] = hs_b2 * yl1 - hs_a2 * yl;
+
+        // Direct Form II Transposed for R
+        let xr = right[i];
+        let yr1 = hp_b0 * xr + hp_r[0];
+        hp_r[0] = hp_b1 * xr - hp_a1 * yr1 + hp_r[1];
+        hp_r[1] = hp_b2 * xr - hp_a2 * yr1;
+
+        let yr = hs_b0 * yr1 + hs_r[0];
+        hs_r[0] = hs_b1 * yr1 - hs_a1 * yr + hs_r[1];
+        hs_r[1] = hs_b2 * yr1 - hs_a2 * yr;
+
+        energy = energy * decay + f64::from(yl) * f64::from(yl) + f64::from(yr) * f64::from(yr);
+        if energy > peak_energy {
+            peak_energy = energy;
+        }
+    }
+
+    // For short slices (< tau), scale by effective integration length so crisp hats
+    // aren't unfairly penalized relative to long sustained slices.
+    let eff_tau = (f64::from(tau)).min((n as f64).max(1.0) * 1.35).max(1.0);
+    if peak_energy <= 1.0e-24 {
+        -300.0
+    } else {
+        (10.0 * (peak_energy / eff_tau).log10() - 0.691).max(-300.0) as f32
     }
 }
 
@@ -280,6 +371,35 @@ mod tests {
         let tone = measure(&tone, &tone, 0, tone.len(), rate);
         assert!(click.attack < 0.005, "click attack {}", click.attack);
         assert!(tone.attack > 0.02, "tone attack {}", tone.attack);
+    }
+
+    #[test]
+    fn lufs_normalization_boosts_thin_spiky_hit_over_dense_body() {
+        let rate = 48_000.0;
+        // Thin spiky hit: peak 0.9 but very short energy.
+        let mut thin = vec![0.0f32; 4800];
+        for i in 0..24 {
+            thin[i] = 0.9 * (1.0 - i as f32 / 24.0);
+        }
+        // Dense warm hit: same peak 0.9, sustained 80 ms sine body.
+        let mut dense = vec![0.0f32; 4800];
+        for (i, s) in dense.iter_mut().enumerate().take(3840) {
+            *s = 0.9 * (i as f32 * 0.04).sin();
+        }
+        let thin_info = measure(&thin, &thin, 0, thin.len(), rate);
+        let dense_info = measure(&dense, &dense, 0, dense.len(), rate);
+        assert!(
+            dense_info.lufs > thin_info.lufs,
+            "dense {} LUFS should exceed thin {} LUFS",
+            dense_info.lufs,
+            thin_info.lufs
+        );
+        assert!(
+            thin_info.norm_gain > dense_info.norm_gain,
+            "thin norm_gain {} should exceed dense norm_gain {}",
+            thin_info.norm_gain,
+            dense_info.norm_gain
+        );
     }
 }
 

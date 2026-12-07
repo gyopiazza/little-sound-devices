@@ -111,6 +111,7 @@ mod tests {
             brightness: 0.0,
             punch: 0.0,
             norm_gain: 1.0,
+            lufs: -14.0,
             rms: 0.0,
             transient: 0.5,
             low_ratio: 0.0,

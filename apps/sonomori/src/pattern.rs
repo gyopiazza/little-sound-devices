@@ -61,9 +61,9 @@ fn pivot(knob: f32, low: f32, mid: f32, high: f32) -> f32 {
 fn lane_gain(lane: Lane) -> f32 {
     match lane {
         Lane::Low => 1.0,
-        Lane::Mid => 0.92,
-        Lane::High => 0.52,
-        Lane::Extra => 0.7,
+        Lane::Mid => 0.96,
+        Lane::High => 0.64,
+        Lane::Extra => 0.78,
     }
 }
 
@@ -132,7 +132,7 @@ impl Default for GenParams {
             tone: 0.78,
             slice_position: 0.0,
             slice_shift: 0,
-            bars: 1,
+            bars: 2,
             beat: Beat::FourFour,
             groove: 0,
         }
@@ -199,6 +199,7 @@ pub fn generate_with_locks(
                 start: lock.start,
                 end: lock.end,
                 norm_gain: lock.norm_gain,
+                lufs: slices.get(slice_index).map(|s| s.lufs).unwrap_or(-14.0),
             });
             if count > LANES
                 && let Some(picked) = slices.get(chosen[index])
@@ -210,6 +211,7 @@ pub fn generate_with_locks(
                     start: picked.start,
                     end: picked.end,
                     norm_gain: picked.norm_gain,
+                    lufs: picked.lufs,
                 });
             }
         } else {
@@ -219,6 +221,7 @@ pub fn generate_with_locks(
                 start: slice.map(|slice| slice.start).unwrap_or(0),
                 end: slice.map(|slice| slice.end).unwrap_or(0),
                 norm_gain: slice.map(|slice| slice.norm_gain).unwrap_or(1.0),
+                lufs: slice.map(|slice| slice.lufs).unwrap_or(-14.0),
             });
         }
         lane_pattern.gain = lane_gain(lane);
@@ -308,13 +311,25 @@ pub fn generate_with_locks(
         }
     }
 
+    // Build a true A/A' 2-bar phrase rather than cloning bar 1 verbatim:
+    // the first three-quarters of bar 2 stay anchored to bar 1 (controlled by
+    // `pattern_var`), while the final turnaround beat naturally evolves even at
+    // `pattern_var == 0` so 2-bar loops have forward motion and fills.
+    let turnaround_start = (steps_per_bar * 3) / 4;
     for bar in 1..bars {
         for step in 0..steps_per_bar {
+            let in_turnaround = step >= turnaround_start;
             for lane in Lane::ALL {
                 let lane_index = lane.index();
-                let keep = pattern_var <= 0.001
-                    || hash01(params.seed, 120 + lane_index as u32, step as u32)
-                        < (1.0 - pattern_var);
+                let keep_chance = if in_turnaround {
+                    (0.45 * (1.0 - pattern_var)).clamp(0.0, 0.45)
+                } else if pattern_var <= 0.001 {
+                    1.0
+                } else {
+                    1.0 - pattern_var
+                };
+                let keep = keep_chance >= 0.999
+                    || hash01(params.seed, 120 + lane_index as u32, step as u32) < keep_chance;
                 if keep {
                     pattern.lanes[lane_index].velocity[bar * steps_per_bar + step] =
                         pattern.lanes[lane_index].velocity[step];
@@ -349,14 +364,35 @@ fn paint_groove(
     let headroom = rise(density, LIBRARY_DENSITY, 1.0);
     let sync_push = rise(sync, LIBRARY_SYNC, 1.0);
 
+    // 1. Read the raw MIDI phrase into `pattern` first, then synthesize a bar-2
+    //    A/A' turnaround for the ~half of library phrases whose MIDI bar 2 repeats
+    //    bar 1 verbatim. Doing this BEFORE density/sync/symmetry shaping keeps
+    //    every macro knob strictly monotonic on the 2-bar phrase.
     for bar in 0..bars {
         let source_bar = bar % midi_bars;
         for step in 0..steps_per_bar {
             let index = bar * steps_per_bar + step;
             let (start, end) = step_window(step, per_quarter);
-            let place = beat.place(step);
             for lane in Lane::ALL {
                 let (raw, raw_flam) = groove.step_hits(source_bar, lane.index(), start, end);
+                pattern.lanes[lane.index()].velocity[index] = raw;
+                pattern.lanes[lane.index()].flam[index] = if raw > 0.0 { raw_flam } else { 0 };
+            }
+        }
+    }
+    if bars >= 2 {
+        ensure_bar_two_turnaround(pattern, fill_seed, steps_per_bar, bars);
+    }
+
+    // 2. Apply density, syncopation, and symmetry macros over the 2-bar base phrase.
+    for bar in 0..bars {
+        for step in 0..steps_per_bar {
+            let index = bar * steps_per_bar + step;
+            let (start, _end) = step_window(step, per_quarter);
+            let place = beat.place(step);
+            for lane in Lane::ALL {
+                let raw = pattern.lanes[lane.index()].velocity[index];
+                let raw_flam = pattern.lanes[lane.index()].flam[index];
                 let mut velocity = shape_hit(raw, place, density, sync, lane, start);
                 let mut flam = if velocity > 0.0 { raw_flam } else { 0 };
                 let offbeat = is_offbeat(place);
@@ -434,21 +470,6 @@ fn paint_groove(
         }
     }
 
-    for bar in 1..bars {
-        if pattern_var > 0.001 {
-            continue;
-        }
-        for step in 0..steps_per_bar {
-            for lane in Lane::ALL {
-                let lane_index = lane.index();
-                pattern.lanes[lane_index].velocity[bar * steps_per_bar + step] =
-                    pattern.lanes[lane_index].velocity[step];
-                pattern.lanes[lane_index].flam[bar * steps_per_bar + step] =
-                    pattern.lanes[lane_index].flam[step];
-            }
-        }
-    }
-
     if pattern_var > 0.001 {
         let depth = pattern_var.clamp(0.0, 1.0);
         let base = pattern.lanes;
@@ -512,6 +533,88 @@ fn paint_groove(
                 }
             }
         }
+    }
+}
+
+/// When a 2-bar phrase has bar 2 identical to bar 1 (true of ~51 of the 108
+/// library MIDI grooves), synthesize a musical A/A' turnaround on the final
+/// beat of bar 2 so 2-bar loops always have call-and-response motion.
+fn ensure_bar_two_turnaround(
+    pattern: &mut Pattern,
+    seed: u32,
+    steps_per_bar: usize,
+    bars: usize,
+) {
+    if bars < 2 || steps_per_bar < 4 {
+        return;
+    }
+    let identical = (0..LANES).all(|lane| {
+        (0..steps_per_bar).all(|step| {
+            (pattern.lanes[lane].velocity[step]
+                - pattern.lanes[lane].velocity[steps_per_bar + step])
+                .abs()
+                < 1.0e-4
+                && pattern.lanes[lane].flam[step]
+                    == pattern.lanes[lane].flam[steps_per_bar + step]
+        })
+    });
+    if !identical {
+        return;
+    }
+
+    let bar2 = steps_per_bar;
+    let turnaround = (steps_per_bar * 3) / 4;
+
+    // 1. Extra lane turnaround answer hit in the last quarter of bar 2
+    //    (or drop/accent an existing hit if Extra already plays there).
+    let extra = Lane::Extra.index();
+    let extra_candidates = [
+        steps_per_bar - 1,
+        steps_per_bar - 2,
+        turnaround + 1,
+        turnaround,
+    ];
+    let pick = (hash01(seed, 811, 0) * extra_candidates.len() as f32) as usize;
+    let mut placed_extra = false;
+    for offset in 0..extra_candidates.len() {
+        let s = extra_candidates[(pick + offset) % extra_candidates.len()];
+        if s >= turnaround && s < steps_per_bar && pattern.lanes[extra].velocity[bar2 + s] <= 0.0 {
+            pattern.lanes[extra].velocity[bar2 + s] =
+                0.58 + 0.28 * hash01(seed, 812, s as u32);
+            placed_extra = true;
+            break;
+        }
+    }
+    if !placed_extra {
+        let s = steps_per_bar - 1;
+        pattern.lanes[extra].velocity[bar2 + s] =
+            (pattern.lanes[extra].velocity[bar2 + s] * 0.65).max(0.25);
+    }
+
+    // 2. Crisp Mid/Snare ghost pickup or flam on the final beat of bar 2.
+    let mid = Lane::Mid.index();
+    let mid_step = if hash01(seed, 821, 0) < 0.5 {
+        steps_per_bar - 1
+    } else {
+        steps_per_bar.saturating_sub(2)
+    };
+    if pattern.lanes[mid].velocity[bar2 + mid_step] <= 0.0 {
+        pattern.lanes[mid].velocity[bar2 + mid_step] =
+            0.42 + 0.25 * hash01(seed, 822, mid_step as u32);
+    } else {
+        pattern.lanes[mid].flam[bar2 + mid_step] =
+            (pattern.lanes[mid].flam[bar2 + mid_step] + 1).min(2);
+    }
+
+    // 3. Subtle Low pickup into bar 1 downbeat (50% of grooves) or subtle bar-2 downbeat lift.
+    let low = Lane::Low.index();
+    let low_pickup = steps_per_bar.saturating_sub(2);
+    if hash01(seed, 831, 0) < 0.55 && pattern.lanes[low].velocity[bar2 + low_pickup] <= 0.0 {
+        pattern.lanes[low].velocity[bar2 + low_pickup] =
+            0.62 + 0.22 * hash01(seed, 832, low_pickup as u32);
+    } else if pattern.lanes[low].velocity[bar2] > 0.0 {
+        pattern.lanes[low].velocity[bar2] =
+            (pattern.lanes[low].velocity[bar2] * 0.84).clamp(0.35, 1.0);
     }
 }
 
@@ -1142,6 +1245,7 @@ fn fill_variation_slices(
             start: slice.start,
             end: slice.end,
             norm_gain: slice.norm_gain,
+            lufs: slice.lufs,
         }) {
             used[candidate] = true;
             total += 1;
@@ -1581,9 +1685,10 @@ fn lane_pitch(seed: u32, lane: Lane, global: f32, sound_var: f32) -> f32 {
 fn lane_decay(seed: u32, lane: Lane, global: f32, sound_var: f32) -> f32 {
     let spread = (hash01(seed, 1100, lane.index() as u32) - 0.5) * sound_var;
     let role = match lane {
-        Lane::High => 0.72,
-        Lane::Low => 1.05,
-        Lane::Mid | Lane::Extra => 0.9,
+        Lane::High => 0.48,
+        Lane::Low => 0.95,
+        Lane::Mid => 0.80,
+        Lane::Extra => 0.68,
     };
     (global * role + spread).clamp(0.05, 1.0)
 }
@@ -1604,8 +1709,9 @@ fn lane_pan(seed: u32, lane: Lane, sound_var: f32) -> f32 {
         Lane::Extra => -1.0,
         Lane::Low | Lane::Mid => 0.0,
     };
-    let wobble = (hash01(seed, 1300, lane.index() as u32) - 0.5) * 0.35;
-    (sign * (0.15 + wobble) * sound_var).clamp(-0.8, 0.8)
+    let wobble = (hash01(seed, 1300, lane.index() as u32) - 0.5) * 0.28;
+    let width = 0.22 + sound_var * 0.38;
+    (sign * (width + wobble * (0.35 + sound_var))).clamp(-0.75, 0.75)
 }
 
 fn hash01(seed: u32, a: u32, b: u32) -> f32 {
@@ -1649,6 +1755,7 @@ mod tests {
                     brightness,
                     punch: 3.0,
                     norm_gain: 1.0,
+                    lufs: -14.0,
                     rms: 0.0,
                     transient: 0.5,
                     low_ratio: 1.0 - brightness,
@@ -1675,6 +1782,7 @@ mod tests {
             brightness,
             punch: 4.0,
             norm_gain: 1.0,
+            lufs: -14.0,
             rms: 0.0,
             transient: 0.5,
             low_ratio: low,
@@ -1942,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_pattern_variation_repeats_the_second_bar() {
+    fn zero_pattern_variation_keeps_bar_two_anchored_with_turnaround() {
         let slices = dummy_slices(6);
         let pattern = generate(
             &slices,
@@ -1956,14 +2064,23 @@ mod tests {
         );
         assert_eq!(pattern.steps, 32);
         assert_eq!(pattern.beat, Beat::FourFour);
+        let anchor_end = (STEPS_PER_BAR * 3) / 4;
         for lane in 0..LANES {
-            for step in 0..STEPS_PER_BAR {
+            for step in 0..anchor_end {
                 assert_eq!(
                     pattern.lanes[lane].velocity[step],
                     pattern.lanes[lane].velocity[STEPS_PER_BAR + step]
                 );
             }
         }
+        // Final turnaround quarter evolves across the 2-bar phrase rather than cloning bar 1.
+        let turnaround_differs = (0..LANES).any(|lane| {
+            (anchor_end..STEPS_PER_BAR).any(|step| {
+                pattern.lanes[lane].velocity[step]
+                    != pattern.lanes[lane].velocity[STEPS_PER_BAR + step]
+            })
+        });
+        assert!(turnaround_differs, "expected bar 2 turnaround variation");
     }
 
     #[test]
@@ -1999,10 +2116,12 @@ mod tests {
     #[test]
     fn other_beats_change_the_length() {
         let slices = dummy_slices(4);
+        assert_eq!(GenParams::default().bars, 2);
         let three = generate(
             &slices,
             &GenParams {
                 beat: Beat::ThreeFour,
+                bars: 1,
                 ..GenParams::default()
             },
         );
@@ -2020,6 +2139,7 @@ mod tests {
             &slices,
             &GenParams {
                 beat: Beat::Triplets,
+                bars: 1,
                 ..GenParams::default()
             },
         );
@@ -2125,8 +2245,9 @@ mod tests {
                     ..GenParams::default()
                 },
             );
+            let anchor_end = (per_bar * 3) / 4;
             for lane in 0..LANES {
-                for step in 0..per_bar {
+                for step in 0..anchor_end {
                     assert_eq!(
                         repeated.lanes[lane].velocity[step],
                         repeated.lanes[lane].velocity[per_bar + step],
@@ -2205,6 +2326,7 @@ mod tests {
             &slices,
             &GenParams {
                 beat: Beat::SixEight,
+                bars: 1,
                 symmetry: 1.0,
                 pattern_var: 0.0,
                 density: 0.8,
@@ -2474,27 +2596,52 @@ mod tests {
                         );
                     }
                 }
-                let repeated = generate(
+                let two_bar = generate(
                     &dummy_slices(4),
                     &GenParams {
                         groove,
                         beat,
                         bars: 2,
                         pattern_var: 0.0,
-                        symmetry: 0.4,
+                        symmetry: LIBRARY_SYMMETRY,
                         ..GenParams::default()
                     },
                 );
-                for lane in 0..LANES {
-                    for step in 0..per_bar {
-                        assert_eq!(
-                            repeated.lanes[lane].velocity[step],
-                            repeated.lanes[lane].velocity[per_bar + step],
-                            "{} repeat groove {groove} lane {lane} step {step}",
-                            beat.label()
-                        );
-                    }
-                }
+                assert_eq!(two_bar.steps, per_bar * 2);
+                // Native bar 2 is preserved from the MIDI phrase rather than overwritten with bar 1.
+                let varied = generate(
+                    &dummy_slices(4),
+                    &GenParams {
+                        groove,
+                        beat,
+                        bars: 2,
+                        pattern_var: 0.8,
+                        symmetry: LIBRARY_SYMMETRY,
+                        ..GenParams::default()
+                    },
+                );
+                assert_ne!(
+                    velocities(&two_bar),
+                    velocities(&varied),
+                    "{} pattern_var groove {groove}",
+                    beat.label()
+                );
+                // Every 2-bar library groove must have bar 2 musically distinct from bar 1.
+                let bar2_differs = (0..LANES).any(|lane| {
+                    (0..per_bar).any(|step| {
+                        (two_bar.lanes[lane].velocity[step]
+                            - two_bar.lanes[lane].velocity[per_bar + step])
+                            .abs()
+                            > 1.0e-4
+                            || two_bar.lanes[lane].flam[step]
+                                != two_bar.lanes[lane].flam[per_bar + step]
+                    })
+                });
+                assert!(
+                    bar2_differs,
+                    "{} groove {groove} repeated bar 1 verbatim in bar 2",
+                    beat.label()
+                );
             }
             assert!(sync_changed, "{} ignores syncopation", beat.label());
         }
@@ -2718,6 +2865,7 @@ mod tests {
                 brightness,
                 punch: 3.5,
                 norm_gain: 1.0,
+                lufs: -14.0,
                 rms: 0.0,
                 transient: 0.5,
                 low_ratio: low,
@@ -2798,6 +2946,7 @@ mod tests {
                 brightness: 0.30 + (i % 4) as f32 * 0.01,
                 punch: 1.5,
                 norm_gain: 1.0,
+                lufs: -14.0,
                 rms: 0.0,
                 transient: 0.5,
                 low_ratio: 0.34 + (i % 4) as f32 * 0.01,

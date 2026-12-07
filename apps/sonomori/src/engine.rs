@@ -2,8 +2,10 @@ use crate::features::MIN_SLICE_SAMPLES;
 use crate::score::{LANES, Lane, MAX_STEPS, Pattern, samples_on_step, step_at};
 use crate::session::LanePlayhead;
 
-const ATTACK_SAMPLES: u32 = 16;
+const ATTACK_SAMPLES: u32 = 8;
+const GHOST_ATTACK_SAMPLES: u32 = 24;
 const END_FADE_SAMPLES: f64 = 64.0;
+const VOICE_GAIN_SCALE: f32 = 0.66;
 /// Overlapping voices per lane so fast grooves and flams ring out naturally
 /// instead of hard-choking the previous hit (matching XLN Life's voice pool).
 const VOICES_PER_LANE: usize = 3;
@@ -23,6 +25,11 @@ struct Voice {
     reverse: bool,
     env: f32,
     attack_left: u32,
+    attack_len: u32,
+    /// Fast percussive attack-boost envelope (inspired by Life's `AmpEnvTransient`),
+    /// giving even smooth/tonal slices a crisp drum-like transient snap over ~14 ms.
+    punch_env: f32,
+    punch_decay: f32,
     decay: f32,
     gain: f32,
     pan_l: f32,
@@ -31,8 +38,19 @@ struct Voice {
     lp_r: f32,
     /// One-pole lowpass coefficient. 1 follows the input exactly.
     lp_a: f32,
+    /// Role-aware 1-pole highpass state & coefficient (0.0 = bypassed for Low/preview).
+    hp_l: f32,
+    hp_r: f32,
+    hp_a: f32,
     /// Per-lane mute fade envelope (`0..=1`) so muting/soloing does not click.
     mute_env: f32,
+    /// Samples elapsed since trigger, used for the 20 ms flam grace window on
+    /// cut-by-self choking (matching Life's `MuteSlotsBlockTime`).
+    age_samples: u32,
+    /// Graceful cut-by-self choke fade (`0..=1`).
+    choking: bool,
+    choke_env: f32,
+    choke_step: f32,
 }
 
 impl Default for Voice {
@@ -51,6 +69,9 @@ impl Default for Voice {
             reverse: false,
             env: 0.0,
             attack_left: 0,
+            attack_len: ATTACK_SAMPLES,
+            punch_env: 0.0,
+            punch_decay: 0.99,
             decay: 1.0,
             gain: 0.0,
             pan_l: 0.707,
@@ -58,7 +79,14 @@ impl Default for Voice {
             lp_l: 0.0,
             lp_r: 0.0,
             lp_a: 1.0,
+            hp_l: 0.0,
+            hp_r: 0.0,
+            hp_a: 0.0,
             mute_env: 1.0,
+            age_samples: 0,
+            choking: false,
+            choke_env: 1.0,
+            choke_step: 1.0 / 352.0,
         }
     }
 }
@@ -737,30 +765,67 @@ impl Engine {
     ) {
         let rr = usize::from(self.lane_rr[lane_index]);
         self.lane_rr[lane_index] = self.lane_rr[lane_index].wrapping_add(1);
-        let slot = played.slot_for_hit(rr);
+        let vel = velocity.clamp(0.0, 1.0);
+        let slot = played.slot_for_velocity(vel, rr);
+
+        // Graceful cut-by-self choking on Low, High, and Extra lanes (with Life's
+        // 20 ms `MuteSlotsBlockTime` grace window so flams/rolls never self-choke).
+        // Mid (snare) stays polyphonic so snare tails breathe naturally.
+        if lane_index != Lane::Mid.index() {
+            let grace = (0.020 * self.sample_rate) as u32;
+            for voice in &mut self.voices[lane_index] {
+                if voice.active && voice.age_samples > grace {
+                    voice.choking = true;
+                }
+            }
+        }
+
         let voice_idx = self.pick_voice(lane_index);
         self.latest_voice[lane_index] = voice_idx as u8;
         let next_id = self.lane_hit_id[lane_index].wrapping_add(1);
         let hit_id = if next_id == 0 { 1 } else { next_id };
         self.lane_hit_id[lane_index] = hit_id;
 
+        // Velocity-to-Sample-Start (matching Life's `VelToSampleStartMaxOffset`):
+        // soft ghost notes start slightly past the initial hard click with a softer
+        // attack ramp so accents snap while ghost hits sit warmly in the pocket.
+        let span = slot.end.saturating_sub(slot.start);
+        let (effective_start, attack_len) = if vel < 0.65 && span > 64 {
+            let softness = 1.0 - vel / 0.65;
+            let max_offset = ((0.005 * audio.sample_rate) as usize).min(span / 8);
+            let offset = (max_offset as f32 * softness) as usize;
+            (slot.start + offset, GHOST_ATTACK_SAMPLES)
+        } else {
+            (slot.start, ATTACK_SAMPLES)
+        };
+
         // Quadratic velocity curve (matching Life's cBasicSamplerVoice::trigger)
         // plus velocity-to-brightness so ghost notes & flams sit warmly in the pocket.
-        let vel = velocity.clamp(0.0, 1.0);
         let vel_gain = 0.20 + 0.80 * vel * vel;
         let vel_tone = (tone * (0.65 + 0.35 * vel)).clamp(0.05, 1.0);
+        let hp_hz = match lane_index {
+            0 => 0.0,    // Low: full sub-bass foundation
+            1 => 130.0,  // Mid: clear sub mud, keep full snare body
+            2 => 900.0,  // High: crisp airy hat/top-end pulse even on tonal drones
+            _ => 260.0,  // Extra: tight midrange percussion
+        };
+        let punch_boost = (0.30 + 0.35 * vel).clamp(0.20, 0.65);
+
         self.voices[lane_index][voice_idx].hit_id = hit_id;
         self.voices[lane_index][voice_idx].trigger(
             audio,
-            slot.start,
+            effective_start,
             slot.end,
             pitch,
             decay,
             vel_tone,
+            hp_hz,
+            punch_boost,
             gain * slot.norm_gain * vel_gain,
             pan,
             self.sample_rate,
             true,
+            attack_len,
         );
     }
 
@@ -787,10 +852,13 @@ impl Engine {
             0.0,
             0.7,
             1.0,
+            0.0,
+            0.0,
             preview.norm_gain,
             0.0,
             self.sample_rate,
             false,
+            ATTACK_SAMPLES,
         );
     }
 }
@@ -805,10 +873,13 @@ impl Voice {
         pitch: f32,
         decay: f32,
         tone: f32,
+        hp_hz: f32,
+        punch_boost: f32,
         gain: f32,
         pan: f32,
         host_rate: f32,
         allow_extend: bool,
+        attack_len: u32,
     ) {
         let end = end.min(audio.left.len()).min(audio.right.len());
         let span = end.saturating_sub(start);
@@ -822,7 +893,8 @@ impl Voice {
         self.end = end;
         self.increment = ((audio.sample_rate as f64 / host_rate as f64) * ratio).clamp(0.05, 16.0);
         self.env = 0.0;
-        self.attack_left = ATTACK_SAMPLES;
+        self.attack_len = attack_len.max(1);
+        self.attack_left = self.attack_len;
         let min_extend_samples = (0.012 * audio.sample_rate) as usize;
         self.extend = allow_extend && span >= min_extend_samples;
         self.in_tail = false;
@@ -838,11 +910,11 @@ impl Voice {
             self.loop_fade = END_FADE_SAMPLES;
         }
 
-        // When tail extension is active, let the decay knob govern the full envelope
-        // (matching Life's SampleExtendFactor / SampleFadeLoopMs) instead of cutting
-        // short slices dry.
+        // Concave percussive decay + fast transient punch envelope (matching Life's
+        // `AmpEnvDecay` + `AmpEnvTransient` so even sustained tonal/drone slices
+        // snap like tight drum hits).
         let slice_seconds = span as f32 / audio.sample_rate;
-        let target_seconds = 0.045 + decay * decay * 1.35;
+        let target_seconds = 0.045 + decay * decay * 1.15;
         let seconds = if self.extend {
             target_seconds
         } else {
@@ -850,6 +922,8 @@ impl Voice {
         };
         let samples = (seconds * host_rate).max(1.0);
         self.decay = 0.001f32.powf(1.0 / samples);
+        self.punch_env = punch_boost.max(0.0);
+        self.punch_decay = 0.01f32.powf(1.0 / (0.014 * host_rate).max(1.0));
         self.gain = gain;
         let pan = pan.clamp(-1.0, 1.0);
         let angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;
@@ -858,7 +932,19 @@ impl Voice {
         self.lp_a = lowpass_coef(tone, host_rate);
         self.lp_l = 0.0;
         self.lp_r = 0.0;
+        self.hp_a = if hp_hz > 1.0 {
+            (1.0 - (-2.0 * std::f32::consts::PI * hp_hz / host_rate.max(1.0)).exp())
+                .clamp(0.0001, 0.99)
+        } else {
+            0.0
+        };
+        self.hp_l = 0.0;
+        self.hp_r = 0.0;
         self.mute_env = 1.0;
+        self.age_samples = 0;
+        self.choking = false;
+        self.choke_env = 1.0;
+        self.choke_step = 1.0 / (0.008 * host_rate).max(1.0);
         self.active = true;
     }
 
@@ -885,7 +971,12 @@ impl Voice {
             return;
         }
 
-        if audible && self.mute_env == 1.0 && self.attack_left == 0 {
+        if audible
+            && self.mute_env == 1.0
+            && self.attack_left == 0
+            && !self.choking
+            && self.punch_env == 0.0
+        {
             let decay = self.decay;
             let env_end = self.env * decay.powi(n as i32);
             if env_end >= 0.0008 {
@@ -910,9 +1001,10 @@ impl Voice {
 
                 if min_pos >= low_bound && max_pos <= high_bound {
                     let sign = if self.reverse { -1.0f32 } else { 1.0f32 };
-                    let gl = self.gain * 0.48 * self.pan_l * sign;
-                    let gr = self.gain * 0.48 * self.pan_r * sign;
+                    let gl = self.gain * VOICE_GAIN_SCALE * self.pan_l * sign;
+                    let gr = self.gain * VOICE_GAIN_SCALE * self.pan_r * sign;
                     let frac0 = self.pos - self.pos.floor();
+                    let hp_a = self.hp_a;
 
                     // Unpitched 1:1 fast path (forward or ping-pong reverse; no Catmull-Rom).
                     if (inc - 1.0).abs() <= 1.0e-4 && frac0 <= 1.0e-5 {
@@ -922,7 +1014,7 @@ impl Voice {
                             let idx0 = self.pos as usize;
                             let sl = &audio.left[idx0..idx0 + n];
                             let sr = &audio.right[idx0..idx0 + n];
-                            if self.lp_a == 1.0 {
+                            if self.lp_a == 1.0 && hp_a == 0.0 {
                                 for i in 0..n {
                                     env_l *= decay;
                                     env_r *= decay;
@@ -936,14 +1028,22 @@ impl Voice {
                                 let lp_b = 1.0 - lp_a;
                                 let mut lp_l = self.lp_l;
                                 let mut lp_r = self.lp_r;
+                                let mut hp_l = self.hp_l;
+                                let mut hp_r = self.hp_r;
                                 for i in 0..n {
                                     env_l *= decay;
                                     env_r *= decay;
-                                    lp_l = lp_a * sl[i] + lp_b * lp_l;
-                                    lp_r = lp_a * sr[i] + lp_b * lp_r;
+                                    let xl = sl[i];
+                                    let xr = sr[i];
+                                    hp_l += hp_a * (xl - hp_l);
+                                    hp_r += hp_a * (xr - hp_r);
+                                    lp_l = lp_a * (xl - hp_l) + lp_b * lp_l;
+                                    lp_r = lp_a * (xr - hp_r) + lp_b * lp_r;
                                     dst_l[i] += lp_l * env_l;
                                     dst_r[i] += lp_r * env_r;
                                 }
+                                self.hp_l = if hp_l.abs() < 1.0e-20 { 0.0 } else { hp_l };
+                                self.hp_r = if hp_r.abs() < 1.0e-20 { 0.0 } else { hp_r };
                                 self.lp_l = if lp_l.abs() < 1.0e-20 { 0.0 } else { lp_l };
                                 self.lp_r = if lp_r.abs() < 1.0e-20 { 0.0 } else { lp_r };
                             }
@@ -952,7 +1052,7 @@ impl Voice {
                             let idx_lo = idx_hi + 1 - n;
                             let sl = &audio.left[idx_lo..idx_hi + 1];
                             let sr = &audio.right[idx_lo..idx_hi + 1];
-                            if self.lp_a == 1.0 {
+                            if self.lp_a == 1.0 && hp_a == 0.0 {
                                 for i in 0..n {
                                     env_l *= decay;
                                     env_r *= decay;
@@ -967,23 +1067,32 @@ impl Voice {
                                 let lp_b = 1.0 - lp_a;
                                 let mut lp_l = self.lp_l;
                                 let mut lp_r = self.lp_r;
-                                // Note: for reverse with lowpass, sign is applied to input
+                                let mut hp_l = self.hp_l;
+                                let mut hp_r = self.hp_r;
+                                // Note: for reverse with filters, sign is applied to input
                                 // before the filter, so env_l/env_r use unsigned gain.
-                                let mut uenv_l = self.env * (self.gain * 0.48 * self.pan_l);
-                                let mut uenv_r = self.env * (self.gain * 0.48 * self.pan_r);
+                                let mut uenv_l = self.env * (self.gain * VOICE_GAIN_SCALE * self.pan_l);
+                                let mut uenv_r = self.env * (self.gain * VOICE_GAIN_SCALE * self.pan_r);
                                 for i in 0..n {
                                     uenv_l *= decay;
                                     uenv_r *= decay;
                                     let j = n - 1 - i;
-                                    lp_l = lp_b * lp_l - lp_a * sl[j];
-                                    lp_r = lp_b * lp_r - lp_a * sr[j];
+                                    let xl = -sl[j];
+                                    let xr = -sr[j];
+                                    hp_l += hp_a * (xl - hp_l);
+                                    hp_r += hp_a * (xr - hp_r);
+                                    lp_l = lp_b * lp_l + lp_a * (xl - hp_l);
+                                    lp_r = lp_b * lp_r + lp_a * (xr - hp_r);
                                     dst_l[i] += lp_l * uenv_l;
                                     dst_r[i] += lp_r * uenv_r;
                                 }
+                                self.hp_l = if hp_l.abs() < 1.0e-20 { 0.0 } else { hp_l };
+                                self.hp_r = if hp_r.abs() < 1.0e-20 { 0.0 } else { hp_r };
                                 self.lp_l = if lp_l.abs() < 1.0e-20 { 0.0 } else { lp_l };
                                 self.lp_r = if lp_r.abs() < 1.0e-20 { 0.0 } else { lp_r };
                             }
                         }
+                        self.age_samples = self.age_samples.saturating_add(n as u32);
                         self.env = env_end;
                         self.pos = pos_next;
                         return;
@@ -999,7 +1108,7 @@ impl Voice {
                     let sr = &audio.right[base_idx..end_idx];
                     let mut pos_fp = ((self.pos - base_idx as f64) * SCALE_FP) as u64;
                     let step_fp = (step * SCALE_FP).round() as i64;
-                    if self.lp_a == 1.0 {
+                    if self.lp_a == 1.0 && hp_a == 0.0 {
                         let mut env_l = self.env * gl;
                         let mut env_r = self.env * gr;
                         let mut last_l = self.lp_l;
@@ -1021,26 +1130,34 @@ impl Voice {
                     } else {
                         let lp_a = self.lp_a;
                         let lp_b = 1.0 - lp_a;
-                        let lp_a_signed = lp_a * sign;
                         let mut lp_l = self.lp_l;
                         let mut lp_r = self.lp_r;
-                        let mut env_l = self.env * (self.gain * 0.48 * self.pan_l);
-                        let mut env_r = self.env * (self.gain * 0.48 * self.pan_r);
+                        let mut hp_l = self.hp_l;
+                        let mut hp_r = self.hp_r;
+                        let mut env_l = self.env * (self.gain * VOICE_GAIN_SCALE * self.pan_l);
+                        let mut env_r = self.env * (self.gain * VOICE_GAIN_SCALE * self.pan_r);
                         for i in 0..n {
                             let rel = (pos_fp >> 32) as usize;
                             let t = (pos_fp as u32) as f32 * INV_FP;
                             pos_fp = pos_fp.wrapping_add_signed(step_fp);
                             let (l, r) = catmull_rom_stereo_interior(sl, sr, rel, t);
+                            let xl = l * sign;
+                            let xr = r * sign;
                             env_l *= decay;
                             env_r *= decay;
-                            lp_l = lp_a_signed * l + lp_b * lp_l;
-                            lp_r = lp_a_signed * r + lp_b * lp_r;
+                            hp_l += hp_a * (xl - hp_l);
+                            hp_r += hp_a * (xr - hp_r);
+                            lp_l = lp_a * (xl - hp_l) + lp_b * lp_l;
+                            lp_r = lp_a * (xr - hp_r) + lp_b * lp_r;
                             dst_l[i] += lp_l * env_l;
                             dst_r[i] += lp_r * env_r;
                         }
+                        self.hp_l = if hp_l.abs() < 1.0e-20 { 0.0 } else { hp_l };
+                        self.hp_r = if hp_r.abs() < 1.0e-20 { 0.0 } else { hp_r };
                         self.lp_l = if lp_l.abs() < 1.0e-20 { 0.0 } else { lp_l };
                         self.lp_r = if lp_r.abs() < 1.0e-20 { 0.0 } else { lp_r };
                     }
+                    self.age_samples = self.age_samples.saturating_add(n as u32);
                     self.env = env_end;
                     self.pos = pos_next;
                     return;
@@ -1139,15 +1256,48 @@ impl Voice {
             }
         }
 
+        self.age_samples = self.age_samples.saturating_add(1);
         if self.attack_left > 0 {
             self.attack_left -= 1;
-            self.env = 1.0 - self.attack_left as f32 / ATTACK_SAMPLES as f32;
+            self.env = 1.0 - self.attack_left as f32 / self.attack_len as f32;
         } else {
             self.env *= self.decay;
             if self.env < 0.0008 {
                 self.active = false;
                 return (0.0, 0.0);
             }
+        }
+
+        let punch = if self.punch_env > 0.0 {
+            let p = self.punch_env;
+            self.punch_env *= self.punch_decay;
+            if self.punch_env < 1.0e-4 {
+                self.punch_env = 0.0;
+            }
+            1.0 + p
+        } else {
+            1.0
+        };
+
+        if self.choking {
+            self.choke_env = (self.choke_env - self.choke_step).max(0.0);
+            if self.choke_env == 0.0 {
+                self.active = false;
+                return (0.0, 0.0);
+            }
+        }
+
+        if self.hp_a > 0.0 {
+            self.hp_l += self.hp_a * (left - self.hp_l);
+            self.hp_r += self.hp_a * (right - self.hp_r);
+            if self.hp_l.abs() < 1.0e-20 {
+                self.hp_l = 0.0;
+            }
+            if self.hp_r.abs() < 1.0e-20 {
+                self.hp_r = 0.0;
+            }
+            left -= self.hp_l;
+            right -= self.hp_r;
         }
 
         self.lp_l += self.lp_a * (left - self.lp_l);
@@ -1159,7 +1309,7 @@ impl Voice {
             self.lp_r = 0.0;
         }
 
-        let level = self.env * boundary_fade * self.gain * 0.48;
+        let level = self.env * punch * self.choke_env * boundary_fade * self.gain * VOICE_GAIN_SCALE;
         (
             self.lp_l * level * self.pan_l,
             self.lp_r * level * self.pan_r,
@@ -1663,12 +1813,14 @@ mod tests {
             start: 0,
             end: 4_000,
             norm_gain: 1.0,
+            lufs: -14.0,
         });
         assert!(pattern.lanes[0].push_slot(crate::score::SliceSlot {
             slice: 1,
             start: 4_000,
             end: 8_000,
             norm_gain: 1.0,
+            lufs: -14.0,
         }));
         pattern.lanes[0].velocity[0] = 1.0;
         pattern.lanes[0].velocity[1] = 1.0;
@@ -1723,6 +1875,7 @@ mod tests {
             start: 0,
             end: 960,
             norm_gain: 1.0,
+            lufs: -14.0,
         });
         pattern.lanes[0].decay = 0.1;
         pattern.lanes[0].velocity[0] = 1.0;
@@ -1784,6 +1937,7 @@ mod tests {
             start: 0,
             end: len,
             norm_gain: 1.0,
+            lufs: -14.0,
         });
         pattern.lanes[0].decay = 0.65;
         pattern.lanes[0].velocity[0] = 1.0;
@@ -1833,12 +1987,14 @@ mod tests {
             start: 2_000,
             end: 6_000,
             norm_gain: 1.0,
+            lufs: -14.0,
         });
         assert!(pattern.lanes[0].push_slot(crate::score::SliceSlot {
             slice: 1,
             start: 12_000,
             end: 16_000,
             norm_gain: 1.0,
+            lufs: -14.0,
         }));
         pattern.lanes[0].velocity[0] = 1.0;
         pattern.lanes[0].velocity[1] = 1.0;
@@ -1903,6 +2059,7 @@ mod tests {
             start: 2_000,
             end: 3_920,
             norm_gain: 1.0,
+            lufs: -14.0,
         });
         pattern.lanes[0].decay = 0.85;
         pattern.lanes[0].velocity[0] = 1.0;
@@ -1972,6 +2129,7 @@ mod tests {
                     start: lane * 20_000,
                     end: lane * 20_000 + 18_000,
                     norm_gain: 1.0,
+                    lufs: -14.0,
                 });
                 pattern.lanes[lane].pitch = pitch;
                 pattern.lanes[lane].tone = tone;

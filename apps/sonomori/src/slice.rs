@@ -19,7 +19,13 @@ const _: () = assert!(SENSITIVITY_BUCKETS > 1);
 
 pub struct OnsetAnalysis {
     hop: usize,
+    /// Per-hop peak loudness-weighted dual-envelope transient score.
     flux: Vec<f32>,
+    /// Sample-accurate attack start for each hop's strongest transient
+    /// (backtracked up to 30 ms to the onset rise, matching Life's cWaveSplicer).
+    attack_sample: Vec<usize>,
+    /// Peak absolute amplitude per hop, used for 20 ms peak priority in min-gap pruning.
+    peak: Vec<f32>,
     /// RMS of each hop. Kept so slice edges can drop leading and trailing silence
     /// without scanning the file a second time.
     energy: Vec<f32>,
@@ -29,6 +35,7 @@ pub struct OnsetAnalysis {
 struct Onset {
     sample: usize,
     score: f32,
+    peak_20ms: f32,
 }
 
 pub fn sensitivity_bucket(sensitivity: f32) -> usize {
@@ -47,28 +54,110 @@ pub fn analyze(mono: &[f32], sample_rate: f32) -> OnsetAnalysis {
         return OnsetAnalysis {
             hop,
             flux: Vec::new(),
+            attack_sample: Vec::new(),
+            peak: Vec::new(),
             energy: Vec::new(),
         };
     }
 
+    let rate = sample_rate.max(1.0);
     let frames = mono.len() / hop;
     let mut energy = vec![0.0f32; frames];
-    for (index, bin) in energy.iter_mut().enumerate() {
-        let start = index * hop;
-        let end = (start + hop).min(mono.len());
-        let mut sum = 0.0f32;
-        for sample in &mono[start..end] {
-            sum += sample * sample;
-        }
-        *bin = (sum / (end - start) as f32).sqrt();
-    }
-
+    let mut peak = vec![0.0f32; frames];
     let mut flux = vec![0.0f32; frames];
-    for index in 1..frames {
-        flux[index] = (energy[index] - energy[index - 1]).max(0.0);
+    let mut attack_sample = vec![0usize; frames];
+
+    // Chamberlin 2-pole SVF high-pass pre-filter + dual-envelope ratio ODF
+    // matching Life's `cWaveSplicer::processAudio` (0x1004abf38).
+    let fc = 140.0f32.min(rate * 0.2);
+    let svf_f = 2.0 * (std::f32::consts::PI * fc / rate).sin();
+    let svf_q = 1.414_213_5f32.min(2.0 - svf_f);
+    let mut lp = 0.0f32;
+    let mut bp = 0.0f32;
+
+    let a_fast = (-1.0 / (0.0025 * rate)).exp();
+    let a_slow = (-1.0 / (0.055 * rate)).exp();
+    let one_m_fast = 1.0 - a_fast;
+    let one_m_slow = 1.0 - a_slow;
+    let mut e_fast = 1.0e-4f32;
+    let mut e_slow = 1.0e-4f32;
+
+    let mut gate = 0.0f32;
+    let gate_decay = 0.998f32.powf(44_100.0 / rate);
+    let backtrack_max = (0.030 * rate) as usize;
+    let mut prev_wodf = 0.0f32;
+    let mut attack_start = 0usize;
+
+    for h in 0..frames {
+        let start = h * hop;
+        let end = (start + hop).min(mono.len());
+        let mut sum_sq = 0.0f32;
+        let mut hop_peak = 0.0f32;
+        let mut best_wodf = 0.0f32;
+        let mut best_sample = start;
+
+        for (offset, &x) in mono[start..end].iter().enumerate() {
+            let n = start + offset;
+            sum_sq += x * x;
+            let ax = x.abs();
+            if ax > hop_peak {
+                hop_peak = ax;
+            }
+
+            // Chamberlin SVF HPF
+            lp += svf_f * bp;
+            let hp = x - svf_q * bp - lp;
+            bp += svf_f * hp;
+            if lp.abs() < 1.0e-18 {
+                lp = 0.0;
+            }
+            if bp.abs() < 1.0e-18 {
+                bp = 0.0;
+            }
+
+            let rect = hp.abs() + 1.0e-5;
+            e_fast = one_m_fast * rect + a_fast * e_fast;
+            e_slow = one_m_slow * rect + a_slow * e_slow;
+            let odf = (e_fast / e_slow.max(1.0e-6)).sqrt() - 1.0;
+
+            gate = rect.max(gate * gate_decay);
+            if gate < 1.0e-5 {
+                gate = 0.0;
+            }
+
+            let db = (20.0 * gate.max(1.0e-5).log10()).max(-50.0);
+            let loudness_weight = ((db + 50.0) / 50.0).min(1.2);
+            let wodf = odf.max(0.0) * 0.25 * loudness_weight;
+
+            // Track upward crossing of -45 dB (0.005623) as candidate attack start.
+            if wodf > 0.005_623 && prev_wodf <= 0.005_623 {
+                attack_start = n;
+            }
+            prev_wodf = wodf;
+
+            if gate > 0.01 && wodf > best_wodf {
+                best_wodf = wodf;
+                best_sample = if n.saturating_sub(attack_start) < backtrack_max {
+                    attack_start
+                } else {
+                    n
+                };
+            }
+        }
+
+        energy[h] = (sum_sq / (end - start) as f32).sqrt();
+        peak[h] = hop_peak;
+        flux[h] = best_wodf;
+        attack_sample[h] = best_sample;
     }
 
-    OnsetAnalysis { hop, flux, energy }
+    OnsetAnalysis {
+        hop,
+        flux,
+        attack_sample,
+        peak,
+        energy,
+    }
 }
 
 /// Slice boundaries as half-open sample ranges `[start, end)`.
@@ -113,19 +202,37 @@ fn onset_spans(
         prefix[index + 1] = prefix[index] + value;
     }
 
-    let multiplier = 3.4 - sensitivity * 2.6;
+    let multiplier = 3.2 - sensitivity * 2.2;
     let min_gap_samples = ((0.20 - sensitivity * 0.15).max(0.035) * sample_rate) as usize;
     let min_gap_frames = (min_gap_samples / hop).max(1);
     let local = ((0.18 * sample_rate) as usize / hop).clamp(4, 64);
-    let floor = 0.004 * (1.15 - sensitivity);
+    let peak_window_hops = ((0.020 * sample_rate) as usize / hop).max(1);
+    // Use the 99th-percentile flux (ignoring the first 50 ms fade-in) rather than the
+    // global max so a single startup spike on a smooth/tonal sample never wipes out
+    // all internal onsets and collapses to the 8-slice fallback.
+    let skip_start = ((0.050 * sample_rate) as usize / hop).min(frames.saturating_sub(1));
+    let mut non_zero: Vec<f32> = flux[skip_start..]
+        .iter()
+        .copied()
+        .filter(|&v| v > 1.0e-5)
+        .collect();
+    let p99_flux = if non_zero.is_empty() {
+        0.0
+    } else {
+        let idx = ((non_zero.len() - 1) as f32 * 0.99) as usize;
+        let (_, nth, _) = non_zero.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+        *nth
+    };
+    let floor = (0.005 * (1.15 - sensitivity)).max(p99_flux * (1.0 - sensitivity).powf(1.3) * 1.15);
 
     let mut onsets = vec![Onset {
         sample: 0,
         score: f32::MAX,
+        peak_20ms: f32::MAX,
     }];
     let mut last_frame = 0isize;
 
-    for index in 2..frames.saturating_sub(1) {
+    for index in 1..frames.saturating_sub(1) {
         let is_peak = flux[index] >= flux[index - 1] && flux[index] >= flux[index + 1];
         if !is_peak {
             continue;
@@ -137,20 +244,33 @@ fn onset_spans(
         if flux[index] <= threshold {
             continue;
         }
-        // Inside the gap, the louder hit replaces the one already kept.
+        let peak_end = (index + peak_window_hops).min(analysis.peak.len());
+        let peak_20ms = analysis.peak[index..peak_end]
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        let candidate_sample = analysis.attack_sample[index];
+
+        // Inside the gap, the hit with the larger 20 ms peak amplitude replaces the previous one
+        // (matching Life's cWaveSplicer Pass 2 min-gap pruning).
         if index as isize - last_frame < min_gap_frames as isize {
             if let Some(last) = onsets.last_mut() {
-                if last.sample != 0 && flux[index] > last.score {
-                    last.sample = index * hop;
+                if last.sample != 0 && peak_20ms > last.peak_20ms {
+                    last.sample = candidate_sample;
                     last.score = flux[index];
+                    last.peak_20ms = peak_20ms;
                     last_frame = index as isize;
                 }
             }
             continue;
         }
+        if candidate_sample <= onsets.last().map(|o| o.sample).unwrap_or(0) {
+            continue;
+        }
         onsets.push(Onset {
-            sample: index * hop,
+            sample: candidate_sample,
             score: flux[index],
+            peak_20ms,
         });
         last_frame = index as isize;
     }

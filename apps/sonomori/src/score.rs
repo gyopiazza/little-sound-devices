@@ -58,6 +58,9 @@ pub struct SliceSlot {
     pub start: usize,
     pub end: usize,
     pub norm_gain: f32,
+    /// Perceptual short-term peak loudness in LUFS, used for velocity-to-slice
+    /// layer matching (Life's `MultiVelo`).
+    pub lufs: f32,
 }
 
 impl Default for SliceSlot {
@@ -67,6 +70,7 @@ impl Default for SliceSlot {
             start: 0,
             end: 0,
             norm_gain: 1.0,
+            lufs: -14.0,
         }
     }
 }
@@ -514,9 +518,61 @@ impl LanePattern {
                 start: self.start,
                 end: self.end,
                 norm_gain: self.norm_gain,
+                lufs: self.slots[0].lufs,
             }
         } else {
             self.slots[hit % count]
+        }
+    }
+
+    /// Velocity-matched slice selection (inspired by XLN Life's `MultiVelo` loudness
+    /// table): when a lane has multiple variation slices with distinct perceptual
+    /// loudness, loud hits favor louder/punchier slices and soft ghost hits favor
+    /// softer slices, while alternating via `hit` so consecutive equal-velocity hits
+    /// still vary organically.
+    pub fn slot_for_velocity(&self, velocity: f32, hit: usize) -> SliceSlot {
+        let count = usize::from(self.slot_count).min(MAX_LANE_SLICES);
+        if count <= 1 {
+            return self.slot_for_hit(hit);
+        }
+        let active = &self.slots[..count];
+        let mut min_lufs = f32::MAX;
+        let mut max_lufs = f32::MIN;
+        for s in active {
+            min_lufs = min_lufs.min(s.lufs);
+            max_lufs = max_lufs.max(s.lufs);
+        }
+        // If all slices in the lane have nearly identical loudness (< 2 dB spread),
+        // fall back to pure round-robin.
+        if max_lufs - min_lufs < 2.0 {
+            return active[hit % count];
+        }
+        let vel = velocity.clamp(0.0, 1.0);
+        // Map velocity^2 onto the lane's [min_lufs, max_lufs] span.
+        let target_lufs = min_lufs + (max_lufs - min_lufs) * (vel * vel);
+
+        // Pick the two closest slices to target_lufs and alternate between them
+        // using `hit` so repeated hits at the same velocity still feel alive.
+        let mut best_idx = 0usize;
+        let mut best_dist = f32::MAX;
+        let mut second_idx = 0usize;
+        let mut second_dist = f32::MAX;
+        for (i, s) in active.iter().enumerate() {
+            let d = (s.lufs - target_lufs).abs();
+            if d < best_dist {
+                second_idx = best_idx;
+                second_dist = best_dist;
+                best_idx = i;
+                best_dist = d;
+            } else if d < second_dist {
+                second_idx = i;
+                second_dist = d;
+            }
+        }
+        if count >= 2 && (hit & 1) == 1 && (second_dist - best_dist) < 6.0 {
+            active[second_idx]
+        } else {
+            active[best_idx]
         }
     }
 
@@ -1035,5 +1091,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn slot_for_velocity_matches_loudness_layers() {
+        let mut lane = LanePattern::default();
+        lane.set_primary(SliceSlot {
+            slice: 0,
+            start: 0,
+            end: 100,
+            norm_gain: 1.0,
+            lufs: -24.0,
+        });
+        assert!(lane.push_slot(SliceSlot {
+            slice: 1,
+            start: 100,
+            end: 200,
+            norm_gain: 1.0,
+            lufs: -16.0,
+        }));
+        assert!(lane.push_slot(SliceSlot {
+            slice: 2,
+            start: 200,
+            end: 300,
+            norm_gain: 1.0,
+            lufs: -8.0,
+        }));
+        assert_eq!(lane.slot_for_velocity(0.95, 0).slice, 2);
+        assert_eq!(lane.slot_for_velocity(0.20, 0).slice, 0);
     }
 }
