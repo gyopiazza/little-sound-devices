@@ -140,6 +140,7 @@ pub enum Breadth {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sense {
+    #[allow(dead_code)]
     Hover,
     Click,
 }
@@ -359,6 +360,11 @@ pub trait Surface: Sized {
     /// The next `canvas` is one pattern lane. `steps` is the grid length.
     /// A backend can move that lane's playhead without rebuilding the cells.
     fn animate_lane(&mut self, _steps: u16) {}
+
+    /// Hover description shown centered in the footer while the pointer is over
+    /// the next interactive control (button, knob, fader, stepper, segmented
+    /// toggle, or canvas).
+    fn hint(&mut self, _text: &'static str) {}
 
     fn canvas<'a, R>(
         &'a mut self,

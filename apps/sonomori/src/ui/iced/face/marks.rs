@@ -201,6 +201,8 @@ pub(super) struct Marks {
     fingerprint: u64,
     /// Uncached playhead. Present while this canvas was opened with `animate_*`.
     live: Option<Live>,
+    hint: Option<&'static str>,
+    hover_tag: u64,
 }
 
 #[derive(Default)]
@@ -213,6 +215,9 @@ pub(super) struct MarksState {
     hot_badge: Option<usize>,
     /// Click flash. It eases from above the hover lift down to the hover lift.
     flash: Option<Flash>,
+    /// Last hover hint published by this canvas, so we only emit a message when
+    /// the hovered region or badge hint changes.
+    published_hint: Option<&'static str>,
 }
 
 struct Flash {
@@ -235,6 +240,7 @@ const BADGE_FILL_HOT: Color = Color::rgba(236, 236, 240, 245);
 const BADGE_INK: Color = Color::rgb(220, 222, 228);
 const BADGE_INK_HOT: Color = Color::rgb(18, 19, 22);
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn marks_canvas(
     marks: Vec<Mark>,
     overlay: Option<Mark>,
@@ -242,6 +248,8 @@ pub(super) fn marks_canvas(
     id: Option<u32>,
     fingerprint: u64,
     live: Option<Live>,
+    hint: Option<&'static str>,
+    hover_tag: u64,
 ) -> canvas::Canvas<Marks, Message, Theme, Renderer> {
     iced::widget::canvas(Marks {
         marks,
@@ -250,7 +258,38 @@ pub(super) fn marks_canvas(
         id,
         fingerprint,
         live,
+        hint,
+        hover_tag,
     })
+}
+
+fn badge_hint(icon: BadgeIcon) -> &'static str {
+    match icon {
+        BadgeIcon::Lock => "Unlock Slice — Release this pinned slice so it can change",
+        BadgeIcon::Unlock => "Lock Slice — Pin this slice to its lane",
+        BadgeIcon::Exclude => "Exclude Slice — Remove this slice from the active selection",
+        BadgeIcon::Restore => "Restore Slice — Include this slice back in the active selection",
+    }
+}
+
+impl Marks {
+    fn resolve_hint(
+        &self,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+        hot_badge: Option<usize>,
+    ) -> Option<&'static str> {
+        if let Some(mark_index) = hot_badge
+            && let Some(Mark::Badge { icon, .. }) = self.marks.get(mark_index)
+        {
+            return Some(badge_hint(*icon));
+        }
+        if cursor.is_over(bounds) {
+            self.hint
+        } else {
+            None
+        }
+    }
 }
 
 impl canvas::Program<Message, Theme, Renderer> for Marks {
@@ -272,20 +311,43 @@ impl canvas::Program<Message, Theme, Renderer> for Marks {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => {
                 let (hover, hot_badge) =
                     pointer_target(&self.marks, self.virtual_w, content, cursor, state.hover);
-                if state.hover == hover && state.hot_badge == hot_badge {
-                    return None;
-                }
+                let hover_changed = state.hover != hover || state.hot_badge != hot_badge;
                 state.hover = hover;
                 state.hot_badge = hot_badge;
-                Some(canvas::Action::request_redraw())
+                let next_hint = self.resolve_hint(bounds, cursor, hot_badge);
+                if state.published_hint != next_hint {
+                    state.published_hint = next_hint;
+                    let msg = match next_hint {
+                        Some(hint) => Message::HoverEnter {
+                            tag: self.hover_tag,
+                            hint,
+                        },
+                        None => Message::HoverExit {
+                            tag: self.hover_tag,
+                        },
+                    };
+                    return Some(canvas::Action::publish(msg));
+                }
+                if hover_changed {
+                    Some(canvas::Action::request_redraw())
+                } else {
+                    None
+                }
             }
             iced::Event::Mouse(iced::mouse::Event::CursorLeft) => {
-                if state.hover.is_none() && state.hot_badge.is_none() {
-                    return None;
-                }
+                let had_hover = state.hover.is_some() || state.hot_badge.is_some();
                 state.hover = None;
                 state.hot_badge = None;
-                Some(canvas::Action::request_redraw())
+                if state.published_hint.take().is_some() {
+                    return Some(canvas::Action::publish(Message::HoverExit {
+                        tag: self.hover_tag,
+                    }));
+                }
+                if had_hover {
+                    Some(canvas::Action::request_redraw())
+                } else {
+                    None
+                }
             }
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
                 let inside = cursor

@@ -2,10 +2,15 @@
 //! glyphs record into the frame batch in `scene`, so a present does not prepare
 //! each one separately.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
+use nice_plug_iced::iced::advanced::graphics::text::Paragraph;
+use nice_plug_iced::iced::advanced::text::{self, Paragraph as _};
+use nice_plug_iced::iced::alignment::Vertical;
 use nice_plug_iced::iced::widget::canvas;
-use nice_plug_iced::iced::{self, Length, Rectangle, Renderer, Theme};
+use nice_plug_iced::iced::widget::text::{Alignment, LineHeight, Shaping};
+use nice_plug_iced::iced::{self, Length, Pixels, Rectangle, Renderer, Size, Theme};
 use ui::core::scene::{self, HAlign, VAlign};
 
 use crate::ui::Color;
@@ -50,21 +55,6 @@ pub(super) fn header(title: &str, meta: &str, size: f32, meta_size: f32) -> El<'
     .into()
 }
 
-pub(super) fn dock_header(title: &str, size: f32) -> El<'static> {
-    let height = (size * 1.35).ceil();
-    iced::widget::canvas(HeaderPlate {
-        title: title.to_owned(),
-        meta: String::new(),
-        size,
-        meta_size: size,
-        title_color: DOCK_MUTED_TEXT,
-        meta_color: DOCK_MUTED_TEXT,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(height))
-    .into()
-}
-
 pub(super) fn sample_title(title: &str, subtitle: &str) -> El<'static> {
     iced::widget::canvas(SampleTitlePlate {
         title: title.to_owned(),
@@ -92,6 +82,15 @@ pub(super) fn footer_bar(left: &str, center: &str, right: &str) -> El<'static> {
         left: left.to_owned(),
         center: center.to_owned(),
         right: right.to_owned(),
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(24.0))
+    .into()
+}
+
+pub(super) fn footer_hint(text: &str) -> El<'static> {
+    iced::widget::canvas(FooterHintPlate {
+        text: text.to_owned(),
     })
     .width(Length::Fill)
     .height(Length::Fixed(24.0))
@@ -229,17 +228,25 @@ struct SampleTitlePlate {
     subtitle: String,
 }
 
+#[derive(Default)]
+struct TruncateCache {
+    width_bits: u32,
+    source: String,
+    truncated: String,
+}
+
 impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
-    type State = ();
+    type State = RefCell<TruncateCache>;
 
     fn draw(
         &self,
-        _state: &(),
+        state: &RefCell<TruncateCache>,
         _renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
+        const SUBTITLE_SIZE: f32 = 12.5;
         scene::text(
             bounds.x,
             bounds.y + 7.0,
@@ -251,19 +258,74 @@ impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
             1.1,
             &self.title,
         );
+        let width_bits = bounds.width.to_bits();
+        let mut cache = state.borrow_mut();
+        if cache.width_bits != width_bits || cache.source != self.subtitle {
+            cache.width_bits = width_bits;
+            cache.source.clone_from(&self.subtitle);
+            cache.truncated = truncate_with_ellipsis(&self.subtitle, bounds.width, SUBTITLE_SIZE);
+        }
         scene::text(
             bounds.x,
             bounds.y + 21.0,
-            bounds.width,
-            12.5,
+            f32::INFINITY,
+            SUBTITLE_SIZE,
             ui_color(WARM_TEXT),
             HAlign::Left,
             VAlign::Middle,
             1.1,
-            &self.subtitle,
+            &cache.truncated,
         );
         Vec::new()
     }
+}
+
+fn measure_single_line_width(label: &str, text_size: f32) -> f32 {
+    if label.is_empty() {
+        return 0.0;
+    }
+    let paragraph = Paragraph::with_text(text::Text {
+        content: label,
+        bounds: Size::INFINITE,
+        size: Pixels(text_size),
+        line_height: LineHeight::Relative(1.1),
+        font: iced::Font::default(),
+        align_x: Alignment::Left,
+        align_y: Vertical::Center,
+        shaping: Shaping::Basic,
+        wrapping: text::Wrapping::None,
+    });
+    paragraph.min_width()
+}
+
+fn truncate_with_ellipsis(label: &str, max_width: f32, text_size: f32) -> String {
+    if label.is_empty() || max_width <= 0.0 {
+        return String::new();
+    }
+    if measure_single_line_width(label, text_size) <= max_width {
+        return label.to_owned();
+    }
+    const ELLIPSIS: &str = "...";
+    if measure_single_line_width(ELLIPSIS, text_size) >= max_width {
+        return ELLIPSIS.to_owned();
+    }
+    let boundaries: Vec<usize> = label.char_indices().map(|(i, _)| i).collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len();
+    let mut best = 0usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let end = boundaries[mid];
+        let prefix = label[..end].trim_end();
+        let candidate = format!("{prefix}{ELLIPSIS}");
+        if measure_single_line_width(&candidate, text_size) <= max_width {
+            best = end;
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    format!("{}{ELLIPSIS}", label[..best].trim_end())
 }
 
 struct FooterPlate {
@@ -323,6 +385,38 @@ impl canvas::Program<Message, Theme, Renderer> for FooterPlate {
                 VAlign::Middle,
                 1.2,
                 &self.right,
+            );
+        }
+        Vec::new()
+    }
+}
+
+struct FooterHintPlate {
+    text: String,
+}
+
+impl canvas::Program<Message, Theme, Renderer> for FooterHintPlate {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        _renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        if !self.text.is_empty() {
+            scene::text(
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+                bounds.width,
+                10.5,
+                ui_color(DOCK_TEXT),
+                HAlign::Center,
+                VAlign::Middle,
+                1.2,
+                &self.text,
             );
         }
         Vec::new()
@@ -652,5 +746,21 @@ mod tests {
 
         // Final 'I' vertical stem is filled.
         assert!(hit(logo, 187.5, 11.25));
+    }
+
+    #[test]
+    fn sample_name_truncates_with_ellipsis_to_fit_width() {
+        let short = "kick.wav";
+        assert_eq!(truncate_with_ellipsis(short, 200.0, 12.5), short);
+
+        let long = "very_long_vintage_drum_break_128bpm_stereo_master.wav";
+        let max_w = 120.0;
+        let out = truncate_with_ellipsis(long, max_w, 12.5);
+        assert!(out.ends_with("..."), "expected ellipsis, got {out:?}");
+        assert!(out.len() < long.len());
+        assert!(
+            measure_single_line_width(&out, 12.5) <= max_w,
+            "truncated {out:?} exceeded {max_w}px"
+        );
     }
 }

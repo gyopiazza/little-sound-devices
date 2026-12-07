@@ -33,6 +33,24 @@ pub(crate) fn lane_color(lane: Lane) -> Color {
     }
 }
 
+fn lane_mute_hint(lane: Lane) -> &'static str {
+    match lane {
+        Lane::Low => "Mute Low — Silence the Low lane",
+        Lane::Mid => "Mute Mid — Silence the Mid lane",
+        Lane::High => "Mute High — Silence the High lane",
+        Lane::Extra => "Mute Extra — Silence the Extra lane",
+    }
+}
+
+fn lane_solo_hint(lane: Lane) -> &'static str {
+    match lane {
+        Lane::Low => "Solo Low — Isolate the Low lane",
+        Lane::Mid => "Solo Mid — Isolate the Mid lane",
+        Lane::High => "Solo High — Isolate the High lane",
+        Lane::Extra => "Solo Extra — Isolate the Extra lane",
+    }
+}
+
 fn lane_name(lane: Lane) -> &'static str {
     match lane {
         Lane::Low => "Low",
@@ -485,7 +503,7 @@ impl SonomoriEditor {
             .as_ref()
             .map(|s| s.name.as_str())
             .filter(|n| !n.is_empty())
-            .unwrap_or("Drop audio or Import");
+            .unwrap_or("Drop audio or import");
         let mut request_import = false;
         let mut save_json = None;
         let mut request_pattern_load = false;
@@ -530,33 +548,47 @@ impl SonomoriEditor {
                 let audition = self.params.audition.value();
                 let playing = snapshot.clock.running(audition);
                 let icon = if playing { Icon::Stop } else { Icon::Play };
+                let play_hint = if snapshot.clock.host_playing {
+                    "Transport — Synced to host DAW playback"
+                } else if playing {
+                    "Stop — Stop auditioning the pattern (Space to toggle)"
+                } else {
+                    "Play — Audition the pattern (Space to toggle)"
+                };
+                ui.hint(play_hint);
                 if ui.button(Button::round_icon(icon).active(playing))
                     && !snapshot.clock.host_playing
                 {
                     set_bool(setter, &self.params.audition, !audition);
                 }
+                ui.hint("Import Audio — Load an audio file or drag & drop it onto the window");
                 if ui.button(Button::rect_icon(Icon::Import).enabled(!dialog)) {
                     request_import = true;
                 }
                 ui.sample_title("SAMPLE", sample_name);
 
+                ui.hint("Groove — Step through preset rhythm templates or Free generative mode");
                 groove_step = ui.inline_stepper(
                     &groove_label,
                     groove_val > 0,
                     groove_val < groove_max,
                 );
+                ui.hint("Randomize — Pick a new groove or seed and clear manual step edits");
                 if ui.button(Button::rect_icon(Icon::Randomize)) {
                     do_randomize = true;
                 }
+                ui.hint("Undo — Restore the previous groove and manual step edits");
                 if ui.button(Button::rect_icon(Icon::Undo).enabled(self.undo.is_some())) {
                     do_undo = true;
                 }
                 ui.header_meter(meter_norm, &meter_text);
             },
             |ui| {
+                ui.hint("Save Pattern — Export the current pattern and parameters to JSON");
                 if ui.dark_button(Button::rect_icon_text(Icon::Save, "Save").enabled(!dialog)) {
                     do_save = true;
                 }
+                ui.hint("Load Pattern — Import a saved pattern and parameters from JSON");
                 if ui.dark_button(Button::rect_icon_text(Icon::Load, "Load").enabled(!dialog)) {
                     request_pattern_load = true;
                 }
@@ -598,10 +630,7 @@ impl SonomoriEditor {
         }
 
         if request_import {
-            self.import_open = true;
-            ui.request_repaint();
-            open_import_dialog(self.import_tx.clone(), self.repaint.clone());
-            self.poll_import();
+            self.trigger_import(ui);
         }
         if let Some(json) = save_json {
             self.pattern_open = true;
@@ -650,11 +679,13 @@ impl SonomoriEditor {
                 Some(WaveClick::Preview(_)) | None => {}
             }
         } else {
-            ui.canvas(
+            let dialog = self.import_open || self.pattern_open;
+            ui.hint("Import Audio — Click here or drag & drop an audio file to load");
+            let clicked = ui.canvas(
                 Breadth::Fill,
                 WAVE_HEIGHT,
-                Sense::Hover,
-                |rect, painter, _| {
+                Sense::Click,
+                |rect, painter, click| {
                     let fill = if drag_hover {
                         WAVE_WELL.mix(WAVE_INK_ON, 0.14)
                     } else {
@@ -664,12 +695,23 @@ impl SonomoriEditor {
                     let (label, color) = if drag_hover {
                         ("Drop audio to import", WAVE_INK_ON)
                     } else {
-                        ("Drop an audio file or click Import", WAVE_PROMPT)
+                        ("Drop an audio file or click to import", WAVE_PROMPT)
                     };
                     painter.text_centered(rect.center(), label, 14.0, color);
+                    click.is_some()
                 },
             );
+            if clicked && !dialog {
+                self.trigger_import(ui);
+            }
         }
+    }
+
+    fn trigger_import(&mut self, ui: &mut impl Surface) {
+        self.import_open = true;
+        ui.request_repaint();
+        open_import_dialog(self.import_tx.clone(), self.repaint.clone());
+        self.poll_import();
     }
 
     pub(crate) fn paint_grid(&mut self, ui: &mut impl Surface, setter: &ParamSetter<'_>) {
@@ -683,10 +725,12 @@ impl SonomoriEditor {
             ui.row(|ui| {
                 ui.lane_tag(lane_color(lane), lane_name(lane), |ui| {
                     let muted = mix.is_muted(lane);
+                    ui.hint(lane_mute_hint(lane));
                     if ui.dark_button(Button::small_rect("M").active(muted)) {
                         set_bool(setter, self.params.lane_mute(lane), !muted);
                     }
                     let soloed = mix.is_soloed(lane);
+                    ui.hint(lane_solo_hint(lane));
                     if ui.dark_button(Button::small_rect("S").active(soloed)) {
                         set_bool(setter, self.params.lane_solo(lane), !soloed);
                     }
@@ -694,6 +738,7 @@ impl SonomoriEditor {
                 let audible = mix.is_audible(lane);
                 let shift = ui.shift_held();
                 ui.animate_lane(shown.steps as u16);
+                ui.hint("Click: velocity  ·  Shift+Click: flam  ·  Space: play");
                 ui.canvas(
                     Breadth::Fill,
                     LANE_HEIGHT,
@@ -784,9 +829,12 @@ impl SonomoriEditor {
         ui.deck_row(|ui| {
             ui.deck_section(3, "SLICE", &slice_meta, |ui| {
                 ui.row(|ui| {
+                    ui.hint("Position — Select which slices are assigned to lanes  ·  Drag to adjust, double-click to reset");
                     ui.hero_knob("Position", &params.slice_position, setter);
                     ui.col(|ui| {
+                        ui.hint("Sensitivity — Transient threshold for slicing  ·  Drag to adjust, double-click to reset");
                         ui.param_knob("Sensitivity", &params.sensitivity, setter);
+                        ui.hint("Shift — Rotate which slices are assigned to each lane");
                         shift_step = ui.stepper(
                             "Shift",
                             &shift_text,
@@ -800,11 +848,15 @@ impl SonomoriEditor {
             ui.deck_section(3, "GROOVE", &groove_meta, |ui| {
                 ui.col(|ui| {
                     ui.knob_row(|ui| {
+                        ui.hint("Density — Add or remove hits in the groove  ·  Drag to adjust, double-click to reset");
                         ui.param_knob("Density", &params.density, setter);
+                        ui.hint("Syncopation — Push hits onto off-beats or back to the grid  ·  Drag to adjust, double-click to reset");
                         ui.param_knob("Syncopation", &params.syncopation, setter);
                     });
                     ui.knob_row(|ui| {
+                        ui.hint("Symmetry — Balance repetition vs. contrast across the bar  ·  Drag to adjust, double-click to reset");
                         ui.param_knob("Symmetry", &params.symmetry, setter);
+                        ui.hint("Variation — Add rhythmic fills and alternate hits  ·  Drag to adjust, double-click to reset");
                         ui.param_knob("Variation", &params.pattern_var, setter);
                     });
                 });
@@ -817,14 +869,19 @@ impl SonomoriEditor {
                             let bpm = snapshot.clock.bpm;
                             let fraction = params.tempo.preview_normalized(bpm);
                             let readout = format_bpm(bpm);
+                            ui.hint("BPM — Tempo is synced to your host DAW");
                             ui.disabled_knob("BPM", fraction, &readout);
                         } else {
+                            ui.hint("BPM — Playback tempo  ·  Drag to adjust, double-click to reset");
                             ui.param_knob("BPM", &params.tempo, setter);
                         }
+                        ui.hint("Swing — Delay off-beat steps for a shuffled groove  ·  Drag to adjust, double-click to reset");
                         ui.param_knob("Swing", &params.swing, setter);
                     });
                     ui.row(|ui| {
+                        ui.hint("Bars — Set the pattern length to 1 or 2 bars");
                         bars_click = ui.segmented("Bars", &["1", "2"], bars_idx);
+                        ui.hint("Beat — Choose the time signature and step subdivision");
                         beat_step = ui.stepper(
                             "Beat",
                             beat_label,
@@ -837,10 +894,15 @@ impl SonomoriEditor {
 
             ui.deck_section(4, "SOUND", "", |ui| {
                 ui.fader_row(|ui| {
+                    ui.hint("Pitch — Transpose slice playback in semitones  ·  Drag to adjust, double-click to reset");
                     ui.param_fader("Pitch", &params.pitch, true, setter);
+                    ui.hint("Decay — Control the envelope length of each hit  ·  Drag to adjust, double-click to reset");
                     ui.param_fader("Decay", &params.decay, false, setter);
+                    ui.hint("Tone — Tilt filter shaping brightness and warmth  ·  Drag to adjust, double-click to reset");
                     ui.param_fader("Tone", &params.tone, false, setter);
+                    ui.hint("Sound Variation — Per-hit pitch, decay, and tone humanization  ·  Drag to adjust, double-click to reset");
                     ui.param_fader("Var", &params.sound_var, false, setter);
+                    ui.hint("Output — Master output gain  ·  Drag to adjust, double-click to reset");
                     ui.param_fader("Out", &params.output, false, setter);
                 });
             });
@@ -882,7 +944,7 @@ impl SonomoriEditor {
             beat_label,
             format_bpm(bpm)
         );
-        ui.footer(&left, &center, "Click: velocity  ·  Shift: flam  ·  Space: play");
+        ui.footer(&left, &center, "");
     }
 }
 
@@ -1102,6 +1164,7 @@ fn paint_waveform(
     drag_hover: bool,
 ) -> Option<WaveClick> {
     ui.animate_wave(sample.len() as u32);
+    ui.hint("Slice — Click to preview  ·  Hover top corners to lock or exclude");
     ui.canvas(
         Breadth::Fill,
         WAVE_HEIGHT,

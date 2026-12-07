@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use nice_plug::prelude::{Param, ParamSetter};
-use nice_plug_iced::iced::widget::{column, container, lazy, row};
+use nice_plug_iced::iced::widget::{column, container, lazy, mouse_area, row};
 use nice_plug_iced::iced::{
     self, Element, Length, PollSubNotifier, Renderer, Subscription, Task, Theme,
 };
@@ -117,6 +117,7 @@ struct Chrome {
     slots: RefCell<Vec<u64>>,
     slot_cursor: Cell<usize>,
     input_epoch: Cell<u64>,
+    hover: Cell<Option<(u64, &'static str)>>,
     #[cfg(test)]
     log: RefCell<LayoutLog>,
 }
@@ -132,6 +133,7 @@ pub(super) enum Message {
     },
     Resized,
     Mods(iced::keyboard::Modifiers),
+    WindowUnfocused,
     Space,
     /// The track used to publish this. Tests call [`slider::apply_slider`]
     /// directly, and the arm stays so that path still closes a gesture.
@@ -143,6 +145,14 @@ pub(super) enum Message {
         y: f32,
     },
     Knob(knob::Msg),
+    HoverEnter {
+        tag: u64,
+        hint: &'static str,
+    },
+    HoverExit {
+        tag: u64,
+    },
+    HoverClear,
 }
 
 #[cfg(test)]
@@ -234,6 +244,11 @@ impl Screen {
                 self.chrome.shift.set(mods.shift());
                 self.chrome.command.set(mods.command());
             }
+            Message::WindowUnfocused => {
+                self.chrome.shift.set(false);
+                self.chrome.command.set(false);
+                self.chrome.hover.set(None);
+            }
             Message::Space => {
                 if self.editor.borrow_mut().toggle_standalone_play() {
                     shell::request_repaint(&self.repaint);
@@ -256,6 +271,19 @@ impl Screen {
                 }
             }
             Message::Canvas { id, x, y } => self.chrome.canvas.set(Some((id, x, y))),
+            Message::HoverEnter { tag, hint } => {
+                self.chrome.hover.set(Some((tag, hint)));
+            }
+            Message::HoverExit { tag } => {
+                if let Some((current, _)) = self.chrome.hover.get()
+                    && current == tag
+                {
+                    self.chrome.hover.set(None);
+                }
+            }
+            Message::HoverClear => {
+                self.chrome.hover.set(None);
+            }
         }
         Task::none()
     }
@@ -288,7 +316,12 @@ impl Screen {
         // waveform, control deck, and footer cached on structural wakes.
         let top = lazy(key, |_| self.rebuild_top());
         let controls = lazy(key, |_| self.rebuild_controls());
-        let footer = lazy(key, |_| self.rebuild_footer());
+        let hover_key = self
+            .chrome
+            .hover
+            .get()
+            .map(|(tag, hint)| (tag, hint.as_ptr() as usize));
+        let footer = lazy((key, hover_key), |_| self.rebuild_footer());
         let pattern = self.with_editor(|editor, face| {
             if let Some(gui) = editor.gui() {
                 let setter = gui.param_setter();
@@ -296,23 +329,16 @@ impl Screen {
             }
         });
 
-        let pattern_dock = container(
-            column([
-                plate::dock_header("PATTERN", CARD_TITLE),
-                column(pattern).spacing(COLUMN_GAP).width(Length::Fill).into(),
-            ])
-            .spacing(COLUMN_GAP)
-            .width(Length::Fill),
-        )
-        .padding(iced::Padding {
-            top: 10.0,
-            right: 12.0,
-            bottom: 10.0,
-            left: 12.0,
-        })
-        .width(Length::Fill)
-        .height(Length::Shrink)
-        .style(dark_dock);
+        let pattern_dock = container(column(pattern).spacing(COLUMN_GAP).width(Length::Fill))
+            .padding(iced::Padding {
+                top: 10.0,
+                right: 12.0,
+                bottom: 10.0,
+                left: 12.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Shrink)
+            .style(dark_dock);
 
         let root = container(
             column([
@@ -351,16 +377,8 @@ impl Screen {
         let mut editor = self.editor.borrow_mut();
         let shared = editor.shared();
         let gui = editor.gui();
-        let mut toolbar = Face {
-            chrome: &self.chrome,
-            shared: shared.clone(),
-            children: Vec::new(),
-        };
-        let mut wave = Face {
-            chrome: &self.chrome,
-            shared,
-            children: Vec::new(),
-        };
+        let mut toolbar = Face::new(&self.chrome, shared.clone());
+        let mut wave = Face::new(&self.chrome, shared);
         if let Some(gui) = gui {
             let setter = gui.param_setter();
             editor.paint_toolbar(&mut toolbar, &setter);
@@ -387,11 +405,7 @@ impl Screen {
         let mut editor = self.editor.borrow_mut();
         let shared = editor.shared();
         let gui = editor.gui();
-        let mut face = Face {
-            chrome: &self.chrome,
-            shared,
-            children: Vec::new(),
-        };
+        let mut face = Face::new(&self.chrome, shared);
         if let Some(gui) = gui {
             let setter = gui.param_setter();
             editor.paint_controls(&mut face, &setter);
@@ -414,12 +428,12 @@ impl Screen {
     fn rebuild_footer(&self) -> El<'static> {
         let mut editor = self.editor.borrow_mut();
         let shared = editor.shared();
-        let mut face = Face {
-            chrome: &self.chrome,
-            shared,
-            children: Vec::new(),
-        };
-        editor.paint_footer(&mut face);
+        let mut face = Face::new(&self.chrome, shared);
+        if let Some((_, hint)) = self.chrome.hover.get() {
+            face.push(plate::footer_hint(hint));
+        } else {
+            editor.paint_footer(&mut face);
+        }
         container(column(face.children).width(Length::Fill))
             .padding(iced::Padding {
                 top: 0.0,
@@ -439,11 +453,7 @@ impl Screen {
     ) -> Vec<El<'static>> {
         let mut editor = self.editor.borrow_mut();
         let shared = editor.shared();
-        let mut face = Face {
-            chrome: &self.chrome,
-            shared,
-            children: Vec::new(),
-        };
+        let mut face = Face::new(&self.chrome, shared);
         body(&mut editor, &mut face);
         face.children
     }
@@ -560,9 +570,11 @@ fn on_event(
         }
         // The shell drops its modifier flags here and does not follow with
         // ModifiersChanged. The slider path reads these flags off chrome.
-        iced::Event::Window(iced::window::Event::Focused | iced::window::Event::Unfocused) => {
+        iced::Event::Window(iced::window::Event::Focused) => {
             Some(Message::Mods(iced::keyboard::Modifiers::empty()))
         }
+        iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::WindowUnfocused),
+        iced::Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::HoverClear),
         _ => None,
     }
 }
@@ -591,6 +603,7 @@ impl Chrome {
             slots: RefCell::new(Vec::new()),
             slot_cursor: Cell::new(0),
             input_epoch: Cell::new(0),
+            hover: Cell::new(None),
             #[cfg(test)]
             log: RefCell::new(LayoutLog::default()),
         }
@@ -709,11 +722,36 @@ struct Face<'a> {
     chrome: &'a Chrome,
     shared: Shared,
     children: Vec<El<'static>>,
+    pending_hint: Option<&'static str>,
 }
 
-impl Face<'_> {
+impl<'a> Face<'a> {
+    fn new(chrome: &'a Chrome, shared: Shared) -> Self {
+        Self {
+            chrome,
+            shared,
+            children: Vec::new(),
+            pending_hint: None,
+        }
+    }
+
     fn push(&mut self, child: impl Into<El<'static>>) {
         self.children.push(child.into());
+    }
+
+    fn push_interactive(&mut self, child: impl Into<El<'static>>) {
+        let el = child.into();
+        if let Some(hint) = self.pending_hint.take() {
+            let tag = hint.as_ptr() as u64;
+            self.children.push(
+                mouse_area(el)
+                    .on_enter(Message::HoverEnter { tag, hint })
+                    .on_exit(Message::HoverExit { tag })
+                    .into(),
+            );
+        } else {
+            self.children.push(el);
+        }
     }
 }
 
@@ -732,17 +770,9 @@ impl Surface for Face<'_> {
     }
 
     fn header_split(&mut self, left: impl FnOnce(&mut Self), right: impl FnOnce(&mut Self)) {
-        let mut left_face = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
+        let mut left_face = Face::new(self.chrome, self.shared.clone());
         left(&mut left_face);
-        let mut right_face = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
+        let mut right_face = Face::new(self.chrome, self.shared.clone());
         right(&mut right_face);
 
         let left_band = container(
@@ -802,11 +832,7 @@ impl Surface for Face<'_> {
     }
 
     fn lane_tag(&mut self, color: Color, name: &str, body: impl FnOnce(&mut Self)) {
-        let mut nested = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
+        let mut nested = Face::new(self.chrome, self.shared.clone());
         nested.push(plate::lane_tag(
             color,
             name,
@@ -843,11 +869,7 @@ impl Surface for Face<'_> {
     }
 
     fn row(&mut self, body: impl FnOnce(&mut Self)) {
-        let mut nested = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
+        let mut nested = Face::new(self.chrome, self.shared.clone());
         body(&mut nested);
         self.push(
             row(nested.children)
@@ -858,11 +880,7 @@ impl Surface for Face<'_> {
     }
 
     fn col(&mut self, body: impl FnOnce(&mut Self)) {
-        let mut nested = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
+        let mut nested = Face::new(self.chrome, self.shared.clone());
         body(&mut nested);
         self.push(
             column(nested.children)
@@ -873,11 +891,7 @@ impl Surface for Face<'_> {
     }
 
     fn deck_row(&mut self, body: impl FnOnce(&mut Self)) {
-        let mut nested = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
+        let mut nested = Face::new(self.chrome, self.shared.clone());
         body(&mut nested);
         let mut items: Vec<El<'static>> = Vec::with_capacity(nested.children.len() * 2);
         for (i, child) in nested.children.into_iter().enumerate() {
@@ -907,11 +921,7 @@ impl Surface for Face<'_> {
 
     fn deck_section(&mut self, portion: u16, title: &str, meta: &str, body: impl FnOnce(&mut Self)) {
         let before = self.chrome.control_count();
-        let mut nested = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
+        let mut nested = Face::new(self.chrome, self.shared.clone());
         body(&mut nested);
         let controls = self.chrome.control_count().saturating_sub(before);
         if controls > 0 {
@@ -946,11 +956,7 @@ impl Surface for Face<'_> {
     }
 
     fn knob_row(&mut self, body: impl FnOnce(&mut Self)) {
-        let mut nested = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
+        let mut nested = Face::new(self.chrome, self.shared.clone());
         body(&mut nested);
         self.push(
             row(nested.children)
@@ -961,11 +967,7 @@ impl Surface for Face<'_> {
     }
 
     fn fader_row(&mut self, body: impl FnOnce(&mut Self)) {
-        let mut nested = Face {
-            chrome: self.chrome,
-            shared: self.shared.clone(),
-            children: Vec::new(),
-        };
+        let mut nested = Face::new(self.chrome, self.shared.clone());
         body(&mut nested);
         self.push(
             row(nested.children)
@@ -980,7 +982,7 @@ impl Surface for Face<'_> {
         let fraction = param.modulated_normalized_value();
         let ptr = param.as_ptr();
         let readout = param.to_string();
-        self.push(SKIN.knob(
+        self.push_interactive(SKIN.knob(
             fraction,
             readout,
             label,
@@ -995,7 +997,7 @@ impl Surface for Face<'_> {
         let fraction = param.modulated_normalized_value();
         let ptr = param.as_ptr();
         let readout = param.to_string();
-        self.push(SKIN.knob(
+        self.push_interactive(SKIN.knob(
             fraction,
             readout,
             label,
@@ -1016,7 +1018,7 @@ impl Surface for Face<'_> {
         let fraction = param.modulated_normalized_value();
         let ptr = param.as_ptr();
         let readout = param.to_string();
-        self.push(
+        self.push_interactive(
             SKIN.fader(fraction, readout, label, FADER_HEIGHT, move |gesture| {
                 Message::Knob(knob::Msg { ptr, gesture })
             })
@@ -1040,7 +1042,7 @@ impl Surface for Face<'_> {
             .width(Length::Shrink)
             .align_y(iced::alignment::Vertical::Center);
         let caption = plate::centered_label(label, 11.0, WARM_MUTED, Length::Fill);
-        self.push(
+        self.push_interactive(
             column([pill.into(), caption])
                 .spacing(4.0)
                 .width(Length::Fill)
@@ -1060,7 +1062,7 @@ impl Surface for Face<'_> {
             delta += 1;
         }
         let readout = plate::centered_label(value, 11.5, WARM_TEXT, Length::Fixed(64.0));
-        self.push(
+        self.push_interactive(
             row([dec_btn.0, readout, inc_btn.0])
                 .spacing(2.0)
                 .width(Length::Shrink)
@@ -1085,7 +1087,7 @@ impl Surface for Face<'_> {
             .width(Length::Shrink)
             .align_y(iced::alignment::Vertical::Center);
         let caption = plate::centered_label(label, 11.0, WARM_MUTED, Length::Fill);
-        self.push(
+        self.push_interactive(
             column([bar.into(), caption])
                 .spacing(4.0)
                 .width(Length::Fill)
@@ -1096,7 +1098,7 @@ impl Surface for Face<'_> {
 
     fn disabled_knob(&mut self, label: &str, fraction: f32, readout: &str) {
         self.chrome.note_knob();
-        self.push(SKIN.knob_variant(
+        self.push_interactive(SKIN.knob_variant(
             fraction,
             readout.to_owned(),
             label,
@@ -1117,6 +1119,10 @@ impl Surface for Face<'_> {
 
     fn animate_lane(&mut self, steps: u16) {
         self.chrome.pending_lane.set(Some(steps));
+    }
+
+    fn hint(&mut self, text: &'static str) {
+        self.pending_hint = Some(text);
     }
 
     fn canvas<'a, R>(
@@ -1164,7 +1170,22 @@ impl Surface for Face<'_> {
         } else {
             None
         };
-        let mut widget = marks_canvas(marks, overlay, virtual_w, id, fingerprint, live);
+        let hint = self.pending_hint.take();
+        let hover_tag = match &live {
+            Some(Live::Lane { index, .. }) => 0x1000 + u64::from(*index),
+            Some(Live::Wave { .. }) => 0x2000,
+            None => hint.map_or(0, |h| h.as_ptr() as u64),
+        };
+        let mut widget = marks_canvas(
+            marks,
+            overlay,
+            virtual_w,
+            id,
+            fingerprint,
+            live,
+            hint,
+            hover_tag,
+        );
         widget = match breadth {
             Breadth::Fixed(width) => widget.width(Length::Fixed(width)),
             Breadth::Fill => widget.width(Length::Fill),
@@ -1216,7 +1237,7 @@ impl Face<'_> {
 
     fn push_button(&mut self, spec: Button<'_>, dark: bool) -> bool {
         let (el, pressed) = self.make_button(spec, dark);
-        self.push(el);
+        self.push_interactive(el);
         pressed
     }
 
@@ -1345,11 +1366,7 @@ mod tests {
         chrome.begin_frame();
         let shared = editor.shared();
         let gui = editor.gui();
-        let mut face = super::Face {
-            chrome,
-            shared,
-            children: Vec::new(),
-        };
+        let mut face = super::Face::new(chrome, shared);
         if let Some(gui) = gui {
             let setter = gui.param_setter();
             editor.show(&mut face, &setter);
@@ -1500,7 +1517,7 @@ mod tests {
             + super::kit::CAPTION_LINE * 2.0
             + super::kit::CAPTION_GAP * 2.0;
         let deck = deck_2rows.max(deck_faders);
-        let dock = 20.0 + deck_header + super::COLUMN_GAP + 4.0 * editor::LANE_HEIGHT + gaps(3);
+        let dock = 20.0 + 4.0 * editor::LANE_HEIGHT + gaps(3);
         let footer = super::FOOTER_HEIGHT;
         let total = header + wave + deck + dock + footer;
         let limit = crate::MIN_WINDOW_SIZE.height;

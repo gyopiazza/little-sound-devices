@@ -30,7 +30,7 @@ Run from the workspace root:
 - **Shared `ui` crate vs. Sonomori face**:
   - Reusable chrome widgets, design tokens, `SceneRoot`, `OverlayHost`, macOS file drop, standalone Spacebar monitor, SVG path parser, and parameter gesture helpers live in `crates/ui` (`ui::core` and `ui::kit`). Do not duplicate them back into `apps/sonomori`.
   - `src/ui/iced/face/` maps Sonomori's `Surface` onto `ui::kit` and `ui::core`, defines Sonomori's SVG icon table (`icons.rs`), and wires `SonomoriOverlay` (`OverlaySource` in `motion.rs`) to `Shared` atomics.
-- **Window**: `960×660` logical (minimum `760×660`, see `src/lib.rs`) at native display scale with antialiasing enabled.
+- **Window**: `960×638` logical (minimum `760×638`, see `src/lib.rs`) at native display scale with antialiasing enabled.
 
 ## Audio Thread
 
