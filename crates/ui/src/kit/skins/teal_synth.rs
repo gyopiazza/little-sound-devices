@@ -4,30 +4,30 @@ use nice_plug_iced::iced::widget::canvas::{self, LineCap, Path, Stroke};
 use nice_plug_iced::iced::{Color, Point, Radians, Size};
 
 use crate::kit::knob::{SWEEP, SWEEP_START};
-use crate::kit::themes::teal_synth;
-use crate::kit::{KnobPaintState, Skin, Theme, button, knob, panel, ring_fader_painter};
+use crate::kit::tokens::teal_synth;
+use crate::kit::{KnobPaintState, Skin, Tokens, button, knob, panel, ring_fader_painter};
 
 use super::SkinPreset;
 
-pub fn flat_panel_style(theme: &Theme) -> panel::Style {
+pub fn flat_panel_style(tokens: &Tokens) -> panel::Style {
     panel::Style {
         stroke_width: 0.0,
-        ..panel::default_style(theme)
+        ..panel::default_style(tokens)
     }
 }
 
-pub fn synth_button_style(theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::default_style(theme, status);
+pub fn synth_button_style(tokens: &Tokens, status: button::Status) -> button::Style {
+    let base = button::default_style(tokens, status);
     match status {
         button::Status::Active => button::Style {
-            edge: theme.palette.accent,
-            active_content: theme.palette.accent,
+            edge: tokens.palette.accent,
+            active_content: tokens.palette.accent,
             ..base
         },
         button::Status::Hovered => button::Style {
             edge: Color {
                 a: 0.75,
-                ..theme.palette.accent
+                ..tokens.palette.accent
             },
             ..base
         },
@@ -41,7 +41,7 @@ pub fn flat_arc_knob_painter(
     frame: &mut canvas::Frame,
     _bounds: Size,
     state: KnobPaintState,
-    _theme: &Theme,
+    _tokens: &Tokens,
     style: knob::Style,
 ) {
     let metrics = state.metrics;
@@ -116,7 +116,7 @@ pub fn flat_arc_knob_painter(
 }
 
 pub const SKIN: Skin = Skin {
-    theme: teal_synth::THEME,
+    tokens: teal_synth::TOKENS,
     panel_style: flat_panel_style,
     button_style: synth_button_style,
     knob_style: knob::default_style,

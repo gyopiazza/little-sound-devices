@@ -28,7 +28,7 @@ Run from the workspace root:
 
 - **UI backend seam (`src/ui/seam.rs`)**: Code outside `src/ui/` — plus `src/ui/face.rs` — must not reference `iced` (enforced by unit test). Product UI code (`src/editor.rs`) talks only through the `Surface` trait in `src/ui/face.rs`. Backend selection lives in `src/ui/ui.rs` and `build.rs`.
 - **Shared `ui` crate vs. Sonomori face**:
-  - Reusable chrome widgets, tokens/themes, `SceneRoot`, `OverlayHost`, macOS file drop, standalone Spacebar monitor, SVG path parser, and parameter gesture helpers live in `crates/ui` (`ui::core` and `ui::kit`). Do not duplicate them back into `apps/sonomori`.
+  - Reusable chrome widgets, design tokens, `SceneRoot`, `OverlayHost`, macOS file drop, standalone Spacebar monitor, SVG path parser, and parameter gesture helpers live in `crates/ui` (`ui::core` and `ui::kit`). Do not duplicate them back into `apps/sonomori`.
   - `src/ui/iced/face/` maps Sonomori's `Surface` onto `ui::kit` and `ui::core`, defines Sonomori's SVG icon table (`icons.rs`), and wires `SonomoriOverlay` (`OverlaySource` in `motion.rs`) to `Shared` atomics.
 - **Window**: `960×660` logical (minimum `760×660`, see `src/lib.rs`) at native display scale with antialiasing enabled.
 

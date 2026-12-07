@@ -9,9 +9,9 @@ use nice_plug_iced::iced::border::Radius;
 use nice_plug_iced::iced::widget::canvas::{self, Path};
 use nice_plug_iced::iced::{Color, Point, Rectangle, Size};
 
-use super::theme::{
+use super::tokens::{
     FIGMA_HOLE, FIGMA_HOLE_LIGHT_OFFSET_Y, FIGMA_LIP_OFFSET_Y, FIGMA_SHADOW_BLUR,
-    FIGMA_SHADOW_OFFSET_Y, Theme,
+    FIGMA_SHADOW_OFFSET_Y, Tokens,
 };
 
 /// Colors used to paint a recessed well.
@@ -24,13 +24,13 @@ pub struct HoleColors {
 }
 
 impl HoleColors {
-    /// Extracts the default recessed-well colors from a [`Theme`].
-    pub const fn from_theme(theme: &Theme) -> Self {
+    /// Extracts the default recessed-well colors from [`Tokens`].
+    pub const fn from_tokens(tokens: &Tokens) -> Self {
         Self {
-            hole: theme.palette.knob_hole,
-            hole_light: theme.palette.knob_hole_light,
-            hole_lip: theme.palette.knob_hole_lip,
-            shadow: theme.palette.knob_shadow,
+            hole: tokens.palette.knob_hole,
+            hole_light: tokens.palette.knob_hole_light,
+            hole_lip: tokens.palette.knob_hole_lip,
+            shadow: tokens.palette.knob_shadow,
         }
     }
 }
@@ -172,7 +172,7 @@ fn paint_bottom_light(
 
 #[cfg(test)]
 mod tests {
-    use crate::kit::theme::{
+    use crate::kit::tokens::{
         FIGMA_HOLE_LIGHT_OFFSET_Y, FIGMA_LIP_OFFSET_Y, FIGMA_SHADOW_BLUR, FIGMA_SHADOW_OFFSET_Y,
     };
 

@@ -5,24 +5,24 @@ use nice_plug_iced::iced::widget::canvas::{self, LineCap, Path, Stroke};
 use nice_plug_iced::iced::{Color, Point, Radians, Size};
 
 use crate::kit::knob::{SWEEP, SWEEP_START};
-use crate::kit::themes::terracotta;
+use crate::kit::tokens::terracotta;
 use crate::kit::{
-    KnobPaintState, Skin, Theme, button, fader, flat_button_painter, knob, panel,
+    KnobPaintState, Skin, Tokens, button, fader, flat_button_painter, knob, panel,
     ring_fader_painter,
 };
 
 use super::SkinPreset;
 
-pub fn terracotta_panel_style(theme: &Theme) -> panel::Style {
+pub fn terracotta_panel_style(tokens: &Tokens) -> panel::Style {
     panel::Style {
         stroke_width: 0.0,
         radius: 0.0,
-        ..panel::default_style(theme)
+        ..panel::default_style(tokens)
     }
 }
 
-pub fn terracotta_button_style(theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::default_style(theme, status);
+pub fn terracotta_button_style(tokens: &Tokens, status: button::Status) -> button::Style {
+    let base = button::default_style(tokens, status);
     match status {
         button::Status::Active => button::Style {
             face: terracotta::ESPRESSO,
@@ -34,21 +34,21 @@ pub fn terracotta_button_style(theme: &Theme, status: button::Status) -> button:
         button::Status::Pressed => button::Style {
             face: Color::from_rgba(0.22, 0.11, 0.05, 0.34),
             edge: Color::from_rgba(0.22, 0.11, 0.05, 0.45),
-            content: theme.palette.text,
+            content: tokens.palette.text,
             active_content: terracotta::HEADER_WARM,
             ..base
         },
         button::Status::Hovered => button::Style {
             face: Color::from_rgba(0.26, 0.13, 0.06, 0.22),
             edge: Color::from_rgba(0.22, 0.11, 0.05, 0.35),
-            content: theme.palette.text,
+            content: tokens.palette.text,
             active_content: terracotta::HEADER_WARM,
             ..base
         },
         button::Status::Idle => button::Style {
             face: Color::from_rgba(0.26, 0.13, 0.06, 0.13),
             edge: Color::from_rgba(0.22, 0.11, 0.05, 0.18),
-            content: theme.palette.text,
+            content: tokens.palette.text,
             active_content: terracotta::HEADER_WARM,
             ..base
         },
@@ -56,8 +56,8 @@ pub fn terracotta_button_style(theme: &Theme, status: button::Status) -> button:
 }
 
 /// Dark-dock button style for buttons placed on the matte charcoal dock/header.
-pub fn dark_dock_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::default_style(&terracotta::THEME, status);
+pub fn dark_dock_button_style(_tokens: &Tokens, status: button::Status) -> button::Style {
+    let base = button::default_style(&terracotta::TOKENS, status);
     match status {
         button::Status::Active => button::Style {
             face: Color::from_rgba8(232, 124, 78, 1.0),
@@ -90,13 +90,13 @@ pub fn dark_dock_button_style(_theme: &Theme, status: button::Status) -> button:
     }
 }
 
-pub fn terracotta_knob_style(theme: &Theme, status: knob::Status) -> knob::Style {
-    let base = knob::default_style(theme, status);
+pub fn terracotta_knob_style(tokens: &Tokens, status: knob::Status) -> knob::Style {
+    let base = knob::default_style(tokens, status);
     match status {
         knob::Status::Hovered | knob::Status::Dragging => knob::Style {
             face: Color::from_rgba(0.24, 0.12, 0.05, 0.10),
-            edge: theme.palette.text,
-            mark: theme.palette.text,
+            edge: tokens.palette.text,
+            mark: tokens.palette.text,
             ..base
         },
         knob::Status::Idle => knob::Style {
@@ -107,58 +107,58 @@ pub fn terracotta_knob_style(theme: &Theme, status: knob::Status) -> knob::Style
             face: Color::TRANSPARENT,
             edge: Color {
                 a: 0.35,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
             mark: Color {
                 a: 0.45,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
             tick: Color {
                 a: 0.18,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
             accent: Color {
                 a: 0.35,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
             ..base
         },
     }
 }
 
-pub fn terracotta_fader_style(theme: &Theme, status: fader::Status) -> fader::Style {
+pub fn terracotta_fader_style(tokens: &Tokens, status: fader::Status) -> fader::Style {
     match status {
         fader::Status::Disabled => fader::Style {
             track: Color {
                 a: 0.25,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
             active: Color {
                 a: 0.35,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
-            thumb_fill: theme.palette.surface,
+            thumb_fill: tokens.palette.surface,
             thumb_ring: Color {
                 a: 0.45,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
             center_mark: Color {
                 a: 0.25,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
         },
         fader::Status::Idle => fader::Style {
             track: Color::from_rgba(0.24, 0.12, 0.06, 0.32),
-            active: theme.palette.text,
-            thumb_fill: theme.palette.surface,
-            thumb_ring: theme.palette.text,
+            active: tokens.palette.text,
+            thumb_fill: tokens.palette.surface,
+            thumb_ring: tokens.palette.text,
             center_mark: Color::from_rgba(0.24, 0.12, 0.06, 0.45),
         },
         fader::Status::Hovered | fader::Status::Dragging => fader::Style {
             track: Color::from_rgba(0.24, 0.12, 0.06, 0.38),
-            active: theme.palette.text,
+            active: tokens.palette.text,
             thumb_fill: terracotta::HEADER_WARM,
-            thumb_ring: theme.palette.text,
+            thumb_ring: tokens.palette.text,
             center_mark: Color::from_rgba(0.24, 0.12, 0.06, 0.55),
         },
     }
@@ -170,7 +170,7 @@ pub fn line_dial_knob_painter(
     frame: &mut canvas::Frame,
     _bounds: Size,
     state: KnobPaintState,
-    _theme: &Theme,
+    _tokens: &Tokens,
     style: knob::Style,
 ) {
     let metrics = state.metrics;
@@ -249,7 +249,7 @@ pub fn line_dial_knob_painter(
 }
 
 pub const SKIN: Skin = Skin {
-    theme: terracotta::THEME,
+    tokens: terracotta::TOKENS,
     panel_style: terracotta_panel_style,
     button_style: terracotta_button_style,
     button_painter: flat_button_painter,

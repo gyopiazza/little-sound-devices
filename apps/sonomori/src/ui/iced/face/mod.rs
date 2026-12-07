@@ -954,7 +954,7 @@ impl Surface for Face<'_> {
         body(&mut nested);
         self.push(
             row(nested.children)
-                .spacing(SKIN.theme.space.control)
+                .spacing(SKIN.tokens.space.control)
                 .width(Length::Fill)
                 .align_y(iced::alignment::Vertical::Center),
         );
@@ -1250,7 +1250,7 @@ fn paper(_theme: &Theme) -> iced::widget::container::Style {
 fn header_warm(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
         background: Some(iced::Background::Color(
-            kit::themes::terracotta::HEADER_WARM,
+            kit::tokens::terracotta::HEADER_WARM,
         )),
         ..iced::widget::container::Style::default()
     }
@@ -1258,14 +1258,14 @@ fn header_warm(_theme: &Theme) -> iced::widget::container::Style {
 
 fn header_dark(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
-        background: Some(iced::Background::Color(kit::themes::terracotta::DOCK_DARK)),
+        background: Some(iced::Background::Color(kit::tokens::terracotta::DOCK_DARK)),
         ..iced::widget::container::Style::default()
     }
 }
 
 fn terracotta_deck(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
-        background: Some(iced::Background::Color(SKIN.theme.palette.surface)),
+        background: Some(iced::Background::Color(SKIN.tokens.palette.surface)),
         ..iced::widget::container::Style::default()
     }
 }
@@ -1273,7 +1273,7 @@ fn terracotta_deck(_theme: &Theme) -> iced::widget::container::Style {
 fn warm_divider(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
         background: Some(iced::Background::Color(
-            kit::themes::terracotta::DIVIDER_WARM,
+            kit::tokens::terracotta::DIVIDER_WARM,
         )),
         ..iced::widget::container::Style::default()
     }
@@ -1281,7 +1281,7 @@ fn warm_divider(_theme: &Theme) -> iced::widget::container::Style {
 
 fn dark_dock(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
-        background: Some(iced::Background::Color(kit::themes::terracotta::DOCK_DARK)),
+        background: Some(iced::Background::Color(kit::tokens::terracotta::DOCK_DARK)),
         ..iced::widget::container::Style::default()
     }
 }
@@ -1289,7 +1289,7 @@ fn dark_dock(_theme: &Theme) -> iced::widget::container::Style {
 fn footer_style(_theme: &Theme) -> iced::widget::container::Style {
     iced::widget::container::Style {
         background: Some(iced::Background::Color(
-            kit::themes::terracotta::FOOTER_DARK,
+            kit::tokens::terracotta::FOOTER_DARK,
         )),
         ..iced::widget::container::Style::default()
     }

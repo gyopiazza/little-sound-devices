@@ -12,8 +12,8 @@ use ui::kit::skins::{
 };
 use ui::kit::{
     ButtonContent, ButtonShape, ButtonSize, Gesture, KnobSize, KnobVariant, Palette, Radii, Skin,
-    Theme, Track, button, caption, fader, knob, panel, recessed_fader_painter,
-    recessed_knob_painter, ring_fader_painter,
+    Tokens, Track, button, fader, knob, panel, recessed_fader_painter, recessed_knob_painter,
+    ring_fader_painter,
 };
 use ui::nice_plug_iced::iced::advanced::layout::{self, Layout};
 use ui::nice_plug_iced::iced::advanced::overlay;
@@ -21,48 +21,53 @@ use ui::nice_plug_iced::iced::advanced::renderer;
 use ui::nice_plug_iced::iced::advanced::widget::{Operation, Tree, Widget};
 use ui::nice_plug_iced::iced::advanced::{Clipboard, Shell};
 use ui::nice_plug_iced::iced::alignment::{Horizontal, Vertical};
+use ui::nice_plug_iced::iced::font::{Family, Style as FontStyle, Weight};
 use ui::nice_plug_iced::iced::widget::{column, container, row, scrollable, space, text};
 use ui::nice_plug_iced::iced::{
-    self, Background, Border, Color, Element, Event, Length, Padding, Rectangle, Renderer, Size,
-    Subscription, Task, Vector, mouse,
+    self, Color, Element, Event, Length, Padding, Rectangle, Renderer, Size, Subscription, Task,
+    Vector, mouse,
 };
 use ui::nice_plug_iced::{IcedNiceContext, PersistentState};
 
 use crate::icons;
+use crate::tokens_lab::{
+    PaletteSlot, TokenField, font_family_label, font_style_label, font_weight_label,
+    render_tokens_section,
+};
 
-type El<'a> = Element<'a, Message, iced::Theme, Renderer>;
+pub(crate) type El<'a> = Element<'a, Message, iced::Theme, Renderer>;
 
 /// Navigation tabs for filtering the Storybook canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     All,
+    Tokens,
     Buttons,
     Knobs,
     Faders,
     Panels,
-    Tokens,
     Tiers,
 }
 
 impl Section {
     pub const ALL: &'static [Self] = &[
         Self::All,
+        Self::Tokens,
         Self::Buttons,
         Self::Knobs,
         Self::Faders,
         Self::Panels,
-        Self::Tokens,
         Self::Tiers,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::Tokens => "Tokens",
             Self::Buttons => "Buttons",
             Self::Knobs => "Knobs",
             Self::Faders => "Faders",
             Self::Panels => "Panels",
-            Self::Tokens => "Tokens",
             Self::Tiers => "3 Tiers",
         }
     }
@@ -76,6 +81,9 @@ impl Section {
 #[derive(Clone, Debug)]
 pub struct DemoState {
     pub skin_index: usize,
+    /// Live design tokens applied across the entire Storybook (initialized from
+    /// the active skin's tokens and editable on the fly in the Tokens section).
+    pub tokens: Tokens,
     pub section: Section,
     /// Interactive toggle states for the button showcase.
     pub buttons: [bool; 14],
@@ -128,6 +136,7 @@ impl Default for DemoState {
         ];
         Self {
             skin_index: 0,
+            tokens: SKINS[0].skin.tokens,
             section: Section::All,
             buttons: [
                 false, true, false, true, false, true, false, true, false, true, false, true,
@@ -150,8 +159,17 @@ impl DemoState {
         &SKINS[self.skin_index % SKINS.len()]
     }
 
+    pub fn are_tokens_modified(&self) -> bool {
+        self.tokens != self.skin_preset().skin.tokens
+    }
+
+    /// Effective skin combining the active Skin's Tier 2/3 styles and painters
+    /// with the live (possibly overridden) Tier 1 `tokens`.
     pub fn skin(&self) -> Skin {
-        self.skin_preset().skin
+        Skin {
+            tokens: self.tokens,
+            ..self.skin_preset().skin
+        }
     }
 
     pub fn apply(&mut self, message: &Message) {
@@ -159,9 +177,41 @@ impl DemoState {
             Message::SelectSkin(index) => {
                 if index < SKINS.len() {
                     self.skin_index = index;
+                    self.tokens = SKINS[index].skin.tokens;
                     self.interaction_count += 1;
                     self.last_event = format!("Skin -> {}", SKINS[index].name);
                 }
+            }
+            Message::SetFontFamily(family) => {
+                self.tokens.typography.font.family = family;
+                self.interaction_count += 1;
+                self.last_event = format!("Font family -> {}", font_family_label(family));
+            }
+            Message::SetFontWeight(weight) => {
+                self.tokens.typography.font.weight = weight;
+                self.interaction_count += 1;
+                self.last_event = format!("Font weight -> {}", font_weight_label(weight));
+            }
+            Message::SetFontStyle(style) => {
+                self.tokens.typography.font.style = style;
+                self.interaction_count += 1;
+                self.last_event = format!("Font style -> {}", font_style_label(style));
+            }
+            Message::NudgeToken(field, delta) => {
+                let next = field.nudge(&mut self.tokens, delta);
+                self.interaction_count += 1;
+                self.last_event =
+                    format!("Token {} -> {}", field.label(), field.format_value(next));
+            }
+            Message::SetPaletteColor(slot, color) => {
+                slot.set(&mut self.tokens, color);
+                self.interaction_count += 1;
+                self.last_event = format!("Palette.{} -> {}", slot.label(), format_color(color));
+            }
+            Message::ResetTokens => {
+                self.tokens = self.skin_preset().skin.tokens;
+                self.interaction_count += 1;
+                self.last_event = format!("Reset tokens -> {}", self.skin_preset().name);
             }
             Message::SelectSection(section) => {
                 self.section = section;
@@ -244,11 +294,13 @@ impl DemoState {
             }
             Message::ResetAll => {
                 let skin_index = self.skin_index;
+                let tokens = SKINS[skin_index % SKINS.len()].skin.tokens;
                 let section = self.section;
                 *self = Self {
                     skin_index,
+                    tokens,
                     section,
-                    last_event: "Reset all interactive controls to defaults".into(),
+                    last_event: "Reset all interactive controls and tokens to defaults".into(),
                     interaction_count: self.interaction_count + 1,
                     ..Self::default()
                 };
@@ -261,6 +313,12 @@ impl DemoState {
 #[derive(Clone, Debug)]
 pub enum Message {
     SelectSkin(usize),
+    SetFontFamily(Family),
+    SetFontWeight(Weight),
+    SetFontStyle(FontStyle),
+    NudgeToken(TokenField, f32),
+    SetPaletteColor(PaletteSlot, Color),
+    ResetTokens,
     SelectSection(Section),
     ToggleButton(usize, &'static str),
     KnobGesture(usize, &'static str, Gesture),
@@ -350,12 +408,15 @@ pub fn open(
 /// so tests can construct and verify the element tree directly.
 pub fn render_storybook(state: &DemoState) -> El<'_> {
     let preset = state.skin_preset();
-    let skin = preset.skin;
-    let theme = skin.theme;
+    let skin = state.skin();
+    let tokens = skin.tokens;
 
     let header = render_header(state, preset, skin);
 
     let mut sections: Vec<El<'_>> = Vec::new();
+    if state.section.shows(Section::Tokens) {
+        sections.push(render_tokens_section(state, skin));
+    }
     if state.section.shows(Section::Buttons) {
         sections.push(render_buttons_section(state, skin));
     }
@@ -369,16 +430,13 @@ pub fn render_storybook(state: &DemoState) -> El<'_> {
     if state.section.shows(Section::Panels) {
         sections.push(render_panels_section(skin));
     }
-    if state.section.shows(Section::Tokens) {
-        sections.push(render_tokens_section(skin));
-    }
     if state.section.shows(Section::Tiers) {
         sections.push(render_tiers_section(state, skin));
     }
 
     let body = scrollable(
         column(sections)
-            .spacing(theme.space.gap.max(6.0))
+            .spacing(tokens.space.gap.max(6.0))
             .width(Length::Fill),
     )
     .width(Length::Fill)
@@ -386,26 +444,34 @@ pub fn render_storybook(state: &DemoState) -> El<'_> {
 
     container(
         column![header, body]
-            .spacing(theme.space.gap.max(6.0))
+            .spacing(tokens.space.gap.max(6.0))
             .width(Length::Fill)
             .height(Length::Fill),
     )
-    .padding(Padding::new(theme.space.page.max(8.0)))
+    .padding(Padding::new(tokens.space.page.max(8.0)))
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
 }
 
 fn render_header<'a>(state: &'a DemoState, preset: &'static SkinPreset, skin: Skin) -> El<'a> {
-    let theme = skin.theme;
+    let tokens = skin.tokens;
+    let font = tokens.typography.font;
+    let subtitle = if state.are_tokens_modified() {
+        format!("{} — {} (tokens overridden)", preset.name, preset.subtitle)
+    } else {
+        format!("{} — {}", preset.name, preset.subtitle)
+    };
 
     let title_block = column![
         text("UI KIT STORYBOOK")
-            .size(14.0)
-            .color(theme.palette.text),
-        text(format!("{} — {}", preset.name, preset.subtitle))
+            .font(font)
+            .size(tokens.typography.heading_size)
+            .color(tokens.palette.text),
+        text(subtitle)
+            .font(font)
             .size(11.5)
-            .color(theme.palette.muted),
+            .color(tokens.palette.muted),
     ]
     .spacing(2.0);
 
@@ -420,9 +486,14 @@ fn render_header<'a>(state: &'a DemoState, preset: &'static SkinPreset, skin: Sk
     let top_row = row![
         title_block,
         space::horizontal(),
-        text(format!("ui::kit::skins · {}", preset.id))
-            .size(11.0)
-            .color(theme.palette.muted),
+        text(format!(
+            "ui::kit::skins · {} · {}",
+            preset.id,
+            font_family_label(font.family)
+        ))
+        .font(tokens.typography.mono_font)
+        .size(11.0)
+        .color(tokens.palette.muted),
         space::horizontal().width(10.0),
         reset_btn,
     ]
@@ -456,14 +527,14 @@ fn render_header<'a>(state: &'a DemoState, preset: &'static SkinPreset, skin: Sk
     .align_y(Vertical::Center);
 
     let skin_row = row![
-        text("SKIN").size(10.5).color(theme.palette.muted),
+        text("SKIN").font(font).size(10.5).color(tokens.palette.muted),
         skin_buttons,
     ]
     .spacing(8.0)
     .align_y(Vertical::Center);
 
     let section_row = row![
-        text("VIEW").size(10.5).color(theme.palette.muted),
+        text("VIEW").font(font).size(10.5).color(tokens.palette.muted),
         section_buttons,
     ]
     .spacing(8.0)
@@ -475,14 +546,19 @@ fn render_header<'a>(state: &'a DemoState, preset: &'static SkinPreset, skin: Sk
         .width(Length::Fill);
 
     let status_row = row![
-        text("LAST EVENT:").size(10.5).color(theme.palette.muted),
+        text("LAST EVENT:")
+            .font(font)
+            .size(10.5)
+            .color(tokens.palette.muted),
         text(state.last_event.as_str())
+            .font(font)
             .size(11.5)
-            .color(theme.palette.accent),
+            .color(tokens.palette.accent),
         space::horizontal(),
         text(format!("Interactions: {}", state.interaction_count))
+            .font(tokens.typography.mono_font)
             .size(11.0)
-            .color(theme.palette.muted),
+            .color(tokens.palette.muted),
     ]
     .spacing(6.0)
     .align_y(Vertical::Center)
@@ -493,7 +569,7 @@ fn render_header<'a>(state: &'a DemoState, preset: &'static SkinPreset, skin: Sk
 }
 
 fn render_buttons_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
-    let theme = skin.theme;
+    let theme = skin.tokens;
 
     let round_regular = column![
         section_sublabel("Round · Regular", &theme),
@@ -683,7 +759,7 @@ fn render_buttons_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
 }
 
 fn render_knobs_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
-    let theme = skin.theme;
+    let theme = skin.tokens;
 
     let small_row = cull(
         column![
@@ -797,7 +873,7 @@ fn render_knobs_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
 }
 
 fn render_large_knob_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
-    let theme = skin.theme;
+    let theme = skin.tokens;
 
     let content = column![
         section_header(
@@ -820,7 +896,7 @@ fn render_large_knob_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
 }
 
 fn render_faders_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
-    let theme = skin.theme;
+    let theme = skin.tokens;
 
     let unipolar_row = cull(
         column![
@@ -927,18 +1003,24 @@ fn render_faders_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
 }
 
 fn render_panels_section<'a>(skin: Skin) -> El<'a> {
-    let theme = skin.theme;
+    let theme = skin.tokens;
+    let font = theme.typography.font;
+    let body = theme.typography.body_size;
 
     let bento_row = row![
         skin.panel_sized(
             column![
-                text("Default Skin Panel").size(12.5).color(theme.palette.text),
+                text("Default Skin Panel")
+                    .font(font)
+                    .size(body)
+                    .color(theme.palette.text),
                 text(format!(
                     "radius {:.1} · stroke {:.1} · fade {:.2}",
                     (skin.panel_style)(&theme).radius,
                     (skin.panel_style)(&theme).stroke_width,
                     (skin.panel_style)(&theme).stroke_fade,
                 ))
+                .font(theme.typography.mono_font)
                 .size(11.0)
                 .color(theme.palette.muted),
             ]
@@ -948,8 +1030,14 @@ fn render_panels_section<'a>(skin: Skin) -> El<'a> {
         ),
         skin.panel_sized(
             column![
-                text("Borderless (Tier 2)").size(12.5).color(theme.palette.text),
-                text("stroke_width = 0.0").size(11.0).color(theme.palette.muted),
+                text("Borderless (Tier 2)")
+                    .font(font)
+                    .size(body)
+                    .color(theme.palette.text),
+                text("stroke_width = 0.0")
+                    .font(theme.typography.mono_font)
+                    .size(11.0)
+                    .color(theme.palette.muted),
             ]
             .spacing(4.0),
             Length::FillPortion(1),
@@ -961,8 +1049,14 @@ fn render_panels_section<'a>(skin: Skin) -> El<'a> {
         }),
         skin.panel_sized(
             column![
-                text("Accent Stroke (Tier 2)").size(12.5).color(theme.palette.text),
-                text("stroke_width = 2.0 · accent").size(11.0).color(theme.palette.muted),
+                text("Accent Stroke (Tier 2)")
+                    .font(font)
+                    .size(body)
+                    .color(theme.palette.text),
+                text("stroke_width = 2.0 · accent")
+                    .font(theme.typography.mono_font)
+                    .size(11.0)
+                    .color(theme.palette.muted),
             ]
             .spacing(4.0),
             Length::FillPortion(1),
@@ -981,8 +1075,14 @@ fn render_panels_section<'a>(skin: Skin) -> El<'a> {
     let shape_row = row![
         skin.panel_sized(
             column![
-                text("Sharp Corners").size(12.5).color(theme.palette.text),
-                text("radius = 0.0").size(11.0).color(theme.palette.muted),
+                text("Sharp Corners")
+                    .font(font)
+                    .size(body)
+                    .color(theme.palette.text),
+                text("radius = 0.0")
+                    .font(theme.typography.mono_font)
+                    .size(11.0)
+                    .color(theme.palette.muted),
             ]
             .spacing(4.0),
             Length::FillPortion(1),
@@ -994,8 +1094,14 @@ fn render_panels_section<'a>(skin: Skin) -> El<'a> {
         }),
         skin.panel_sized(
             column![
-                text("Rounded Card").size(12.5).color(theme.palette.text),
-                text("radius = 14.0").size(11.0).color(theme.palette.muted),
+                text("Rounded Card")
+                    .font(font)
+                    .size(body)
+                    .color(theme.palette.text),
+                text("radius = 14.0")
+                    .font(theme.typography.mono_font)
+                    .size(11.0)
+                    .color(theme.palette.muted),
             ]
             .spacing(4.0),
             Length::FillPortion(1),
@@ -1007,8 +1113,14 @@ fn render_panels_section<'a>(skin: Skin) -> El<'a> {
         }),
         skin.panel_sized(
             column![
-                text("Full-Height Stroke").size(12.5).color(theme.palette.text),
-                text("stroke_fade = 1.0").size(11.0).color(theme.palette.muted),
+                text("Full-Height Stroke")
+                    .font(font)
+                    .size(body)
+                    .color(theme.palette.text),
+                text("stroke_fade = 1.0")
+                    .font(theme.typography.mono_font)
+                    .size(11.0)
+                    .color(theme.palette.muted),
             ]
             .spacing(4.0),
             Length::FillPortion(1),
@@ -1035,106 +1147,31 @@ fn render_panels_section<'a>(skin: Skin) -> El<'a> {
         .into()
 }
 
-fn render_tokens_section<'a>(skin: Skin) -> El<'a> {
-    let theme = skin.theme;
-    let p = theme.palette;
-
-    let swatches: [(&str, Color); 14] = [
-        ("canvas", p.canvas),
-        ("surface", p.surface),
-        ("panel_stroke", p.panel_stroke),
-        ("text", p.text),
-        ("muted", p.muted),
-        ("accent", p.accent),
-        ("knob_hole", p.knob_hole),
-        ("knob_face", p.knob_face),
-        ("knob_edge", p.knob_edge),
-        ("knob_hole_light", p.knob_hole_light),
-        ("knob_hole_lip", p.knob_hole_lip),
-        ("knob_mark", p.knob_mark),
-        ("knob_shadow", p.knob_shadow),
-        ("tick", p.tick),
-    ];
-
-    let row1 = row(swatches[..7].iter().map(|(name, color)| swatch_tile(name, *color, &theme)))
-        .spacing(8.0)
-        .width(Length::Fill);
-    let row2 = row(swatches[7..].iter().map(|(name, color)| swatch_tile(name, *color, &theme)))
-        .spacing(8.0)
-        .width(Length::Fill);
-
-    let captions_demo = row![
-        caption_box("caption::label", caption::label("CUTOFF", &theme), &theme),
-        caption_box(
-            "caption::label_disabled",
-            caption::label_disabled("CUTOFF", &theme),
-            &theme,
-        ),
-        caption_box("caption::value", caption::value("4.2 kHz", &theme), &theme),
-        caption_box(
-            "caption::value_disabled",
-            caption::value_disabled("4.2 kHz", &theme),
-            &theme,
-        ),
-    ]
-    .spacing(12.0)
-    .width(Length::Fill);
-
-    let metrics_text = text(format!(
-        "Space(page={}, gap={}, panel={}, control={})  ·  Radii(panel={})  ·  Typography(size={}, line={}, gap={})  ·  Stroke(width={}, fade={:.2})",
-        theme.space.page,
-        theme.space.gap,
-        theme.space.panel,
-        theme.space.control,
-        theme.radii.panel,
-        theme.typography.caption_size,
-        theme.typography.caption_line,
-        theme.typography.caption_gap,
-        theme.panel_stroke,
-        theme.panel_stroke_fade,
-    ))
-    .size(11.0)
-    .color(theme.palette.muted);
-
-    let content = column![
-        section_header(
-            "CAPTIONS & DESIGN TOKENS",
-            "Live inspection of all Palette colors, caption styles, and numeric Theme tokens for the active skin.",
-            &theme,
-        ),
-        cull(captions_demo),
-        cull(row1),
-        cull(row2),
-        metrics_text,
-    ]
-    .spacing(10.0);
-
-    skin.panel(content).into()
-}
-
 fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
-    let theme = skin.theme;
+    let theme = skin.tokens;
 
-    // Tier 1 local Theme override (independent of active skin).
-    const VIOLET_THEME: Theme = Theme {
+    // Tier 1 local Tokens override (independent of active skin).
+    const VIOLET_TOKENS: Tokens = Tokens {
         palette: Palette {
             accent: Color::from_rgba8(168, 112, 255, 1.0),
-            ..Theme::DEFAULT.palette
+            ..Tokens::DEFAULT.palette
         },
         radii: Radii { panel: 10.0 },
-        ..Theme::DEFAULT
+        ..Tokens::DEFAULT
     };
 
-    let tier1_card = VIOLET_THEME.panel_sized(
+    let tier1_card = VIOLET_TOKENS.panel_sized(
         column![
-            text("Tier 1 · Local Theme")
-                .size(12.5)
-                .color(VIOLET_THEME.palette.text),
+            text("Tier 1 · Local Tokens")
+                .font(VIOLET_TOKENS.typography.font)
+                .size(VIOLET_TOKENS.typography.body_size)
+                .color(VIOLET_TOKENS.palette.text),
             text("Struct-update Palette + Radii")
+                .font(VIOLET_TOKENS.typography.font)
                 .size(11.0)
-                .color(VIOLET_THEME.palette.muted),
+                .color(VIOLET_TOKENS.palette.muted),
             row![
-                VIOLET_THEME.knob(
+                VIOLET_TOKENS.knob(
                     state.knobs[11],
                     format!("{:.0}%", state.knobs[11] * 100.0),
                     "VIOLET",
@@ -1142,14 +1179,14 @@ fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
                     Track::Ticks,
                     |g| Message::KnobGesture(11, "Tier 1 Violet", g),
                 ),
-                VIOLET_THEME.fader(
+                VIOLET_TOKENS.fader(
                     state.faders[7],
                     format!("{:.0}%", state.faders[7] * 100.0),
                     "FADER",
                     72.0,
                     |g| Message::FaderGesture(7, "Tier 1 Violet Fader", g),
                 ),
-                VIOLET_THEME.button(
+                VIOLET_TOKENS.button(
                     ButtonContent::Text("ACTIVE".into()),
                     ButtonShape::Rect,
                     ButtonSize::Regular,
@@ -1292,7 +1329,7 @@ fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
 
     let header = container(section_header(
         "3-TIER CUSTOMIZATION",
-        "Side-by-side comparison of Tier 1 Theme tokens, Tier 2 per-widget .style(), and Tier 3 KnobPainterFn / FaderPainterFn.",
+        "Side-by-side comparison of Tier 1 Tokens, Tier 2 per-widget .style(), and Tier 3 KnobPainterFn / FaderPainterFn.",
         &theme,
     ))
     .padding(Padding::from([4.0, theme.space.panel]));
@@ -1310,84 +1347,45 @@ fn render_tiers_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
     .into()
 }
 
-fn section_header<'a>(title: &'a str, subtitle: &'a str, theme: &Theme) -> El<'a> {
+pub(crate) fn section_header<'a>(title: &'a str, subtitle: &'a str, tokens: &Tokens) -> El<'a> {
     row![
-        text(title).size(12.5).color(theme.palette.text),
+        text(title)
+            .font(tokens.typography.font)
+            .size(tokens.typography.body_size)
+            .color(tokens.palette.text),
         space::horizontal().width(8.0),
-        text(subtitle).size(11.0).color(theme.palette.muted),
+        text(subtitle)
+            .font(tokens.typography.font)
+            .size(11.0)
+            .color(tokens.palette.muted),
     ]
     .align_y(Vertical::Center)
     .width(Length::Fill)
     .into()
 }
 
-fn section_sublabel<'a>(label: &'a str, theme: &Theme) -> El<'a> {
-    text(label).size(11.0).color(theme.palette.muted).into()
+pub(crate) fn section_sublabel<'a>(label: &'a str, tokens: &Tokens) -> El<'a> {
+    text(label)
+        .font(tokens.typography.font)
+        .size(11.0)
+        .color(tokens.palette.muted)
+        .into()
 }
 
 fn labeled_item<'a>(
     widget: impl Into<El<'a>>,
     label: &'a str,
-    theme: &Theme,
+    tokens: &Tokens,
 ) -> El<'a> {
     column![
         widget.into(),
-        text(label).size(10.5).color(theme.palette.muted),
+        text(label)
+            .font(tokens.typography.font)
+            .size(10.5)
+            .color(tokens.palette.muted),
     ]
     .spacing(4.0)
     .align_x(Horizontal::Center)
-    .into()
-}
-
-fn caption_box<'a>(title: &'a str, content: El<'a>, theme: &Theme) -> El<'a> {
-    let border_color = theme.palette.panel_stroke;
-    let bg = theme.palette.canvas;
-    container(
-        column![
-            text(title).size(10.0).color(theme.palette.muted),
-            content,
-        ]
-        .spacing(4.0)
-        .align_x(Horizontal::Center)
-        .width(Length::Fill),
-    )
-    .padding(Padding::new(6.0))
-    .width(Length::FillPortion(1))
-    .style(move |_| container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn swatch_tile<'a>(name: &'a str, color: Color, theme: &Theme) -> El<'a> {
-    let border_color = theme.palette.panel_stroke;
-    let chip = container(space::horizontal().width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fixed(22.0))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(color)),
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: 3.0.into(),
-            },
-            ..Default::default()
-        });
-
-    let hex = format_color(color);
-    column![
-        chip,
-        text(name).size(10.0).color(theme.palette.text),
-        text(hex).size(9.5).color(theme.palette.muted),
-    ]
-    .spacing(2.0)
-    .width(Length::FillPortion(1))
     .into()
 }
 
@@ -1404,7 +1402,7 @@ pub fn format_color(color: Color) -> String {
 
 /// Zero-cost viewport culling wrapper: skips `draw()` for any child whose
 /// bounds lie completely outside the visible scroll viewport.
-fn cull<'a>(content: impl Into<El<'a>>) -> El<'a> {
+pub(crate) fn cull<'a>(content: impl Into<El<'a>>) -> El<'a> {
     Element::new(ViewportCull {
         content: content.into(),
     })
@@ -1618,5 +1616,60 @@ mod tests {
             format_color(Color::from_rgba(0.0, 0.0, 0.0, 0.35)),
             "#000000 · 35%"
         );
+    }
+
+    #[test]
+    fn token_overrides_font_and_reset_work() {
+        let mut state = DemoState::default();
+        assert!(!state.are_tokens_modified());
+
+        state.apply(&Message::SelectSkin(1));
+        assert_eq!(state.skin_index, 1);
+        assert_eq!(state.skin_preset().id, "hardware-light");
+        assert_eq!(state.skin().tokens, SKINS[1].skin.tokens);
+        assert!(!state.are_tokens_modified());
+
+        // Font family, weight, and style overrides propagate into skin().tokens.
+        state.apply(&Message::SetFontFamily(Family::Monospace));
+        state.apply(&Message::SetFontWeight(Weight::Bold));
+        state.apply(&Message::SetFontStyle(FontStyle::Italic));
+        assert!(state.are_tokens_modified());
+        assert_eq!(
+            state.skin().tokens.typography.font.family,
+            Family::Monospace
+        );
+        assert_eq!(state.skin().tokens.typography.font.weight, Weight::Bold);
+        assert_eq!(state.skin().tokens.typography.font.style, FontStyle::Italic);
+
+        // Numeric token nudges clamp cleanly and update live tokens.
+        let before_cap = state.tokens.typography.caption_size;
+        state.apply(&Message::NudgeToken(TokenField::CaptionSize, 2.0));
+        assert!((state.tokens.typography.caption_size - (before_cap + 2.0)).abs() < 1e-4);
+        assert!(
+            state.tokens.typography.caption_line >= state.tokens.typography.caption_size + 3.0
+        );
+
+        state.apply(&Message::NudgeToken(TokenField::PanelRadius, 50.0));
+        assert_eq!(state.tokens.radii.panel, TokenField::PanelRadius.range().1);
+
+        // Palette overrides (including `well`) update active colors immediately.
+        let custom_accent = Color::from_rgba8(168, 112, 255, 1.0);
+        let custom_well = Color::from_rgba8(214, 110, 67, 1.0);
+        state.apply(&Message::SetPaletteColor(PaletteSlot::Accent, custom_accent));
+        state.apply(&Message::SetPaletteColor(PaletteSlot::Well, custom_well));
+        assert_eq!(state.skin().tokens.palette.accent, custom_accent);
+        assert_eq!(state.skin().tokens.palette.well, custom_well);
+
+        // Rendering with overridden tokens succeeds across all sections.
+        for &section in Section::ALL {
+            state.section = section;
+            let _el = render_storybook(&state);
+        }
+
+        // ResetTokens restores the active Skin's default tokens.
+        state.apply(&Message::ResetTokens);
+        assert!(!state.are_tokens_modified());
+        assert_eq!(state.skin_index, 1);
+        assert_eq!(state.tokens, SKINS[1].skin.tokens);
     }
 }

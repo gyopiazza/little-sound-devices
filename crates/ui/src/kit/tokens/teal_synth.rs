@@ -2,12 +2,13 @@
 
 use nice_plug_iced::iced::Color;
 
-use crate::kit::{Palette, Radii, Theme};
+use crate::kit::{Palette, Radii, Tokens};
 
-pub const THEME: Theme = Theme {
+pub const TOKENS: Tokens = Tokens {
     palette: Palette {
         canvas: Color::from_rgba8(12, 16, 20, 1.0),
         surface: Color::from_rgba8(22, 29, 36, 1.0),
+        well: Color::from_rgba8(16, 22, 28, 1.0),
         panel_stroke: Color::from_rgba8(46, 62, 76, 1.0),
         text: Color::from_rgba8(226, 240, 244, 1.0),
         muted: Color::from_rgba8(116, 140, 154, 1.0),
@@ -23,5 +24,5 @@ pub const THEME: Theme = Theme {
     },
     radii: Radii { panel: 2.0 },
     panel_stroke: 0.0,
-    ..Theme::DEFAULT
+    ..Tokens::DEFAULT
 };

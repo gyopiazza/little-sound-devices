@@ -1,11 +1,81 @@
-//! Tier 1 — App-Wide Design Tokens and [`Theme`].
+//! Tier 1 — App-Wide Design [`Tokens`] and built-in token presets.
 //!
-//! A new control reads these tokens via [`Theme`] instead of picking its own
+//! A new control reads these tokens via [`Tokens`] instead of picking its own
 //! hex values or magic geometry numbers. Panel and knob defaults match the
 //! Figma components `Panel` (`1:8`) and `Knob` (`1:60`). Color floats are
 //! straight sRGB; the renderer premultiplies.
+//!
+//! Each submodule defines one built-in [`Tokens`] preset without custom widget
+//! styles or painters. Built-in [`crate::kit::skins`] pair these tokens with
+//! Tier 2 styles and Tier 3 painters, or plugins can pass any token set
+//! directly to `Skin::from_tokens(tokens)` or widget `.tokens(tokens)`
+//! builders.
 
-use nice_plug_iced::iced::Color;
+pub mod amber_console;
+pub mod hardware_dark;
+pub mod high_contrast;
+pub mod studio_light;
+pub mod teal_synth;
+pub mod terracotta;
+
+use nice_plug_iced::iced::{Color, Font};
+
+pub use amber_console::TOKENS as AMBER_CONSOLE;
+pub use hardware_dark::TOKENS as HARDWARE_DARK;
+pub use high_contrast::TOKENS as HIGH_CONTRAST;
+pub use studio_light::TOKENS as STUDIO_LIGHT;
+pub use teal_synth::TOKENS as TEAL_SYNTH;
+pub use terracotta::TOKENS as TERRACOTTA;
+
+/// Descriptor for one built-in Tier 1 design-token preset.
+#[derive(Clone, Copy)]
+pub struct TokenPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub subtitle: &'static str,
+    pub tokens: Tokens,
+}
+
+/// All built-in Tier 1 token presets shipped with `ui::kit`, ordered to match
+/// [`crate::kit::skins::ALL`].
+pub const ALL: &[TokenPreset] = &[
+    TokenPreset {
+        id: "hardware-dark",
+        name: "Hardware Dark",
+        subtitle: "Default Sonomori recessed charcoal & orange",
+        tokens: HARDWARE_DARK,
+    },
+    TokenPreset {
+        id: "hardware-light",
+        name: "Studio Light",
+        subtitle: "Daylight matte-aluminum faceplate palette",
+        tokens: STUDIO_LIGHT,
+    },
+    TokenPreset {
+        id: "teal-synth",
+        name: "Teal Synth",
+        subtitle: "Cool slate & cyan synth palette",
+        tokens: TEAL_SYNTH,
+    },
+    TokenPreset {
+        id: "amber-console",
+        name: "Amber Console",
+        subtitle: "Warm vintage walnut & amber palette",
+        tokens: AMBER_CONSOLE,
+    },
+    TokenPreset {
+        id: "high-contrast",
+        name: "High Contrast",
+        subtitle: "Pure black & electric lime palette",
+        tokens: HIGH_CONTRAST,
+    },
+    TokenPreset {
+        id: "terracotta",
+        name: "Terracotta",
+        subtitle: "Warm terracotta & charcoal architectural palette",
+        tokens: TERRACOTTA,
+    },
+];
 
 /// Page, gap, and the padding inside a panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +95,15 @@ pub const SPACE: Space = Space {
     control: 4.0,
 };
 
+/// Default UI font (embedded Fira Sans when the `fira-sans` feature is active).
+pub const DEFAULT_FONT: Font = Font::DEFAULT;
+/// Default monospace font for numeric readouts, hex codes, and token metadata.
+pub const MONO_FONT: Font = Font::MONOSPACE;
+
+/// Section heading and title size, in logical pixels.
+pub const HEADING_SIZE: f32 = 14.0;
+/// Primary body and card title size, in logical pixels.
+pub const BODY_SIZE: f32 = 12.5;
 /// Control name and readout, in pixels. One line, so a longer number cannot
 /// push the disc around.
 pub const CAPTION_SIZE: f32 = 12.0;
@@ -33,15 +112,31 @@ pub const CAPTION_LINE: f32 = 16.0;
 /// Clear pixels between the disc and a caption.
 pub const CAPTION_GAP: f32 = 4.0;
 
-/// Typography metrics for control captions.
+/// Typography tokens: font families/weights (via [`iced::Font`]) and text sizes
+/// for headings, body copy, and control captions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Typography {
+    /// Primary UI font used by buttons, captions, headings, and labels.
+    pub font: Font,
+    /// Monospace font for numeric readouts, hex swatches, and token metadata.
+    pub mono_font: Font,
+    /// Section heading / title size in logical pixels.
+    pub heading_size: f32,
+    /// Primary body / card title size in logical pixels.
+    pub body_size: f32,
+    /// Control name and readout size in logical pixels.
     pub caption_size: f32,
+    /// Fixed single-line height for control captions in logical pixels.
     pub caption_line: f32,
+    /// Clear pixels between a control and its caption.
     pub caption_gap: f32,
 }
 
 pub const TYPOGRAPHY: Typography = Typography {
+    font: DEFAULT_FONT,
+    mono_font: MONO_FONT,
+    heading_size: HEADING_SIZE,
+    body_size: BODY_SIZE,
     caption_size: CAPTION_SIZE,
     caption_line: CAPTION_LINE,
     caption_gap: CAPTION_GAP,
@@ -71,6 +166,8 @@ pub struct Palette {
     pub canvas: Color,
     /// Panel fill. Figma base `rgb(0.2, 0.2, 0.2)`.
     pub surface: Color,
+    /// Recessed sub-container fill inside a panel (same contrast polarity as [`Self::surface`]).
+    pub well: Color,
     /// Panel stroke at the top edge, before it fades.
     pub panel_stroke: Color,
     pub text: Color,
@@ -98,6 +195,7 @@ pub struct Palette {
 pub const PALETTE: Palette = Palette {
     canvas: Color::from_rgba8(18, 18, 20, 1.0),
     surface: Color::from_rgb(0.2, 0.2, 0.2),
+    well: Color::from_rgba8(34, 34, 36, 1.0),
     panel_stroke: Color::from_rgb(0.2773505747318268, 0.2773505747318268, 0.2773505747318268),
     text: Color::from_rgba8(232, 232, 236, 1.0),
     muted: Color::from_rgba8(140, 144, 150, 1.0),
@@ -348,14 +446,14 @@ pub const FADER_METRICS: FaderMetrics = FaderMetrics {
     thumb_stroke: 1.6,
 };
 
-/// Complete design-token theme for the widget kit.
+/// Complete design-token set for the widget kit.
 ///
-/// Stored by value (`Copy`) in each widget, defaulting to [`Theme::DEFAULT`],
-/// and overridable per widget via `.theme(...)` or via the factory methods on
-/// [`Theme`] (`theme.panel(...)`, `theme.button(...)`, `theme.knob(...)`,
-/// `theme.fader(...)`).
+/// Stored by value (`Copy`) in each widget, defaulting to [`Tokens::DEFAULT`],
+/// and overridable per widget via `.tokens(...)` or via the factory methods on
+/// [`Tokens`] (`tokens.panel(...)`, `tokens.button(...)`, `tokens.knob(...)`,
+/// `tokens.fader(...)`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Theme {
+pub struct Tokens {
     pub palette: Palette,
     pub space: Space,
     pub radii: Radii,
@@ -371,8 +469,8 @@ pub struct Theme {
     pub fader: FaderMetrics,
 }
 
-impl Theme {
-    /// Default Sonomori dark hardware theme.
+impl Tokens {
+    /// Default Sonomori dark hardware design tokens.
     pub const DEFAULT: Self = Self {
         palette: PALETTE,
         space: SPACE,
@@ -390,7 +488,7 @@ impl Theme {
     };
 }
 
-impl Default for Theme {
+impl Default for Tokens {
     fn default() -> Self {
         Self::DEFAULT
     }
@@ -399,16 +497,30 @@ impl Default for Theme {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUTTON_FACE_STROKE, BUTTON_RECT_HOLE_HEIGHT, BUTTON_RECT_RADIUS, BUTTON_REGULAR,
+        ALL, BUTTON_FACE_STROKE, BUTTON_RECT_HOLE_HEIGHT, BUTTON_RECT_RADIUS, BUTTON_REGULAR,
         BUTTON_RING, BUTTON_ROUND_HOLE, BUTTON_SHADOW_PAD, BUTTON_SMALL, FIGMA_FACE,
         FIGMA_FACE_STROKE, FIGMA_HOLE, FIGMA_INDICATOR_DISTANCE, FIGMA_INDICATOR_LENGTH,
         FIGMA_INDICATOR_THICKNESS, FIGMA_RING_GAP, FIGMA_SHADOW_BLUR, FIGMA_SHADOW_OFFSET_Y,
-        KNOB_LARGE, KNOB_MEDIUM, KNOB_SMALL, Theme, metrics_fit,
+        KNOB_LARGE, KNOB_MEDIUM, KNOB_SMALL, Tokens, metrics_fit,
     };
 
     #[test]
-    fn default_theme_matches_const_default() {
-        assert_eq!(Theme::default(), Theme::DEFAULT);
+    fn default_tokens_match_const_default() {
+        assert_eq!(Tokens::default(), Tokens::DEFAULT);
+    }
+
+    #[test]
+    fn all_builtin_token_presets_have_unique_ids_and_valid_metrics() {
+        assert_eq!(ALL.len(), crate::kit::skins::ALL.len());
+        let mut ids = std::collections::HashSet::new();
+        for (preset, skin) in ALL.iter().zip(crate::kit::skins::ALL.iter()) {
+            assert!(ids.insert(preset.id), "duplicate token preset id {}", preset.id);
+            assert_eq!(preset.id, skin.id);
+            assert_eq!(preset.tokens, skin.skin.tokens);
+            assert!(metrics_fit(preset.tokens.knob_small));
+            assert!(metrics_fit(preset.tokens.knob_medium));
+            assert!(metrics_fit(preset.tokens.knob_large));
+        }
     }
 
     #[test]

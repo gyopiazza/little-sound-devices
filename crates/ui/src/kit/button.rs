@@ -6,8 +6,8 @@
 //! [`ButtonContent`]. When `active` is set, the content glows in the accent
 //! color.
 //!
-//! Supports Tier 1 theming via [`Button::theme`] and Tier 2 per-widget style
-//! overrides via [`Button::style`]. Geometry is cached in a [`canvas::Cache`]
+//! Supports Tier 1 design tokens via [`Button::tokens`] and Tier 2 per-widget
+//! style overrides via [`Button::style`]. Geometry is cached in a [`canvas::Cache`]
 //! keyed on visual state so idle frames and playback do not re-tessellate the
 //! control.
 
@@ -26,7 +26,7 @@ use nice_plug_iced::iced::{
 use crate::core::icon::SvgIcon;
 
 use super::hole::{self, HoleColors};
-use super::theme::{ButtonMetrics, FIGMA_HOLE, Theme};
+use super::tokens::{ButtonMetrics, FIGMA_HOLE, Tokens};
 
 /// Silhouette of the button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,10 +43,10 @@ pub enum ButtonSize {
 }
 
 impl ButtonSize {
-    pub const fn metrics(self, theme: &Theme) -> ButtonMetrics {
+    pub const fn metrics(self, tokens: &Tokens) -> ButtonMetrics {
         match self {
-            Self::Regular => theme.button_regular,
-            Self::Small => theme.button_small,
+            Self::Regular => tokens.button_regular,
+            Self::Small => tokens.button_small,
         }
     }
 }
@@ -97,48 +97,48 @@ pub struct Style {
     pub active_content: Color,
 }
 
-/// Default button style derived from a [`Theme`] and [`Status`].
-pub fn default_style(theme: &Theme, status: Status) -> Style {
+/// Default button style derived from [`Tokens`] and [`Status`].
+pub fn default_style(tokens: &Tokens, status: Status) -> Style {
     let (face, edge, content) = match status {
         Status::Pressed => (
-            scale_rgb(theme.palette.knob_face, 0.86),
+            scale_rgb(tokens.palette.knob_face, 0.86),
             Color {
                 a: 0.4,
-                ..theme.palette.knob_edge
+                ..tokens.palette.knob_edge
             },
-            theme.palette.text,
+            tokens.palette.text,
         ),
         Status::Hovered => (
-            lift_rgb(theme.palette.knob_face, 0.045),
-            lift_rgb(theme.palette.knob_edge, 0.08),
-            lift_rgb(theme.palette.text, 0.12),
+            lift_rgb(tokens.palette.knob_face, 0.045),
+            lift_rgb(tokens.palette.knob_edge, 0.08),
+            lift_rgb(tokens.palette.text, 0.12),
         ),
         Status::Active => (
-            theme.palette.knob_face,
-            theme.palette.knob_edge,
-            theme.palette.accent,
+            tokens.palette.knob_face,
+            tokens.palette.knob_edge,
+            tokens.palette.accent,
         ),
         Status::Idle => (
-            theme.palette.knob_face,
-            theme.palette.knob_edge,
-            theme.palette.text,
+            tokens.palette.knob_face,
+            tokens.palette.knob_edge,
+            tokens.palette.text,
         ),
     };
     Style {
-        hole: theme.palette.knob_hole,
+        hole: tokens.palette.knob_hole,
         face,
         edge,
-        hole_light: theme.palette.knob_hole_light,
-        hole_lip: theme.palette.knob_hole_lip,
-        shadow: theme.palette.knob_shadow,
+        hole_light: tokens.palette.knob_hole_light,
+        hole_lip: tokens.palette.knob_hole_lip,
+        shadow: tokens.palette.knob_shadow,
         content,
-        active_content: theme.palette.accent,
+        active_content: tokens.palette.accent,
     }
 }
 
 enum StyleFn {
     Default,
-    Custom(Box<dyn Fn(&Theme, Status) -> Style + 'static>),
+    Custom(Box<dyn Fn(&Tokens, Status) -> Style + 'static>),
 }
 
 /// Snapshot passed to a Tier 3 [`ButtonPainterFn`].
@@ -154,7 +154,7 @@ pub struct ButtonPaintState {
 
 /// Tier 3 swappable button background painter function pointer. Zero-cost,
 /// `Copy`, `PartialEq`, and compatible with [`canvas::Cache`].
-pub type ButtonPainterFn = fn(&mut canvas::Frame, Size, ButtonPaintState, &Theme, Style);
+pub type ButtonPainterFn = fn(&mut canvas::Frame, Size, ButtonPaintState, &Tokens, Style);
 
 /// Builds a custom button builder.
 pub fn button<Message: Clone + 'static>(
@@ -171,13 +171,13 @@ pub fn button<Message: Clone + 'static>(
         enabled: true,
         active,
         on_press,
-        theme: Theme::DEFAULT,
+        tokens: Tokens::DEFAULT,
         style: StyleFn::Default,
         painter: recessed_button_painter,
     }
 }
 
-/// A themeable button builder.
+/// A customizable button builder.
 pub struct Button<Message> {
     content: ButtonContent,
     shape: ButtonShape,
@@ -185,18 +185,18 @@ pub struct Button<Message> {
     enabled: bool,
     active: bool,
     on_press: Message,
-    theme: Theme,
+    tokens: Tokens,
     style: StyleFn,
     painter: ButtonPainterFn,
 }
 
 impl<Message> Button<Message> {
-    pub fn theme(mut self, theme: Theme) -> Self {
-        self.theme = theme;
+    pub fn tokens(mut self, tokens: Tokens) -> Self {
+        self.tokens = tokens;
         self
     }
 
-    pub fn style(mut self, f: impl Fn(&Theme, Status) -> Style + 'static) -> Self {
+    pub fn style(mut self, f: impl Fn(&Tokens, Status) -> Style + 'static) -> Self {
         self.style = StyleFn::Custom(Box::new(f));
         self
     }
@@ -213,8 +213,8 @@ impl<Message> Button<Message> {
 
     fn resolved_style(&self, status: Status) -> Style {
         match &self.style {
-            StyleFn::Default => default_style(&self.theme, status),
-            StyleFn::Custom(f) => f(&self.theme, status),
+            StyleFn::Default => default_style(&self.tokens, status),
+            StyleFn::Custom(f) => f(&self.tokens, status),
         }
     }
 }
@@ -223,7 +223,7 @@ impl<Message: Clone + 'static> From<Button<Message>>
     for Element<'static, Message, iced::Theme, Renderer>
 {
     fn from(btn: Button<Message>) -> Self {
-        let dims = widget_size(&btn.content, btn.shape, btn.size, &btn.theme);
+        let dims = widget_size(&btn.content, btn.shape, btn.size, &btn.tokens);
         canvas::Canvas::new(btn)
             .width(Length::Fixed(dims.width))
             .height(Length::Fixed(dims.height))
@@ -236,10 +236,10 @@ pub fn widget_size(
     content: &ButtonContent,
     shape: ButtonShape,
     size: ButtonSize,
-    theme: &Theme,
+    tokens: &Tokens,
 ) -> Size {
-    let metrics = size.metrics(theme);
-    let inner = content_width(content, metrics);
+    let metrics = size.metrics(tokens);
+    let inner = content_width(content, metrics, tokens.typography.font);
     match shape {
         ButtonShape::Round => {
             let hole = (inner + metrics.pad_x * 1.4 + metrics.ring * 2.0)
@@ -261,17 +261,19 @@ pub fn widget_size(
     }
 }
 
-fn content_width(content: &ButtonContent, metrics: ButtonMetrics) -> f32 {
+fn content_width(content: &ButtonContent, metrics: ButtonMetrics, font: iced::Font) -> f32 {
     match content {
         ButtonContent::Icon(_) => metrics.icon_size,
-        ButtonContent::Text(label) => measure_text_width(label, metrics.text_size),
+        ButtonContent::Text(label) => measure_text_width(label, metrics.text_size, font),
         ButtonContent::IconText(_, label) => {
-            metrics.icon_size + metrics.icon_gap + measure_text_width(label, metrics.text_size)
+            metrics.icon_size
+                + metrics.icon_gap
+                + measure_text_width(label, metrics.text_size, font)
         }
     }
 }
 
-fn measure_text_width(label: &str, text_size: f32) -> f32 {
+fn measure_text_width(label: &str, text_size: f32, font: iced::Font) -> f32 {
     if label.is_empty() {
         return 0.0;
     }
@@ -280,7 +282,7 @@ fn measure_text_width(label: &str, text_size: f32) -> f32 {
         bounds: Size::INFINITE,
         size: Pixels(text_size),
         line_height: LineHeight::Relative(1.2),
-        font: iced::Font::default(),
+        font,
         align_x: Alignment::Left,
         align_y: Vertical::Center,
         shaping: Shaping::Basic,
@@ -326,6 +328,9 @@ struct PaintKey {
     size: u8,
     icon: Option<SvgIcon>,
     text_hash: u64,
+    font: iced::Font,
+    text_size_bits: u32,
+    rect_radius_bits: u32,
     enabled: bool,
     active: bool,
     hovered: bool,
@@ -363,7 +368,7 @@ impl<Message: Clone> canvas::Program<Message, iced::Theme, Renderer> for Button<
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        let metrics = self.size.metrics(&self.theme);
+        let metrics = self.size.metrics(&self.tokens);
         if !self.enabled {
             if state.hovered || state.pressed {
                 state.hovered = false;
@@ -440,11 +445,16 @@ impl<Message: Clone> canvas::Program<Message, iced::Theme, Renderer> for Button<
             Status::Idle
         };
         let style = self.resolved_style(status);
+        let metrics = self.size.metrics(&self.tokens);
+        let font = self.tokens.typography.font;
         let key = PaintKey {
             shape: self.shape as u8,
             size: self.size as u8,
             icon: self.content.icon(),
             text_hash: hash_opt_str(self.content.text()),
+            font,
+            text_size_bits: metrics.text_size.to_bits(),
+            rect_radius_bits: metrics.rect_radius.to_bits(),
             enabled: self.enabled,
             active: self.active,
             hovered,
@@ -456,7 +466,6 @@ impl<Message: Clone> canvas::Program<Message, iced::Theme, Renderer> for Button<
             state.cache.clear();
             state.painted.set(Some(key));
         }
-        let metrics = self.size.metrics(&self.theme);
         let paint_state = ButtonPaintState {
             shape: self.shape,
             size: self.size,
@@ -466,11 +475,12 @@ impl<Message: Clone> canvas::Program<Message, iced::Theme, Renderer> for Button<
             metrics,
         };
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            (self.painter)(frame, bounds.size(), paint_state, &self.theme, style);
+            (self.painter)(frame, bounds.size(), paint_state, &self.tokens, style);
             paint_content(
                 frame,
                 &self.content,
                 metrics,
+                font,
                 self.enabled,
                 self.active,
                 pressed,
@@ -486,7 +496,7 @@ impl<Message: Clone> canvas::Program<Message, iced::Theme, Renderer> for Button<
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        let metrics = self.size.metrics(&self.theme);
+        let metrics = self.size.metrics(&self.tokens);
         if self.enabled && (state.pressed || hit_test(self.shape, metrics, bounds, cursor)) {
             mouse::Interaction::Pointer
         } else {
@@ -534,7 +544,7 @@ pub fn recessed_button_painter(
     frame: &mut canvas::Frame,
     size: Size,
     state: ButtonPaintState,
-    _theme: &Theme,
+    _tokens: &Tokens,
     style: Style,
 ) {
     let metrics = state.metrics;
@@ -617,7 +627,7 @@ pub fn flat_button_painter(
     frame: &mut canvas::Frame,
     size: Size,
     state: ButtonPaintState,
-    _theme: &Theme,
+    _tokens: &Tokens,
     style: Style,
 ) {
     let metrics = state.metrics;
@@ -683,10 +693,12 @@ pub fn flat_button_painter(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_content(
     frame: &mut canvas::Frame,
     content: &ButtonContent,
     metrics: ButtonMetrics,
+    font: iced::Font,
     enabled: bool,
     active: bool,
     pressed: bool,
@@ -719,12 +731,13 @@ fn paint_content(
                 center,
                 max_text_w,
                 metrics.text_size,
+                font,
                 Alignment::Center,
                 content_color,
             );
         }
         ButtonContent::IconText(icon, label) => {
-            let text_w = measure_text_width(label, metrics.text_size);
+            let text_w = measure_text_width(label, metrics.text_size, font);
             let total_w = metrics.icon_size + metrics.icon_gap + text_w;
             let start_x = center.x - total_w * 0.5;
             let icon_center = Point::new(start_x + metrics.icon_size * 0.5, center.y);
@@ -743,6 +756,7 @@ fn paint_content(
                 text_pos,
                 max_text_w,
                 metrics.text_size,
+                font,
                 Alignment::Left,
                 content_color,
             );
@@ -819,12 +833,14 @@ fn paint_icon(
     frame.fill(&path, color);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_text(
     frame: &mut canvas::Frame,
     label: &str,
     position: Point,
     max_width: f32,
     text_size: f32,
+    font: iced::Font,
     align_x: Alignment,
     color: Color,
 ) {
@@ -835,7 +851,7 @@ fn paint_text(
         color,
         size: Pixels(text_size),
         line_height: LineHeight::Relative(1.2),
-        font: iced::Font::default(),
+        font,
         align_x,
         align_y: Vertical::Center,
         shaping: Shaping::Basic,
@@ -878,8 +894,8 @@ mod tests {
     use nice_plug_iced::iced::{self, Point, Rectangle, mouse};
 
     use super::{ButtonContent, ButtonShape, ButtonSize, State, button, hit_test, widget_size};
-    use crate::kit::theme::{
-        BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_SMALL_RECT_HEIGHT, Theme,
+    use crate::kit::tokens::{
+        BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_SMALL_RECT_HEIGHT, Tokens,
     };
 
     fn at(x: f32, y: f32) -> mouse::Cursor {
@@ -902,12 +918,12 @@ mod tests {
 
     #[test]
     fn round_and_rect_buttons_size_for_text() {
-        let theme = Theme::DEFAULT;
+        let tokens = Tokens::DEFAULT;
         let rect_text = widget_size(
             &ButtonContent::Text("Import".into()),
             ButtonShape::Rect,
             ButtonSize::Regular,
-            &theme,
+            &tokens,
         );
         assert_eq!(rect_text.height, BUTTON_RECT_HEIGHT);
         assert!(rect_text.width > rect_text.height);
@@ -916,13 +932,13 @@ mod tests {
             &ButtonContent::Text("M".into()),
             ButtonShape::Rect,
             ButtonSize::Small,
-            &theme,
+            &tokens,
         );
         let small_s = widget_size(
             &ButtonContent::Text("S".into()),
             ButtonShape::Rect,
             ButtonSize::Small,
-            &theme,
+            &tokens,
         );
         assert_eq!(small_m.height, BUTTON_SMALL_RECT_HEIGHT);
         assert_eq!(small_m.width, BUTTON_SMALL_RECT_HEIGHT);
@@ -932,7 +948,7 @@ mod tests {
 
     #[test]
     fn round_button_hit_tests_the_disc_not_the_corners() {
-        let theme = Theme::DEFAULT;
+        let tokens = Tokens::DEFAULT;
         let bounds = Rectangle {
             x: 10.0,
             y: 20.0,
@@ -942,14 +958,14 @@ mod tests {
         let center = bounds.center();
         assert!(hit_test(
             ButtonShape::Round,
-            ButtonSize::Regular.metrics(&theme),
+            ButtonSize::Regular.metrics(&tokens),
             bounds,
             at(center.x, center.y)
         ));
         // The bounding box corner sits outside the circle.
         assert!(!hit_test(
             ButtonShape::Round,
-            ButtonSize::Regular.metrics(&theme),
+            ButtonSize::Regular.metrics(&tokens),
             bounds,
             at(10.5, 20.5)
         ));
@@ -1040,5 +1056,38 @@ mod tests {
             btn.mouse_interaction(&state, bounds, at(32.0, 17.0)),
             mouse::Interaction::None
         );
+    }
+
+    #[test]
+    fn button_width_tracks_tokens_text_size() {
+        let small_text = Tokens {
+            button_regular: crate::kit::tokens::ButtonMetrics {
+                text_size: 9.0,
+                ..Tokens::DEFAULT.button_regular
+            },
+            ..Tokens::DEFAULT
+        };
+        let large_text = Tokens {
+            button_regular: crate::kit::tokens::ButtonMetrics {
+                text_size: 18.0,
+                ..Tokens::DEFAULT.button_regular
+            },
+            ..Tokens::DEFAULT
+        };
+        let w_small = widget_size(
+            &ButtonContent::Text("AUDITION".into()),
+            ButtonShape::Rect,
+            ButtonSize::Regular,
+            &small_text,
+        )
+        .width;
+        let w_large = widget_size(
+            &ButtonContent::Text("AUDITION".into()),
+            ButtonShape::Rect,
+            ButtonSize::Regular,
+            &large_text,
+        )
+        .width;
+        assert!(w_large > w_small);
     }
 }

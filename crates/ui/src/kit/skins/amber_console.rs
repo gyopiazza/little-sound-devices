@@ -4,16 +4,16 @@ use nice_plug_iced::iced::widget::canvas::{self, Path, Stroke};
 use nice_plug_iced::iced::{Point, Size};
 
 use crate::kit::knob::{SWEEP, SWEEP_START};
-use crate::kit::themes::amber_console;
-use crate::kit::{KnobPaintState, Skin, Theme, button, knob, panel};
+use crate::kit::tokens::amber_console;
+use crate::kit::{KnobPaintState, Skin, Tokens, button, knob, panel};
 
 use super::SkinPreset;
 
-pub fn warm_console_panel_style(theme: &Theme) -> panel::Style {
+pub fn warm_console_panel_style(tokens: &Tokens) -> panel::Style {
     panel::Style {
         stroke_width: 1.0,
         stroke_fade: 0.45,
-        ..panel::default_style(theme)
+        ..panel::default_style(tokens)
     }
 }
 
@@ -23,7 +23,7 @@ pub fn ring_dot_knob_painter(
     frame: &mut canvas::Frame,
     _bounds: Size,
     state: KnobPaintState,
-    _theme: &Theme,
+    _tokens: &Tokens,
     style: knob::Style,
 ) {
     let metrics = state.metrics;
@@ -69,7 +69,7 @@ pub fn ring_dot_knob_painter(
 }
 
 pub const SKIN: Skin = Skin {
-    theme: amber_console::THEME,
+    tokens: amber_console::TOKENS,
     panel_style: warm_console_panel_style,
     button_style: button::default_style,
     knob_style: knob::default_style,

@@ -4,8 +4,8 @@
 //! gone partway down the sides. Both layers are quads, so the card stays in
 //! the same draw as the rest of the chrome.
 //!
-//! Supports Tier 1 theming via [`Panel::theme`] and Tier 2 per-widget style
-//! overrides via [`Panel::style`].
+//! Supports Tier 1 design tokens via [`Panel::tokens`] and Tier 2 per-widget
+//! style overrides via [`Panel::style`].
 
 use nice_plug_iced::iced::advanced::layout::{self, Layout};
 use nice_plug_iced::iced::advanced::overlay;
@@ -19,7 +19,7 @@ use nice_plug_iced::iced::{
     Shadow, Size, Vector,
 };
 
-use super::theme::Theme;
+use super::tokens::Tokens;
 
 /// Visual style of a [`Panel`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,14 +31,14 @@ pub struct Style {
     pub radius: f32,
 }
 
-/// Default panel style derived from a [`Theme`].
-pub fn default_style(theme: &Theme) -> Style {
+/// Default panel style derived from [`Tokens`].
+pub fn default_style(tokens: &Tokens) -> Style {
     Style {
-        background: theme.palette.surface,
-        stroke_color: theme.palette.panel_stroke,
-        stroke_width: theme.panel_stroke,
-        stroke_fade: theme.panel_stroke_fade,
-        radius: theme.radii.panel,
+        background: tokens.palette.surface,
+        stroke_color: tokens.palette.panel_stroke,
+        stroke_width: tokens.panel_stroke,
+        stroke_fade: tokens.panel_stroke_fade,
+        radius: tokens.radii.panel,
     }
 }
 
@@ -60,7 +60,7 @@ pub fn panel_sized<'a, Message: 'a>(
 
 enum StyleFn<'a> {
     Default,
-    Custom(Box<dyn Fn(&Theme) -> Style + 'a>),
+    Custom(Box<dyn Fn(&Tokens) -> Style + 'a>),
 }
 
 /// A rounded bento card widget with a top-fading inside stroke.
@@ -69,7 +69,7 @@ pub struct Panel<'a, Message> {
     width: Length,
     height: Length,
     padding: Option<Padding>,
-    theme: Theme,
+    tokens: Tokens,
     style: StyleFn<'a>,
 }
 
@@ -80,7 +80,7 @@ impl<'a, Message> Panel<'a, Message> {
             width: Length::Fill,
             height: Length::Shrink,
             padding: None,
-            theme: Theme::DEFAULT,
+            tokens: Tokens::DEFAULT,
             style: StyleFn::Default,
         }
     }
@@ -100,25 +100,25 @@ impl<'a, Message> Panel<'a, Message> {
         self
     }
 
-    pub fn theme(mut self, theme: Theme) -> Self {
-        self.theme = theme;
+    pub fn tokens(mut self, tokens: Tokens) -> Self {
+        self.tokens = tokens;
         self
     }
 
-    pub fn style(mut self, style: impl Fn(&Theme) -> Style + 'a) -> Self {
+    pub fn style(mut self, style: impl Fn(&Tokens) -> Style + 'a) -> Self {
         self.style = StyleFn::Custom(Box::new(style));
         self
     }
 
     fn resolved_padding(&self) -> Padding {
         self.padding
-            .unwrap_or_else(|| Padding::new(self.theme.space.panel))
+            .unwrap_or_else(|| Padding::new(self.tokens.space.panel))
     }
 
     fn resolved_style(&self) -> Style {
         match &self.style {
-            StyleFn::Default => default_style(&self.theme),
-            StyleFn::Custom(f) => f(&self.theme),
+            StyleFn::Default => default_style(&self.tokens),
+            StyleFn::Custom(f) => f(&self.tokens),
         }
     }
 }
@@ -342,7 +342,7 @@ mod tests {
     use nice_plug_iced::iced::{Radians, Rectangle};
 
     use super::{default_style, inner_fill, inner_radius, panel_shell};
-    use crate::kit::theme::{PALETTE, PANEL_STROKE, PANEL_STROKE_FADE, RADII, Theme};
+    use crate::kit::tokens::{PALETTE, PANEL_STROKE, PANEL_STROKE_FADE, RADII, Tokens};
 
     #[test]
     fn the_fill_sits_inside_the_stroke_and_the_corner_shrinks_with_it() {
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn the_stroke_is_the_light_at_the_top_and_the_fill_further_down() {
-        let style = default_style(&Theme::DEFAULT);
+        let style = default_style(&Tokens::DEFAULT);
         let gradient = panel_shell(style);
         let stops: Vec<_> = gradient.stops.iter().flatten().collect();
         assert_eq!(stops.len(), 3);

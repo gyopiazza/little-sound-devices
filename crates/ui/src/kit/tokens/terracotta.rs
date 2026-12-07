@@ -3,7 +3,7 @@
 
 use nice_plug_iced::iced::Color;
 
-use crate::kit::{ButtonMetrics, KnobMetrics, Palette, Radii, Space, Theme};
+use crate::kit::{ButtonMetrics, KnobMetrics, Palette, Radii, Space, Tokens};
 
 /// Warm apricot-peach header band (left active section).
 pub const HEADER_WARM: Color = Color::from_rgba8(242, 160, 110, 1.0);
@@ -66,10 +66,11 @@ pub const BUTTON_FLAT_SMALL: ButtonMetrics = ButtonMetrics {
     pad_x: 5.0,
 };
 
-pub const THEME: Theme = Theme {
+pub const TOKENS: Tokens = Tokens {
     palette: Palette {
         canvas: DOCK_DARK,
         surface: Color::from_rgba8(232, 124, 78, 1.0),
+        well: Color::from_rgba8(214, 110, 67, 1.0),
         panel_stroke: DIVIDER_WARM,
         text: Color::from_rgba8(34, 20, 12, 1.0),
         muted: Color::from_rgba8(92, 48, 26, 1.0),
@@ -94,5 +95,5 @@ pub const THEME: Theme = Theme {
     knob_medium: KNOB_HERO,
     button_regular: BUTTON_FLAT_REGULAR,
     button_small: BUTTON_FLAT_SMALL,
-    ..Theme::DEFAULT
+    ..Tokens::DEFAULT
 };

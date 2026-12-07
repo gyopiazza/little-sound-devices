@@ -1,8 +1,8 @@
-//! Layer 2 — 3-Tier Themeable Widget Kit.
+//! Layer 2 — 3-Tier Customizable Widget Kit.
 //!
-//! - **Tier 1 (App-Wide Design Tokens):** [`Theme`], [`Palette`], [`Space`],
-//!   [`Radii`], [`Typography`], [`KnobMetrics`], [`ButtonMetrics`],
-//!   [`FaderMetrics`].
+//! - **Tier 1 (App-Wide Design Tokens):** [`Tokens`], [`TokenPreset`],
+//!   [`Palette`], [`Space`], [`Radii`], [`Typography`], [`KnobMetrics`],
+//!   [`ButtonMetrics`], [`FaderMetrics`].
 //! - **Tier 2 (Per-Widget Style Overrides):** `.style(...)` on [`Panel`],
 //!   [`Button`], [`Knob`], and [`Fader`].
 //! - **Tier 3 (Swappable Painters):** `.painter(...)` on [`Button`], [`Knob`],
@@ -17,8 +17,7 @@ pub mod knob;
 pub mod panel;
 pub mod skin;
 pub mod skins;
-pub mod theme;
-pub mod themes;
+pub mod tokens;
 
 use nice_plug_iced::iced::{self, Element, Length, Renderer};
 
@@ -35,32 +34,33 @@ pub use knob::{
 };
 pub use panel::{Panel, panel, panel_sized};
 pub use skin::Skin;
-pub use theme::{
-    BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_SMALL_RECT_HEIGHT, ButtonMetrics, CAPTION_GAP,
-    CAPTION_LINE, CAPTION_SIZE, FADER_METRICS, FIGMA_HOLE, FaderMetrics, KnobMetrics, PALETTE,
-    Palette, RADII, Radii, SPACE, Space, Theme, Typography, metrics_fit,
+pub use tokens::{
+    BODY_SIZE, BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_SMALL_RECT_HEIGHT, ButtonMetrics,
+    CAPTION_GAP, CAPTION_LINE, CAPTION_SIZE, DEFAULT_FONT, FADER_METRICS, FIGMA_HOLE, FaderMetrics,
+    HEADING_SIZE, KnobMetrics, MONO_FONT, PALETTE, Palette, RADII, Radii, SPACE, Space, TYPOGRAPHY,
+    TokenPreset, Tokens, Typography, metrics_fit,
 };
 
-impl Theme {
-    /// Builds a [`Panel`] pre-configured with this theme.
+impl Tokens {
+    /// Builds a [`Panel`] pre-configured with these tokens.
     pub fn panel<'a, Message: 'a>(
         &self,
         content: impl Into<Element<'a, Message, iced::Theme, Renderer>>,
     ) -> Panel<'a, Message> {
-        panel::panel(content).theme(*self)
+        panel::panel(content).tokens(*self)
     }
 
-    /// Builds a sized [`Panel`] pre-configured with this theme.
+    /// Builds a sized [`Panel`] pre-configured with these tokens.
     pub fn panel_sized<'a, Message: 'a>(
         &self,
         content: impl Into<Element<'a, Message, iced::Theme, Renderer>>,
         width: Length,
         height: Length,
     ) -> Panel<'a, Message> {
-        panel::panel_sized(content, width, height).theme(*self)
+        panel::panel_sized(content, width, height).tokens(*self)
     }
 
-    /// Builds a [`Button`] pre-configured with this theme.
+    /// Builds a [`Button`] pre-configured with these tokens.
     pub fn button<Message: Clone + 'static>(
         &self,
         content: ButtonContent,
@@ -69,10 +69,10 @@ impl Theme {
         active: bool,
         on_press: Message,
     ) -> Button<Message> {
-        button::button(content, shape, size, active, on_press).theme(*self)
+        button::button(content, shape, size, active, on_press).tokens(*self)
     }
 
-    /// Builds a [`Knob`] pre-configured with this theme.
+    /// Builds a [`Knob`] pre-configured with these tokens.
     pub fn knob<Message, F>(
         &self,
         value: f32,
@@ -86,10 +86,10 @@ impl Theme {
         Message: 'static,
         F: Fn(Gesture) -> Message + 'static,
     {
-        knob::knob(value, readout, name, size, track, on_gesture).theme(*self)
+        knob::knob(value, readout, name, size, track, on_gesture).tokens(*self)
     }
 
-    /// Builds a [`Knob`] with an explicit [`KnobVariant`] pre-configured with this theme.
+    /// Builds a [`Knob`] with an explicit [`KnobVariant`] pre-configured with these tokens.
     pub fn knob_variant<Message, F>(
         &self,
         value: f32,
@@ -104,10 +104,10 @@ impl Theme {
         Message: 'static,
         F: Fn(Gesture) -> Message + 'static,
     {
-        knob::knob_variant(value, readout, name, size, track, variant, on_gesture).theme(*self)
+        knob::knob_variant(value, readout, name, size, track, variant, on_gesture).tokens(*self)
     }
 
-    /// Builds a vertical [`Fader`] pre-configured with this theme.
+    /// Builds a vertical [`Fader`] pre-configured with these tokens.
     pub fn fader<Message, F>(
         &self,
         value: f32,
@@ -120,6 +120,6 @@ impl Theme {
         Message: 'static,
         F: Fn(Gesture) -> Message + 'static,
     {
-        fader::fader(value, readout, name, height, on_gesture).theme(*self)
+        fader::fader(value, readout, name, height, on_gesture).tokens(*self)
     }
 }

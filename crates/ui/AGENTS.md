@@ -12,7 +12,7 @@
 - **Zero plugin coupling**: `crates/ui` must never import or assume any specific plugin's parameters, audio state, icon catalog, or layout.
 - **Re-exports**: `crates/ui` re-exports `nice_plug` and `nice_plug_iced` so plugins stay on one matching version.
 - **No software rasterizers**: Never add `resvg` or enable `tiny-skia`. SVG icons (`core/icon.rs`) parse `<path d="...">` once via `OnceLock` and paint as `canvas::Path`.
-- **Keep `iced::Theme` as the widget theme parameter**: `kit::Theme` is a `Copy` token struct stored on kit widgets (not replacing `iced::Theme`), so kit widgets compose seamlessly with `iced::widget::{column, row, container, lazy}` and `nice_plug_iced::application`.
+- **Keep `iced::Theme` as the widget theme parameter**: `kit::Tokens` is a `Copy` token struct stored on kit widgets (not replacing `iced::Theme`), so kit widgets compose seamlessly with `iced::widget::{column, row, container, lazy}` and `nice_plug_iced::application`.
 
 ## Rendering & Core Animation Invariants (macOS)
 
@@ -36,7 +36,7 @@ A full retina `wgpu` present costs ~1 ms of CPU (8–10% at 60 Hz), so steady pl
 
 ## Widget Kit Performance Rules (`src/kit/`)
 
-- `Theme` and all widget `Style` structs must remain small and `Copy` (zero heap allocation per `view()`/`draw()`).
+- `Tokens` and all widget `Style` structs must remain small and `Copy` (zero heap allocation per `view()`/`draw()`).
 - `Button`, `Knob`, and `Fader` cache geometry in `canvas::Cache` keyed on visual state + resolved `Style` + painter pointer so idle/hover frames without visual changes do not re-tessellate.
 - Tier 3 painters (`ButtonPainterFn`, `KnobPainterFn`, `FaderPainterFn`) are `fn` pointers (`Copy`, `PartialEq`) so they participate cleanly in cache keys without trait-object allocations.
 
@@ -44,8 +44,8 @@ A full retina `wgpu` present costs ~1 ms of CPU (8–10% at 60 Hz), so steady pl
 
 - **Generic and reusable by default**: New reusable UI components belong in `crates/ui/src/kit/` and must be generic and cleanly abstracted so any plugin or app in the workspace can adopt them without plugin-specific assumptions (no hardcoded plugin parameters, domain labels, or fixed app layouts).
 - **Complete 3-tier abstraction**: Every new `ui::kit` control should integrate across all applicable customization tiers:
-  - **Tier 1 (`Theme`)**: Add sizing/geometry metrics to `Theme` (e.g. `FaderMetrics`) and expose a factory method on `Theme`.
-  - **Tier 2 (`.style(...)`)**: Provide a `Copy` `Style` struct, `Status` enum, `default_style(&Theme, Status) -> Style`, and a `.style(...)` builder method.
+  - **Tier 1 (`Tokens`)**: Add sizing/geometry metrics to `Tokens` (e.g. `FaderMetrics`) and expose a factory method on `Tokens`.
+  - **Tier 2 (`.style(...)`)**: Provide a `Copy` `Style` struct, `Status` enum, `default_style(&Tokens, Status) -> Style`, and a `.style(...)` builder method.
   - **Tier 3 (`.painter(...)` & `Skin`)**: For canvas-drawn controls, provide a `*PaintState` (`Copy`) and `fn`-pointer `*PainterFn` with at least one default painter, include the painter pointer in the `canvas::Cache` `PaintKey`, and wire `<widget>_style`, `<widget>_painter`, and `Skin::<widget>(...)` into `Skin` (plus re-exports in `crates/ui/src/kit/mod.rs`).
 - **Add to Storybook (`apps/storybook`)**: Every new `ui::kit` component — and any new built-in `Skin` or Tier 3 painter — must be added to `apps/storybook` with interactive demos covering its variants, states (including disabled), and 3-tier customization, along with unit test coverage.
 - **App-specific exceptions**: Components that are tightly coupled to a single app's domain, audio model, or bespoke visualization (for example, Sonomori's slice waveform editor or groove sequencer) should remain in that app crate (`apps/<plugin>/`) rather than being forced into `crates/ui` or `apps/storybook`.

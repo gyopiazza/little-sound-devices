@@ -4,8 +4,8 @@
 //! - [`core`]: zero-present editor shell, single instanced quad batch + cached
 //!   text/icon scene, generic macOS Core Animation overlay host, drag-and-drop
 //!   file import, SVG path parser, parameter gesture bridge, and perf counters.
-//! - [`kit`]: 3-tier customizable widget kit (`Theme` tokens, per-widget
-//!   `Style` overrides, and swappable `KnobPainterFn` painters).
+//! - [`kit`]: 3-tier customizable widget kit ([`Tokens`], per-widget
+//!   `Style` overrides, and swappable `*PainterFn` painters / [`Skin`]s).
 
 pub use nice_plug;
 pub use nice_plug_iced;
@@ -16,7 +16,7 @@ pub mod kit;
 pub use core::color::Color;
 pub use core::icon::{SvgAsset, SvgIcon};
 pub use core::param::Gesture;
-pub use kit::{Skin, Theme};
+pub use kit::{Skin, Tokens};
 
 #[cfg(test)]
 mod tests {
@@ -28,31 +28,31 @@ mod tests {
     fn three_tier_customization_compiles_and_resolves() {
         // Tier 1: App-wide design tokens override via struct update syntax.
         const CUSTOM_ACCENT: IcedColor = IcedColor::from_rgb(0.18, 0.85, 0.72);
-        const SYNTH_THEME: Theme = Theme {
+        const SYNTH_TOKENS: Tokens = Tokens {
             palette: kit::Palette {
                 accent: CUSTOM_ACCENT,
-                ..Theme::DEFAULT.palette
+                ..Tokens::DEFAULT.palette
             },
             radii: kit::Radii {
                 panel: 2.0,
-                ..Theme::DEFAULT.radii
+                ..Tokens::DEFAULT.radii
             },
-            ..Theme::DEFAULT
+            ..Tokens::DEFAULT
         };
-        assert_eq!(SYNTH_THEME.palette.accent, CUSTOM_ACCENT);
-        assert_eq!(SYNTH_THEME.radii.panel, 2.0);
-        assert_eq!(SYNTH_THEME.space, Theme::DEFAULT.space);
+        assert_eq!(SYNTH_TOKENS.palette.accent, CUSTOM_ACCENT);
+        assert_eq!(SYNTH_TOKENS.radii.panel, 2.0);
+        assert_eq!(SYNTH_TOKENS.space, Tokens::DEFAULT.space);
 
         // Tier 2: Per-widget style override.
         let panel_style = kit::panel::Style {
             stroke_width: 0.0,
-            ..kit::panel::default_style(&SYNTH_THEME)
+            ..kit::panel::default_style(&SYNTH_TOKENS)
         };
         assert_eq!(panel_style.stroke_width, 0.0);
         assert_eq!(panel_style.radius, 2.0);
 
         let _btn_el: nice_plug_iced::iced::Element<'static, (), nice_plug_iced::iced::Theme, nice_plug_iced::iced::Renderer> =
-            SYNTH_THEME
+            SYNTH_TOKENS
                 .button(
                     kit::ButtonContent::Text("SYNC".into()),
                     kit::ButtonShape::Rect,
@@ -71,13 +71,13 @@ mod tests {
             _frame: &mut canvas::Frame,
             _bounds: Size,
             _state: kit::KnobPaintState,
-            _theme: &Theme,
+            _tokens: &Tokens,
             _style: kit::knob::Style,
         ) {
         }
 
         let _knob_el: nice_plug_iced::iced::Element<'static, (), nice_plug_iced::iced::Theme, nice_plug_iced::iced::Renderer> =
-            SYNTH_THEME
+            SYNTH_TOKENS
                 .knob(0.5, "50%", "CUTOFF", kit::KnobSize::Small, kit::Track::Ticks, |_| ())
                 .painter(flat_arc_painter)
                 .into();

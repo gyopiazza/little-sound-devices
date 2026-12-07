@@ -3,7 +3,7 @@
 //! restores the value from the press.
 //!
 //! Supports all three theming tiers:
-//! - Tier 1: [`Fader::theme`] (app-wide design tokens & [`FaderMetrics`])
+//! - Tier 1: [`Fader::tokens`] (app-wide design tokens & [`FaderMetrics`])
 //! - Tier 2: [`Fader::style`] (per-widget color overrides)
 //! - Tier 3: [`Fader::painter`] (swappable zero-cost [`FaderPainterFn`])
 //!
@@ -25,7 +25,7 @@ use nice_plug_iced::iced::{
 pub use crate::core::param::Gesture;
 
 use super::caption;
-use super::theme::{FaderMetrics, Theme};
+use super::tokens::{FaderMetrics, Tokens};
 
 /// Interaction status of a [`Fader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,41 +46,41 @@ pub struct Style {
     pub center_mark: Color,
 }
 
-/// Default fader style derived from a [`Theme`] and [`Status`].
-pub fn default_style(theme: &Theme, status: Status) -> Style {
+/// Default fader style derived from [`Tokens`] and [`Status`].
+pub fn default_style(tokens: &Tokens, status: Status) -> Style {
     match status {
         Status::Disabled => Style {
             track: Color {
                 a: 0.35,
-                ..theme.palette.tick
+                ..tokens.palette.tick
             },
             active: Color {
                 a: 0.4,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
-            thumb_fill: theme.palette.surface,
+            thumb_fill: tokens.palette.surface,
             thumb_ring: Color {
                 a: 0.45,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
             center_mark: Color {
                 a: 0.3,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
         },
         Status::Idle => Style {
-            track: theme.palette.tick,
-            active: theme.palette.accent,
-            thumb_fill: theme.palette.knob_face,
-            thumb_ring: theme.palette.accent,
-            center_mark: theme.palette.tick,
+            track: tokens.palette.tick,
+            active: tokens.palette.accent,
+            thumb_fill: tokens.palette.knob_face,
+            thumb_ring: tokens.palette.accent,
+            center_mark: tokens.palette.tick,
         },
         Status::Hovered | Status::Dragging => Style {
-            track: theme.palette.tick,
-            active: theme.palette.accent,
-            thumb_fill: theme.palette.knob_face,
-            thumb_ring: theme.palette.text,
-            center_mark: theme.palette.tick,
+            track: tokens.palette.tick,
+            active: tokens.palette.accent,
+            thumb_fill: tokens.palette.knob_face,
+            thumb_ring: tokens.palette.text,
+            center_mark: tokens.palette.tick,
         },
     }
 }
@@ -96,7 +96,7 @@ pub struct FaderPaintState {
 
 /// Tier 3 swappable fader painter function pointer. Zero-cost, `Copy`,
 /// `PartialEq`, and compatible with [`canvas::Cache`].
-pub type FaderPainterFn = fn(&mut canvas::Frame, Size, FaderPaintState, &Theme, Style);
+pub type FaderPainterFn = fn(&mut canvas::Frame, Size, FaderPaintState, &Tokens, Style);
 
 /// Builds a vertical fader with unipolar fill.
 pub fn fader<Message, F>(
@@ -119,7 +119,7 @@ where
         bipolar: false,
         disabled: false,
         on_gesture,
-        theme: Theme::DEFAULT,
+        tokens: Tokens::DEFAULT,
         style: StyleFn::Default,
         painter: recessed_fader_painter,
         _message: PhantomData,
@@ -128,8 +128,8 @@ where
 
 enum StyleFn {
     Default,
-    FnPtr(fn(&Theme, Status) -> Style),
-    Custom(Box<dyn Fn(&Theme, Status) -> Style + 'static>),
+    FnPtr(fn(&Tokens, Status) -> Style),
+    Custom(Box<dyn Fn(&Tokens, Status) -> Style + 'static>),
 }
 
 /// Vertical fader widget builder.
@@ -142,7 +142,7 @@ pub struct Fader<Message, F> {
     bipolar: bool,
     disabled: bool,
     on_gesture: F,
-    theme: Theme,
+    tokens: Tokens,
     style: StyleFn,
     painter: FaderPainterFn,
     _message: PhantomData<Message>,
@@ -153,17 +153,17 @@ where
     Message: 'static,
     F: Fn(Gesture) -> Message + 'static,
 {
-    pub fn theme(mut self, theme: Theme) -> Self {
-        self.theme = theme;
+    pub fn tokens(mut self, tokens: Tokens) -> Self {
+        self.tokens = tokens;
         self
     }
 
-    pub fn style(mut self, f: impl Fn(&Theme, Status) -> Style + 'static) -> Self {
+    pub fn style(mut self, f: impl Fn(&Tokens, Status) -> Style + 'static) -> Self {
         self.style = StyleFn::Custom(Box::new(f));
         self
     }
 
-    pub(crate) fn style_fn(mut self, f: fn(&Theme, Status) -> Style) -> Self {
+    pub(crate) fn style_fn(mut self, f: fn(&Tokens, Status) -> Style) -> Self {
         self.style = StyleFn::FnPtr(f);
         self
     }
@@ -195,25 +195,25 @@ where
     F: Fn(Gesture) -> Message + 'static,
 {
     fn from(fader: Fader<Message, F>) -> Self {
-        let theme = fader.theme;
+        let tokens = fader.tokens;
         let readout = if fader.disabled {
-            caption::value_disabled(fader.readout, &theme)
+            caption::value_disabled(fader.readout, &tokens)
         } else {
-            caption::value(fader.readout, &theme)
+            caption::value(fader.readout, &tokens)
         };
         let label = if fader.disabled {
-            caption::label_disabled(fader.name, &theme)
+            caption::label_disabled(fader.name, &tokens)
         } else {
-            caption::label(fader.name, &theme)
+            caption::label(fader.name, &tokens)
         };
         let track_h = fader.track_height;
-        let track_w = theme.fader.width.max(16.0);
+        let track_w = tokens.fader.width.max(16.0);
         let program = FaderTrack {
             value: fader.value,
             bipolar: fader.bipolar,
             disabled: fader.disabled,
             on_gesture: fader.on_gesture,
-            theme,
+            tokens,
             style: fader.style,
             painter: fader.painter,
             _message: PhantomData,
@@ -223,7 +223,7 @@ where
             .height(Length::Fixed(track_h));
 
         column([readout, track.into(), label])
-            .spacing(theme.typography.caption_gap)
+            .spacing(tokens.typography.caption_gap)
             .align_x(Horizontal::Center)
             .width(fader.width)
             .into()
@@ -243,7 +243,7 @@ struct FaderTrack<Message, F> {
     bipolar: bool,
     disabled: bool,
     on_gesture: F,
-    theme: Theme,
+    tokens: Tokens,
     style: StyleFn,
     painter: FaderPainterFn,
     _message: PhantomData<Message>,
@@ -252,9 +252,9 @@ struct FaderTrack<Message, F> {
 impl<Message, F> FaderTrack<Message, F> {
     fn resolved_style(&self, status: Status) -> Style {
         match &self.style {
-            StyleFn::Default => default_style(&self.theme, status),
-            StyleFn::FnPtr(f) => f(&self.theme, status),
-            StyleFn::Custom(f) => f(&self.theme, status),
+            StyleFn::Default => default_style(&self.tokens, status),
+            StyleFn::FnPtr(f) => f(&self.tokens, status),
+            StyleFn::Custom(f) => f(&self.tokens, status),
         }
     }
 
@@ -355,7 +355,7 @@ where
             }
             return None;
         }
-        let pad = self.theme.fader.track_pad;
+        let pad = self.tokens.fader.track_pad;
         match event {
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
                 let shift = mods.shift();
@@ -366,7 +366,7 @@ where
                     let pos_y = cursor.position().map_or(drag.last_y, |p| p.y);
                     let travel = (bounds.height - pad * 2.0).max(20.0);
                     let rate = if drag.fine {
-                        self.theme.fine_per_px
+                        self.tokens.fine_per_px
                     } else {
                         1.0 / travel
                     };
@@ -408,7 +408,7 @@ where
                     drag.last_y = pos.y;
                     let travel = (bounds.height - pad * 2.0).max(20.0);
                     let rate = if drag.fine {
-                        self.theme.fine_per_px
+                        self.tokens.fine_per_px
                     } else {
                         1.0 / travel
                     };
@@ -499,12 +499,12 @@ where
             value: val,
             bipolar: self.bipolar,
             status,
-            metrics: self.theme.fader,
+            metrics: self.tokens.fader,
         };
         let painter = self.painter;
-        let theme = self.theme;
+        let tokens = self.tokens;
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            painter(frame, bounds.size(), paint_state, &theme, style);
+            painter(frame, bounds.size(), paint_state, &tokens, style);
         });
         vec![geometry]
     }
@@ -534,7 +534,7 @@ pub fn recessed_fader_painter(
     frame: &mut canvas::Frame,
     size: Size,
     state: FaderPaintState,
-    theme: &Theme,
+    tokens: &Tokens,
     style: Style,
 ) {
     let m = state.metrics;
@@ -550,7 +550,7 @@ pub fn recessed_fader_painter(
     let slot_r = slot_w * 0.5;
     frame.fill(
         &Path::rounded_rectangle(slot_rect_pos, slot_rect_size, Radius::new(slot_r)),
-        theme.palette.knob_hole,
+        tokens.palette.knob_hole,
     );
     frame.stroke(
         &Path::rounded_rectangle(slot_rect_pos, slot_rect_size, Radius::new(slot_r)),
@@ -605,14 +605,14 @@ pub fn recessed_fader_painter(
     let cap_r = 2.5;
 
     // Subtle drop shadow under the cap.
-    if theme.palette.knob_shadow.a > 0.004 {
+    if tokens.palette.knob_shadow.a > 0.004 {
         frame.fill(
             &Path::rounded_rectangle(
                 Point::new(cap_pos.x, cap_pos.y + 1.5),
                 cap_size,
                 Radius::new(cap_r),
             ),
-            theme.palette.knob_shadow,
+            tokens.palette.knob_shadow,
         );
     }
     frame.fill(
@@ -646,7 +646,7 @@ pub fn ring_fader_painter(
     frame: &mut canvas::Frame,
     size: Size,
     state: FaderPaintState,
-    _theme: &Theme,
+    _tokens: &Tokens,
     style: Style,
 ) {
     let m = state.metrics;
@@ -717,7 +717,7 @@ mod tests {
             bipolar: false,
             disabled,
             on_gesture: |g| g,
-            theme: Theme::DEFAULT,
+            tokens: Tokens::DEFAULT,
             style: StyleFn::Default,
             painter: recessed_fader_painter,
             _message: PhantomData,
@@ -735,8 +735,8 @@ mod tests {
             .width(Length::Fixed(44.0))
             .painter(ring_fader_painter)
             .into();
-        let idle = default_style(&Theme::DEFAULT, Status::Idle);
-        let dis = default_style(&Theme::DEFAULT, Status::Disabled);
+        let idle = default_style(&Tokens::DEFAULT, Status::Idle);
+        let dis = default_style(&Tokens::DEFAULT, Status::Disabled);
         assert_ne!(idle.active, dis.active);
     }
 

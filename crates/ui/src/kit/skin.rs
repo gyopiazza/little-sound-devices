@@ -1,8 +1,8 @@
 //! Full visual skins: design tokens paired with default widget style functions
 //! and custom painters.
 //!
-//! When a plugin only changes colors, spacing, or radii, [`Theme`] alone is
-//! enough. When a plugin (or a runtime theme switcher) also wants to change
+//! When a plugin only changes colors, typography, spacing, or radii, [`Tokens`]
+//! alone is enough. When a plugin (or a runtime switcher) also wants to change
 //! *how* controls are painted — e.g. swapping recessed hardware knobs for flat
 //! arc dials and borderless cards — [`Skin`] bundles all of those choices into
 //! one `const`-constructible `Copy` struct so `view()` does not have to repeat
@@ -19,27 +19,27 @@ use super::knob::{
     self, Gesture, Knob, KnobPainterFn, KnobSize, KnobVariant, Track, recessed_knob_painter,
 };
 use super::panel::{self, Panel};
-use super::theme::Theme;
+use super::tokens::Tokens;
 
-/// Complete visual skin combining Tier 1 tokens ([`Theme`]), Tier 2 per-widget
+/// Complete visual skin combining Tier 1 [`Tokens`], Tier 2 per-widget
 /// default style functions, and Tier 3 painters.
 #[derive(Clone, Copy)]
 pub struct Skin {
-    pub theme: Theme,
-    pub panel_style: fn(&Theme) -> panel::Style,
-    pub button_style: fn(&Theme, button::Status) -> button::Style,
+    pub tokens: Tokens,
+    pub panel_style: fn(&Tokens) -> panel::Style,
+    pub button_style: fn(&Tokens, button::Status) -> button::Style,
     pub button_painter: ButtonPainterFn,
-    pub knob_style: fn(&Theme, knob::Status) -> knob::Style,
+    pub knob_style: fn(&Tokens, knob::Status) -> knob::Style,
     pub knob_painter: KnobPainterFn,
-    pub fader_style: fn(&Theme, fader::Status) -> fader::Style,
+    pub fader_style: fn(&Tokens, fader::Status) -> fader::Style,
     pub fader_painter: FaderPainterFn,
 }
 
 impl Skin {
-    /// Default skin matching [`Theme::DEFAULT`] and the built-in recessed
+    /// Default skin matching [`Tokens::DEFAULT`] and the built-in recessed
     /// hardware painters.
     pub const DEFAULT: Self = Self {
-        theme: Theme::DEFAULT,
+        tokens: Tokens::DEFAULT,
         panel_style: panel::default_style,
         button_style: button::default_style,
         button_painter: recessed_button_painter,
@@ -49,33 +49,33 @@ impl Skin {
         fader_painter: recessed_fader_painter,
     };
 
-    /// Wraps a custom [`Theme`] with the built-in default widget styles and
+    /// Wraps custom [`Tokens`] with the built-in default widget styles and
     /// painters.
-    pub const fn from_theme(theme: Theme) -> Self {
+    pub const fn from_tokens(tokens: Tokens) -> Self {
         Self {
-            theme,
+            tokens,
             ..Self::DEFAULT
         }
     }
 
-    /// Root window background/text style derived from `self.theme`.
+    /// Root window background/text style derived from `self.tokens`.
     pub const fn window_style(&self) -> iced::theme::Style {
         iced::theme::Style {
-            background_color: self.theme.palette.canvas,
-            text_color: self.theme.palette.text,
+            background_color: self.tokens.palette.canvas,
+            text_color: self.tokens.palette.text,
         }
     }
 
-    /// Builds a [`Panel`] with this skin's theme and default panel style.
+    /// Builds a [`Panel`] with this skin's tokens and default panel style.
     pub fn panel<'a, Message: 'a>(
         &self,
         content: impl Into<Element<'a, Message, iced::Theme, Renderer>>,
     ) -> Panel<'a, Message> {
         let style_fn = self.panel_style;
-        panel::panel(content).theme(self.theme).style(style_fn)
+        panel::panel(content).tokens(self.tokens).style(style_fn)
     }
 
-    /// Builds a sized [`Panel`] with this skin's theme and default panel style.
+    /// Builds a sized [`Panel`] with this skin's tokens and default panel style.
     pub fn panel_sized<'a, Message: 'a>(
         &self,
         content: impl Into<Element<'a, Message, iced::Theme, Renderer>>,
@@ -84,11 +84,11 @@ impl Skin {
     ) -> Panel<'a, Message> {
         let style_fn = self.panel_style;
         panel::panel_sized(content, width, height)
-            .theme(self.theme)
+            .tokens(self.tokens)
             .style(style_fn)
     }
 
-    /// Builds a [`Button`] with this skin's theme, style, and painter.
+    /// Builds a [`Button`] with this skin's tokens, style, and painter.
     pub fn button<Message: Clone + 'static>(
         &self,
         content: ButtonContent,
@@ -99,12 +99,12 @@ impl Skin {
     ) -> Button<Message> {
         let style_fn = self.button_style;
         button::button(content, shape, size, active, on_press)
-            .theme(self.theme)
+            .tokens(self.tokens)
             .style(style_fn)
             .painter(self.button_painter)
     }
 
-    /// Builds a vertical [`Fader`] with this skin's theme, style, and painter.
+    /// Builds a vertical [`Fader`] with this skin's tokens, style, and painter.
     pub fn fader<Message, F>(
         &self,
         value: f32,
@@ -118,12 +118,12 @@ impl Skin {
         F: Fn(Gesture) -> Message + 'static,
     {
         fader::fader(value, readout, name, height, on_gesture)
-            .theme(self.theme)
+            .tokens(self.tokens)
             .style_fn(self.fader_style)
             .painter(self.fader_painter)
     }
 
-    /// Builds a [`Knob`] with this skin's theme, style, and painter.
+    /// Builds a [`Knob`] with this skin's tokens, style, and painter.
     pub fn knob<Message, F>(
         &self,
         value: f32,
@@ -138,13 +138,13 @@ impl Skin {
         F: Fn(Gesture) -> Message + 'static,
     {
         knob::knob(value, readout, name, size, track, on_gesture)
-            .theme(self.theme)
+            .tokens(self.tokens)
             .style(self.knob_style)
             .painter(self.knob_painter)
     }
 
     /// Builds a [`Knob`] with an explicit [`KnobVariant`], using this skin's
-    /// theme, style, and painter.
+    /// tokens, style, and painter.
     pub fn knob_variant<Message, F>(
         &self,
         value: f32,
@@ -160,25 +160,25 @@ impl Skin {
         F: Fn(Gesture) -> Message + 'static,
     {
         knob::knob_variant(value, readout, name, size, track, variant, on_gesture)
-            .theme(self.theme)
+            .tokens(self.tokens)
             .style(self.knob_style)
             .painter(self.knob_painter)
     }
 
-    /// Builds a caption label styled with this skin's theme.
+    /// Builds a caption label styled with this skin's tokens.
     pub fn label<'a, Message: 'a>(
         &self,
         text: impl Into<String>,
     ) -> Element<'a, Message, iced::Theme, Renderer> {
-        caption::label(text, &self.theme)
+        caption::label(text, &self.tokens)
     }
 
-    /// Builds a caption value readout styled with this skin's theme.
+    /// Builds a caption value readout styled with this skin's tokens.
     pub fn value<'a, Message: 'a>(
         &self,
         text: impl Into<String>,
     ) -> Element<'a, Message, iced::Theme, Renderer> {
-        caption::value(text, &self.theme)
+        caption::value(text, &self.tokens)
     }
 }
 
@@ -195,10 +195,10 @@ mod tests {
     use nice_plug_iced::iced::widget::canvas;
     use nice_plug_iced::iced::{Color, Size};
 
-    fn flat_panel(theme: &Theme) -> panel::Style {
+    fn flat_panel(tokens: &Tokens) -> panel::Style {
         panel::Style {
             stroke_width: 0.0,
-            ..panel::default_style(theme)
+            ..panel::default_style(tokens)
         }
     }
 
@@ -206,7 +206,7 @@ mod tests {
         _frame: &mut canvas::Frame,
         _bounds: Size,
         _state: KnobPaintState,
-        _theme: &Theme,
+        _tokens: &Tokens,
         _style: knob::Style,
     ) {
     }
@@ -215,24 +215,24 @@ mod tests {
     fn skin_bundles_tokens_styles_and_painters() {
         const ACCENT: Color = Color::from_rgb(0.2, 0.8, 0.6);
         const FLAT_SKIN: Skin = Skin {
-            theme: Theme {
+            tokens: Tokens {
                 palette: Palette {
                     accent: ACCENT,
-                    ..Theme::DEFAULT.palette
+                    ..Tokens::DEFAULT.palette
                 },
                 radii: Radii { panel: 2.0 },
-                ..Theme::DEFAULT
+                ..Tokens::DEFAULT
             },
             panel_style: flat_panel,
             knob_painter: minimal_knob_painter,
             ..Skin::DEFAULT
         };
 
-        assert_eq!(FLAT_SKIN.theme.palette.accent, ACCENT);
-        assert_eq!((FLAT_SKIN.panel_style)(&FLAT_SKIN.theme).stroke_width, 0.0);
+        assert_eq!(FLAT_SKIN.tokens.palette.accent, ACCENT);
+        assert_eq!((FLAT_SKIN.panel_style)(&FLAT_SKIN.tokens).stroke_width, 0.0);
         assert_eq!(
             FLAT_SKIN.window_style().background_color,
-            FLAT_SKIN.theme.palette.canvas
+            FLAT_SKIN.tokens.palette.canvas
         );
 
         let _p: Element<'static, (), iced::Theme, Renderer> =
@@ -255,12 +255,12 @@ mod tests {
     }
 
     #[test]
-    fn from_theme_keeps_default_painters() {
-        let custom = Skin::from_theme(Theme {
+    fn from_tokens_keeps_default_painters() {
+        let custom = Skin::from_tokens(Tokens {
             radii: Radii { panel: 10.0 },
-            ..Theme::DEFAULT
+            ..Tokens::DEFAULT
         });
-        assert_eq!(custom.theme.radii.panel, 10.0);
-        assert_eq!((custom.panel_style)(&custom.theme).radius, 10.0);
+        assert_eq!(custom.tokens.radii.panel, 10.0);
+        assert_eq!((custom.panel_style)(&custom.tokens).radius, 10.0);
     }
 }

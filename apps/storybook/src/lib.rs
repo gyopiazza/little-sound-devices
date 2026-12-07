@@ -1,7 +1,8 @@
 //! Internal Storybook plugin for visually testing all `ui::kit` components,
-//! variants, themes, and skins in standalone or DAW host windows.
+//! variants, design tokens, and skins in standalone or DAW host windows.
 
 pub mod icons;
+pub mod tokens_lab;
 pub mod ui;
 
 use std::num::NonZeroU32;

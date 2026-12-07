@@ -8,61 +8,62 @@ use nice_plug_iced::iced::alignment::{Horizontal, Vertical};
 use nice_plug_iced::iced::widget::text::{self, Shaping, Wrapping};
 use nice_plug_iced::iced::{self, Color, Element, Length, Renderer};
 
-use super::theme::Theme;
+use super::tokens::Tokens;
 
 /// The control's name, centered on the width it is given.
 pub fn label<'a, Message: 'a>(
     text: impl Into<String>,
-    theme: &Theme,
+    tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
-    caption(text.into(), theme.palette.muted, theme)
+    caption(text.into(), tokens.palette.muted, tokens)
 }
 
 /// Dimmed control name for a disabled control.
 pub fn label_disabled<'a, Message: 'a>(
     text: impl Into<String>,
-    theme: &Theme,
+    tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
     caption(
         text.into(),
         Color {
             a: 0.45,
-            ..theme.palette.muted
+            ..tokens.palette.muted
         },
-        theme,
+        tokens,
     )
 }
 
 /// The control's readout, centered on the width it is given.
 pub fn value<'a, Message: 'a>(
     text: impl Into<String>,
-    theme: &Theme,
+    tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
-    caption(text.into(), theme.palette.text, theme)
+    caption(text.into(), tokens.palette.text, tokens)
 }
 
 /// Dimmed readout for a disabled control (still legible, clearly inactive).
 pub fn value_disabled<'a, Message: 'a>(
     text: impl Into<String>,
-    theme: &Theme,
+    tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
     caption(
         text.into(),
         Color {
             a: 0.65,
-            ..theme.palette.muted
+            ..tokens.palette.muted
         },
-        theme,
+        tokens,
     )
 }
 
 fn caption<'a, Message: 'a>(
     content: String,
     color: Color,
-    theme: &Theme,
+    tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
     text::Text::new(content)
-        .size(theme.typography.caption_size)
+        .font(tokens.typography.font)
+        .size(tokens.typography.caption_size)
         .line_height(1.2)
         .color(color)
         .align_x(Horizontal::Center)
@@ -70,6 +71,6 @@ fn caption<'a, Message: 'a>(
         .wrapping(Wrapping::None)
         .shaping(Shaping::Basic)
         .width(Length::Fill)
-        .height(Length::Fixed(theme.typography.caption_line))
+        .height(Length::Fixed(tokens.typography.caption_line))
         .into()
 }

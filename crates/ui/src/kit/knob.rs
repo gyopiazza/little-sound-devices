@@ -10,7 +10,7 @@
 //! was left open.
 //!
 //! Supports all three theming tiers:
-//! - Tier 1: [`Knob::theme`] (app-wide design tokens)
+//! - Tier 1: [`Knob::tokens`] (app-wide design tokens)
 //! - Tier 2: [`Knob::style`] (per-widget color overrides)
 //! - Tier 3: [`Knob::painter`] (swappable zero-cost [`KnobPainterFn`])
 
@@ -30,9 +30,9 @@ pub use crate::core::param::Gesture;
 
 use super::caption;
 use super::hole::{self, HoleColors};
-use super::theme::{KnobMetrics, Theme, metrics_fit};
+use super::tokens::{KnobMetrics, Tokens, metrics_fit};
 
-/// Which drawing of the control to use. The metrics live in [`Theme`].
+/// Which drawing of the control to use. The metrics live in [`Tokens`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KnobSize {
     Small,
@@ -41,11 +41,11 @@ pub enum KnobSize {
 }
 
 impl KnobSize {
-    pub const fn metrics(self, theme: &Theme) -> KnobMetrics {
+    pub const fn metrics(self, tokens: &Tokens) -> KnobMetrics {
         match self {
-            Self::Small => theme.knob_small,
-            Self::Medium => theme.knob_medium,
-            Self::Large => theme.knob_large,
+            Self::Small => tokens.knob_small,
+            Self::Medium => tokens.knob_medium,
+            Self::Large => tokens.knob_large,
         }
     }
 }
@@ -94,47 +94,47 @@ pub struct Style {
     pub accent: Color,
 }
 
-/// Default knob style derived from a [`Theme`] and [`Status`].
-pub fn default_style(theme: &Theme, status: Status) -> Style {
+/// Default knob style derived from [`Tokens`] and [`Status`].
+pub fn default_style(tokens: &Tokens, status: Status) -> Style {
     match status {
         Status::Disabled => Style {
-            hole: theme.palette.knob_hole,
+            hole: tokens.palette.knob_hole,
             face: Color {
-                r: theme.palette.knob_face.r * 0.86,
-                g: theme.palette.knob_face.g * 0.86,
-                b: theme.palette.knob_face.b * 0.86,
-                a: theme.palette.knob_face.a,
+                r: tokens.palette.knob_face.r * 0.86,
+                g: tokens.palette.knob_face.g * 0.86,
+                b: tokens.palette.knob_face.b * 0.86,
+                a: tokens.palette.knob_face.a,
             },
             edge: Color {
                 a: 0.35,
-                ..theme.palette.knob_edge
+                ..tokens.palette.knob_edge
             },
-            hole_light: theme.palette.knob_hole_light,
-            hole_lip: theme.palette.knob_hole_lip,
-            shadow: theme.palette.knob_shadow,
+            hole_light: tokens.palette.knob_hole_light,
+            hole_lip: tokens.palette.knob_hole_lip,
+            shadow: tokens.palette.knob_shadow,
             mark: Color {
                 a: 0.4,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
             tick: Color {
                 a: 0.45,
-                ..theme.palette.tick
+                ..tokens.palette.tick
             },
             accent: Color {
                 a: 0.5,
-                ..theme.palette.muted
+                ..tokens.palette.muted
             },
         },
         Status::Idle | Status::Hovered | Status::Dragging => Style {
-            hole: theme.palette.knob_hole,
-            face: theme.palette.knob_face,
-            edge: theme.palette.knob_edge,
-            hole_light: theme.palette.knob_hole_light,
-            hole_lip: theme.palette.knob_hole_lip,
-            shadow: theme.palette.knob_shadow,
-            mark: theme.palette.knob_mark,
-            tick: theme.palette.tick,
-            accent: theme.palette.accent,
+            hole: tokens.palette.knob_hole,
+            face: tokens.palette.knob_face,
+            edge: tokens.palette.knob_edge,
+            hole_light: tokens.palette.knob_hole_light,
+            hole_lip: tokens.palette.knob_hole_lip,
+            shadow: tokens.palette.knob_shadow,
+            mark: tokens.palette.knob_mark,
+            tick: tokens.palette.tick,
+            accent: tokens.palette.accent,
         },
     }
 }
@@ -152,7 +152,7 @@ pub struct KnobPaintState {
 
 /// Tier 3 swappable painter function pointer. Zero-cost, `Copy`, `PartialEq`,
 /// and compatible with [`canvas::Cache`].
-pub type KnobPainterFn = fn(&mut canvas::Frame, Size, KnobPaintState, &Theme, Style);
+pub type KnobPainterFn = fn(&mut canvas::Frame, Size, KnobPaintState, &Tokens, Style);
 
 /// Sweep of the ring. 270°, gap centered at the bottom, matching a pot.
 pub const SWEEP_START: f32 = 135.0 * std::f32::consts::PI / 180.0;
@@ -204,14 +204,14 @@ where
         track,
         variant,
         on_gesture,
-        theme: Theme::DEFAULT,
+        tokens: Tokens::DEFAULT,
         style_fn: default_style,
         painter: recessed_knob_painter,
         _marker: PhantomData,
     }
 }
 
-/// A themeable rotary knob builder with captions above and below the dial.
+/// A customizable rotary knob builder with captions above and below the dial.
 pub struct Knob<Message, F> {
     value: f32,
     readout: String,
@@ -220,19 +220,19 @@ pub struct Knob<Message, F> {
     track: Track,
     variant: KnobVariant,
     on_gesture: F,
-    theme: Theme,
-    style_fn: fn(&Theme, Status) -> Style,
+    tokens: Tokens,
+    style_fn: fn(&Tokens, Status) -> Style,
     painter: KnobPainterFn,
     _marker: PhantomData<Message>,
 }
 
 impl<Message, F> Knob<Message, F> {
-    pub fn theme(mut self, theme: Theme) -> Self {
-        self.theme = theme;
+    pub fn tokens(mut self, tokens: Tokens) -> Self {
+        self.tokens = tokens;
         self
     }
 
-    pub fn style(mut self, f: fn(&Theme, Status) -> Style) -> Self {
+    pub fn style(mut self, f: fn(&Tokens, Status) -> Style) -> Self {
         self.style_fn = f;
         self
     }
@@ -249,7 +249,7 @@ where
     F: Fn(Gesture) -> Message + 'static,
 {
     fn from(k: Knob<Message, F>) -> Self {
-        let metrics = k.size.metrics(&k.theme);
+        let metrics = k.size.metrics(&k.tokens);
         debug_assert!(metrics_fit(metrics));
         let dial = canvas::Canvas::new(Dial {
             value: k.value,
@@ -257,7 +257,7 @@ where
             track: k.track,
             variant: k.variant,
             on_gesture: k.on_gesture,
-            theme: k.theme,
+            tokens: k.tokens,
             style_fn: k.style_fn,
             painter: k.painter,
         })
@@ -265,16 +265,16 @@ where
         .height(Length::Fixed(metrics.diameter));
         let (label_el, value_el) = match k.variant {
             KnobVariant::Default => (
-                caption::label(k.name, &k.theme),
-                caption::value(k.readout, &k.theme),
+                caption::label(k.name, &k.tokens),
+                caption::value(k.readout, &k.tokens),
             ),
             KnobVariant::Disabled => (
-                caption::label_disabled(k.name, &k.theme),
-                caption::value_disabled(k.readout, &k.theme),
+                caption::label_disabled(k.name, &k.tokens),
+                caption::value_disabled(k.readout, &k.tokens),
             ),
         };
         column([label_el, dial.into(), value_el])
-            .spacing(k.theme.typography.caption_gap)
+            .spacing(k.tokens.typography.caption_gap)
             .width(Length::Fill)
             .align_x(Horizontal::Center)
             .into()
@@ -376,8 +376,8 @@ struct Dial<F> {
     track: Track,
     variant: KnobVariant,
     on_gesture: F,
-    theme: Theme,
-    style_fn: fn(&Theme, Status) -> Style,
+    tokens: Tokens,
+    style_fn: fn(&Tokens, Status) -> Style,
     painter: KnobPainterFn,
 }
 
@@ -400,8 +400,8 @@ impl<F> Dial<F> {
         if custom_painter {
             return true;
         }
-        let prev = (self.style_fn)(&self.theme, self.status(was_hovered, false));
-        let next = (self.style_fn)(&self.theme, self.status(now_hovered, false));
+        let prev = (self.style_fn)(&self.tokens, self.status(was_hovered, false));
+        let next = (self.style_fn)(&self.tokens, self.status(now_hovered, false));
         prev != next
     }
 }
@@ -509,9 +509,9 @@ where
                     state.origin,
                     state.origin_y,
                     position.y,
-                    self.size.metrics(&self.theme).travel,
+                    self.size.metrics(&self.tokens).travel,
                     state.fine,
-                    self.theme.fine_per_px,
+                    self.tokens.fine_per_px,
                 );
                 Some(publish(&self.on_gesture, Gesture::Changed(value)))
             }
@@ -567,7 +567,7 @@ where
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let status = self.status(state.hovered, state.dragging);
-        let style = (self.style_fn)(&self.theme, status);
+        let style = (self.style_fn)(&self.tokens, status);
         let key = PaintKey {
             value_bits: self.value.to_bits(),
             size: self.size as u8,
@@ -581,7 +581,7 @@ where
             state.cache.clear();
             state.painted.set(Some(key));
         }
-        let metrics = self.size.metrics(&self.theme);
+        let metrics = self.size.metrics(&self.tokens);
         let paint_state = KnobPaintState {
             value: self.value,
             size: self.size,
@@ -591,9 +591,9 @@ where
             metrics,
         };
         let painter = self.painter;
-        let theme = self.theme;
+        let tokens = self.tokens;
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            painter(frame, bounds.size(), paint_state, &theme, style);
+            painter(frame, bounds.size(), paint_state, &tokens, style);
         });
         vec![geometry]
     }
@@ -646,7 +646,7 @@ pub fn recessed_knob_painter(
     frame: &mut canvas::Frame,
     _bounds: Size,
     state: KnobPaintState,
-    _theme: &Theme,
+    _tokens: &Tokens,
     style: Style,
 ) {
     let metrics = state.metrics;
@@ -800,7 +800,7 @@ mod tests {
         Dial, Gesture, KnobSize, KnobVariant, SWEEP, SWEEP_START, State, Track, default_style,
         drag_value, recessed_knob_painter, sweep_angle, tick_lit,
     };
-    use crate::kit::theme::{CAPTION_GAP, CAPTION_LINE, FINE_PER_PX, KNOB_SMALL, Theme, metrics_fit};
+    use crate::kit::tokens::{CAPTION_GAP, CAPTION_LINE, FINE_PER_PX, KNOB_SMALL, Tokens, metrics_fit};
 
     fn bounds() -> Rectangle {
         Rectangle {
@@ -824,7 +824,7 @@ mod tests {
             on_gesture: |gesture| {
                 seen.borrow_mut().push(gesture);
             },
-            theme: Theme::DEFAULT,
+            tokens: Tokens::DEFAULT,
             style_fn: default_style,
             painter: recessed_knob_painter,
         }
@@ -855,7 +855,7 @@ mod tests {
 
     #[test]
     fn the_readout_sits_under_the_disc_and_the_name_sits_above_it() {
-        let disc = KnobSize::Small.metrics(&Theme::DEFAULT).diameter;
+        let disc = KnobSize::Small.metrics(&Tokens::DEFAULT).diameter;
         let stack = CAPTION_LINE + CAPTION_GAP + disc + CAPTION_GAP + CAPTION_LINE;
         assert!(stack > disc);
         assert!(stack < disc * 2.0, "a knob card should stay one row tall");
@@ -863,13 +863,13 @@ mod tests {
 
     #[test]
     fn every_size_holds_its_ring() {
-        let theme = Theme::DEFAULT;
+        let tokens = Tokens::DEFAULT;
         for size in [KnobSize::Small, KnobSize::Medium, KnobSize::Large] {
-            let metrics = size.metrics(&theme);
+            let metrics = size.metrics(&tokens);
             assert!(metrics_fit(metrics), "{size:?} clips its ticks");
         }
-        assert!(KnobSize::Small.metrics(&theme).diameter < KnobSize::Medium.metrics(&theme).diameter);
-        assert!(KnobSize::Medium.metrics(&theme).diameter < KnobSize::Large.metrics(&theme).diameter);
+        assert!(KnobSize::Small.metrics(&tokens).diameter < KnobSize::Medium.metrics(&tokens).diameter);
+        assert!(KnobSize::Medium.metrics(&tokens).diameter < KnobSize::Large.metrics(&tokens).diameter);
     }
 
     #[test]

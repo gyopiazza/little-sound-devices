@@ -1,6 +1,6 @@
 //! Built-in [`crate::kit::Skin`] presets ready for any plugin to use.
 //!
-//! Each module pairs a Tier 1 [`crate::kit::Theme`] from [`crate::kit::themes`]
+//! Each module pairs Tier 1 [`crate::kit::Tokens`] from [`crate::kit::tokens`]
 //! with any Tier 2 per-widget style functions and Tier 3 custom painters that
 //! define that skin's visual behavior.
 
@@ -51,12 +51,12 @@ mod tests {
         for preset in ALL {
             assert!(ids.insert(preset.id), "duplicate skin id {}", preset.id);
             assert!(!preset.name.is_empty());
-            assert!(metrics_fit(preset.skin.theme.knob_small));
-            assert!(metrics_fit(preset.skin.theme.knob_medium));
-            assert!(metrics_fit(preset.skin.theme.knob_large));
+            assert!(metrics_fit(preset.skin.tokens.knob_small));
+            assert!(metrics_fit(preset.skin.tokens.knob_medium));
+            assert!(metrics_fit(preset.skin.tokens.knob_large));
             let win = preset.skin.window_style();
-            assert_eq!(win.background_color, preset.skin.theme.palette.canvas);
-            assert_eq!(win.text_color, preset.skin.theme.palette.text);
+            assert_eq!(win.background_color, preset.skin.tokens.palette.canvas);
+            assert_eq!(win.text_color, preset.skin.tokens.palette.text);
         }
     }
 }
