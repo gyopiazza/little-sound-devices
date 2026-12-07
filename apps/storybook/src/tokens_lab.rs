@@ -306,7 +306,7 @@ const MUTED_CHIPS: &[(&str, Color)] = &[
     ("Warm Gray", Color::from_rgba8(158, 142, 126, 1.0)),
     ("Silver", Color::from_rgba8(184, 184, 184, 1.0)),
     ("Aluminum Ink", Color::from_rgba8(102, 106, 114, 1.0)),
-    ("Pine Ink", Color::from_rgba8(34, 68, 67, 1.0)),
+    ("Pine Ink", Color::from_rgba8(24, 52, 51, 1.0)),
 ];
 
 pub fn font_family_label(family: Family) -> &'static str {

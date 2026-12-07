@@ -15,7 +15,11 @@ pub fn label<'a, Message: 'a>(
     text: impl Into<String>,
     tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
-    caption(text.into(), tokens.palette.muted, tokens)
+    let font = iced::Font {
+        weight: iced::font::Weight::Medium,
+        ..tokens.typography.font
+    };
+    caption(text.into(), tokens.palette.muted, font, tokens)
 }
 
 /// Dimmed control name for a disabled control.
@@ -23,12 +27,17 @@ pub fn label_disabled<'a, Message: 'a>(
     text: impl Into<String>,
     tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
+    let font = iced::Font {
+        weight: iced::font::Weight::Medium,
+        ..tokens.typography.font
+    };
     caption(
         text.into(),
         Color {
             a: 0.45,
             ..tokens.palette.muted
         },
+        font,
         tokens,
     )
 }
@@ -38,7 +47,11 @@ pub fn value<'a, Message: 'a>(
     text: impl Into<String>,
     tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
-    caption(text.into(), tokens.palette.text, tokens)
+    let font = iced::Font {
+        weight: iced::font::Weight::Bold,
+        ..tokens.typography.font
+    };
+    caption(text.into(), tokens.palette.text, font, tokens)
 }
 
 /// Dimmed readout for a disabled control (still legible, clearly inactive).
@@ -46,12 +59,17 @@ pub fn value_disabled<'a, Message: 'a>(
     text: impl Into<String>,
     tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
+    let font = iced::Font {
+        weight: iced::font::Weight::Bold,
+        ..tokens.typography.font
+    };
     caption(
         text.into(),
         Color {
             a: 0.65,
             ..tokens.palette.muted
         },
+        font,
         tokens,
     )
 }
@@ -59,10 +77,11 @@ pub fn value_disabled<'a, Message: 'a>(
 fn caption<'a, Message: 'a>(
     content: String,
     color: Color,
+    font: iced::Font,
     tokens: &Tokens,
 ) -> Element<'a, Message, iced::Theme, Renderer> {
     text::Text::new(content)
-        .font(tokens.typography.font)
+        .font(font)
         .size(tokens.typography.caption_size)
         .line_height(1.2)
         .color(color)

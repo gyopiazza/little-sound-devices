@@ -232,6 +232,13 @@ impl<Message: Clone + 'static> From<Button<Message>>
 }
 
 /// Computes the fixed widget footprint for a button configuration.
+fn button_font(tokens: &Tokens) -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Medium,
+        ..tokens.typography.font
+    }
+}
+
 pub fn widget_size(
     content: &ButtonContent,
     shape: ButtonShape,
@@ -239,7 +246,7 @@ pub fn widget_size(
     tokens: &Tokens,
 ) -> Size {
     let metrics = size.metrics(tokens);
-    let inner = content_width(content, metrics, tokens.typography.font);
+    let inner = content_width(content, metrics, button_font(tokens));
     match shape {
         ButtonShape::Round => {
             let hole = (inner + metrics.pad_x * 1.4 + metrics.ring * 2.0)
@@ -446,7 +453,7 @@ impl<Message: Clone> canvas::Program<Message, iced::Theme, Renderer> for Button<
         };
         let style = self.resolved_style(status);
         let metrics = self.size.metrics(&self.tokens);
-        let font = self.tokens.typography.font;
+        let font = button_font(&self.tokens);
         let key = PaintKey {
             shape: self.shape as u8,
             size: self.size as u8,

@@ -95,7 +95,13 @@ pub const SPACE: Space = Space {
     control: 4.0,
 };
 
-/// Default UI font (embedded Fira Sans when the `fira-sans` feature is active).
+/// Default UI font. Uses `Helvetica Neue` on macOS so `Regular`, `Medium`, and
+/// `Bold` resolve to real static font faces instead of collapsing to a single
+/// variable-font default weight.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_FONT: Font = Font::with_name("Helvetica Neue");
+/// Default UI font on non-macOS targets.
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_FONT: Font = Font::DEFAULT;
 /// Default monospace font for numeric readouts, hex codes, and token metadata.
 pub const MONO_FONT: Font = Font::MONOSPACE;

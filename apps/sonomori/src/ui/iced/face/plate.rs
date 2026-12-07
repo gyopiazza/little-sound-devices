@@ -11,7 +11,7 @@ use nice_plug_iced::iced::alignment::Vertical;
 use nice_plug_iced::iced::widget::canvas;
 use nice_plug_iced::iced::widget::text::{Alignment, LineHeight, Shaping};
 use nice_plug_iced::iced::{self, Length, Pixels, Rectangle, Renderer, Size, Theme};
-use ui::core::scene::{self, HAlign, VAlign};
+use ui::core::scene::{self, HAlign, TextWeight, VAlign};
 
 use crate::ui::Color;
 
@@ -28,6 +28,7 @@ pub(super) fn right(text: &str, size: f32, color: Color) -> El<'static> {
         color,
         HAlign::Right,
         VAlign::Middle,
+        TextWeight::Medium,
         (size * 1.35).ceil(),
         Length::Fill,
     )
@@ -66,12 +67,23 @@ pub(super) fn sample_title(title: &str, subtitle: &str) -> El<'static> {
 }
 
 pub(super) fn centered_label(text: &str, size: f32, color: Color, width: Length) -> El<'static> {
+    centered_label_weighted(text, size, color, TextWeight::Medium, width)
+}
+
+pub(super) fn centered_label_weighted(
+    text: &str,
+    size: f32,
+    color: Color,
+    weight: TextWeight,
+    width: Length,
+) -> El<'static> {
     widget(
         text,
         size,
         color,
         HAlign::Center,
         VAlign::Middle,
+        weight,
         (size * 1.35).ceil(),
         width,
     )
@@ -114,14 +126,17 @@ struct Plate {
     color: Color,
     align: HAlign,
     valign: VAlign,
+    weight: TextWeight,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn widget(
     text: &str,
     size: f32,
     color: Color,
     align: HAlign,
     valign: VAlign,
+    weight: TextWeight,
     height: f32,
     width: Length,
 ) -> El<'static> {
@@ -131,6 +146,7 @@ fn widget(
         color,
         align,
         valign,
+        weight,
     })
     .width(width)
     .height(Length::Fixed(height))
@@ -157,7 +173,7 @@ impl canvas::Program<Message, Theme, Renderer> for Plate {
             VAlign::Top => bounds.y,
             VAlign::Middle => bounds.y + bounds.height * 0.5,
         };
-        scene::text(
+        scene::text_weighted(
             x,
             y,
             bounds.width,
@@ -166,6 +182,7 @@ impl canvas::Program<Message, Theme, Renderer> for Plate {
             align,
             self.valign,
             1.2,
+            self.weight,
             &self.text,
         );
         Vec::new()
@@ -194,7 +211,7 @@ impl canvas::Program<Message, Theme, Renderer> for HeaderPlate {
     ) -> Vec<canvas::Geometry> {
         let y = bounds.y + bounds.height * 0.5;
         if !self.title.is_empty() {
-            scene::text(
+            scene::text_weighted(
                 bounds.x,
                 y,
                 bounds.width,
@@ -203,11 +220,12 @@ impl canvas::Program<Message, Theme, Renderer> for HeaderPlate {
                 HAlign::Left,
                 VAlign::Middle,
                 1.2,
+                TextWeight::Bold,
                 &self.title,
             );
         }
         if !self.meta.is_empty() {
-            scene::text(
+            scene::text_weighted(
                 bounds.x + bounds.width,
                 y,
                 bounds.width,
@@ -216,6 +234,7 @@ impl canvas::Program<Message, Theme, Renderer> for HeaderPlate {
                 HAlign::Right,
                 VAlign::Middle,
                 1.2,
+                TextWeight::Medium,
                 &self.meta,
             );
         }
@@ -247,7 +266,7 @@ impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         const SUBTITLE_SIZE: f32 = 12.5;
-        scene::text(
+        scene::text_weighted(
             bounds.x,
             bounds.y + 7.0,
             bounds.width,
@@ -256,6 +275,7 @@ impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
             HAlign::Left,
             VAlign::Middle,
             1.1,
+            TextWeight::Bold,
             &self.title,
         );
         let width_bits = bounds.width.to_bits();
@@ -265,7 +285,7 @@ impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
             cache.source.clone_from(&self.subtitle);
             cache.truncated = truncate_with_ellipsis(&self.subtitle, bounds.width, SUBTITLE_SIZE);
         }
-        scene::text(
+        scene::text_weighted(
             bounds.x,
             bounds.y + 21.0,
             f32::INFINITY,
@@ -274,6 +294,7 @@ impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
             HAlign::Left,
             VAlign::Middle,
             1.1,
+            TextWeight::Bold,
             &cache.truncated,
         );
         Vec::new()
@@ -289,7 +310,7 @@ fn measure_single_line_width(label: &str, text_size: f32) -> f32 {
         bounds: Size::INFINITE,
         size: Pixels(text_size),
         line_height: LineHeight::Relative(1.1),
-        font: iced::Font::default(),
+        font: scene::font(TextWeight::Bold),
         align_x: Alignment::Left,
         align_y: Vertical::Center,
         shaping: Shaping::Basic,
@@ -349,7 +370,7 @@ impl canvas::Program<Message, Theme, Renderer> for FooterPlate {
         let color = ui_color(DOCK_MUTED_TEXT);
         let size = 10.5;
         if !self.left.is_empty() {
-            scene::text(
+            scene::text_weighted(
                 bounds.x,
                 y,
                 bounds.width * 0.34,
@@ -358,11 +379,12 @@ impl canvas::Program<Message, Theme, Renderer> for FooterPlate {
                 HAlign::Left,
                 VAlign::Middle,
                 1.2,
+                TextWeight::Medium,
                 &self.left,
             );
         }
         if !self.center.is_empty() {
-            scene::text(
+            scene::text_weighted(
                 bounds.x + bounds.width * 0.5,
                 y,
                 bounds.width * 0.34,
@@ -371,11 +393,12 @@ impl canvas::Program<Message, Theme, Renderer> for FooterPlate {
                 HAlign::Center,
                 VAlign::Middle,
                 1.2,
+                TextWeight::Bold,
                 &self.center,
             );
         }
         if !self.right.is_empty() {
-            scene::text(
+            scene::text_weighted(
                 bounds.x + bounds.width,
                 y,
                 bounds.width * 0.36,
@@ -384,6 +407,7 @@ impl canvas::Program<Message, Theme, Renderer> for FooterPlate {
                 HAlign::Right,
                 VAlign::Middle,
                 1.2,
+                TextWeight::Medium,
                 &self.right,
             );
         }
@@ -407,7 +431,7 @@ impl canvas::Program<Message, Theme, Renderer> for FooterHintPlate {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         if !self.text.is_empty() {
-            scene::text(
+            scene::text_weighted(
                 bounds.x + bounds.width * 0.5,
                 bounds.y + bounds.height * 0.5,
                 bounds.width,
@@ -416,6 +440,7 @@ impl canvas::Program<Message, Theme, Renderer> for FooterHintPlate {
                 HAlign::Center,
                 VAlign::Middle,
                 1.2,
+                TextWeight::Medium,
                 &self.text,
             );
         }
@@ -447,7 +472,7 @@ impl canvas::Program<Message, Theme, Renderer> for LaneTagPlate {
         scene::quad(bar_x, bar_y, bar_w, bar_h, bar_w * 0.5, ui_color(self.color));
         let text_x = bar_x + bar_w + 7.0;
         let text_w = (bounds.x + bounds.width - text_x - 4.0).max(1.0);
-        scene::text(
+        scene::text_weighted(
             text_x,
             bounds.y + bounds.height * 0.5,
             text_w,
@@ -456,6 +481,7 @@ impl canvas::Program<Message, Theme, Renderer> for LaneTagPlate {
             HAlign::Left,
             VAlign::Middle,
             1.2,
+            TextWeight::Bold,
             &self.name,
         );
         Vec::new()

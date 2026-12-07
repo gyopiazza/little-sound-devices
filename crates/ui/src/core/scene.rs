@@ -47,6 +47,51 @@ pub enum VAlign {
     Middle,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextWeight {
+    #[default]
+    Regular,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+impl TextWeight {
+    fn into_iced(self) -> iced::font::Weight {
+        match self {
+            Self::Regular => iced::font::Weight::Normal,
+            Self::Medium => iced::font::Weight::Medium,
+            Self::Semibold => iced::font::Weight::Semibold,
+            Self::Bold => iced::font::Weight::Bold,
+        }
+    }
+
+    fn tag(self) -> u64 {
+        match self {
+            Self::Regular => 1,
+            Self::Medium => 2,
+            Self::Semibold => 3,
+            Self::Bold => 4,
+        }
+    }
+}
+
+/// Resolve the scene UI font for `weight`.
+///
+/// On macOS, `Helvetica Neue` provides distinct static faces (`Regular`,
+/// `Medium`, `Bold`), whereas `Family::SansSerif` falls back to `.SF NS`
+/// (a variable font whose non-default weights collapse to Regular in `fontdb`).
+pub fn font(weight: TextWeight) -> iced::Font {
+    #[cfg(target_os = "macos")]
+    let base = iced::Font::with_name("Helvetica Neue");
+    #[cfg(not(target_os = "macos"))]
+    let base = iced::Font::default();
+    iced::Font {
+        weight: weight.into_iced(),
+        ..base
+    }
+}
+
 struct QuadStamp {
     x: f32,
     y: f32,
@@ -65,6 +110,7 @@ struct TextStamp {
     align_x: HAlign,
     align_y: VAlign,
     line_height: f32,
+    weight: TextWeight,
     text: String,
 }
 
@@ -193,6 +239,34 @@ pub fn text(
     line_height: f32,
     text: &str,
 ) {
+    text_weighted(
+        x,
+        y,
+        max_width,
+        size,
+        color,
+        align_x,
+        align_y,
+        line_height,
+        TextWeight::Regular,
+        text,
+    );
+}
+
+/// Record a static text label with an explicit font weight into the hash-cached text layer.
+#[allow(clippy::too_many_arguments)]
+pub fn text_weighted(
+    x: f32,
+    y: f32,
+    max_width: f32,
+    size: f32,
+    color: Color,
+    align_x: HAlign,
+    align_y: VAlign,
+    line_height: f32,
+    weight: TextWeight,
+    text: &str,
+) {
     push_text(
         TextSlot::Stable,
         x,
@@ -203,6 +277,7 @@ pub fn text(
         align_x,
         align_y,
         line_height,
+        weight,
         text,
     );
 }
@@ -230,6 +305,7 @@ pub fn live_text(
         align_x,
         align_y,
         line_height,
+        TextWeight::Bold,
         text,
     );
 }
@@ -250,6 +326,7 @@ fn push_text(
     align_x: HAlign,
     align_y: VAlign,
     line_height: f32,
+    weight: TextWeight,
     text: &str,
 ) {
     if text.is_empty() || max_width < 1.0 {
@@ -270,6 +347,7 @@ fn push_text(
             align_x,
             align_y,
             line_height,
+            weight,
             text: text.to_owned(),
         });
     });
@@ -310,6 +388,7 @@ fn hash_texts(texts: &[TextStamp]) -> u64 {
                 VAlign::Middle => 2,
             },
         );
+        hash = hash_mix(hash, stamp.weight.tag());
         for byte in stamp.text.bytes() {
             hash = hash_mix(hash, byte as u64);
         }
@@ -372,7 +451,7 @@ fn paint_text(frame: &mut canvas::Frame, origin_x: f32, origin_y: f32, stamp: &T
         color: stamp.color.into_iced(),
         size: Pixels(stamp.size),
         line_height: iced::widget::text::LineHeight::Relative(stamp.line_height),
-        font: iced::Font::default(),
+        font: font(stamp.weight),
         align_x,
         align_y,
         shaping: iced::widget::text::Shaping::Basic,

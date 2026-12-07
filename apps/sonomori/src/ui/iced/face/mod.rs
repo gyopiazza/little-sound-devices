@@ -61,9 +61,9 @@ const CARD_META: f32 = 11.0;
 const LOGO_HEIGHT: f32 = 12.0;
 
 pub(super) const DECK_TEXT: Color = Color::rgb(15, 26, 26);
-pub(super) const DECK_MUTED: Color = Color::rgb(34, 68, 67);
+pub(super) const DECK_MUTED: Color = Color::rgb(24, 52, 51);
 pub(super) const DOCK_TEXT: Color = Color::rgb(218, 227, 229);
-pub(super) const DOCK_MUTED_TEXT: Color = Color::rgb(138, 144, 146);
+pub(super) const DOCK_MUTED_TEXT: Color = Color::rgb(154, 162, 165);
 
 type El<'a> = Element<'a, Message, Theme, Renderer>;
 
@@ -1036,7 +1036,13 @@ impl Surface for Face<'_> {
         if inc_btn.1 {
             delta += 1;
         }
-        let readout = plate::centered_label(value, 11.0, DECK_TEXT, Length::Fixed(38.0));
+        let readout = plate::centered_label_weighted(
+            value,
+            11.0,
+            DECK_TEXT,
+            ui::core::scene::TextWeight::Bold,
+            Length::Fixed(38.0),
+        );
         let pill = row([dec_btn.0, readout, inc_btn.0])
             .spacing(1.0)
             .width(Length::Shrink)
@@ -1061,7 +1067,13 @@ impl Surface for Face<'_> {
         if inc_btn.1 {
             delta += 1;
         }
-        let readout = plate::centered_label(value, 11.5, DECK_TEXT, Length::Fixed(64.0));
+        let readout = plate::centered_label_weighted(
+            value,
+            11.5,
+            DECK_TEXT,
+            ui::core::scene::TextWeight::Bold,
+            Length::Fixed(64.0),
+        );
         self.push_interactive(
             row([dec_btn.0, readout, inc_btn.0])
                 .spacing(2.0)

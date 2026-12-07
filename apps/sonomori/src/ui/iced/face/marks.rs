@@ -709,7 +709,7 @@ fn record_marks(
                 color,
                 text,
             } => {
-                scene::text(
+                scene::text_weighted(
                     content.x + scale_x(virtual_w, content.width, *x),
                     content.y + *y,
                     content.width,
@@ -718,6 +718,7 @@ fn record_marks(
                     HAlign::Center,
                     VAlign::Middle,
                     1.0,
+                    scene::TextWeight::Medium,
                     text,
                 );
             }

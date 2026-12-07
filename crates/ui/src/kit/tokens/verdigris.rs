@@ -18,7 +18,7 @@ pub const FOOTER_DARK: Color = Color::from_rgba8(24, 24, 27, 1.0);
 /// Light mist-white ink for controls on the dark charcoal dock.
 pub const DOCK_TEXT: Color = Color::from_rgba8(218, 227, 229, 1.0);
 /// Muted cool-gray ink for secondary labels on the dark charcoal dock.
-pub const DOCK_MUTED: Color = Color::from_rgba8(138, 144, 146, 1.0);
+pub const DOCK_MUTED: Color = Color::from_rgba8(154, 162, 165, 1.0);
 /// Subtle vertical divider on the verdigris deck.
 pub const DIVIDER_LIGHT: Color = Color::from_rgba(0.04, 0.14, 0.14, 0.18);
 /// Subtle vertical divider on the dark charcoal dock.
@@ -73,7 +73,7 @@ pub const TOKENS: Tokens = Tokens {
         well: Color::from_rgba8(79, 159, 153, 1.0),
         panel_stroke: DIVIDER_LIGHT,
         text: Color::from_rgba8(15, 26, 26, 1.0),
-        muted: Color::from_rgba8(34, 68, 67, 1.0),
+        muted: Color::from_rgba8(24, 52, 51, 1.0),
         accent: DEEP_INK,
         knob_hole: Color::from_rgba(0.04, 0.14, 0.14, 0.14),
         knob_face: Color::from_rgba8(91, 175, 168, 1.0),
