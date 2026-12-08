@@ -1,40 +1,50 @@
-//! Cross-format plugin host implementing `daw_core::PluginHost`.
+//! Cross-format plugin host implementing `daw_core::PluginHost`:
+//! - VST3 via `vst3-host`
+//! - CLAP via `clack-host`
+//! - AudioUnit (macOS) via `truce-rack-au`
+//! - Out-of-process discovery (`daw --scan-plugins` / `--scan-single`)
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 
 use daw_core::plugin::{
     PluginDescriptor, PluginFormat, PluginHost, PluginKind, PluginScanConfig,
 };
 use daw_core::settings::default_plugin_scan_config;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use truce_rack::clap::ClapScanner;
-use truce_rack::core::bus::{BusLayout, ChannelConfig};
-use truce_rack::core::info::{PluginCategory, PluginInfo};
-use truce_rack::core::plugin::Plugin;
-use truce_rack::core::scanner::PluginScanner;
-use truce_rack::vst3::Vst3Scanner;
+
+use crate::clap_backend;
+use crate::instance::RackPluginInstance;
+use crate::vst3_backend;
 
 #[cfg(target_os = "macos")]
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use parking_lot::Mutex;
+#[cfg(target_os = "macos")]
 use truce_rack::au::AuScanner;
+#[cfg(target_os = "macos")]
+use truce_rack::core::bus::{BusLayout, ChannelConfig};
+#[cfg(target_os = "macos")]
+use truce_rack::core::info::{PluginCategory, PluginInfo};
+#[cfg(target_os = "macos")]
+use truce_rack::core::plugin::Plugin as RackPlugin;
+#[cfg(target_os = "macos")]
+use truce_rack::core::scanner::PluginScanner as _;
 
-use crate::instance::RackPluginInstance;
-use crate::processor::{MAX_CHANNELS, RackAudioProcessor};
-
-/// Errors returned by [`RackPluginHost::instantiate`].
+/// Errors returned by [`RackPluginHost`].
 #[derive(Debug)]
 pub enum HostError {
     /// Descriptor id was not found in the host's scanned catalog.
     PluginNotFound(String),
     /// Plugin format is not supported on this platform.
     UnsupportedFormat(String),
-    /// Underlying `truce-rack` load or activation error.
-    Rack(truce_rack::core::Error),
+    /// Underlying plugin load or activation error.
+    LoadFailed(String),
 }
 
 impl fmt::Display for HostError {
@@ -42,33 +52,115 @@ impl fmt::Display for HostError {
         match self {
             Self::PluginNotFound(id) => write!(f, "plugin not found in catalog: {id}"),
             Self::UnsupportedFormat(fmt_name) => write!(f, "unsupported plugin format: {fmt_name}"),
-            Self::Rack(err) => write!(f, "{err}"),
+            Self::LoadFailed(msg) => write!(f, "{msg}"),
         }
     }
 }
 
 impl std::error::Error for HostError {}
 
-impl From<truce_rack::core::Error> for HostError {
-    fn from(err: truce_rack::core::Error) -> Self {
-        Self::Rack(err)
+/// Serializable plugin discovery record shared between the out-of-process scanner
+/// helper and [`RackPluginHost`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ScannedPluginRecord {
+    pub name: String,
+    pub vendor: String,
+    pub version: u32,
+    pub category: String,
+    pub path: PathBuf,
+    pub unique_id: String,
+    pub format: String,
+    pub has_editor: bool,
+    pub accepts_midi: bool,
+}
+
+impl ScannedPluginRecord {
+    fn descriptor_id(&self) -> String {
+        format!("{}:{}", self.format, self.unique_id)
+    }
+
+    fn to_descriptor(&self) -> PluginDescriptor {
+        let format = match self.format.as_str() {
+            "clap" => PluginFormat::Clap,
+            "vst3" => PluginFormat::Vst3,
+            "au" => PluginFormat::AudioUnit,
+            _ => PluginFormat::Native,
+        };
+        let kind = match self.category.as_str() {
+            "instrument" => PluginKind::Instrument,
+            _ => PluginKind::Effect,
+        };
+        let uri = if self.path.as_os_str().is_empty() {
+            self.unique_id.clone()
+        } else {
+            self.path.to_string_lossy().into_owned()
+        };
+        PluginDescriptor {
+            id: self.descriptor_id(),
+            name: self.name.clone(),
+            vendor: self.vendor.clone(),
+            format,
+            kind,
+            uri,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn from_au_info(info: &PluginInfo) -> Self {
+        let category = match info.category {
+            PluginCategory::Effect => "effect",
+            PluginCategory::Instrument => "instrument",
+            PluginCategory::NoteEffect => "note_effect",
+            PluginCategory::Analyzer => "analyzer",
+            PluginCategory::Tool => "tool",
+        };
+        Self {
+            name: info.name.clone(),
+            vendor: info.vendor.clone(),
+            version: info.version,
+            category: category.to_string(),
+            path: info.path.clone(),
+            unique_id: info.unique_id.clone(),
+            format: info.format.to_string(),
+            has_editor: info.has_editor,
+            accepts_midi: info.accepts_midi,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn to_au_info(&self) -> PluginInfo {
+        let category = match self.category.as_str() {
+            "instrument" => PluginCategory::Instrument,
+            "note_effect" => PluginCategory::NoteEffect,
+            "analyzer" => PluginCategory::Analyzer,
+            "tool" => PluginCategory::Tool,
+            _ => PluginCategory::Effect,
+        };
+        PluginInfo {
+            name: self.name.clone(),
+            vendor: self.vendor.clone(),
+            version: self.version,
+            category,
+            path: self.path.clone(),
+            unique_id: self.unique_id.clone(),
+            format: "au",
+            has_editor: self.has_editor,
+            accepts_midi: self.accepts_midi,
+        }
     }
 }
 
-/// Multi-format plugin host backed by `truce-rack` (CLAP, VST3, and AU on macOS).
+/// Multi-format plugin host (VST3 via `vst3-host`, CLAP via `clack-host`, AU via `truce-rack-au`).
 ///
 /// When configured with `scanner_exe` (via [`Self::with_current_exe`] or [`Self::with_scanner_exe`]),
 /// plugin discovery runs in a short-lived out-of-process child so unused plugin binaries never
-/// `dlopen` into the main DAW process (preventing duplicate ObjC class warnings, signal handler
-/// clobbering, and scanner crashes).
+/// `dlopen` into the main DAW process.
 pub struct RackPluginHost {
-    catalog: RwLock<HashMap<String, PluginInfo>>,
+    catalog: RwLock<HashMap<String, ScannedPluginRecord>>,
     scanner_exe: Option<PathBuf>,
 }
 
 impl RackPluginHost {
-    /// Create a new empty in-process plugin host. Call [`PluginHost::scan_plugins`] to
-    /// populate the plugin catalog.
     pub fn new() -> Self {
         Self {
             catalog: RwLock::new(HashMap::new()),
@@ -85,7 +177,6 @@ impl RackPluginHost {
         }
     }
 
-    /// Create a plugin host using an explicit scanner helper executable path.
     pub fn with_scanner_exe(exe: PathBuf) -> Self {
         Self {
             catalog: RwLock::new(HashMap::new()),
@@ -93,56 +184,19 @@ impl RackPluginHost {
         }
     }
 
-    fn descriptor_id(info: &PluginInfo) -> String {
-        format!("{}:{}", info.format, info.unique_id)
-    }
-
-    fn to_descriptor(info: &PluginInfo) -> PluginDescriptor {
-        let format = match info.format {
-            "clap" => PluginFormat::Clap,
-            "vst3" => PluginFormat::Vst3,
-            "au" => PluginFormat::AudioUnit,
-            _ => PluginFormat::Native,
-        };
-
-        let kind = match info.category {
-            PluginCategory::Instrument => PluginKind::Instrument,
-            PluginCategory::Effect
-            | PluginCategory::NoteEffect
-            | PluginCategory::Analyzer
-            | PluginCategory::Tool => PluginKind::Effect,
-        };
-
-        let uri = if info.path.as_os_str().is_empty() {
-            info.unique_id.clone()
-        } else {
-            info.path.to_string_lossy().into_owned()
-        };
-
-        PluginDescriptor {
-            id: Self::descriptor_id(info),
-            name: info.name.clone(),
-            vendor: info.vendor.clone(),
-            format,
-            kind,
-            uri,
-        }
-    }
-
-    fn select_layout(plugin: &dyn Plugin<f32>, kind: PluginKind) -> BusLayout {
+    #[cfg(target_os = "macos")]
+    fn select_au_layout(plugin: &dyn RackPlugin<f32>, kind: PluginKind) -> BusLayout {
+        use crate::processor::MAX_CHANNELS;
         let supported = plugin.supported_layouts();
-
-        let fits_limits = |layout: &BusLayout| {
-            layout.total_input_channels() as usize <= MAX_CHANNELS
-                && layout.total_output_channels() as usize <= MAX_CHANNELS
+        let fits = |l: &BusLayout| {
+            l.total_input_channels() as usize <= MAX_CHANNELS
+                && l.total_output_channels() as usize <= MAX_CHANNELS
         };
-
-        // Prefer a stereo output layout matching the plugin kind.
-        let preferred = supported.iter().find(|layout| {
-            if !fits_limits(layout) {
+        let preferred = supported.iter().find(|l| {
+            if !fits(l) {
                 return false;
             }
-            let stereo_out = layout
+            let stereo_out = l
                 .outputs
                 .first()
                 .is_some_and(|b| b.channels == ChannelConfig::Stereo);
@@ -150,33 +204,25 @@ impl RackPluginHost {
                 return false;
             }
             match kind {
-                PluginKind::Instrument => layout.inputs.is_empty(),
-                PluginKind::Effect => layout
+                PluginKind::Instrument => l.inputs.is_empty(),
+                PluginKind::Effect => l
                     .inputs
                     .first()
                     .is_some_and(|b| b.channels == ChannelConfig::Stereo),
             }
         });
-
         if let Some(layout) = preferred {
             return layout.clone();
         }
-
-        // Fallback to any stereo-out layout within channel limits.
-        if let Some(layout) = supported.iter().find(|layout| {
-            fits_limits(layout)
-                && layout
-                    .outputs
-                    .first()
-                    .is_some_and(|b| b.channels == ChannelConfig::Stereo)
-        }) {
-            return layout.clone();
-        }
-
-        // Final fallback: first supported layout, or stereo default.
         supported
             .iter()
-            .find(|l| fits_limits(l))
+            .find(|l| {
+                fits(l)
+                    && l.outputs
+                        .first()
+                        .is_some_and(|b| b.channels == ChannelConfig::Stereo)
+            })
+            .or_else(|| supported.iter().find(|l| fits(l)))
             .or_else(|| supported.first())
             .cloned()
             .unwrap_or_else(BusLayout::stereo)
@@ -200,26 +246,27 @@ impl PluginHost for RackPluginHost {
     fn scan_plugins_with_config(&self, config: &PluginScanConfig) -> Vec<PluginDescriptor> {
         let discovered = if let Some(ref exe) = self.scanner_exe {
             match run_out_of_process_scan(exe, config) {
-                Ok(infos) => infos,
+                Ok(records) => records,
                 Err(err) => {
-                    eprintln!("[daw-host] out-of-process plugin scan failed ({err}); falling back in-process");
-                    scan_plugins_in_process_infos(config)
+                    eprintln!(
+                        "[daw-host] out-of-process plugin scan failed ({err}); falling back in-process"
+                    );
+                    scan_plugins_in_process_records(config)
                 }
             }
         } else {
-            scan_plugins_in_process_infos(config)
+            scan_plugins_in_process_records(config)
         };
 
-        // Re-assert SIGINT handler in case an in-process fallback ran.
         crate::platform::install_ctrl_c_handler();
 
         let mut catalog = self.catalog.write();
         catalog.clear();
 
         let mut descriptors = Vec::with_capacity(discovered.len());
-        for info in discovered {
-            let desc = Self::to_descriptor(&info);
-            catalog.insert(desc.id.clone(), info);
+        for rec in discovered {
+            let desc = rec.to_descriptor();
+            catalog.insert(desc.id.clone(), rec);
             descriptors.push(desc);
         }
         drop(catalog);
@@ -236,21 +283,21 @@ impl PluginHost for RackPluginHost {
     }
 
     fn scan_single_plugin(&self, path: &Path) -> Result<Vec<PluginDescriptor>, Self::Error> {
-        let infos = if let Some(ref exe) = self.scanner_exe {
+        let records = if let Some(ref exe) = self.scanner_exe {
             match run_out_of_process_scan_single(exe, path) {
-                Ok(infos) => infos,
-                Err(_) => scan_single_bundle_infos(path)?,
+                Ok(recs) => recs,
+                Err(_) => scan_single_bundle_records(path)?,
             }
         } else {
-            scan_single_bundle_infos(path)?
+            scan_single_bundle_records(path)?
         };
         crate::platform::install_ctrl_c_handler();
 
         let mut catalog = self.catalog.write();
-        let mut descriptors = Vec::with_capacity(infos.len());
-        for info in infos {
-            let desc = Self::to_descriptor(&info);
-            catalog.insert(desc.id.clone(), info);
+        let mut descriptors = Vec::with_capacity(records.len());
+        for rec in records {
+            let desc = rec.to_descriptor();
+            catalog.insert(desc.id.clone(), rec);
             descriptors.push(desc);
         }
         Ok(descriptors)
@@ -262,45 +309,76 @@ impl PluginHost for RackPluginHost {
         sample_rate: f64,
         max_block_size: usize,
     ) -> Result<Self::Instance, Self::Error> {
-        let mut info_opt = self.catalog.read().get(&descriptor.id).cloned();
+        let mut rec_opt = self.catalog.read().get(&descriptor.id).cloned();
 
-        // Fallback: if loading a saved project or dropped plugin whose ID isn't yet
-        // in the catalog, try scanning its URI path directly.
-        if info_opt.is_none() && !descriptor.uri.is_empty() {
+        if rec_opt.is_none() && !descriptor.uri.is_empty() {
             let uri_path = PathBuf::from(&descriptor.uri);
             if uri_path.exists() {
                 let _ = self.scan_single_plugin(&uri_path);
-                info_opt = self.catalog.read().get(&descriptor.id).cloned();
+                rec_opt = self.catalog.read().get(&descriptor.id).cloned();
             }
         }
 
-        let info = info_opt.ok_or_else(|| HostError::PluginNotFound(descriptor.id.clone()))?;
+        let rec = rec_opt.ok_or_else(|| HostError::PluginNotFound(descriptor.id.clone()))?;
 
-        let mut plugin: Box<dyn Plugin<f32>> = match info.format {
-            "clap" => Box::new(ClapScanner::new().load(&info)?),
-            "vst3" => Box::new(Vst3Scanner::new().load(&info)?),
+        match rec.format.as_str() {
+            "vst3" => {
+                let inst = vst3_backend::instantiate(
+                    descriptor,
+                    &rec.path,
+                    &rec.unique_id,
+                    sample_rate,
+                    max_block_size,
+                )
+                .map_err(HostError::LoadFailed)?;
+                Ok(RackPluginInstance::from_vst3(inst))
+            }
+            "clap" => {
+                let inst = clap_backend::instantiate(
+                    descriptor,
+                    &rec.path,
+                    &rec.unique_id,
+                    sample_rate,
+                    max_block_size,
+                )
+                .map_err(HostError::LoadFailed)?;
+                Ok(RackPluginInstance::from_clap(inst))
+            }
             #[cfg(target_os = "macos")]
-            "au" => Box::new(AuScanner::new().load(&info)?),
-            other => return Err(HostError::UnsupportedFormat(other.to_string())),
-        };
+            "au" => {
+                use crate::instance::AuHostedInstance;
+                use crate::processor::RackAudioProcessor;
 
-        let layout = Self::select_layout(plugin.as_ref(), descriptor.kind);
-        plugin.activate(layout.clone(), sample_rate, max_block_size)?;
+                let info = rec.to_au_info();
+                let mut plugin: Box<dyn RackPlugin<f32>> = Box::new(
+                    AuScanner::new()
+                        .load(&info)
+                        .map_err(|e| HostError::LoadFailed(e.to_string()))?,
+                );
+                let layout = Self::select_au_layout(plugin.as_ref(), descriptor.kind);
+                plugin
+                    .activate(layout.clone(), sample_rate, max_block_size)
+                    .map_err(|e| HostError::LoadFailed(e.to_string()))?;
 
-        let shared = Arc::new(Mutex::new(plugin));
-        let processor = RackAudioProcessor::new(
-            Arc::clone(&shared),
-            layout,
-            sample_rate,
-            max_block_size,
-        );
-
-        Ok(RackPluginInstance::new(descriptor.clone(), shared, processor))
+                let shared = Arc::new(Mutex::new(plugin));
+                let processor = RackAudioProcessor::new(
+                    Arc::clone(&shared),
+                    layout,
+                    sample_rate,
+                    max_block_size,
+                );
+                Ok(RackPluginInstance::from_au(AuHostedInstance::new(
+                    descriptor.clone(),
+                    shared,
+                    processor,
+                )))
+            }
+            other => Err(HostError::UnsupportedFormat(other.to_string())),
+        }
     }
 }
 
-/// Scan a single `.clap`, `.vst3`, or `.component` (AU) bundle/file path.
-fn scan_single_bundle_infos(path: &Path) -> Result<Vec<PluginInfo>, HostError> {
+fn scan_single_bundle_records(path: &Path) -> Result<Vec<ScannedPluginRecord>, HostError> {
     if !path.exists() {
         return Err(HostError::PluginNotFound(path.display().to_string()));
     }
@@ -310,50 +388,20 @@ fn scan_single_bundle_infos(path: &Path) -> Result<Vec<PluginInfo>, HostError> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let canonical_target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let target_file_name = path.file_name().map(|n| n.to_os_string());
-
-    let matches_target = |info_path: &Path| -> bool {
-        let canon = std::fs::canonicalize(info_path).unwrap_or_else(|_| info_path.to_path_buf());
-        if canon == canonical_target {
-            return true;
-        }
-        if let Some(ref tf) = target_file_name {
-            if info_path.file_name().is_some_and(|n| n == tf.as_os_str()) {
-                return true;
-            }
-        }
-        false
-    };
-
     match ext.as_str() {
-        "clap" => {
-            let parent = path
-                .parent()
-                .ok_or_else(|| HostError::PluginNotFound(path.display().to_string()))?;
-            let all = ClapScanner::new().scan_path(parent)?;
-            let matched: Vec<PluginInfo> = all
-                .into_iter()
-                .filter(|info| matches_target(&info.path))
-                .collect();
-            if matched.is_empty() {
-                return Err(HostError::PluginNotFound(path.display().to_string()));
-            }
-            Ok(matched)
-        }
         "vst3" => {
-            let parent = path
-                .parent()
-                .ok_or_else(|| HostError::PluginNotFound(path.display().to_string()))?;
-            let all = Vst3Scanner::new().scan_path(parent)?;
-            let matched: Vec<PluginInfo> = all
-                .into_iter()
-                .filter(|info| matches_target(&info.path))
-                .collect();
-            if matched.is_empty() {
+            let recs = vst3_backend::scan_bundle(path);
+            if recs.is_empty() {
                 return Err(HostError::PluginNotFound(path.display().to_string()));
             }
-            Ok(matched)
+            Ok(recs)
+        }
+        "clap" => {
+            let recs = clap_backend::scan_bundle(path);
+            if recs.is_empty() {
+                return Err(HostError::PluginNotFound(path.display().to_string()));
+            }
+            Ok(recs)
         }
         #[cfg(target_os = "macos")]
         "component" => {
@@ -362,13 +410,20 @@ fn scan_single_bundle_infos(path: &Path) -> Result<Vec<PluginInfo>, HostError> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let all = AuScanner::new().scan()?;
-            let matched: Vec<PluginInfo> = all
-                .into_iter()
+            let canonical_target =
+                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let all = AuScanner::new()
+                .scan()
+                .map_err(|e| HostError::LoadFailed(e.to_string()))?;
+            let matched: Vec<ScannedPluginRecord> = all
+                .iter()
                 .filter(|info| {
-                    (!info.path.as_os_str().is_empty() && matches_target(&info.path))
+                    let canon = std::fs::canonicalize(&info.path)
+                        .unwrap_or_else(|_| info.path.clone());
+                    (!info.path.as_os_str().is_empty() && canon == canonical_target)
                         || (!stem.is_empty() && info.name.to_ascii_lowercase().contains(&stem))
                 })
+                .map(ScannedPluginRecord::from_au_info)
                 .collect();
             if matched.is_empty() {
                 return Err(HostError::PluginNotFound(format!(
@@ -382,121 +437,56 @@ fn scan_single_bundle_infos(path: &Path) -> Result<Vec<PluginInfo>, HostError> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Out-of-process plugin scanner (JSON over stdin/stdout)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ScannedPluginRecord {
-    name: String,
-    vendor: String,
-    version: u32,
-    category: String,
-    path: PathBuf,
-    unique_id: String,
-    format: String,
-    has_editor: bool,
-    accepts_midi: bool,
-}
-
-impl ScannedPluginRecord {
-    fn from_info(info: &PluginInfo) -> Self {
-        let category = match info.category {
-            PluginCategory::Effect => "effect",
-            PluginCategory::Instrument => "instrument",
-            PluginCategory::NoteEffect => "note_effect",
-            PluginCategory::Analyzer => "analyzer",
-            PluginCategory::Tool => "tool",
-        };
-        Self {
-            name: info.name.clone(),
-            vendor: info.vendor.clone(),
-            version: info.version,
-            category: category.to_string(),
-            path: info.path.clone(),
-            unique_id: info.unique_id.clone(),
-            format: info.format.to_string(),
-            has_editor: info.has_editor,
-            accepts_midi: info.accepts_midi,
-        }
-    }
-
-    fn into_info(self) -> Option<PluginInfo> {
-        let format: &'static str = match self.format.as_str() {
-            "clap" => "clap",
-            "vst3" => "vst3",
-            "au" => "au",
-            _ => return None,
-        };
-        let category = match self.category.as_str() {
-            "instrument" => PluginCategory::Instrument,
-            "note_effect" => PluginCategory::NoteEffect,
-            "analyzer" => PluginCategory::Analyzer,
-            "tool" => PluginCategory::Tool,
-            _ => PluginCategory::Effect,
-        };
-        Some(PluginInfo {
-            name: self.name,
-            vendor: self.vendor,
-            version: self.version,
-            category,
-            path: self.path,
-            unique_id: self.unique_id,
-            format,
-            has_editor: self.has_editor,
-            accepts_midi: self.accepts_midi,
-        })
-    }
-}
-
-fn scan_plugins_in_process_infos(config: &PluginScanConfig) -> Vec<PluginInfo> {
+fn scan_plugins_in_process_records(config: &PluginScanConfig) -> Vec<ScannedPluginRecord> {
     let mut discovered = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    let mut push_unique = |infos: Vec<PluginInfo>| {
-        for info in infos {
-            let id = RackPluginHost::descriptor_id(&info);
+    let mut push_unique = |records: Vec<ScannedPluginRecord>| {
+        for rec in records {
+            let id = rec.descriptor_id();
             if seen_ids.insert(id) {
-                discovered.push(info);
+                discovered.push(rec);
             }
         }
     };
 
-    let clap = ClapScanner::new();
     for dir in &config.clap_paths {
         if dir.exists() {
-            if let Ok(plugins) = clap.scan_path(dir) {
-                push_unique(plugins);
-            }
+            push_unique(clap_backend::scan_dir(dir));
         }
     }
 
-    let vst3 = Vst3Scanner::new();
     for dir in &config.vst3_paths {
         if dir.exists() {
-            if let Ok(plugins) = vst3.scan_path(dir) {
-                push_unique(plugins);
-            }
+            push_unique(vst3_backend::scan_dir(dir));
         }
     }
 
     #[cfg(target_os = "macos")]
     if config.scan_au_registry {
         if let Ok(au_plugins) = AuScanner::new().scan() {
-            push_unique(au_plugins);
+            push_unique(
+                au_plugins
+                    .iter()
+                    .map(ScannedPluginRecord::from_au_info)
+                    .collect(),
+            );
         }
     }
 
     for plugin_path in &config.individual_plugins {
-        if let Ok(infos) = scan_single_bundle_infos(plugin_path) {
-            push_unique(infos);
+        if let Ok(recs) = scan_single_bundle_records(plugin_path) {
+            push_unique(recs);
         }
     }
 
     discovered
 }
 
-fn run_out_of_process_scan(exe: &Path, config: &PluginScanConfig) -> Result<Vec<PluginInfo>, String> {
+fn run_out_of_process_scan(
+    exe: &Path,
+    config: &PluginScanConfig,
+) -> Result<Vec<ScannedPluginRecord>, String> {
     let payload = serde_json::to_vec(config).map_err(|e| e.to_string())?;
     let mut child = Command::new(exe)
         .arg("--scan-plugins")
@@ -519,12 +509,14 @@ fn run_out_of_process_scan(exe: &Path, config: &PluginScanConfig) -> Result<Vec<
         return Err(format!("scanner helper exited with {}", output.status));
     }
 
-    let records: Vec<ScannedPluginRecord> = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("invalid scanner helper output: {e}"))?;
-    Ok(records.into_iter().filter_map(ScannedPluginRecord::into_info).collect())
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid scanner helper output: {e}"))
 }
 
-fn run_out_of_process_scan_single(exe: &Path, path: &Path) -> Result<Vec<PluginInfo>, String> {
+fn run_out_of_process_scan_single(
+    exe: &Path,
+    path: &Path,
+) -> Result<Vec<ScannedPluginRecord>, String> {
     let output = Command::new(exe)
         .arg("--scan-single")
         .arg(path)
@@ -536,27 +528,22 @@ fn run_out_of_process_scan_single(exe: &Path, path: &Path) -> Result<Vec<PluginI
     if !output.status.success() {
         return Err(format!("scanner helper exited with {}", output.status));
     }
-    let records: Vec<ScannedPluginRecord> = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("invalid scanner helper output: {e}"))?;
-    Ok(records.into_iter().filter_map(ScannedPluginRecord::into_info).collect())
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid scanner helper output: {e}"))
 }
 
 /// Entrypoint for the out-of-process scanner mode (`daw --scan-plugins` / `daw --scan-single <path>`).
-/// Returns the process exit code.
 pub fn run_scanner_cli(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("--scan-plugins") => {
             let mut buf = Vec::new();
-            let config: PluginScanConfig = if std::io::stdin().read_to_end(&mut buf).is_ok()
-                && !buf.is_empty()
-            {
-                serde_json::from_slice(&buf).unwrap_or_else(|_| default_plugin_scan_config())
-            } else {
-                default_plugin_scan_config()
-            };
-            let infos = scan_plugins_in_process_infos(&config);
-            let records: Vec<ScannedPluginRecord> =
-                infos.iter().map(ScannedPluginRecord::from_info).collect();
+            let config: PluginScanConfig =
+                if std::io::stdin().read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    serde_json::from_slice(&buf).unwrap_or_else(|_| default_plugin_scan_config())
+                } else {
+                    default_plugin_scan_config()
+                };
+            let records = scan_plugins_in_process_records(&config);
             if let Ok(json) = serde_json::to_vec(&records) {
                 let _ = std::io::stdout().write_all(&json);
                 let _ = std::io::stdout().flush();
@@ -569,10 +556,8 @@ pub fn run_scanner_cli(args: &[String]) -> i32 {
             let Some(path) = args.get(1) else {
                 return 2;
             };
-            match scan_single_bundle_infos(Path::new(path)) {
-                Ok(infos) => {
-                    let records: Vec<ScannedPluginRecord> =
-                        infos.iter().map(ScannedPluginRecord::from_info).collect();
+            match scan_single_bundle_records(Path::new(path)) {
+                Ok(records) => {
                     if let Ok(json) = serde_json::to_vec(&records) {
                         let _ = std::io::stdout().write_all(&json);
                         let _ = std::io::stdout().flush();

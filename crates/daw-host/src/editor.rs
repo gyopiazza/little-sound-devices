@@ -1,6 +1,8 @@
-//! Native OS window helper for hosting third-party plugin GUIs.
-
-use truce_rack::core::editor::PluginEditor;
+//! Native OS window helper for hosting third-party plugin GUIs (VST3, CLAP, AU).
+//!
+//! Tracks all open hosted `NSWindow` pointers on macOS so `SpacebarMonitor` can
+//! forward unmodified Spacebar presses to DAW transport whenever a plugin window
+//! is focused (unless a native text field has focus).
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -12,7 +14,6 @@ mod imp {
     use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-    use truce_rack::core::editor::{PluginEditor, WindowHandle};
 
     const DEFAULT_WIDTH: u32 = 800;
     const DEFAULT_HEIGHT: u32 = 500;
@@ -29,42 +30,42 @@ mod imp {
     ///
     /// # Threading
     /// `NSWindow` is main-thread-only in AppKit. `NativeEditorWindow` implements
-    /// `Send` solely so `RackPluginInstance` can satisfy `daw_core::PluginInstance: Send`;
-    /// all methods (`open`, `focus`, `close`, `is_visible`, and `Drop`) MUST be called
-    /// on the main/UI thread.
+    /// `Send` solely so hosted `PluginInstance`s can satisfy `daw_core::PluginInstance: Send`;
+    /// all methods MUST be called on the main/UI thread.
     pub(crate) struct NativeEditorWindow {
         window: Retained<NSWindow>,
     }
 
-    // SAFETY: `RackPluginInstance::open_editor`, `close_editor`, `is_editor_open`,
-    // and `Drop` are invoked exclusively on the main/UI thread. `close()` and `Drop`
-    // also guard AppKit calls with `MainThreadMarker::new()`.
     unsafe impl Send for NativeEditorWindow {}
 
     impl NativeEditorWindow {
-        pub(crate) fn open(
+        /// Create a native `NSWindow`, pass its raw `NSView` pointer and backing scale
+        /// to `attach`, optionally resize to the returned `(w, h)`, and show it.
+        pub(crate) fn open_with_view<F>(
             title: &str,
-            editor: &mut dyn PluginEditor,
-        ) -> Result<Self, String> {
+            initial_size: Option<(u32, u32)>,
+            resizable: bool,
+            attach: F,
+        ) -> Result<Self, String>
+        where
+            F: FnOnce(*mut c_void, f64) -> Result<Option<(u32, u32)>, String>,
+        {
             let mtm = MainThreadMarker::new()
                 .ok_or_else(|| "open_editor must be called on the main thread".to_string())?;
 
-            let (init_w, init_h) = editor.size().unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
+            let (init_w, init_h) = initial_size.unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
             let init_w = init_w.max(200) as f64;
             let init_h = init_h.max(120) as f64;
 
             let mut style = NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable;
-            if editor.is_resizable() {
+            if resizable {
                 style |= NSWindowStyleMask::Resizable;
             }
 
             let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(init_w, init_h));
 
-            // SAFETY: We hold `MainThreadMarker`, so allocating and initializing
-            // an `NSWindow` on the main thread is valid. `setReleasedWhenClosed(false)`
-            // ensures `Retained<NSWindow>` owns the sole release when dropped.
             let window = unsafe {
                 let alloc = NSWindow::alloc(mtm);
                 let win = NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -91,16 +92,11 @@ mod imp {
                 if s > 0.0 { s } else { 1.0 }
             };
 
-            editor
-                .open(WindowHandle::NSView(raw_view), scale)
-                .map_err(|err| format!("failed to open plugin editor: {err}"))?;
+            let final_size = attach(raw_view, scale)?;
+            if let Some((fw, fh)) = final_size {
+                window.setContentSize(NSSize::new(fw.max(200) as f64, fh.max(120) as f64));
+            }
 
-            let (final_w, final_h) = editor.size().unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
-            let final_w = final_w.max(200) as f64;
-            let final_h = final_h.max(120) as f64;
-            window.setContentSize(NSSize::new(final_w, final_h));
-
-            editor.show();
             window.center();
             window.makeKeyAndOrderFront(None);
 
@@ -142,15 +138,20 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    use truce_rack::core::editor::PluginEditor;
+    use std::ffi::c_void;
 
     pub(crate) struct NativeEditorWindow;
 
     impl NativeEditorWindow {
-        pub(crate) fn open(
+        pub(crate) fn open_with_view<F>(
             _title: &str,
-            _editor: &mut dyn PluginEditor,
-        ) -> Result<Self, String> {
+            _initial_size: Option<(u32, u32)>,
+            _resizable: bool,
+            _attach: F,
+        ) -> Result<Self, String>
+        where
+            F: FnOnce(*mut c_void, f64) -> Result<Option<(u32, u32)>, String>,
+        {
             Err("Native editor window hosting not yet implemented on this OS".into())
         }
 
@@ -167,11 +168,3 @@ mod imp {
 pub(crate) use imp::NativeEditorWindow;
 #[cfg(target_os = "macos")]
 pub(crate) use imp::is_hosted_plugin_window;
-
-/// Helper invoked by `RackPluginInstance::open_editor`.
-pub(crate) fn open_native_window(
-    title: &str,
-    editor: &mut dyn PluginEditor,
-) -> Result<NativeEditorWindow, String> {
-    NativeEditorWindow::open(title, editor)
-}

@@ -757,7 +757,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.11.0",
+ "itertools 0.13.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -1075,6 +1075,40 @@ dependencies = [
  "crypto-common 0.1.7",
  "inout",
  "zeroize",
+]
+
+[[package]]
+name = "clack-common"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca905d78f46117492bce49e64a765f8b3f5c71794486a1369242721860e2640"
+dependencies = [
+ "bitflags 2.13.2",
+ "clap-sys",
+]
+
+[[package]]
+name = "clack-extensions"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "733d43b7ebd76a65931e8de2aa077200add4902514f4bda941c99326c14937dd"
+dependencies = [
+ "bitflags 2.13.2",
+ "clack-common",
+ "clack-host",
+ "clap-sys",
+]
+
+[[package]]
+name = "clack-host"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "103a00f784a6477d82dc4580ea125e875074729c2703ccb29e5e9fb40bea5308"
+dependencies = [
+ "clack-common",
+ "clap-sys",
+ "libloading 0.8.9",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -1693,7 +1727,7 @@ dependencies = [
  "atomic_float",
  "base64 0.23.1",
  "dirs 6.0.0",
- "rtrb",
+ "rtrb 0.4.1",
  "serde",
  "serde_json",
  "triple_buffer",
@@ -1708,7 +1742,7 @@ dependencies = [
  "cpal",
  "daw-core",
  "parking_lot",
- "rtrb",
+ "rtrb 0.4.1",
  "symphonia",
  "triple_buffer",
 ]
@@ -1718,6 +1752,8 @@ name = "daw-host"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
+ "clack-extensions",
+ "clack-host",
  "daw-core",
  "libc",
  "objc2 0.6.5",
@@ -1729,6 +1765,7 @@ dependencies = [
  "serde",
  "serde_json",
  "truce-rack",
+ "vst3-host",
 ]
 
 [[package]]
@@ -5311,7 +5348,7 @@ dependencies = [
  "objc2 0.6.5",
  "parking_lot",
  "raw-window-handle",
- "rtrb",
+ "rtrb 0.4.1",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -7076,6 +7113,12 @@ dependencies = [
 
 [[package]]
 name = "rtrb"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
+
+[[package]]
+name = "rtrb"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
@@ -7789,7 +7832,7 @@ dependencies = [
  "nice-plug-iced",
  "parking_lot",
  "rfd",
- "rtrb",
+ "rtrb 0.4.1",
  "symphonia",
  "triple_buffer",
  "ui",
@@ -8717,9 +8760,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2161eab3e9a6810419d6cac952f32bb2d77a3b51f312c0bb27d5c3b55184c786"
 dependencies = [
  "truce-rack-au",
- "truce-rack-clap",
  "truce-rack-core",
- "truce-rack-vst3",
 ]
 
 [[package]]
@@ -8740,18 +8781,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "truce-rack-clap"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "818030f21f39f73823e04dc3a04e9a5dd9449525564e538e88cb50c38612f36b"
-dependencies = [
- "clap-sys",
- "libloading 0.8.9",
- "thiserror 2.0.21",
- "truce-rack-core",
-]
-
-[[package]]
 name = "truce-rack-core"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8761,20 +8790,6 @@ dependencies = [
  "crossbeam-queue",
  "smallvec",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "truce-rack-vst3"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a97688ff4fc56de5b0c652a4b8f8f087cfc3d91e165cc5bf86e65ccce7c55ed"
-dependencies = [
- "core-foundation 0.10.1",
- "core-foundation-sys",
- "libloading 0.8.9",
- "thiserror 2.0.21",
- "truce-rack-core",
- "vst3",
 ]
 
 [[package]]
@@ -9047,6 +9062,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e31e3fe7a6f028ded8c5a9984cf283319e6dc63572c9b71da1d4ee9d71d3b6bf"
 dependencies = [
  "com-scrape-types",
+]
+
+[[package]]
+name = "vst3-host"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f871737601298db089ef3f40cd8d1f63935982364d04531e2a2e73f8a49b026"
+dependencies = [
+ "core-foundation 0.10.1",
+ "cpal",
+ "crossbeam-queue",
+ "libc",
+ "libloading 0.8.9",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "rtrb 0.3.6",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "vst3",
+ "winapi",
+ "xcb",
 ]
 
 [[package]]

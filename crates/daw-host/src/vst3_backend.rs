@@ -1,0 +1,434 @@
+//! VST3 hosting backend backed by `vst3-host` (safe Rust VST3 host with full
+//! multi-bus audio buffers, MIDI, state save/load, and native GUI embedding).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind};
+use daw_core::plugin::{PluginDescriptor, PluginFormat, PluginInstance, PluginKind};
+use parking_lot::Mutex;
+use vst3_host::audio::{AudioBusLayout, BusAudioBuffers};
+use vst3_host::midi::{MidiChannel, MidiEvent as Vst3MidiEvent};
+use vst3_host::plugin::{Plugin as Vst3Plugin, TransportPosition, WindowHandle};
+use vst3_host::{Vst3Host, discovery};
+
+use crate::editor::NativeEditorWindow;
+use crate::host::ScannedPluginRecord;
+
+/// Scan a directory for `.vst3` bundles and return serializable plugin records.
+pub(crate) fn scan_dir(dir: &Path) -> Vec<ScannedPluginRecord> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_vst3 = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("vst3"));
+        if is_vst3 {
+            out.extend(scan_bundle(&path));
+        }
+    }
+    out
+}
+
+/// Scan a single `.vst3` bundle without `dlopen`-ing or instantiating the binary:
+/// reads `Contents/Resources/moduleinfo.json` when present, otherwise validates the
+/// bundle binary layout and records the bundle stem name (loaded lazily on insert).
+pub(crate) fn scan_bundle(bundle: &Path) -> Vec<ScannedPluginRecord> {
+    if let Ok(Some(mod_info)) = discovery::read_module_info(bundle) {
+        let classes: Vec<_> = mod_info
+            .classes
+            .iter()
+            .filter(|c| c.category == "Audio Module Class")
+            .collect();
+        if !classes.is_empty() {
+            return classes
+                .into_iter()
+                .map(|cls| {
+                    let is_instrument = cls
+                        .sub_categories
+                        .iter()
+                        .any(|s| s.to_ascii_lowercase().contains("instrument"));
+                    let vendor = if !cls.vendor.is_empty() {
+                        cls.vendor.clone()
+                    } else {
+                        mod_info.factory.vendor.clone()
+                    };
+                    ScannedPluginRecord {
+                        name: if cls.name.is_empty() {
+                            mod_info.name.clone()
+                        } else {
+                            cls.name.clone()
+                        },
+                        vendor,
+                        version: 0,
+                        category: if is_instrument {
+                            "instrument".to_string()
+                        } else {
+                            "effect".to_string()
+                        },
+                        path: bundle.to_path_buf(),
+                        unique_id: cls.class_id.clone(),
+                        format: "vst3".to_string(),
+                        has_editor: true,
+                        accepts_midi: is_instrument,
+                    }
+                })
+                .collect();
+        }
+    }
+
+    // Fallback for VST3 bundles without `moduleinfo.json`: verify the bundle contains
+    // a valid platform binary without loading/instantiating it yet.
+    if discovery::get_vst3_binary_path(bundle).is_err() {
+        return Vec::new();
+    }
+    let name = bundle
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("VST3 Plugin")
+        .to_string();
+    let canonical = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
+    vec![ScannedPluginRecord {
+        name,
+        vendor: String::new(),
+        version: 0,
+        category: "effect".to_string(),
+        path: bundle.to_path_buf(),
+        unique_id: format!("path:{}", canonical.to_string_lossy()),
+        format: "vst3".to_string(),
+        has_editor: true,
+        accepts_midi: true,
+    }]
+}
+
+/// Instantiate a VST3 plugin via `vst3-host` prepared for `(sample_rate, max_block_size)`.
+pub(crate) fn instantiate(
+    descriptor: &PluginDescriptor,
+    path: &Path,
+    class_id: &str,
+    sample_rate: f64,
+    max_block_size: usize,
+) -> Result<Vst3HostedInstance, String> {
+    let mut host = Vst3Host::builder()
+        .sample_rate(sample_rate)
+        .block_size(max_block_size.max(64))
+        .build()
+        .map_err(|e| format!("failed to build VST3 host: {e}"))?;
+
+    let mut plugin = if class_id.is_empty() || class_id.starts_with("path:") {
+        host.load_plugin(path)
+    } else {
+        host.load_plugin_class(path, class_id)
+            .or_else(|_| host.load_plugin(path))
+    }
+    .map_err(|e| format!("failed to load VST3 '{}': {e}", path.display()))?;
+
+    let layout = plugin
+        .audio_bus_layout()
+        .map_err(|e| format!("failed to query VST3 bus layout: {e}"))?;
+
+    plugin
+        .start_processing()
+        .map_err(|e| format!("failed to start VST3 processing: {e}"))?;
+
+    let bus_buffers = BusAudioBuffers::new(&layout, max_block_size.max(64), sample_rate);
+    let shared = Arc::new(Mutex::new(plugin));
+    let processor = Vst3AudioProcessor {
+        plugin: Arc::clone(&shared),
+        layout,
+        bus_buffers,
+        sample_rate,
+        max_block_size: max_block_size.max(64),
+    };
+
+    Ok(Vst3HostedInstance {
+        descriptor: descriptor.clone(),
+        plugin: shared,
+        processor: Some(Box::new(processor)),
+        editor_window: None,
+    })
+}
+
+pub(crate) struct Vst3HostedInstance {
+    descriptor: PluginDescriptor,
+    plugin: Arc<Mutex<Vst3Plugin>>,
+    processor: Option<Box<dyn AudioProcessor>>,
+    editor_window: Option<NativeEditorWindow>,
+}
+
+impl PluginInstance for Vst3HostedInstance {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn open_editor(&mut self) -> Result<(), String> {
+        if let Some(win) = self.editor_window.as_ref() {
+            if win.is_visible() {
+                win.focus();
+                return Ok(());
+            }
+            self.close_editor();
+        }
+
+        let mut plugin = self.plugin.lock();
+        if !plugin.has_editor() {
+            return Err(format!(
+                "plugin '{}' does not expose a GUI editor",
+                self.descriptor.name
+            ));
+        }
+
+        let init_size = plugin
+            .get_editor_size()
+            .ok()
+            .map(|(w, h)| (w.max(200) as u32, h.max(120) as u32));
+        let resizable = plugin.editor_can_resize();
+
+        let window = NativeEditorWindow::open_with_view(
+            &self.descriptor.name,
+            init_size,
+            resizable,
+            |raw_view, scale| {
+                let handle = unsafe { WindowHandle::from_raw(raw_view) };
+                plugin
+                    .open_editor(handle)
+                    .map_err(|e| format!("failed to open VST3 editor: {e}"))?;
+                let _ = plugin.set_editor_scale_factor(scale as f32);
+                let final_size = plugin
+                    .attached_editor_size()
+                    .ok()
+                    .flatten()
+                    .or_else(|| plugin.get_editor_size().ok())
+                    .map(|(w, h)| (w.max(200) as u32, h.max(120) as u32));
+                Ok(final_size)
+            },
+        )?;
+
+        self.editor_window = Some(window);
+        Ok(())
+    }
+
+    fn close_editor(&mut self) {
+        if self.editor_window.is_none() {
+            return;
+        }
+        {
+            let mut plugin = self.plugin.lock();
+            if plugin.is_editor_open() {
+                let _ = plugin.close_editor();
+            }
+        }
+        if let Some(win) = self.editor_window.take() {
+            win.close();
+        }
+    }
+
+    fn is_editor_open(&self) -> bool {
+        self.editor_window
+            .as_ref()
+            .is_some_and(NativeEditorWindow::is_visible)
+    }
+
+    fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
+        self.processor.take()
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, String> {
+        let plugin = self.plugin.lock();
+        plugin.save_state().map_err(|e| e.to_string())
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut plugin = self.plugin.lock();
+        plugin.load_state(bytes).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Vst3HostedInstance {
+    fn drop(&mut self) {
+        self.close_editor();
+    }
+}
+
+struct Vst3AudioProcessor {
+    plugin: Arc<Mutex<Vst3Plugin>>,
+    layout: AudioBusLayout,
+    bus_buffers: BusAudioBuffers,
+    sample_rate: f64,
+    max_block_size: usize,
+}
+
+impl Vst3AudioProcessor {
+    fn resize_buffers_for_frames(&mut self, frames: usize) {
+        if self.bus_buffers.block_size == frames {
+            return;
+        }
+        self.bus_buffers.block_size = frames;
+        for bus in self
+            .bus_buffers
+            .inputs
+            .iter_mut()
+            .chain(self.bus_buffers.outputs.iter_mut())
+        {
+            for ch in &mut bus.channels {
+                ch.resize(frames, 0.0);
+            }
+        }
+    }
+}
+
+impl AudioProcessor for Vst3AudioProcessor {
+    fn prepare(&mut self, sample_rate: f64, max_block_size: usize) {
+        let max_block = max_block_size.max(64);
+        let changed = (self.sample_rate - sample_rate).abs() > f64::EPSILON
+            || self.max_block_size != max_block;
+        self.sample_rate = sample_rate;
+        self.max_block_size = max_block;
+        if changed {
+            let mut plugin = self.plugin.lock();
+            let _ = plugin.stop_processing();
+            let _ = plugin.reconfigure(sample_rate, max_block);
+            if let Ok(layout) = plugin.audio_bus_layout() {
+                self.layout = layout;
+            }
+            let _ = plugin.start_processing();
+            self.bus_buffers = BusAudioBuffers::new(&self.layout, max_block, sample_rate);
+        }
+    }
+
+    fn process(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        midi: &[MidiEvent],
+        bpm: f64,
+        is_playing: bool,
+        sample_position: u64,
+    ) {
+        let frames = left.len().min(right.len()).min(self.max_block_size);
+        if frames == 0 {
+            return;
+        }
+
+        self.resize_buffers_for_frames(frames);
+        self.bus_buffers.clear();
+
+        let Some(mut plugin) = self.plugin.try_lock() else {
+            return;
+        };
+
+        // Copy stereo input into main input bus (if the plugin has one)
+        if let Some(in_bus) = self.bus_buffers.inputs.first_mut() {
+            if in_bus.channels.len() >= 2 {
+                in_bus.channels[0][..frames].copy_from_slice(&left[..frames]);
+                in_bus.channels[1][..frames].copy_from_slice(&right[..frames]);
+            } else if in_bus.channels.len() == 1 {
+                let mono = &mut in_bus.channels[0][..frames];
+                for i in 0..frames {
+                    mono[i] = 0.5 * (left[i] + right[i]);
+                }
+            }
+        }
+
+        // Transport
+        let _ = plugin.set_tempo(bpm.max(1.0));
+        let _ = plugin.set_playing(is_playing);
+        let quarter_notes = if self.sample_rate > 0.0 && bpm > 0.0 {
+            (sample_position as f64 / self.sample_rate) * (bpm / 60.0)
+        } else {
+            0.0
+        };
+        let _ = plugin.set_transport_position(TransportPosition {
+            samples: sample_position as i64,
+            quarter_notes,
+        });
+
+        // MIDI events
+        for ev in midi {
+            let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32) as i32;
+            let vst_ev = match ev.kind {
+                MidiEventKind::NoteOn {
+                    channel,
+                    note,
+                    velocity,
+                } => Vst3MidiEvent::NoteOn {
+                    channel: to_vst3_channel(channel),
+                    note: note & 0x7F,
+                    velocity: velocity & 0x7F,
+                },
+                MidiEventKind::NoteOff {
+                    channel,
+                    note,
+                    velocity,
+                } => Vst3MidiEvent::NoteOff {
+                    channel: to_vst3_channel(channel),
+                    note: note & 0x7F,
+                    velocity: velocity & 0x7F,
+                },
+                MidiEventKind::ControlChange {
+                    channel,
+                    controller,
+                    value,
+                } => Vst3MidiEvent::ControlChange {
+                    channel: to_vst3_channel(channel),
+                    controller: controller & 0x7F,
+                    value: value & 0x7F,
+                },
+            };
+            let _ = plugin.send_midi_event_at(vst_ev, offset);
+        }
+
+        let res = plugin.process_bus_audio(&mut self.bus_buffers);
+        drop(plugin);
+
+        match res {
+            Ok(()) => {
+                if let Some(out_bus) = self.bus_buffers.outputs.first() {
+                    if out_bus.channels.len() >= 2 {
+                        left[..frames].copy_from_slice(&out_bus.channels[0][..frames]);
+                        right[..frames].copy_from_slice(&out_bus.channels[1][..frames]);
+                    } else if out_bus.channels.len() == 1 {
+                        left[..frames].copy_from_slice(&out_bus.channels[0][..frames]);
+                        right[..frames].copy_from_slice(&out_bus.channels[0][..frames]);
+                    }
+                }
+            }
+            Err(_) => {
+                left[..frames].fill(0.0);
+                right[..frames].fill(0.0);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.bus_buffers.clear();
+    }
+}
+
+fn to_vst3_channel(ch: u8) -> MidiChannel {
+    match ch & 0x0F {
+        0 => MidiChannel::Ch1,
+        1 => MidiChannel::Ch2,
+        2 => MidiChannel::Ch3,
+        3 => MidiChannel::Ch4,
+        4 => MidiChannel::Ch5,
+        5 => MidiChannel::Ch6,
+        6 => MidiChannel::Ch7,
+        7 => MidiChannel::Ch8,
+        8 => MidiChannel::Ch9,
+        9 => MidiChannel::Ch10,
+        10 => MidiChannel::Ch11,
+        11 => MidiChannel::Ch12,
+        12 => MidiChannel::Ch13,
+        13 => MidiChannel::Ch14,
+        14 => MidiChannel::Ch15,
+        _ => MidiChannel::Ch16,
+    }
+}
+
+#[allow(dead_code)]
+fn _ensure_types(_: PluginFormat, _: PluginKind, _: PathBuf) {}

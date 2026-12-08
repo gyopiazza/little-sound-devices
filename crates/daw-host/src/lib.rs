@@ -1,14 +1,21 @@
-//! Cross-format plugin host (VST3, CLAP, AU) backed by `truce-rack`.
+//! Cross-format plugin host:
+//! - VST3 via `vst3-host`
+//! - CLAP via `clack-host`
+//! - AudioUnit (macOS) via `truce-rack-au`
 
+mod clap_backend;
 mod editor;
 mod host;
 mod instance;
 pub mod platform;
+#[cfg(target_os = "macos")]
 mod processor;
+mod vst3_backend;
 
 pub use host::{HostError, RackPluginHost, run_scanner_cli};
 pub use instance::RackPluginInstance;
 pub use platform::{SpacebarMonitor, install_ctrl_c_handler};
+#[cfg(target_os = "macos")]
 pub use processor::RackAudioProcessor;
 
 #[cfg(test)]
@@ -58,5 +65,32 @@ mod tests {
             .err()
             .expect("expected PluginNotFound error");
         assert!(matches!(err, HostError::PluginNotFound(_)));
+    }
+
+    #[test]
+    fn bundled_sonomori_vst3_and_clap_process_cleanly_if_present() {
+        use daw_core::PluginInstance as _;
+        let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/bundled");
+        for file in ["Sonomori.vst3", "Sonomori.clap"] {
+            let path = bundled.join(file);
+            if !path.exists() {
+                continue;
+            }
+            let host = RackPluginHost::new();
+            let descs = host
+                .scan_single_plugin(&path)
+                .unwrap_or_else(|e| panic!("failed to scan {file}: {e}"));
+            assert!(!descs.is_empty(), "expected descriptor from {file}");
+            for desc in descs {
+                let mut inst = host
+                    .instantiate(&desc, 48_000.0, 4096)
+                    .unwrap_or_else(|e| panic!("failed to instantiate {file}: {e}"));
+                let _ = inst.save_state();
+                let mut proc = inst.take_processor().expect("processor");
+                let mut left = vec![0.0f32; 512];
+                let mut right = vec![0.0f32; 512];
+                proc.process(&mut left, &mut right, &[], 120.0, true, 0);
+            }
+        }
     }
 }

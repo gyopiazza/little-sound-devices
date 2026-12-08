@@ -1,23 +1,117 @@
-//! Live hosted plugin instance implementing `daw_core::PluginInstance`.
+//! Unified hosted plugin instance implementing `daw_core::PluginInstance`
+//! across VST3 (`vst3-host`), CLAP (`clack-host`), and macOS AudioUnit (`truce-rack-au`).
 
 use daw_core::audio::AudioProcessor;
 use daw_core::plugin::{PluginDescriptor, PluginInstance};
 
-use crate::editor::{NativeEditorWindow, open_native_window};
+use crate::clap_backend::ClapHostedInstance;
+use crate::vst3_backend::Vst3HostedInstance;
+
+#[cfg(target_os = "macos")]
+use crate::editor::NativeEditorWindow;
+#[cfg(target_os = "macos")]
 use crate::processor::{RackAudioProcessor, SharedPlugin};
 
-/// Handle to an instantiated third-party plugin.
-///
-/// Holds UI-thread control (editor window lifecycle) while the real-time
-/// [`RackAudioProcessor`] can be taken once and moved onto the audio thread.
-pub struct RackPluginInstance {
+/// Handle to an instantiated third-party plugin (VST3, CLAP, or macOS AU).
+pub struct RackPluginInstance(InstanceInner);
+
+enum InstanceInner {
+    Vst3(Vst3HostedInstance),
+    Clap(ClapHostedInstance),
+    #[cfg(target_os = "macos")]
+    Au(AuHostedInstance),
+}
+
+impl RackPluginInstance {
+    pub(crate) fn from_vst3(inst: Vst3HostedInstance) -> Self {
+        Self(InstanceInner::Vst3(inst))
+    }
+
+    pub(crate) fn from_clap(inst: ClapHostedInstance) -> Self {
+        Self(InstanceInner::Clap(inst))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn from_au(inst: AuHostedInstance) -> Self {
+        Self(InstanceInner::Au(inst))
+    }
+}
+
+impl PluginInstance for RackPluginInstance {
+    fn descriptor(&self) -> &PluginDescriptor {
+        match &self.0 {
+            InstanceInner::Vst3(i) => i.descriptor(),
+            InstanceInner::Clap(i) => i.descriptor(),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.descriptor(),
+        }
+    }
+
+    fn open_editor(&mut self) -> Result<(), String> {
+        match &mut self.0 {
+            InstanceInner::Vst3(i) => i.open_editor(),
+            InstanceInner::Clap(i) => i.open_editor(),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.open_editor(),
+        }
+    }
+
+    fn close_editor(&mut self) {
+        match &mut self.0 {
+            InstanceInner::Vst3(i) => i.close_editor(),
+            InstanceInner::Clap(i) => i.close_editor(),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.close_editor(),
+        }
+    }
+
+    fn is_editor_open(&self) -> bool {
+        match &self.0 {
+            InstanceInner::Vst3(i) => i.is_editor_open(),
+            InstanceInner::Clap(i) => i.is_editor_open(),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.is_editor_open(),
+        }
+    }
+
+    fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
+        match &mut self.0 {
+            InstanceInner::Vst3(i) => i.take_processor(),
+            InstanceInner::Clap(i) => i.take_processor(),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.take_processor(),
+        }
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, String> {
+        match &self.0 {
+            InstanceInner::Vst3(i) => i.save_state(),
+            InstanceInner::Clap(i) => i.save_state(),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.save_state(),
+        }
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match &mut self.0 {
+            InstanceInner::Vst3(i) => i.load_state(bytes),
+            InstanceInner::Clap(i) => i.load_state(bytes),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.load_state(bytes),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub struct AuHostedInstance {
     descriptor: PluginDescriptor,
     plugin: SharedPlugin,
     processor: Option<Box<dyn AudioProcessor>>,
     editor_window: Option<NativeEditorWindow>,
 }
 
-impl RackPluginInstance {
+#[cfg(target_os = "macos")]
+impl AuHostedInstance {
     pub(crate) fn new(
         descriptor: PluginDescriptor,
         plugin: SharedPlugin,
@@ -32,28 +126,41 @@ impl RackPluginInstance {
     }
 }
 
-impl PluginInstance for RackPluginInstance {
+#[cfg(target_os = "macos")]
+impl PluginInstance for AuHostedInstance {
     fn descriptor(&self) -> &PluginDescriptor {
         &self.descriptor
     }
 
     fn open_editor(&mut self) -> Result<(), String> {
-        // If a window already exists and is still visible, just bring it to front.
         if let Some(window) = self.editor_window.as_ref() {
             if window.is_visible() {
                 window.focus();
                 return Ok(());
             }
-            // User closed the native window via the OS close button; clean up first.
             self.close_editor();
         }
 
         let mut plugin = self.plugin.lock();
-        let editor = plugin
-            .editor()
-            .ok_or_else(|| format!("plugin '{}' does not expose a GUI editor", self.descriptor.name))?;
+        let editor = plugin.editor().ok_or_else(|| {
+            format!("plugin '{}' does not expose a GUI editor", self.descriptor.name)
+        })?;
 
-        let window = open_native_window(&self.descriptor.name, editor)?;
+        let init_size = editor.size();
+        let resizable = editor.is_resizable();
+
+        let window = NativeEditorWindow::open_with_view(
+            &self.descriptor.name,
+            init_size,
+            resizable,
+            |raw_view, scale| {
+                editor
+                    .open(truce_rack::core::editor::WindowHandle::NSView(raw_view), scale)
+                    .map_err(|err| format!("failed to open AU editor: {err}"))?;
+                editor.show();
+                Ok(editor.size())
+            },
+        )?;
         self.editor_window = Some(window);
         Ok(())
     }
@@ -62,7 +169,6 @@ impl PluginInstance for RackPluginInstance {
         if self.editor_window.is_none() {
             return;
         }
-
         {
             let mut plugin = self.plugin.lock();
             if let Some(editor) = plugin.editor()
@@ -71,7 +177,6 @@ impl PluginInstance for RackPluginInstance {
                 editor.close();
             }
         }
-
         if let Some(window) = self.editor_window.take() {
             window.close();
         }
@@ -98,7 +203,8 @@ impl PluginInstance for RackPluginInstance {
     }
 }
 
-impl Drop for RackPluginInstance {
+#[cfg(target_os = "macos")]
+impl Drop for AuHostedInstance {
     fn drop(&mut self) {
         self.close_editor();
     }

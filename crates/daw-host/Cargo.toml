@@ -6,11 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+clack-extensions.workspace = true
+clack-host.workspace = true
 daw-core.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-truce-rack.workspace = true
+vst3-host.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

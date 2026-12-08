@@ -1,0 +1,640 @@
+//! CLAP hosting backend backed by `clack-host` + `clack-extensions`.
+//!
+//! Provides a spec-compliant `clap_host`, multi-port audio buffer setup,
+//! MIDI + transport events, state save/load, and native GUI embedding.
+
+use std::ffi::{CStr, CString, c_void};
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::Arc;
+
+use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
+use clack_extensions::gui::{GuiApiType, GuiConfiguration, PluginGui, Window as ClapWindow};
+use clack_extensions::state::PluginState;
+use clack_host::events::event_types::{
+    MidiEvent as ClapMidiEvent, NoteOffEvent, NoteOnEvent, TransportEvent, TransportFlags,
+};
+use clack_host::events::{EventFlags, EventHeader, Match, Pckn};
+use clack_host::prelude::*;
+use clack_host::utils::{BeatTime, SecondsTime};
+use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind};
+use daw_core::plugin::{PluginDescriptor, PluginInstance as DawPluginInstance};
+use parking_lot::Mutex;
+
+use crate::editor::NativeEditorWindow;
+use crate::host::ScannedPluginRecord;
+
+struct DawClapHost;
+struct DawClapShared;
+struct DawClapMainThread;
+struct DawClapAudioProcessor;
+
+impl SharedHandler<'_> for DawClapShared {
+    fn request_restart(&self) {}
+    fn request_process(&self) {}
+    fn request_callback(&self) {}
+}
+
+impl MainThreadHandler<'_> for DawClapMainThread {}
+impl AudioProcessorHandler<'_> for DawClapAudioProcessor {}
+
+impl HostHandlers for DawClapHost {
+    type Shared<'a> = DawClapShared;
+    type MainThread<'a> = DawClapMainThread;
+    type AudioProcessor<'a> = DawClapAudioProcessor;
+}
+
+/// Scan a directory for `.clap` bundles/files and return serializable plugin records.
+pub(crate) fn scan_dir(dir: &Path) -> Vec<ScannedPluginRecord> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_clap = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"));
+        if is_clap {
+            out.extend(scan_bundle(&path));
+        }
+    }
+    out
+}
+
+/// Scan a single `.clap` bundle/file and return all exported plugin descriptors.
+pub(crate) fn scan_bundle(path: &Path) -> Vec<ScannedPluginRecord> {
+    let Ok(entry) = (unsafe { PluginEntry::load(path) }) else {
+        return Vec::new();
+    };
+    let Some(factory) = entry.get_plugin_factory() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for desc in factory.plugin_descriptors() {
+        let Some(id) = desc.id().and_then(|c| c.to_str().ok()) else {
+            continue;
+        };
+        let name = desc
+            .name()
+            .and_then(|c| c.to_str().ok())
+            .unwrap_or(id)
+            .to_string();
+        let vendor = desc
+            .vendor()
+            .and_then(|c| c.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        let is_instrument = desc
+            .features()
+            .any(|f| f.to_str().is_ok_and(|s| s == "instrument"));
+
+        out.push(ScannedPluginRecord {
+            name,
+            vendor,
+            version: 0,
+            category: if is_instrument {
+                "instrument".to_string()
+            } else {
+                "effect".to_string()
+            },
+            path: path.to_path_buf(),
+            unique_id: id.to_string(),
+            format: "clap".to_string(),
+            has_editor: true,
+            accepts_midi: is_instrument,
+        });
+    }
+    out
+}
+
+/// Instantiate a CLAP plugin via `clack-host`, activate it for `(sample_rate, max_block_size)`,
+/// and split into a main-thread instance + real-time `AudioProcessor`.
+pub(crate) fn instantiate(
+    descriptor: &PluginDescriptor,
+    path: &Path,
+    plugin_id: &str,
+    sample_rate: f64,
+    max_block_size: usize,
+) -> Result<ClapHostedInstance, String> {
+    let entry = unsafe { PluginEntry::load(path) }
+        .map_err(|e| format!("failed to load CLAP entry '{}': {e}", path.display()))?;
+
+    let host_info = HostInfo::new("Sonomori DAW", "Little Sound Devices", "", "0.1.0")
+        .map_err(|e| format!("failed to construct CLAP HostInfo: {e}"))?;
+
+    let id_cstr = CString::new(plugin_id)
+        .map_err(|e| format!("invalid CLAP plugin id '{plugin_id}': {e}"))?;
+
+    let mut instance = PluginInstance::<DawClapHost>::new(
+        |_| DawClapShared,
+        |_| DawClapMainThread,
+        &entry,
+        &id_cstr,
+        &host_info,
+    )
+    .map_err(|e| format!("failed to instantiate CLAP '{}': {e}", descriptor.name))?;
+
+    // Query audio port channel counts so multi-bus plugins (like Sonomori's 0-in / 5-out)
+    // receive exact port/channel layouts.
+    let (in_port_channels, out_port_channels) = query_audio_ports(&mut instance);
+
+    let max_block = max_block_size.max(64);
+    let config = PluginAudioConfiguration {
+        sample_rate,
+        min_frames_count: 1,
+        max_frames_count: max_block as u32,
+    };
+
+    let stopped = instance
+        .activate(|_, _| DawClapAudioProcessor, config)
+        .map_err(|e| format!("failed to activate CLAP '{}': {e}", descriptor.name))?;
+
+    let started = stopped
+        .start_processing()
+        .map_err(|e| format!("failed to start CLAP processing '{}': {e}", descriptor.name))?;
+
+    let audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>> =
+        Arc::new(Mutex::new(Some(PluginAudioProcessor::from(started))));
+
+    let processor = ClapAudioProcessor::new(
+        Arc::clone(&audio_proc),
+        in_port_channels,
+        out_port_channels,
+        sample_rate,
+        max_block,
+    );
+
+    Ok(ClapHostedInstance {
+        descriptor: descriptor.clone(),
+        _entry: entry,
+        instance: Mutex::new(instance),
+        audio_proc,
+        processor: Some(Box::new(processor)),
+        editor_window: None,
+        gui_created: false,
+    })
+}
+
+fn query_audio_ports(instance: &mut PluginInstance<DawClapHost>) -> (Vec<usize>, Vec<usize>) {
+    let mut handle = instance.plugin_handle();
+    if let Some(ext) = handle.get_extension::<PluginAudioPorts>() {
+        let mut buf = AudioPortInfoBuffer::new();
+        let in_count = ext.count(&mut handle, true);
+        let mut ins = Vec::with_capacity(in_count as usize);
+        for i in 0..in_count {
+            let ch = ext
+                .get(&mut handle, i, true, &mut buf)
+                .map(|p| p.channel_count as usize)
+                .unwrap_or(2);
+            ins.push(ch);
+        }
+        let out_count = ext.count(&mut handle, false);
+        let mut outs = Vec::with_capacity(out_count as usize);
+        for i in 0..out_count {
+            let ch = ext
+                .get(&mut handle, i, false, &mut buf)
+                .map(|p| p.channel_count as usize)
+                .unwrap_or(2);
+            outs.push(ch);
+        }
+        if outs.is_empty() {
+            outs.push(2);
+        }
+        (ins, outs)
+    } else {
+        (vec![2], vec![2])
+    }
+}
+
+pub(crate) struct ClapHostedInstance {
+    descriptor: PluginDescriptor,
+    instance: Mutex<PluginInstance<DawClapHost>>,
+    audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>>,
+    processor: Option<Box<dyn AudioProcessor>>,
+    editor_window: Option<NativeEditorWindow>,
+    gui_created: bool,
+    // Keep the loaded dynamic library alive until after `instance` is dropped!
+    _entry: PluginEntry,
+}
+
+// SAFETY: `DawPluginInstance` methods (`open_editor`, `close_editor`, `save_state`,
+// `load_state`, `Drop`) are called exclusively on the main/UI thread.
+unsafe impl Send for ClapHostedInstance {}
+
+impl DawPluginInstance for ClapHostedInstance {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn open_editor(&mut self) -> Result<(), String> {
+        if let Some(win) = self.editor_window.as_ref() {
+            if win.is_visible() {
+                win.focus();
+                return Ok(());
+            }
+            self.close_editor();
+        }
+
+        let mut inst_guard = self.instance.lock();
+        let mut handle = inst_guard.plugin_handle();
+        let gui = handle.get_extension::<PluginGui>().ok_or_else(|| {
+            format!(
+                "plugin '{}' does not expose a CLAP GUI extension",
+                self.descriptor.name
+            )
+        })?;
+
+        #[cfg(target_os = "macos")]
+        let api_type = GuiApiType::COCOA;
+        #[cfg(target_os = "windows")]
+        let api_type = GuiApiType::WIN32;
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        let api_type = GuiApiType::X11;
+
+        let config = GuiConfiguration {
+            api_type,
+            is_floating: false,
+        };
+        if !gui.is_api_supported(&mut handle, config) {
+            return Err(format!(
+                "plugin '{}' does not support embedded native GUI on this OS",
+                self.descriptor.name
+            ));
+        }
+
+        gui.create(&mut handle, config)
+            .map_err(|e| format!("failed to create CLAP GUI: {e}"))?;
+        self.gui_created = true;
+
+        let init_size = gui.get_size(&mut handle).map(|s| (s.width, s.height));
+        let resizable = gui.can_resize(&mut handle);
+
+        let window = NativeEditorWindow::open_with_view(
+            &self.descriptor.name,
+            init_size,
+            resizable,
+            |raw_view: *mut c_void, scale| {
+                let _ = gui.set_scale(&mut handle, scale);
+                let clap_win = build_clap_window(raw_view)?;
+                unsafe { gui.set_parent(&mut handle, clap_win) }
+                    .map_err(|e| format!("CLAP set_parent failed: {e}"))?;
+                let _ = gui.show(&mut handle);
+                let final_size = gui.get_size(&mut handle).map(|s| (s.width, s.height));
+                Ok(final_size)
+            },
+        );
+
+        match window {
+            Ok(win) => {
+                self.editor_window = Some(win);
+                Ok(())
+            }
+            Err(err) => {
+                gui.destroy(&mut handle);
+                self.gui_created = false;
+                Err(err)
+            }
+        }
+    }
+
+    fn close_editor(&mut self) {
+        if self.gui_created {
+            let mut inst_guard = self.instance.lock();
+            let mut handle = inst_guard.plugin_handle();
+            if let Some(gui) = handle.get_extension::<PluginGui>() {
+                let _ = gui.hide(&mut handle);
+                gui.destroy(&mut handle);
+            }
+            self.gui_created = false;
+        }
+        if let Some(win) = self.editor_window.take() {
+            win.close();
+        }
+    }
+
+    fn is_editor_open(&self) -> bool {
+        self.editor_window
+            .as_ref()
+            .is_some_and(NativeEditorWindow::is_visible)
+    }
+
+    fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
+        self.processor.take()
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, String> {
+        let mut inst_guard = self.instance.lock();
+        let mut handle = inst_guard.plugin_handle();
+        let Some(state) = handle.get_extension::<PluginState>() else {
+            return Ok(Vec::new());
+        };
+        let mut bytes = Vec::new();
+        state
+            .save(&mut handle, &mut bytes)
+            .map_err(|e| format!("CLAP save_state failed: {e}"))?;
+        Ok(bytes)
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut inst_guard = self.instance.lock();
+        let mut handle = inst_guard.plugin_handle();
+        let Some(state) = handle.get_extension::<PluginState>() else {
+            return Ok(());
+        };
+        let mut cursor = Cursor::new(bytes);
+        state
+            .load(&mut handle, &mut cursor)
+            .map_err(|e| format!("CLAP load_state failed: {e}"))
+    }
+}
+
+impl Drop for ClapHostedInstance {
+    fn drop(&mut self) {
+        self.close_editor();
+        if let Some(proc) = self.audio_proc.lock().take() {
+            let stopped = match proc {
+                PluginAudioProcessor::Started(s) => s.stop_processing(),
+                PluginAudioProcessor::Stopped(s) => s,
+            };
+            self.instance.lock().deactivate(stopped);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_clap_window(raw_view: *mut c_void) -> Result<ClapWindow<'static, 'static>, String> {
+    if raw_view.is_null() {
+        return Err("null NSView pointer".to_string());
+    }
+    Ok(unsafe { ClapWindow::from_cocoa_nsview(raw_view) })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_clap_window(_raw_view: *mut c_void) -> Result<ClapWindow<'static, 'static>, String> {
+    Err("CLAP native window embedding not implemented on this OS".into())
+}
+
+struct ClapAudioProcessor {
+    audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>>,
+    in_buffers: Vec<Vec<Vec<f32>>>,
+    out_buffers: Vec<Vec<Vec<f32>>>,
+    in_ports: AudioPorts,
+    out_ports: AudioPorts,
+    in_events: EventBuffer,
+    out_events: EventBuffer,
+    sample_rate: f64,
+    max_block_size: usize,
+    steady_time: u64,
+}
+
+impl ClapAudioProcessor {
+    fn new(
+        audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>>,
+        in_port_channels: Vec<usize>,
+        out_port_channels: Vec<usize>,
+        sample_rate: f64,
+        max_block_size: usize,
+    ) -> Self {
+        let max_block = max_block_size.max(64);
+        let in_total_ch: usize = in_port_channels.iter().sum();
+        let out_total_ch: usize = out_port_channels.iter().sum();
+
+        let in_buffers = in_port_channels
+            .iter()
+            .map(|&ch| vec![vec![0.0f32; max_block]; ch])
+            .collect();
+        let out_buffers = out_port_channels
+            .iter()
+            .map(|&ch| vec![vec![0.0f32; max_block]; ch])
+            .collect();
+
+        Self {
+            audio_proc,
+            in_ports: AudioPorts::with_capacity(in_total_ch, in_port_channels.len()),
+            out_ports: AudioPorts::with_capacity(out_total_ch, out_port_channels.len()),
+            in_buffers,
+            out_buffers,
+            in_events: EventBuffer::with_capacity(64),
+            out_events: EventBuffer::with_capacity(64),
+            sample_rate,
+            max_block_size: max_block,
+            steady_time: 0,
+        }
+    }
+}
+
+impl AudioProcessor for ClapAudioProcessor {
+    fn prepare(&mut self, sample_rate: f64, max_block_size: usize) {
+        let max_block = max_block_size.max(64);
+        self.sample_rate = sample_rate;
+        self.max_block_size = max_block;
+        for port in self.in_buffers.iter_mut().chain(self.out_buffers.iter_mut()) {
+            for ch in port.iter_mut() {
+                ch.resize(max_block, 0.0);
+                ch.fill(0.0);
+            }
+        }
+    }
+
+    fn process(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        midi: &[MidiEvent],
+        bpm: f64,
+        is_playing: bool,
+        sample_position: u64,
+    ) {
+        let frames = left.len().min(right.len()).min(self.max_block_size);
+        if frames == 0 {
+            return;
+        }
+
+        let Some(mut guard) = self.audio_proc.try_lock() else {
+            return;
+        };
+        let Some(proc) = guard.as_mut() else {
+            return;
+        };
+        let Ok(started) = proc.as_started_mut() else {
+            return;
+        };
+
+        // Populate main input port if present
+        if let Some(in_port) = self.in_buffers.first_mut() {
+            if in_port.len() >= 2 {
+                in_port[0][..frames].copy_from_slice(&left[..frames]);
+                in_port[1][..frames].copy_from_slice(&right[..frames]);
+            } else if in_port.len() == 1 {
+                for i in 0..frames {
+                    in_port[0][i] = 0.5 * (left[i] + right[i]);
+                }
+            }
+        }
+
+        // Zero output ports
+        for port in &mut self.out_buffers {
+            for ch in port.iter_mut() {
+                ch[..frames].fill(0.0);
+            }
+        }
+
+        // Convert MIDI events
+        self.in_events.clear();
+        self.out_events.clear();
+        for ev in midi {
+            let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32);
+            match ev.kind {
+                MidiEventKind::NoteOn {
+                    channel,
+                    note,
+                    velocity,
+                } => {
+                    let note_ev = NoteOnEvent::new(
+                        offset,
+                        Pckn::new(
+                            0u16,
+                            (channel & 0x0F) as u16,
+                            (note & 0x7F) as u16,
+                            Match::All,
+                        ),
+                        (velocity & 0x7F) as f64 / 127.0,
+                    );
+                    self.in_events.push(&note_ev);
+                }
+                MidiEventKind::NoteOff {
+                    channel,
+                    note,
+                    velocity,
+                } => {
+                    let note_ev = NoteOffEvent::new(
+                        offset,
+                        Pckn::new(
+                            0u16,
+                            (channel & 0x0F) as u16,
+                            (note & 0x7F) as u16,
+                            Match::All,
+                        ),
+                        (velocity & 0x7F) as f64 / 127.0,
+                    );
+                    self.in_events.push(&note_ev);
+                }
+                MidiEventKind::ControlChange {
+                    channel,
+                    controller,
+                    value,
+                } => {
+                    let cc_ev = ClapMidiEvent::new(
+                        offset,
+                        0,
+                        [0xB0 | (channel & 0x0F), controller & 0x7F, value & 0x7F],
+                    );
+                    self.in_events.push(&cc_ev);
+                }
+            }
+        }
+
+        let secs = if self.sample_rate > 0.0 {
+            sample_position as f64 / self.sample_rate
+        } else {
+            0.0
+        };
+        let beats = secs * (bpm.max(1.0) / 60.0);
+        let mut flags = TransportFlags::HAS_TEMPO
+            | TransportFlags::HAS_BEATS_TIMELINE
+            | TransportFlags::HAS_SECONDS_TIMELINE
+            | TransportFlags::HAS_TIME_SIGNATURE;
+        if is_playing {
+            flags |= TransportFlags::IS_PLAYING;
+        }
+        let transport = TransportEvent {
+            header: EventHeader::new_core(0, EventFlags::empty()),
+            flags,
+            song_pos_beats: BeatTime::from_float(beats),
+            song_pos_seconds: SecondsTime::from_float(secs),
+            tempo: bpm.max(1.0),
+            tempo_inc: 0.0,
+            loop_start_beats: BeatTime::from_float(0.0),
+            loop_end_beats: BeatTime::from_float(0.0),
+            loop_start_seconds: SecondsTime::from_float(0.0),
+            loop_end_seconds: SecondsTime::from_float(0.0),
+            bar_start: BeatTime::from_float((beats / 4.0).floor() * 4.0),
+            bar_number: (beats / 4.0).floor() as i32,
+            time_signature_numerator: 4,
+            time_signature_denominator: 4,
+        };
+
+        let in_audio = self.in_ports.with_input_buffers(
+            self.in_buffers.iter_mut().map(|port| {
+                AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_input_only(
+                        port.iter_mut().map(|ch| InputChannel::variable(&mut ch[..frames])),
+                    ),
+                }
+            }),
+        );
+        let mut out_audio = self.out_ports.with_output_buffers(
+            self.out_buffers.iter_mut().map(|port| {
+                AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_output_only(
+                        port.iter_mut().map(|ch| &mut ch[..frames]),
+                    ),
+                }
+            }),
+        );
+
+        let in_ev = InputEvents::from_buffer(&self.in_events);
+        let mut out_ev = OutputEvents::from_buffer(&mut self.out_events);
+
+        let result = started.process(
+            &in_audio,
+            &mut out_audio,
+            &in_ev,
+            &mut out_ev,
+            Some(self.steady_time),
+            Some(&transport),
+        );
+        self.steady_time += frames as u64;
+        drop(guard);
+
+        match result {
+            Ok(_) => {
+                if let Some(out_port) = self.out_buffers.first() {
+                    if out_port.len() >= 2 {
+                        left[..frames].copy_from_slice(&out_port[0][..frames]);
+                        right[..frames].copy_from_slice(&out_port[1][..frames]);
+                    } else if out_port.len() == 1 {
+                        left[..frames].copy_from_slice(&out_port[0][..frames]);
+                        right[..frames].copy_from_slice(&out_port[0][..frames]);
+                    }
+                }
+            }
+            Err(_) => {
+                left[..frames].fill(0.0);
+                right[..frames].fill(0.0);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_events.clear();
+        self.out_events.clear();
+        for port in self.in_buffers.iter_mut().chain(self.out_buffers.iter_mut()) {
+            for ch in port.iter_mut() {
+                ch.fill(0.0);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_cstr_import(_: &CStr) {}
