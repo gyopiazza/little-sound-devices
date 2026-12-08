@@ -1,0 +1,12 @@
+[package]
+name = "daw-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+atomic_float.workspace = true
+rtrb.workspace = true
+triple_buffer.workspace = true

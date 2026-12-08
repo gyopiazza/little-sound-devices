@@ -2,14 +2,18 @@
 resolver = "2"
 members = [
     "crates/ui",
+    "crates/daw-core",
+    "crates/daw-host",
+    "crates/daw-engine",
     "apps/sonomori",
     "apps/storybook",
+    "apps/daw",
 ]
 default-members = ["apps/sonomori"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.90"
 license = "MIT"
 
 [workspace.dependencies]
@@ -107,6 +111,13 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
 raw-window-handle = "0.6"
 
 ui = { path = "crates/ui" }
+daw-core = { path = "crates/daw-core" }
+daw-host = { path = "crates/daw-host" }
+daw-engine = { path = "crates/daw-engine" }
+
+cpal = "0.18.2"
+gpui-kit = { version = "=0.10.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+truce-rack = "1.1.5"
 
 [profile.dev]
 opt-level = 1

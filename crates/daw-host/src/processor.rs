@@ -1,0 +1,269 @@
+//! Real-time audio processor wrapper around a `truce-rack` plugin.
+
+use std::sync::Arc;
+
+use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind};
+use parking_lot::Mutex;
+use truce_rack::core::buffer::{AudioBuffer, BusRange};
+use truce_rack::core::bus::BusLayout;
+use truce_rack::core::events::{Event, EventBody, EventList, MidiData};
+use truce_rack::core::plugin::{Plugin, ProcessContext, ProcessStatus};
+use truce_rack::core::transport::TransportInfo;
+
+/// Maximum total input or output channels supported without heap allocation
+/// on the audio thread.
+pub(crate) const MAX_CHANNELS: usize = 16;
+
+/// Shared handle to a live `truce-rack` plugin instance.
+pub(crate) type SharedPlugin = Arc<Mutex<Box<dyn Plugin<f32>>>>;
+
+/// Zero-allocation, non-blocking `daw_core::AudioProcessor` backed by a
+/// `truce-rack` plugin.
+///
+/// Uses `try_lock()` on the shared plugin mutex so the audio thread never
+/// blocks if the UI thread is momentarily opening or closing the plugin editor.
+/// During contention, stereo audio passes through unmodified.
+pub struct RackAudioProcessor {
+    plugin: SharedPlugin,
+    layout: BusLayout,
+    sample_rate: f64,
+    max_block_size: usize,
+    in_bus_ranges: Vec<BusRange>,
+    out_bus_ranges: Vec<BusRange>,
+    total_in_channels: usize,
+    total_out_channels: usize,
+    /// Flat planar input scratch buffer: `total_in_channels * max_block_size`.
+    in_buf: Vec<f32>,
+    /// Flat planar output scratch buffer: `total_out_channels * max_block_size`.
+    out_buf: Vec<f32>,
+    /// Pre-allocated input event list (32 inline events, no heap alloc).
+    in_events: EventList,
+    /// Pre-allocated output event sink passed in `ProcessContext`.
+    out_events: EventList,
+}
+
+impl RackAudioProcessor {
+    pub(crate) fn new(
+        plugin: SharedPlugin,
+        layout: BusLayout,
+        sample_rate: f64,
+        max_block_size: usize,
+    ) -> Self {
+        let (in_bus_ranges, total_in_channels) = build_bus_ranges(&layout.inputs);
+        let (out_bus_ranges, total_out_channels) = build_bus_ranges(&layout.outputs);
+        let max_block = max_block_size.max(1);
+
+        Self {
+            plugin,
+            layout,
+            sample_rate,
+            max_block_size: max_block,
+            in_bus_ranges,
+            out_bus_ranges,
+            total_in_channels,
+            total_out_channels,
+            in_buf: vec![0.0; total_in_channels * max_block],
+            out_buf: vec![0.0; total_out_channels * max_block],
+            in_events: EventList::new(),
+            out_events: EventList::new(),
+        }
+    }
+}
+
+fn build_bus_ranges(buses: &[truce_rack::core::bus::Bus]) -> (Vec<BusRange>, usize) {
+    let mut ranges = Vec::with_capacity(buses.len());
+    let mut offset = 0usize;
+    for bus in buses {
+        let count = bus.channels.count() as usize;
+        ranges.push(BusRange::new(offset, count));
+        offset += count;
+    }
+    (ranges, offset)
+}
+
+impl AudioProcessor for RackAudioProcessor {
+    fn prepare(&mut self, sample_rate: f64, max_block_size: usize) {
+        let max_block = max_block_size.max(1);
+        let config_changed = (self.sample_rate - sample_rate).abs() > f64::EPSILON
+            || self.max_block_size != max_block;
+
+        self.sample_rate = sample_rate;
+        self.max_block_size = max_block;
+        self.in_buf.resize(self.total_in_channels * max_block, 0.0);
+        self.in_buf.fill(0.0);
+        self.out_buf
+            .resize(self.total_out_channels * max_block, 0.0);
+        self.out_buf.fill(0.0);
+        self.in_events.clear();
+        self.out_events.clear();
+
+        if config_changed {
+            let mut plugin = self.plugin.lock();
+            if plugin.is_active() {
+                plugin.deactivate();
+            }
+            let _ = plugin.activate(self.layout.clone(), sample_rate, max_block);
+        }
+    }
+
+    fn process(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        midi: &[MidiEvent],
+        bpm: f64,
+        is_playing: bool,
+        sample_position: u64,
+    ) {
+        let frames = left.len().min(right.len()).min(self.max_block_size);
+        if frames == 0 {
+            return;
+        }
+
+        // Guard against unsupported huge channel counts without allocating.
+        if self.total_in_channels > MAX_CHANNELS || self.total_out_channels > MAX_CHANNELS {
+            return;
+        }
+
+        // Non-blocking lock: if the UI thread is briefly opening/closing the
+        // editor, pass audio through cleanly without stalling the audio thread.
+        let Some(mut plugin) = self.plugin.try_lock() else {
+            return;
+        };
+
+        let stride = self.max_block_size;
+
+        // Populate planar input scratch buffers from stereo input slices.
+        if self.total_in_channels >= 2 {
+            self.in_buf[..frames].copy_from_slice(&left[..frames]);
+            self.in_buf[stride..stride + frames].copy_from_slice(&right[..frames]);
+        } else if self.total_in_channels == 1 {
+            let mono_in = &mut self.in_buf[..frames];
+            for i in 0..frames {
+                mono_in[i] = 0.5 * (left[i] + right[i]);
+            }
+        }
+
+        // Build stack-allocated input slice array (zero heap allocations).
+        let mut in_slices: [&[f32]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
+        for (slot, chunk) in in_slices
+            .iter_mut()
+            .take(self.total_in_channels)
+            .zip(self.in_buf.chunks_exact(stride))
+        {
+            *slot = &chunk[..frames];
+        }
+
+        // Build stack-allocated output slice array and zero output scratch.
+        let mut out_slices: [&mut [f32]; MAX_CHANNELS] = std::array::from_fn(|_| &mut [][..]);
+        for (slot, chunk) in out_slices
+            .iter_mut()
+            .take(self.total_out_channels)
+            .zip(self.out_buf.chunks_exact_mut(stride))
+        {
+            let slice = &mut chunk[..frames];
+            slice.fill(0.0);
+            *slot = slice;
+        }
+
+        // Convert incoming MIDI events into the pre-allocated EventList.
+        self.in_events.clear();
+        self.out_events.clear();
+        for ev in midi {
+            let data = match ev.kind {
+                MidiEventKind::NoteOn {
+                    channel,
+                    note,
+                    velocity,
+                } => MidiData::NoteOn {
+                    channel: channel & 0x0F,
+                    note: note & 0x7F,
+                    velocity: velocity & 0x7F,
+                },
+                MidiEventKind::NoteOff {
+                    channel,
+                    note,
+                    velocity,
+                } => MidiData::NoteOff {
+                    channel: channel & 0x0F,
+                    note: note & 0x7F,
+                    velocity: velocity & 0x7F,
+                },
+                MidiEventKind::ControlChange {
+                    channel,
+                    controller,
+                    value,
+                } => MidiData::ControlChange {
+                    channel: channel & 0x0F,
+                    controller: controller & 0x7F,
+                    value: value & 0x7F,
+                },
+            };
+            self.in_events.push(Event {
+                sample_offset: ev.sample_offset.min(frames.saturating_sub(1) as u32),
+                body: EventBody::Midi(data),
+            });
+        }
+
+        let song_position_beats = if self.sample_rate > 0.0 && bpm > 0.0 {
+            Some((sample_position as f64 / self.sample_rate) * (bpm / 60.0))
+        } else {
+            None
+        };
+        let bar_start_beats = song_position_beats.map(|beats| (beats / 4.0).floor() * 4.0);
+
+        let transport = TransportInfo {
+            tempo_bpm: Some(bpm),
+            time_signature: Some((4, 4)),
+            song_position_beats,
+            song_position_samples: Some(sample_position as i64),
+            bar_start_beats,
+            playing: is_playing,
+            recording: false,
+            loop_active: false,
+        };
+
+        let mut buffer = AudioBuffer::new(
+            &in_slices[..self.total_in_channels],
+            &mut out_slices[..self.total_out_channels],
+            frames,
+            &self.in_bus_ranges,
+            &self.out_bus_ranges,
+        );
+
+        let mut context = ProcessContext {
+            sample_rate: self.sample_rate,
+            max_block_size: self.max_block_size,
+            transport: Some(transport),
+            output_events: &mut self.out_events,
+        };
+
+        let result = plugin.process(&mut buffer, &self.in_events, &mut context);
+        drop(plugin);
+
+        match result {
+            Ok(ProcessStatus::Error) | Err(_) => {
+                // On hard plugin error, silence output to protect speakers.
+                left[..frames].fill(0.0);
+                right[..frames].fill(0.0);
+            }
+            Ok(_) => {
+                if self.total_out_channels >= 2 {
+                    left[..frames].copy_from_slice(&self.out_buf[..frames]);
+                    right[..frames].copy_from_slice(&self.out_buf[stride..stride + frames]);
+                } else if self.total_out_channels == 1 {
+                    let mono_out = &self.out_buf[..frames];
+                    left[..frames].copy_from_slice(mono_out);
+                    right[..frames].copy_from_slice(mono_out);
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_buf.fill(0.0);
+        self.out_buf.fill(0.0);
+        self.in_events.clear();
+        self.out_events.clear();
+    }
+}

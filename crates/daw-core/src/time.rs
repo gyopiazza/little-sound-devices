@@ -1,0 +1,65 @@
+//! Time conversion and Ableton-style time formatting utilities.
+
+/// Convert sample frames to musical beats at a given tempo and sample rate.
+#[inline]
+pub fn samples_to_beats(samples: u64, sample_rate: f64, bpm: f64) -> f64 {
+    if sample_rate <= 0.0 || bpm <= 0.0 {
+        return 0.0;
+    }
+    (samples as f64 / sample_rate) * (bpm / 60.0)
+}
+
+/// Convert musical beats to sample frames at a given tempo and sample rate.
+#[inline]
+pub fn beats_to_samples(beats: f64, sample_rate: f64, bpm: f64) -> u64 {
+    if sample_rate <= 0.0 || bpm <= 0.0 || beats <= 0.0 {
+        return 0;
+    }
+    ((beats * 60.0 / bpm) * sample_rate).round() as u64
+}
+
+/// Format seconds as `MM:SS.mmm` (minutes:seconds.milliseconds), matching
+/// Ableton Live's Arrangement time ruler.
+#[inline]
+pub fn format_mm_ss_mmm(seconds: f64) -> String {
+    let clamped = seconds.max(0.0);
+    let total_ms = (clamped * 1000.0).floor() as u64;
+    let ms = total_ms % 1000;
+    let total_secs = total_ms / 1000;
+    let secs = total_secs % 60;
+    let mins = total_secs / 60;
+    format!("{mins:02}:{secs:02}.{ms:03}")
+}
+
+/// Format musical beats as `Bar.Beat.Sixteenth` (1-indexed, 4/4 default).
+#[inline]
+pub fn format_bars_beats(beats: f64, beats_per_bar: u32) -> String {
+    let bpb = beats_per_bar.max(1) as f64;
+    let clamped = beats.max(0.0);
+    let bar = (clamped / bpb).floor() as u64 + 1;
+    let beat_in_bar = (clamped % bpb).floor() as u64 + 1;
+    let sixteenth = ((clamped.fract()) * 4.0).floor() as u64 + 1;
+    format!("{bar}.{beat_in_bar}.{sixteenth}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_samples_beats() {
+        let sr = 48_000.0;
+        let bpm = 120.0;
+        // At 120 BPM, 2 beats = 1 second = 48,000 samples.
+        assert_eq!(beats_to_samples(2.0, sr, bpm), 48_000);
+        assert!((samples_to_beats(48_000, sr, bpm) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn formats_time_correctly() {
+        assert_eq!(format_mm_ss_mmm(0.0), "00:00.000");
+        assert_eq!(format_mm_ss_mmm(65.432), "01:05.432");
+        assert_eq!(format_bars_beats(0.0, 4), "1.1.1");
+        assert_eq!(format_bars_beats(4.5, 4), "2.1.3");
+    }
+}
