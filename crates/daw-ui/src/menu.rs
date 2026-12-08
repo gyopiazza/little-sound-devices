@@ -1,0 +1,65 @@
+//! Reusable plugin-browser context menu helpers.
+
+use daw_core::{PluginDescriptor, PluginFormat};
+use gpui_kit::{
+    component::menu::{PopupMenu, PopupMenuItem},
+    *,
+};
+
+/// Append `"Add Plugin"` submenus grouped by format (`VST3`, `CLAP`, `AU`, `NATIVE`)
+/// to any `gpui-kit` `PopupMenu`, invoking `on_select` with the chosen descriptor.
+pub fn append_plugin_submenus<F>(
+    menu: PopupMenu,
+    plugins: &[PluginDescriptor],
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+    on_select: F,
+) -> PopupMenu
+where
+    F: Fn(PluginDescriptor, &mut Window, &mut App) + Clone + 'static,
+{
+    let formats = [
+        (PluginFormat::AudioUnit, "Audio Units (AU)"),
+        (PluginFormat::Vst3, "VST3 Plugins"),
+        (PluginFormat::Clap, "CLAP Plugins"),
+        (PluginFormat::Native, "Native Devices"),
+    ];
+
+    let mut out = menu;
+    let mut any_added = false;
+    for (fmt, label) in formats {
+        let matching: Vec<PluginDescriptor> = plugins
+            .iter()
+            .filter(|p| p.format == fmt)
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        any_added = true;
+        let on_select = on_select.clone();
+        out = out.submenu(label, window, cx, move |mut sub, _w, _cx| {
+            sub = sub.max_h(px(360.0)).scrollable(true);
+            for desc in matching.iter().take(120) {
+                let desc_clone = desc.clone();
+                let on_select = on_select.clone();
+                let item_label = if desc.vendor.is_empty() {
+                    desc.name.clone()
+                } else {
+                    format!("{} — {}", desc.name, desc.vendor)
+                };
+                sub = sub.item(PopupMenuItem::new(item_label).on_click(
+                    move |_ev, window, cx| {
+                        on_select(desc_clone.clone(), window, cx);
+                    },
+                ));
+            }
+            sub
+        });
+    }
+
+    if !any_added {
+        out = out.item(PopupMenuItem::new("No plugins found (scanning...)").disabled(true));
+    }
+    out
+}

@@ -6,9 +6,10 @@
 //! - Bottom-anchored Return tracks + Master track pinned at the bottom.
 
 use daw_core::{
-    Clip, ClipKind, PluginDescriptor, Track, TrackColor, TrackId, TrackKind, format_mm_ss_mmm,
-    samples_to_beats,
+    Clip, ClipKind, PluginDescriptor, PluginHost, Track, TrackColor, TrackId, TrackKind,
+    format_mm_ss_mmm, samples_to_beats,
 };
+use daw_ui::{TogglePill, track_rgb};
 use gpui_kit::{
     component::menu::{ContextMenuExt as _, PopupMenuItem},
     prelude::FluentBuilder,
@@ -16,7 +17,7 @@ use gpui_kit::{
 };
 
 use crate::app::{DawApp, DragState};
-use crate::ui::widgets::*;
+use crate::ui::widgets::{HEADER_WIDTH, PALETTE, append_track_plugin_submenus, volume_h_slider};
 
 const TRACK_ROW_H: f32 = 58.0;
 const RETURN_ROW_H: f32 = 40.0;
@@ -39,14 +40,15 @@ pub struct DraggedTrackPreview {
 
 impl Render for DraggedTrackPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let p = PALETTE;
         div()
             .w(px(HEADER_WIDTH))
             .h(px(30.0))
             .px(px(8.0))
             .rounded(px(4.0))
-            .bg(rgb(BG_ELEVATED))
+            .bg(rgb(p.bg_elevated))
             .border_1()
-            .border_color(rgb(ACCENT))
+            .border_color(rgb(p.accent))
             .flex()
             .flex_row()
             .items_center()
@@ -62,13 +64,17 @@ impl Render for DraggedTrackPreview {
                 div()
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(rgb(p.text_primary))
                     .child(self.name.clone()),
             )
     }
 }
 
-pub fn render_arrangement_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl IntoElement {
+pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement {
+    let p = PALETTE;
     let sr = app.transport.sample_rate.max(1) as f64;
     let bpm = app.project.bpm.max(1.0);
     let bpb = app.project.beats_per_bar.max(1);
@@ -122,7 +128,7 @@ pub fn render_arrangement_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl 
     div()
         .id("daw-arrangement-panel")
         .size_full()
-        .bg(rgb(BG_PANEL))
+        .bg(rgb(p.bg_panel))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -158,8 +164,8 @@ pub fn render_arrangement_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl 
                 .flex_none()
                 .w_full()
                 .border_t_2()
-                .border_color(rgb(BORDER_STRONG))
-                .bg(rgb(BG_DARK))
+                .border_color(rgb(p.border_strong))
+                .bg(rgb(p.bg_dark))
                 .flex()
                 .flex_col()
                 .children(return_rows)
@@ -167,14 +173,15 @@ pub fn render_arrangement_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl 
         )
 }
 
-fn render_time_ruler(
+fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
     bpm: f64,
     beats_per_bar: u32,
     px_per_beat: f32,
     scroll_x: f32,
     playhead_x: f32,
-    cx: &mut Context<DawApp>,
-) -> impl IntoElement {
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
     let bpb = beats_per_bar as f32;
     let px_per_bar = px_per_beat * bpb;
     // Choose bar step so MM:SS.mmm labels never collide (~95px minimum spacing)
@@ -201,9 +208,9 @@ fn render_time_ruler(
         .flex_none()
         .h(px(RULER_H))
         .w_full()
-        .bg(rgb(BG_DARK))
+        .bg(rgb(p.bg_dark))
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .flex()
         .flex_row()
         // Left Time Ruler area (click to seek)
@@ -219,7 +226,8 @@ fn render_time_ruler(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
                         let x: f32 = ev.position.x.into();
-                        let beat = ((x + this.timeline_scroll_x) / this.px_per_beat).max(0.0) as f64;
+                        let beat =
+                            ((x + this.timeline_scroll_x) / this.px_per_beat).max(0.0) as f64;
                         this.seek_to_beat(beat, cx);
                     }),
                 )
@@ -231,7 +239,7 @@ fn render_time_ruler(
                         .left(px(x))
                         .pl(px(4.0))
                         .border_l_1()
-                        .border_color(rgb(BORDER_STRONG))
+                        .border_color(rgb(p.border_strong))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -240,17 +248,17 @@ fn render_time_ruler(
                             div()
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(p.text_primary))
                                 .child(format!("{bar_num}")),
                         )
                         .child(
                             div()
                                 .text_size(px(9.5))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(p.text_muted))
                                 .child(time_str),
                         )
                 }))
-                // Playhead triangle/marker on ruler
+                // Playhead marker on ruler
                 .when(playhead_x >= -4.0, |el| {
                     el.child(
                         div()
@@ -259,7 +267,7 @@ fn render_time_ruler(
                             .bottom_0()
                             .left(px(playhead_x))
                             .w(px(2.0))
-                            .bg(rgb(ACCENT)),
+                            .bg(rgb(p.accent)),
                     )
                 }),
         )
@@ -270,9 +278,9 @@ fn render_time_ruler(
                 .w(px(HEADER_WIDTH))
                 .h_full()
                 .px(px(8.0))
-                .bg(rgb(BG_DARK))
+                .bg(rgb(p.bg_dark))
                 .border_l_1()
-                .border_color(rgb(BORDER_STRONG))
+                .border_color(rgb(p.border_strong))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -281,7 +289,7 @@ fn render_time_ruler(
                     div()
                         .text_size(px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(p.text_muted))
                         .child("TRACKS"),
                 )
                 .child(
@@ -290,51 +298,27 @@ fn render_time_ruler(
                         .flex_row()
                         .gap(px(4.0))
                         .child(
-                            div()
-                                .id("btn-quick-add-audio")
-                                .px(px(5.0))
-                                .h(px(16.0))
-                                .rounded(px(2.0))
-                                .bg(rgb(BG_SURFACE))
-                                .hover(|s| s.bg(rgb(BG_ELEVATED)))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(9.0))
-                                .text_color(rgb(TEXT_PRIMARY))
+                            TogglePill::new("btn-quick-add-audio", "+Audio", false)
+                                .inactive_bg(p.bg_surface)
+                                .height(16.0)
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.add_track(TrackKind::Audio, cx);
-                                }))
-                                .child("+Audio"),
+                                })),
                         )
                         .child(
-                            div()
-                                .id("btn-quick-add-midi")
-                                .px(px(5.0))
-                                .h(px(16.0))
-                                .rounded(px(2.0))
-                                .bg(rgb(BG_SURFACE))
-                                .hover(|s| s.bg(rgb(BG_ELEVATED)))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(9.0))
-                                .text_color(rgb(TEXT_PRIMARY))
+                            TogglePill::new("btn-quick-add-midi", "+MIDI", false)
+                                .inactive_bg(p.bg_surface)
+                                .height(16.0)
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.add_track(TrackKind::Midi, cx);
-                                }))
-                                .child("+MIDI"),
+                                })),
                         ),
                 ),
         )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_user_track_row(
+fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     track: Track,
     track_number: usize,
     selected_id: TrackId,
@@ -343,8 +327,9 @@ fn render_user_track_row(
     scroll_x: f32,
     playhead_x: f32,
     plugins: &[PluginDescriptor],
-    cx: &mut Context<DawApp>,
-) -> impl IntoElement + use<> {
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
     let track_id = track.id;
     let track_kind = track.kind;
     let is_selected = track_id == selected_id;
@@ -372,7 +357,7 @@ fn render_user_track_row(
         .h(px(TRACK_ROW_H))
         .w_full()
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .flex()
         .flex_row()
         // Left Arrangement Lane
@@ -386,7 +371,7 @@ fn render_user_track_row(
                 .bg(if is_selected {
                     rgb(0x262930)
                 } else {
-                    rgb(BG_PANEL)
+                    rgb(p.bg_panel)
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -426,20 +411,20 @@ fn render_user_track_row(
                     m.separator()
                         .item(PopupMenuItem::new("Add Audio Track").on_click(
                             move |_, _w, cx| {
-                                let _ =
-                                    a_audio.update(cx, |this, cx| this.add_track(TrackKind::Audio, cx));
+                                let _ = a_audio
+                                    .update(cx, |this, cx| this.add_track(TrackKind::Audio, cx));
                             },
                         ))
                         .item(PopupMenuItem::new("Add MIDI Track").on_click(
                             move |_, _w, cx| {
-                                let _ =
-                                    a_midi.update(cx, |this, cx| this.add_track(TrackKind::Midi, cx));
+                                let _ = a_midi
+                                    .update(cx, |this, cx| this.add_track(TrackKind::Midi, cx));
                             },
                         ))
                         .item(PopupMenuItem::new("Add Return Track").on_click(
                             move |_, _w, cx| {
-                                let _ =
-                                    a_ret.update(cx, |this, cx| this.add_track(TrackKind::Return, cx));
+                                let _ = a_ret
+                                    .update(cx, |this, cx| this.add_track(TrackKind::Return, cx));
                             },
                         ))
                         .separator()
@@ -472,7 +457,7 @@ fn render_user_track_row(
                             .bottom_0()
                             .left(px(playhead_x))
                             .w(px(1.5))
-                            .bg(rgb(ACCENT)),
+                            .bg(rgb(p.accent)),
                     )
                 }),
         )
@@ -484,12 +469,12 @@ fn render_user_track_row(
                 .w(px(HEADER_WIDTH))
                 .h_full()
                 .bg(if is_selected {
-                    rgb(BG_SELECTED)
+                    rgb(p.bg_selected)
                 } else {
-                    rgb(BG_SURFACE)
+                    rgb(p.bg_surface)
                 })
                 .border_l_1()
-                .border_color(rgb(BORDER_STRONG))
+                .border_color(rgb(p.border_strong))
                 .flex()
                 .flex_row()
                 .overflow_hidden()
@@ -513,8 +498,8 @@ fn render_user_track_row(
                         })
                     },
                 )
-                .drag_over::<DraggedTrack>(|style, _, _, _| {
-                    style.border_t_2().border_color(rgb(ACCENT))
+                .drag_over::<DraggedTrack>(move |style, _, _, _| {
+                    style.border_t_2().border_color(rgb(p.accent))
                 })
                 .on_drop(cx.listener(move |this, dragged: &DraggedTrack, _w, cx| {
                     this.reorder_track_by_id(dragged.track_id, track_id, cx);
@@ -527,22 +512,31 @@ fn render_user_track_row(
                     let m = menu
                         .item(PopupMenuItem::new("Add Audio Track").on_click(
                             move |_, _w, cx| {
-                                let _ = a1.update(cx, |this, cx| this.add_track(TrackKind::Audio, cx));
+                                let _ = a1
+                                    .update(cx, |this, cx| this.add_track(TrackKind::Audio, cx));
                             },
                         ))
                         .item(PopupMenuItem::new("Add MIDI Track").on_click(
                             move |_, _w, cx| {
-                                let _ = a2.update(cx, |this, cx| this.add_track(TrackKind::Midi, cx));
+                                let _ =
+                                    a2.update(cx, |this, cx| this.add_track(TrackKind::Midi, cx));
                             },
                         ))
                         .item(PopupMenuItem::new("Add Return Track").on_click(
                             move |_, _w, cx| {
-                                let _ = a3.update(cx, |this, cx| this.add_track(TrackKind::Return, cx));
+                                let _ = a3
+                                    .update(cx, |this, cx| this.add_track(TrackKind::Return, cx));
                             },
                         ))
                         .separator();
-                    let m =
-                        append_plugin_submenus(m, track_id, &plugins_hdr, app_hdr.clone(), window, cx);
+                    let m = append_track_plugin_submenus(
+                        m,
+                        track_id,
+                        &plugins_hdr,
+                        app_hdr.clone(),
+                        window,
+                        cx,
+                    );
                     m.separator().item(
                         PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
                             let _ = a4.update(cx, |this, cx| this.delete_track(track_id, cx));
@@ -573,7 +567,7 @@ fn render_user_track_row(
                                         .truncate()
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(p.text_primary))
                                         .child(track.name.clone()),
                                 )
                                 .child(
@@ -581,9 +575,9 @@ fn render_user_track_row(
                                         .flex_none()
                                         .px(px(4.0))
                                         .rounded(px(2.0))
-                                        .bg(rgb(BG_DARK))
+                                        .bg(rgb(p.bg_dark))
                                         .text_size(px(9.0))
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(p.text_muted))
                                         .child(match track.kind {
                                             TrackKind::Audio => "AUDIO",
                                             TrackKind::Midi => "MIDI",
@@ -604,67 +598,39 @@ fn render_user_track_row(
                                         .flex_row()
                                         .items_center()
                                         .gap(px(3.0))
-                                        // Mute (Ableton-style track number active when unmuted)
                                         .child(
-                                            div()
-                                                .id(("arr-mute", track_id.0))
-                                                .w(px(22.0))
-                                                .h(px(16.0))
-                                                .rounded(px(2.0))
-                                                .bg(if !track.muted {
-                                                    rgb(MUTE_ACTIVE)
-                                                } else {
-                                                    rgb(MUTE_OFF)
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .text_size(px(9.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if !track.muted {
-                                                    rgb(BG_DARK)
-                                                } else {
-                                                    rgb(TEXT_MUTED)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_mute(track_id, cx);
-                                                }))
-                                                .child(track_number.to_string()),
+                                            TogglePill::new(
+                                                ("arr-mute", track_id.0),
+                                                track_number.to_string(),
+                                                !track.muted,
+                                            )
+                                            .active_bg(p.mute_active)
+                                            .inactive_bg(p.mute_off)
+                                            .width(22.0)
+                                            .height(16.0)
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_mute(track_id, cx);
+                                            })),
                                         )
-                                        // Solo
                                         .child(
-                                            div()
-                                                .id(("arr-solo", track_id.0))
-                                                .w(px(18.0))
-                                                .h(px(16.0))
-                                                .rounded(px(2.0))
-                                                .bg(if track.soloed {
-                                                    rgb(SOLO_ACTIVE)
-                                                } else {
-                                                    rgb(MUTE_OFF)
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .text_size(px(9.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if track.soloed {
-                                                    rgb(BG_DARK)
-                                                } else {
-                                                    rgb(TEXT_MUTED)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_solo(track_id, cx);
-                                                }))
-                                                .child("S"),
+                                            TogglePill::new(
+                                                ("arr-solo", track_id.0),
+                                                "S",
+                                                track.soloed,
+                                            )
+                                            .active_bg(p.solo_active)
+                                            .inactive_bg(p.mute_off)
+                                            .width(18.0)
+                                            .height(16.0)
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_solo(track_id, cx);
+                                            })),
                                         ),
                                 )
                                 // Horizontal volume slider
-                                .child(render_h_volume_slider(
+                                .child(volume_h_slider(
                                     ("arr-vol", track_id.0),
                                     track_id,
                                     track.volume,
@@ -677,14 +643,15 @@ fn render_user_track_row(
 }
 
 /// Bottom-anchored Return or Master track row.
-fn render_bus_track_row(
+fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
     track: Track,
     row_height: f32,
     selected_id: TrackId,
     playhead_x: f32,
     plugins: &[PluginDescriptor],
-    cx: &mut Context<DawApp>,
-) -> impl IntoElement + use<> {
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
     let track_id = track.id;
     let is_selected = track_id == selected_id;
     let is_master = track.kind == TrackKind::Master;
@@ -697,7 +664,7 @@ fn render_bus_track_row(
         .h(px(row_height))
         .w_full()
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .flex()
         .flex_row()
         // Dimmed left lane with playhead line
@@ -726,7 +693,7 @@ fn render_bus_track_row(
                             .bottom_0()
                             .left(px(playhead_x))
                             .w(px(1.5))
-                            .bg(rgb(ACCENT_DIM)),
+                            .bg(rgb(p.accent_dim)),
                     )
                 }),
         )
@@ -738,14 +705,14 @@ fn render_bus_track_row(
                 .w(px(HEADER_WIDTH))
                 .h_full()
                 .bg(if is_selected {
-                    rgb(BG_SELECTED)
+                    rgb(p.bg_selected)
                 } else if is_master {
                     rgb(0x25282D)
                 } else {
-                    rgb(BG_SURFACE)
+                    rgb(p.bg_surface)
                 })
                 .border_l_1()
-                .border_color(rgb(BORDER_STRONG))
+                .border_color(rgb(p.border_strong))
                 .flex()
                 .flex_row()
                 .overflow_hidden()
@@ -767,8 +734,14 @@ fn render_bus_track_row(
                             },
                         ))
                         .separator();
-                    let m =
-                        append_plugin_submenus(m, track_id, &plugins_hdr, app_hdr.clone(), window, cx);
+                    let m = append_track_plugin_submenus(
+                        m,
+                        track_id,
+                        &plugins_hdr,
+                        app_hdr.clone(),
+                        window,
+                        cx,
+                    );
                     if !is_master {
                         m.separator().item(
                             PopupMenuItem::new("Delete Return Track").on_click(
@@ -808,7 +781,7 @@ fn render_bus_track_row(
                                         } else {
                                             FontWeight::MEDIUM
                                         })
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(p.text_primary))
                                         .child(track.name.clone()),
                                 )
                                 .when(!is_master, |el| {
@@ -818,69 +791,43 @@ fn render_bus_track_row(
                                             .flex_row()
                                             .gap(px(3.0))
                                             .child(
-                                                div()
-                                                    .id(("arr-ret-mute", track_id.0))
-                                                    .w(px(18.0))
-                                                    .h(px(14.0))
-                                                    .rounded(px(2.0))
-                                                    .bg(if !track.muted {
-                                                        rgb(MUTE_ACTIVE)
-                                                    } else {
-                                                        rgb(MUTE_OFF)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_size(px(9.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if !track.muted {
-                                                        rgb(BG_DARK)
-                                                    } else {
-                                                        rgb(TEXT_MUTED)
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _w, cx| {
-                                                            cx.stop_propagation();
-                                                            this.toggle_mute(track_id, cx);
-                                                        },
-                                                    ))
-                                                    .child("M"),
+                                                TogglePill::new(
+                                                    ("arr-ret-mute", track_id.0),
+                                                    "M",
+                                                    !track.muted,
+                                                )
+                                                .active_bg(p.mute_active)
+                                                .inactive_bg(p.mute_off)
+                                                .width(18.0)
+                                                .height(14.0)
+                                                .on_click(cx.listener(
+                                                    move |this, _, _w, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_mute(track_id, cx);
+                                                    },
+                                                )),
                                             )
                                             .child(
-                                                div()
-                                                    .id(("arr-ret-solo", track_id.0))
-                                                    .w(px(18.0))
-                                                    .h(px(14.0))
-                                                    .rounded(px(2.0))
-                                                    .bg(if track.soloed {
-                                                        rgb(SOLO_ACTIVE)
-                                                    } else {
-                                                        rgb(MUTE_OFF)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_size(px(9.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if track.soloed {
-                                                        rgb(BG_DARK)
-                                                    } else {
-                                                        rgb(TEXT_MUTED)
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _w, cx| {
-                                                            cx.stop_propagation();
-                                                            this.toggle_solo(track_id, cx);
-                                                        },
-                                                    ))
-                                                    .child("S"),
+                                                TogglePill::new(
+                                                    ("arr-ret-solo", track_id.0),
+                                                    "S",
+                                                    track.soloed,
+                                                )
+                                                .active_bg(p.solo_active)
+                                                .inactive_bg(p.mute_off)
+                                                .width(18.0)
+                                                .height(14.0)
+                                                .on_click(cx.listener(
+                                                    move |this, _, _w, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_solo(track_id, cx);
+                                                    },
+                                                )),
                                             ),
                                     )
                                 }),
                         )
-                        .child(render_h_volume_slider(
+                        .child(volume_h_slider(
                             ("arr-bus-vol", track_id.0),
                             track_id,
                             track.volume,
@@ -892,13 +839,14 @@ fn render_bus_track_row(
 }
 
 /// Render an Audio or MIDI clip on a track's arrangement lane.
-fn render_clip(
+fn render_clip<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
     clip: Clip,
     px_per_beat: f32,
     scroll_x: f32,
-    cx: &mut Context<DawApp>,
-) -> impl IntoElement + use<> {
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
     let clip_id = clip.id;
     let start_beat = clip.start_beat;
     let clip_x = (start_beat as f32) * px_per_beat - scroll_x;
@@ -958,7 +906,7 @@ fn render_clip(
                         .truncate()
                         .text_size(px(9.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(BG_DARK))
+                        .text_color(rgb(p.bg_dark))
                         .child(clip.name.clone()),
                 ),
         )

@@ -1,7 +1,10 @@
 mod app;
 mod ui;
 
+use std::sync::Arc;
+
 use app::DawApp;
+use daw_host::RackPluginHost;
 use gpui_kit::{
     component::{Theme, ThemeMode},
     *,
@@ -14,6 +17,7 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
+            let host = Arc::new(RackPluginHost::new());
             let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -26,7 +30,7 @@ fn main() {
             };
 
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| DawApp::new(window, cx))
+                cx.new(|cx| DawApp::new(host, window, cx))
             })
             .expect("failed to open DAW window");
         });

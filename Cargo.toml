@@ -5,6 +5,7 @@ members = [
     "crates/daw-core",
     "crates/daw-host",
     "crates/daw-engine",
+    "crates/daw-ui",
     "apps/sonomori",
     "apps/storybook",
     "apps/daw",
@@ -114,6 +115,7 @@ ui = { path = "crates/ui" }
 daw-core = { path = "crates/daw-core" }
 daw-host = { path = "crates/daw-host" }
 daw-engine = { path = "crates/daw-engine" }
+daw-ui = { path = "crates/daw-ui" }
 
 cpal = "0.18.2"
 gpui-kit = { version = "=0.10.0", default-features = false, features = ["gpui-fast", "component", "assets"] }

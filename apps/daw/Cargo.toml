@@ -9,6 +9,7 @@ license.workspace = true
 daw-core.workspace = true
 daw-engine.workspace = true
 daw-host.workspace = true
+daw-ui.workspace = true
 gpui-kit.workspace = true
 parking_lot.workspace = true
 rfd.workspace = true

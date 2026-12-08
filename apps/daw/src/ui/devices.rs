@@ -1,7 +1,8 @@
 //! Bottom resizable Devices Panel: shows the selected track's plugin chain
 //! and right-click context menu to insert VST3 / CLAP / AU plugins.
 
-use daw_core::{DeviceSlot, TrackId};
+use daw_core::{DeviceSlot, PluginHost, TrackColor, TrackId};
+use daw_ui::{FormatBadge, TogglePill, track_rgb};
 use gpui_kit::{
     component::menu::{ContextMenuExt as _, PopupMenuItem},
     prelude::FluentBuilder,
@@ -9,9 +10,13 @@ use gpui_kit::{
 };
 
 use crate::app::DawApp;
-use crate::ui::widgets::*;
+use crate::ui::widgets::{PALETTE, append_track_plugin_submenus};
 
-pub fn render_devices_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl IntoElement {
+pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement {
+    let p = PALETTE;
     let selected_id = app.project.selected_track;
     let selected_track = app.project.track(selected_id);
     let track_name = selected_track
@@ -19,7 +24,7 @@ pub fn render_devices_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl Into
         .unwrap_or_else(|| "Master".to_string());
     let track_color = selected_track
         .map(|t| t.color)
-        .unwrap_or(daw_core::TrackColor::MASTER);
+        .unwrap_or(TrackColor::MASTER);
     let devices: Vec<DeviceSlot> = selected_track
         .map(|t| t.devices.clone())
         .unwrap_or_default();
@@ -41,7 +46,7 @@ pub fn render_devices_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl Into
     div()
         .id("daw-devices-panel")
         .size_full()
-        .bg(rgb(BG_DARK))
+        .bg(rgb(p.bg_dark))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -56,7 +61,7 @@ pub fn render_devices_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl Into
                     },
                 ))
                 .separator();
-            append_plugin_submenus(menu, selected_id, &plugins, app_weak.clone(), window, cx)
+            append_track_plugin_submenus(menu, selected_id, &plugins, app_weak.clone(), window, cx)
         })
         // Header strip
         .child(
@@ -64,9 +69,9 @@ pub fn render_devices_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl Into
                 .flex_none()
                 .h(px(26.0))
                 .px(px(10.0))
-                .bg(rgb(BG_PANEL))
+                .bg(rgb(p.bg_panel))
                 .border_b_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(p.border))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -88,7 +93,7 @@ pub fn render_devices_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl Into
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(p.text_primary))
                                 .child(format!("Devices — {track_name}")),
                         ),
                 )
@@ -101,13 +106,13 @@ pub fn render_devices_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl Into
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(p.text_muted))
                                 .child("Right-click to insert VST3 / CLAP / AU plugin"),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(p.accent))
                                 .child(scan_label),
                         ),
                 ),
@@ -129,7 +134,7 @@ pub fn render_devices_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl Into
                     el.justify_center().child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(p.text_muted))
                             .child("Drop or right-click here to insert a VST3, CLAP, or AU plugin"),
                     )
                 })
@@ -137,14 +142,14 @@ pub fn render_devices_panel(app: &DawApp, cx: &mut Context<DawApp>) -> impl Into
         )
 }
 
-fn render_device_card(
+fn render_device_card<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
     slot: DeviceSlot,
-    cx: &mut Context<DawApp>,
-) -> impl IntoElement + use<> {
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
     let device_id = slot.id;
     let bypassed = slot.bypassed;
-    let badge = slot.format.badge();
     let name = slot.name.clone();
     let vendor = slot.descriptor.vendor.clone();
 
@@ -155,15 +160,15 @@ fn render_device_card(
         .h(px(86.0))
         .rounded(px(4.0))
         .bg(if bypassed {
-            rgb(BG_PANEL)
+            rgb(p.bg_panel)
         } else {
-            rgb(BG_SURFACE)
+            rgb(p.bg_surface)
         })
         .border_1()
         .border_color(if bypassed {
-            rgb(BORDER)
+            rgb(p.border)
         } else {
-            rgb(BORDER_STRONG)
+            rgb(p.border_strong)
         })
         .flex()
         .flex_col()
@@ -174,9 +179,9 @@ fn render_device_card(
             div()
                 .h(px(24.0))
                 .px(px(6.0))
-                .bg(rgb(BG_ELEVATED))
+                .bg(rgb(p.bg_elevated))
                 .border_b_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(p.border))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -188,52 +193,21 @@ fn render_device_card(
                         .flex_row()
                         .items_center()
                         .gap(px(5.0))
-                        // On/Off bypass toggle
                         .child(
-                            div()
-                                .id(("dev-bypass", device_id.0))
-                                .px(px(5.0))
-                                .h(px(15.0))
-                                .rounded(px(2.0))
-                                .bg(if bypassed {
-                                    rgb(MUTE_OFF)
-                                } else {
-                                    rgb(ACCENT)
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if bypassed {
-                                    rgb(TEXT_MUTED)
-                                } else {
-                                    rgb(BG_DARK)
-                                })
-                                .on_click(cx.listener(move |this, _, _w, cx| {
-                                    this.toggle_device_bypass(track_id, device_id, cx);
-                                }))
-                                .child(if bypassed { "Off" } else { "On" }),
+                            TogglePill::new(
+                                ("dev-bypass", device_id.0),
+                                if bypassed { "Off" } else { "On" },
+                                !bypassed,
+                            )
+                            .active_bg(p.accent)
+                            .inactive_bg(p.mute_off)
+                            .height(15.0)
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.toggle_device_bypass(track_id, device_id, cx);
+                            })),
                         )
-                        // Format badge
-                        .child(
-                            div()
-                                .px(px(4.0))
-                                .h(px(15.0))
-                                .rounded(px(2.0))
-                                .bg(rgb(BG_DARK))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(9.0))
-                                .text_color(rgb(TEXT_MUTED))
-                                .child(badge),
-                        ),
+                        .child(FormatBadge::new(slot.format)),
                 )
-                // Remove button
                 .child(
                     div()
                         .id(("dev-remove", device_id.0))
@@ -246,7 +220,7 @@ fn render_device_card(
                         .justify_center()
                         .cursor_pointer()
                         .text_size(px(11.0))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(p.text_muted))
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             this.remove_device(track_id, device_id, cx);
                         }))
@@ -267,9 +241,9 @@ fn render_device_card(
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if bypassed {
-                            rgb(TEXT_MUTED)
+                            rgb(p.text_muted)
                         } else {
-                            rgb(TEXT_PRIMARY)
+                            rgb(p.text_primary)
                         })
                         .child(name),
                 )
@@ -278,7 +252,7 @@ fn render_device_card(
                         div()
                             .truncate()
                             .text_size(px(9.5))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(p.text_muted))
                             .child(vendor),
                     )
                 }),
@@ -294,16 +268,16 @@ fn render_device_card(
                         .w_full()
                         .h(px(20.0))
                         .rounded(px(3.0))
-                        .bg(rgb(BG_DARK))
-                        .hover(|s| s.bg(rgb(BG_ELEVATED)))
+                        .bg(rgb(p.bg_dark))
+                        .hover(|s| s.bg(rgb(p.bg_elevated)))
                         .border_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(p.border))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
                         .text_size(px(10.0))
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(p.text_primary))
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             this.open_device_editor(track_id, device_id, cx);
                         }))

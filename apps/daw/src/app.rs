@@ -1,5 +1,5 @@
-//! Root `DawApp` entity: coordinates `Project` state, lock-free `AudioEngine`,
-//! background `RackPluginHost` scanning, idle-safe 20Hz playback polling,
+//! Root `DawApp<H>` entity: coordinates `Project` state, lock-free `AudioEngine`,
+//! generic `PluginHost` scanning/hosting, idle-safe 20Hz playback polling,
 //! keyboard shortcuts, and smooth drag interactions.
 
 use std::collections::HashMap;
@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use daw_core::{
     AudioClip, ClipId, ClipKind, DeviceId, EngineCommand, MeterLevel, MeterSnapshot, MidiClip,
-    MidiNote, PluginDescriptor, PluginHost as _, PluginInstance as _, Project, TrackId, TrackKind,
+    MidiNote, PluginDescriptor, PluginHost, PluginInstance as _, Project, TrackId, TrackKind,
     TransportSnapshot, beats_to_samples,
 };
 use daw_engine::{AudioEngine, load_audio_file};
-use daw_host::{RackPluginHost, RackPluginInstance};
+use daw_ui::StudioPalette;
 use gpui_kit::{
     component::resizable::{resizable_panel, v_resizable},
     *,
@@ -23,7 +23,7 @@ use crate::ui::{
     devices::render_devices_panel,
     mixer::render_mixer_panel,
     transport::render_transport_bar,
-    widgets::{BG_DARK, MAX_VOLUME},
+    widgets::MAX_VOLUME,
 };
 
 /// Active pointer-drag gesture tracked at the root level so dragging remains
@@ -61,15 +61,15 @@ pub enum DragState {
     },
 }
 
-pub struct DawApp {
+pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub focus_handle: FocusHandle,
     pub project: Project,
     pub engine: Option<AudioEngine>,
     pub device_name: String,
-    pub host: Arc<RackPluginHost>,
+    pub host: Arc<H>,
     pub scanned_plugins: Vec<PluginDescriptor>,
     pub scanning_plugins: bool,
-    pub plugin_instances: HashMap<DeviceId, RackPluginInstance>,
+    pub plugin_instances: HashMap<DeviceId, H::Instance>,
     pub transport: TransportSnapshot,
     pub meters: MeterSnapshot,
     pub px_per_beat: f32,
@@ -79,12 +79,13 @@ pub struct DawApp {
     poll_task: Option<Task<()>>,
 }
 
-impl DawApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+    pub fn new(host: Arc<H>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let (mut engine, sample_rate, device_name, status_message) = match AudioEngine::start(None) {
+        let (mut engine, sample_rate, device_name, status_message) = match AudioEngine::start(None)
+        {
             Ok(eng) => {
                 let sr = eng.sample_rate();
                 let name = eng.device_name().to_string();
@@ -115,7 +116,7 @@ impl DawApp {
             project,
             engine,
             device_name,
-            host: Arc::new(RackPluginHost::new()),
+            host,
             scanned_plugins: Vec::new(),
             scanning_plugins: false,
             plugin_instances: HashMap::new(),
@@ -260,7 +261,6 @@ impl DawApp {
         if track_id == Project::MASTER_ID {
             return;
         }
-        // Clean up any plugin instances hosted on this track
         if let Some(track) = self.project.track(track_id) {
             let device_ids: Vec<DeviceId> = track.devices.iter().map(|d| d.id).collect();
             for dev_id in device_ids {
@@ -463,7 +463,7 @@ impl DawApp {
     }
 
     // -------------------------------------------------------------------------
-    // Plugin Hosting (VST3 / CLAP / AU)
+    // Plugin Hosting (generic over `PluginHost`)
     // -------------------------------------------------------------------------
 
     pub fn rescan_plugins(&mut self, cx: &mut Context<Self>) {
@@ -680,19 +680,19 @@ impl DawApp {
     }
 }
 
-impl Focusable for DawApp {
+impl<H: PluginHost + Send + Sync + 'static> Focusable for DawApp<H> {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl Render for DawApp {
+impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("daw-root")
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(rgb(BG_DARK))
+            .bg(rgb(StudioPalette::DARK.bg_dark))
             .flex()
             .flex_col()
             .overflow_hidden()
