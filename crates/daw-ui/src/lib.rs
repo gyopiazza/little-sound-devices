@@ -8,9 +8,13 @@ pub mod menu;
 pub mod meter;
 pub mod slider;
 pub mod theme;
+pub mod viewport;
 
 pub use badge::{FormatBadge, TogglePill};
 pub use menu::append_plugin_submenus;
 pub use meter::PeakMeter;
 pub use slider::{HorizontalSlider, VerticalFader};
 pub use theme::{StudioPalette, format_db, format_pan, track_rgb};
+pub use viewport::{
+    PanSession, ScrollResult, TimelineViewport, is_pan_mod, is_primary_mod, wheel_zoom_factor,
+};

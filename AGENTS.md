@@ -17,6 +17,7 @@ See crate-specific instructions before editing:
 ## Workspace Conventions
 
 - **Centralized dependencies**: Pin shared crates (`nice-plug`, `nice-plug-iced`, `objc2-*`, etc.) in root `Cargo.toml` under `[workspace.dependencies]` so every plugin and `crates/ui` stay on a single version.
+- **Reuse logic & pragmatic local crates**: Always reuse shared logic across views, components, and apps rather than duplicating it. When reusable logic naturally belongs across modules or apps, abstract it into an existing local crate (e.g., `crates/ui`, `crates/daw-core`, `crates/daw-ui`, `crates/daw-engine`) or a cohesive local crate — avoid over-fragmenting into tiny single-purpose crates.
 - **No OS/AppKit code in apps**: macOS Core Animation compositing, `NSDraggingDestination` file drops, and standalone Spacebar key monitoring belong in `crates/ui/src/core/`, not duplicated into individual apps.
 - **Keep `tiny-skia` and `resvg` out**: `nice-plug-iced` is built with `default-features = false` and `wgpu` only. Never re-enable `tiny-skia` or add `resvg` (software rasterization spikes CPU on retina displays).
 

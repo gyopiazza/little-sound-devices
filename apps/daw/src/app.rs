@@ -10,10 +10,10 @@ use std::time::Duration;
 use daw_core::{
     AudioClip, ClipId, ClipKind, DeviceId, EngineCommand, MeterLevel, MeterSnapshot, MidiClip,
     MidiNote, PluginDescriptor, PluginHost, PluginInstance as _, Project, TrackId, TrackKind,
-    TransportSnapshot, beats_to_samples,
+    TransportSnapshot, beats_to_samples, samples_to_beats,
 };
 use daw_engine::{AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file};
-use daw_ui::StudioPalette;
+use daw_ui::{PanSession, ScrollResult, StudioPalette, TimelineViewport};
 use gpui_kit::{
     component::resizable::{resizable_panel, v_resizable},
     *,
@@ -27,6 +27,13 @@ use crate::ui::{
     transport::render_transport_bar,
     widgets::MAX_VOLUME,
 };
+
+/// Which timeline view receives `+` / `-` keyboard zoom commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivePanel {
+    Arrangement,
+    ClipDetail,
+}
 
 /// Active pointer-drag gesture tracked at the root level so dragging remains
 /// smooth even when the cursor leaves the control bounds.
@@ -94,6 +101,10 @@ pub enum DragState {
         orig_duration_beats: f64,
         start_x: Pixels,
     },
+    PanViewport {
+        panel: ActivePanel,
+        pan: PanSession,
+    },
 }
 
 pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
@@ -107,12 +118,11 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub plugin_instances: HashMap<DeviceId, H::Instance>,
     pub transport: TransportSnapshot,
     pub meters: MeterSnapshot,
-    pub px_per_beat: f32,
-    pub timeline_scroll_x: f32,
-    pub detail_px_per_beat: f32,
+    pub active_panel: ActivePanel,
+    pub arrangement_view: TimelineViewport,
+    pub detail_view: TimelineViewport,
     pub detail_snap_beats: f64,
     pub selected_note_idx: Option<usize>,
-    pub piano_roll_scroll: ScrollHandle,
     pub status_message: Option<String>,
     pub drag_state: Option<DragState>,
     poll_task: Option<Task<()>>,
@@ -161,12 +171,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             plugin_instances: HashMap::new(),
             transport,
             meters: MeterSnapshot::default(),
-            px_per_beat: 36.0,
-            timeline_scroll_x: 0.0,
-            detail_px_per_beat: 64.0,
+            active_panel: ActivePanel::Arrangement,
+            arrangement_view: TimelineViewport::new(36.0, 8.0, 320.0),
+            detail_view: TimelineViewport::new(64.0, 16.0, 480.0),
             detail_snap_beats: 0.25,
             selected_note_idx: None,
-            piano_roll_scroll: ScrollHandle::new(),
             status_message,
             drag_state: None,
             poll_task: None,
@@ -240,22 +249,115 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
-        self.px_per_beat = (self.px_per_beat * 1.25).clamp(12.0, 140.0);
-        cx.notify();
+        self.zoom_panel_selection(ActivePanel::Arrangement, 1.25, cx);
     }
 
     pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
-        self.px_per_beat = (self.px_per_beat / 1.25).clamp(12.0, 140.0);
-        cx.notify();
+        self.zoom_panel_selection(ActivePanel::Arrangement, 1.0 / 1.25, cx);
     }
 
     pub fn detail_zoom_in(&mut self, cx: &mut Context<Self>) {
-        self.detail_px_per_beat = (self.detail_px_per_beat * 1.25).clamp(24.0, 240.0);
-        cx.notify();
+        self.zoom_panel_selection(ActivePanel::ClipDetail, 1.25, cx);
     }
 
     pub fn detail_zoom_out(&mut self, cx: &mut Context<Self>) {
-        self.detail_px_per_beat = (self.detail_px_per_beat / 1.25).clamp(24.0, 240.0);
+        self.zoom_panel_selection(ActivePanel::ClipDetail, 1.0 / 1.25, cx);
+    }
+
+    /// Progressively zoom `panel` around its current selection (selected clip or
+    /// playhead in Arrangement; selected MIDI note, playhead inside clip, or
+    /// viewport center in Clip Detail).
+    pub fn zoom_panel_selection(
+        &mut self,
+        panel: ActivePanel,
+        factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor_beat = self.selection_anchor_beat(panel);
+        let changed = self.viewport_mut(panel).zoom_around_beat(factor, anchor_beat);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn selection_anchor_beat(&self, panel: ActivePanel) -> f32 {
+        let sr = self.transport.sample_rate.max(1) as f64;
+        let bpm = self.project.bpm.max(1.0);
+        let playhead_beat = samples_to_beats(self.transport.sample_position, sr, bpm);
+
+        match panel {
+            ActivePanel::Arrangement => self
+                .project
+                .selected_clip
+                .and_then(|(tid, cid)| self.project.clip(tid, cid))
+                .map(|c| (c.start_beat + c.length_beats * 0.5) as f32)
+                .unwrap_or(playhead_beat as f32),
+            ActivePanel::ClipDetail => self
+                .project
+                .selected_clip
+                .and_then(|(tid, cid)| self.project.clip(tid, cid))
+                .and_then(|clip| {
+                    if let (ClipKind::Midi(midi), Some(idx)) = (&clip.kind, self.selected_note_idx)
+                    {
+                        if let Some(note) = midi.notes.get(idx) {
+                            return Some((note.start_beat + note.duration_beats * 0.5) as f32);
+                        }
+                    }
+                    if playhead_beat >= clip.start_beat
+                        && playhead_beat <= clip.start_beat + clip.length_beats
+                    {
+                        Some((playhead_beat - clip.start_beat) as f32)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| self.detail_view.center_beat()),
+        }
+    }
+
+    #[inline]
+    fn viewport_mut(&mut self, panel: ActivePanel) -> &mut TimelineViewport {
+        match panel {
+            ActivePanel::Arrangement => &mut self.arrangement_view,
+            ActivePanel::ClipDetail => &mut self.detail_view,
+        }
+    }
+
+    /// Unified wheel/trackpad zoom (`Ctrl/Cmd + scroll`) and horizontal scroll handler
+    /// shared by Arrangement, Waveform, and Piano Roll views.
+    pub fn handle_viewport_scroll(
+        &mut self,
+        panel: ActivePanel,
+        ev: &ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match self.viewport_mut(panel).handle_scroll(ev) {
+            ScrollResult::Zoomed => {
+                cx.stop_propagation();
+                self.active_panel = panel;
+                cx.notify();
+            }
+            ScrollResult::Scrolled => {
+                cx.notify();
+            }
+            ScrollResult::Ignored => {}
+        }
+    }
+
+    /// Begin a unified modifier click-drag pan session on `panel`.
+    pub fn start_pan(
+        &mut self,
+        panel: ActivePanel,
+        pos: Point<Pixels>,
+        vertical: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_panel = panel;
+        let pan = match panel {
+            ActivePanel::Arrangement => self.arrangement_view.begin_pan(pos, vertical),
+            ActivePanel::ClipDetail => self.detail_view.begin_pan(pos, vertical),
+        };
+        self.drag_state = Some(DragState::PanViewport { panel, pan });
         cx.notify();
     }
 
@@ -270,6 +372,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if changed {
             self.project.selected_clip = Some((track_id, clip_id));
             self.selected_note_idx = None;
+            self.detail_view.scroll_x = 0.0;
             self.center_piano_roll_on_clip(track_id, clip_id);
         }
         cx.notify();
@@ -293,7 +396,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         let row = (MAX_PITCH.saturating_sub(center_pitch)) as f32;
         let target_y = (row * PIANO_ROW_H - 65.0).max(0.0);
-        self.piano_roll_scroll
+        self.detail_view
+            .vscroll
             .set_offset(point(px(0.0), px(-target_y)));
     }
 
@@ -966,7 +1070,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let delta_beats = (dx / self.px_per_beat.max(1.0)) as f64;
+                let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
                 // Snap lightly to 0.25-beat (16th note) grid
                 let snapped = ((start_beat + delta_beats) * 4.0).round() / 4.0;
                 if self.project.move_clip(track_id, clip_id, snapped.max(0.0)) {
@@ -981,7 +1085,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let delta_beats = (dx / self.px_per_beat.max(1.0)) as f64;
+                let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
                 let snapped_len = (((orig_length_beats + delta_beats) * 4.0).round() / 4.0).max(0.25);
                 if self
                     .project
@@ -998,7 +1102,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let delta_beats = (dx / self.px_per_beat.max(1.0)) as f64;
+                let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
                 let orig_end = orig_start_beat + orig_length_beats;
                 let max_start = (orig_end - 0.25).max(0.0);
                 let new_start =
@@ -1024,7 +1128,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let dx: f32 = (ev.position.x - start_x).into();
                 let dy: f32 = (ev.position.y - start_y).into();
                 let snap = self.detail_snap_beats.max(0.125);
-                let delta_beats = (dx / self.detail_px_per_beat.max(1.0)) as f64;
+                let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
                 let new_start = (((orig_start_beat + delta_beats) / snap).round() * snap).max(0.0);
                 let delta_rows = (dy / PIANO_ROW_H).round() as i32;
                 let new_pitch =
@@ -1051,7 +1155,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
                 let snap = self.detail_snap_beats.max(0.125);
-                let delta_beats = (dx / self.detail_px_per_beat.max(1.0)) as f64;
+                let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
                 let new_dur =
                     (((orig_duration_beats + delta_beats) / snap).round() * snap).max(snap);
                 if self.project.update_midi_note(
@@ -1064,6 +1168,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 ) {
                     cx.notify();
                 }
+            }
+            DragState::PanViewport { panel, pan } => {
+                self.viewport_mut(panel).update_pan(pan, ev.position);
+                cx.notify();
             }
         }
     }
@@ -1079,6 +1187,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     | DragState::ResizeMidiNote { .. }
             ) {
                 self.sync_engine();
+                cx.notify();
+            } else if matches!(drag, DragState::PanViewport { .. }) {
                 cx.notify();
             }
         }
@@ -1101,11 +1211,14 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Spacebar toggles Play / Stop; Delete/Backspace deletes selected piano roll note
+            // Spacebar: Play/Stop; +/= and -: zoom active panel around selection;
+            // Delete/Backspace: delete selected piano roll note
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 match ev.keystroke.key.as_str() {
                     "space" => this.toggle_play(cx),
                     "backspace" | "delete" => this.delete_selected_midi_note(cx),
+                    "+" | "=" => this.zoom_panel_selection(this.active_panel, 1.25, cx),
+                    "-" | "_" => this.zoom_panel_selection(this.active_panel, 1.0 / 1.25, cx),
                     _ => {}
                 }
             }))

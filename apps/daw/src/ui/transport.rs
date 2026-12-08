@@ -205,7 +205,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                                 .px(px(5.0))
                                 .text_size(px(10.0))
                                 .text_color(rgb(p.text_muted))
-                                .child(format!("{:.0}px", app.px_per_beat)),
+                                .child(format!("{:.0}px", app.arrangement_view.px_per_beat)),
                         )
                         .child(
                             TogglePill::new("btn-zoom-in", "+", false)

@@ -9,14 +9,14 @@ use daw_core::{
     Clip, ClipKind, PluginDescriptor, PluginHost, Track, TrackColor, TrackId, TrackKind,
     format_mm_ss_mmm, samples_to_beats,
 };
-use daw_ui::{TogglePill, track_rgb};
+use daw_ui::{TogglePill, is_pan_mod, track_rgb};
 use gpui_kit::{
     component::menu::{ContextMenuExt as _, PopupMenuItem},
     prelude::FluentBuilder,
     *,
 };
 
-use crate::app::{DawApp, DragState};
+use crate::app::{ActivePanel, DawApp, DragState};
 use crate::ui::widgets::{HEADER_WIDTH, PALETTE, append_track_plugin_submenus, volume_h_slider};
 
 const TRACK_ROW_H: f32 = 58.0;
@@ -78,10 +78,10 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
     let sr = app.transport.sample_rate.max(1) as f64;
     let bpm = app.project.bpm.max(1.0);
     let bpb = app.project.beats_per_bar.max(1);
-    let px_per_beat = app.px_per_beat;
-    let scroll_x = app.timeline_scroll_x;
+    let px_per_beat = app.arrangement_view.px_per_beat;
+    let scroll_x = app.arrangement_view.scroll_x;
     let current_beat = samples_to_beats(app.transport.sample_position, sr, bpm);
-    let playhead_x = (current_beat as f32) * px_per_beat - scroll_x;
+    let playhead_x = app.arrangement_view.beat_to_local_x(current_beat);
 
     let selected_id = app.project.selected_track;
     let selected_clip = app.project.selected_clip;
@@ -127,6 +127,15 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         cx,
     );
 
+    let is_panning = matches!(
+        app.drag_state,
+        Some(DragState::PanViewport {
+            panel: ActivePanel::Arrangement,
+            ..
+        })
+    );
+    let lane_bounds_cell = app.arrangement_view.bounds.clone();
+
     div()
         .id("daw-arrangement-panel")
         .size_full()
@@ -134,25 +143,35 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // Horizontal timeline scroll via horizontal wheel or Shift+wheel
+        .when(is_panning, |el| el.cursor_grabbing())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                this.active_panel = ActivePanel::Arrangement;
+                if is_pan_mod(&ev.modifiers) {
+                    cx.stop_propagation();
+                    this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                }
+            }),
+        )
         .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
-            let delta = ev.delta.pixel_delta(px(20.0));
-            let dx: f32 = if ev.modifiers.shift {
-                -f32::from(delta.y) - f32::from(delta.x)
-            } else {
-                -f32::from(delta.x)
-            };
-            if dx.abs() > 0.1 {
-                this.timeline_scroll_x = (this.timeline_scroll_x + dx).max(0.0);
-                cx.notify();
-            }
+            this.handle_viewport_scroll(ActivePanel::Arrangement, ev, cx);
         }))
         // 1. Time Ruler Row
-        .child(render_time_ruler(bpm, bpb, px_per_beat, scroll_x, playhead_x, cx))
+        .child(render_time_ruler(
+            bpm,
+            bpb,
+            px_per_beat,
+            scroll_x,
+            playhead_x,
+            lane_bounds_cell,
+            cx,
+        ))
         // 2. Scrollable User Tracks (Audio & MIDI)
         .child(
             div()
                 .id("arrangement-tracks-scroll")
+                .track_scroll(&app.arrangement_view.vscroll)
                 .flex_1()
                 .w_full()
                 .overflow_y_scroll()
@@ -181,6 +200,7 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
     px_per_beat: f32,
     scroll_x: f32,
     playhead_x: f32,
+    lane_bounds_cell: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
@@ -227,11 +247,26 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                        let x: f32 = ev.position.x.into();
-                        let beat =
-                            ((x + this.timeline_scroll_x) / this.px_per_beat).max(0.0) as f64;
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            cx.stop_propagation();
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
+                        let lx = this.arrangement_view.local_x(ev.position.x);
+                        let beat = this.arrangement_view.beat_at_local_x(lx);
                         this.seek_to_beat(beat, cx);
                     }),
+                )
+                .child(
+                    canvas(
+                        move |bounds, _w, _cx| {
+                            lane_bounds_cell.set(bounds);
+                        },
+                        |_bounds, _, _w, _cx| {},
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
                 .children(ticks.into_iter().map(|(bar_num, x, time_str)| {
                     div()
@@ -386,7 +421,13 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _w, cx| {
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            cx.stop_propagation();
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
                         this.select_track(track_id, cx);
                     }),
                 )
@@ -398,10 +439,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                         .bg(rgb(0x2D333E))
                 })
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                    let drop_x: f32 = window.mouse_position().x.into();
-                    let raw_beat =
-                        ((drop_x + this.timeline_scroll_x) / this.px_per_beat.max(1.0)).max(0.0)
-                            as f64;
+                    let lx = this.arrangement_view.local_x(window.mouse_position().x);
+                    let raw_beat = this.arrangement_view.beat_at_local_x(lx);
                     let snapped_beat = (raw_beat * 4.0).round() / 4.0;
                     this.import_dropped_files(
                         track_id,
@@ -518,7 +557,13 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                 .overflow_hidden()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _w, cx| {
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            cx.stop_propagation();
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
                         this.select_track(track_id, cx);
                     }),
                 )
@@ -725,7 +770,13 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _w, cx| {
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            cx.stop_propagation();
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
                         this.select_track(track_id, cx);
                     }),
                 )
@@ -762,7 +813,13 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                 .overflow_hidden()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _w, cx| {
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            cx.stop_propagation();
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
                         this.select_track(track_id, cx);
                     }),
                 )
@@ -1044,6 +1101,11 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                 cx.stop_propagation();
+                this.active_panel = ActivePanel::Arrangement;
+                if is_pan_mod(&ev.modifiers) {
+                    this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                    return;
+                }
                 this.select_clip(track_id, clip_id, cx);
                 this.drag_state = Some(DragState::MoveClip {
                     track_id,
@@ -1108,6 +1170,11 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
                         this.select_clip(track_id, clip_id, cx);
                         this.drag_state = Some(DragState::ResizeClipLeft {
                             track_id,
@@ -1133,6 +1200,11 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
                         this.select_clip(track_id, clip_id, cx);
                         this.drag_state = Some(DragState::ResizeClipRight {
                             track_id,
