@@ -9,10 +9,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use daw_core::{
-    AudioClip, Clip, ClipKind, MidiClip, MidiNote, PluginHost, TrackColor, TrackId,
-    samples_to_beats,
-};
+use daw_core::{AudioClip, Clip, ClipKind, MidiClip, MidiNote, PluginHost, TrackColor, TrackId};
 use daw_ui::{TogglePill, is_pan_mod, track_rgb};
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -98,9 +95,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
             .into_any_element();
     };
 
-    let sr = app.transport.sample_rate.max(1) as f64;
-    let bpm = app.project.bpm.max(1.0);
-    let current_beat = samples_to_beats(app.transport.sample_position, sr, bpm);
+    let current_beat = app.current_playhead_beat();
     let rel_playhead_beat = if current_beat >= clip.start_beat
         && current_beat <= clip.start_beat + clip.length_beats
     {
@@ -111,12 +106,20 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
 
     let px_per_beat = app.detail_view.px_per_beat;
     let scroll_x = app.detail_view.scroll_x;
+    let view_w = app.detail_view.width();
     let snap_beats = app.detail_snap_beats;
     let selected_note_idx = app.selected_note_idx;
     let is_midi = matches!(clip.kind, ClipKind::Midi(_));
     let is_panning = matches!(
         app.drag_state,
         Some(DragState::PanViewport {
+            panel: ActivePanel::ClipDetail,
+            ..
+        })
+    );
+    let is_scrubbing = matches!(
+        app.drag_state,
+        Some(DragState::ScrubPlayhead {
             panel: ActivePanel::ClipDetail,
             ..
         })
@@ -140,6 +143,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
             audio,
             px_per_beat,
             scroll_x,
+            view_w,
             rel_playhead_beat,
             view_bounds_cell,
             cx,
@@ -151,6 +155,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
             midi,
             px_per_beat,
             scroll_x,
+            view_w,
             snap_beats,
             selected_note_idx,
             rel_playhead_beat,
@@ -169,6 +174,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
         .flex_col()
         .overflow_hidden()
         .when(is_panning, |el| el.cursor_grabbing())
+        .when(is_scrubbing, |el| el.cursor_ew_resize())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -367,16 +373,19 @@ fn render_detail_header<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     clip: &Clip,
     audio: &AudioClip,
     px_per_beat: f32,
     scroll_x: f32,
+    view_w: f32,
     rel_playhead_beat: Option<f64>,
     view_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
+    let clip_start_beat = clip.start_beat;
     let length_beats = clip.length_beats.max(0.25);
     let loop_beats = clip.loop_length_beats.max(0.25);
     let loop_w = ((loop_beats as f32) * px_per_beat).max(8.0);
@@ -390,7 +399,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
         beat_step *= 2;
     }
     let first_beat = ((scroll_x / px_per_beat).floor().max(0.0) as usize / beat_step) * beat_step;
-    let visible_beats = (2400.0 / px_per_beat).ceil() as usize + beat_step * 2;
+    let visible_beats = ((view_w + 160.0) / px_per_beat).ceil() as usize + beat_step;
     let end_beat = first_beat + visible_beats;
 
     let mut ruler_ticks = Vec::new();
@@ -421,17 +430,32 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                 }
             }),
         )
-        // Top beat ruler
+        // Top beat ruler (click & drag to scrub playhead within clip)
         .child(
             div()
+                .id("clip-detail-audio-ruler")
                 .flex_none()
                 .relative()
                 .h(px(RULER_H))
                 .w_full()
                 .overflow_hidden()
+                .cursor_pointer()
                 .bg(rgb(p.bg_dark))
                 .border_b_1()
                 .border_color(rgb(p.border))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.active_panel = ActivePanel::ClipDetail;
+                        if is_pan_mod(&ev.modifiers) {
+                            cx.stop_propagation();
+                            this.start_pan(ActivePanel::ClipDetail, ev.position, false, cx);
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.start_scrub(ActivePanel::ClipDetail, clip_start_beat, ev.position.x, cx);
+                    }),
+                )
                 .children(ruler_ticks.into_iter().map(|(x, is_bar, label)| {
                     div()
                         .absolute()
@@ -457,7 +481,18 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                                 })
                                 .child(label),
                         )
-                })),
+                }))
+                .when_some(playhead_x.filter(|&x| x >= -4.0), |el, px_pos| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(px_pos))
+                            .w(px(2.0))
+                            .bg(rgb(p.accent)),
+                    )
+                }),
         )
         // High-resolution GPU-batched bipolar waveform canvas
         .child(
@@ -535,43 +570,47 @@ fn paint_audio_waveform(
         rgb(0x30343D),
     ));
 
-    // Bipolar waveform columns (2px step across visible viewport, tiled across loop_w)
+    // Bipolar waveform columns (2px step aligned in content space so continuous
+    // auto-follow scrolling has zero 1px shimmer, tiled across loop_w)
     let clip_px = (length_beats as f32) * px_per_beat;
     if !peaks.is_empty() && scroll_x < clip_px {
         let wave_color = track_rgb(clip_color);
         let col_step = 2.0f32;
         let peak_len = peaks.len();
-        let vis_end = (clip_px - scroll_x).min(w);
-        let mut sx = 0.0f32;
-        while sx < vis_end {
-            let tx = sx + scroll_x;
-            let x_in_loop = tx % loop_w;
-            let frac0 = (x_in_loop / loop_w).clamp(0.0, 1.0);
-            let frac1 = ((x_in_loop + col_step) / loop_w).clamp(0.0, 1.0);
-            let i0 = (frac0 * peak_len as f32) as usize;
-            let i1 = ((frac1 * peak_len as f32).ceil() as usize)
-                .max(i0 + 1)
-                .min(peak_len);
+        let vis_end_tx = clip_px.min(scroll_x + w);
+        let first_col = (scroll_x / col_step).floor().max(0.0);
+        let mut tx = first_col * col_step;
+        while tx < vis_end_tx {
+            let sx = tx - scroll_x;
+            if sx >= -col_step {
+                let x_in_loop = tx % loop_w;
+                let frac0 = (x_in_loop / loop_w).clamp(0.0, 1.0);
+                let frac1 = ((x_in_loop + col_step) / loop_w).clamp(0.0, 1.0);
+                let i0 = (frac0 * peak_len as f32) as usize;
+                let i1 = ((frac1 * peak_len as f32).ceil() as usize)
+                    .max(i0 + 1)
+                    .min(peak_len);
 
-            let mut min_v = 0.0f32;
-            let mut max_v = 0.0f32;
-            for &(mn, mx) in &peaks[i0.min(peak_len - 1)..i1] {
-                if mn < min_v {
-                    min_v = mn;
+                let mut min_v = 0.0f32;
+                let mut max_v = 0.0f32;
+                for &(mn, mx) in &peaks[i0.min(peak_len - 1)..i1] {
+                    if mn < min_v {
+                        min_v = mn;
+                    }
+                    if mx > max_v {
+                        max_v = mx;
+                    }
                 }
-                if mx > max_v {
-                    max_v = mx;
-                }
+                let top_y = mid_y - max_v.clamp(0.0, 1.0) * half_h;
+                let bot_y = mid_y - min_v.clamp(-1.0, 0.0) * half_h;
+                let bar_h = (bot_y - top_y).max(1.5);
+
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + sx), px(top_y)), size(px(1.5), px(bar_h))),
+                    wave_color,
+                ));
             }
-            let top_y = mid_y - max_v.clamp(0.0, 1.0) * half_h;
-            let bot_y = mid_y - min_v.clamp(-1.0, 0.0) * half_h;
-            let bar_h = (bot_y - top_y).max(1.5);
-
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox + sx), px(top_y)), size(px(1.5), px(bar_h))),
-                wave_color,
-            ));
-            sx += col_step;
+            tx += col_step;
         }
     }
 
@@ -614,6 +653,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     midi: &MidiClip,
     px_per_beat: f32,
     scroll_x: f32,
+    view_w: f32,
     snap_beats: f64,
     selected_note_idx: Option<usize>,
     rel_playhead_beat: Option<f64>,
@@ -684,7 +724,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
         let is_sel = selected_note_idx == Some(idx);
         let x = (note.start_beat as f32) * px_per_beat - scroll_x;
         let w = ((note.duration_beats as f32) * px_per_beat).max(10.0);
-        if x + w < -20.0 || x > 3200.0 {
+        if x + w < -20.0 || x > view_w + 40.0 {
             continue;
         }
         let row = (MAX_PITCH - note.pitch) as f32;
@@ -794,7 +834,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     let mut ghost_els = Vec::new();
     for tile_idx in 1..repeat_count {
         let tile_left = (tile_idx as f32) * loop_w - scroll_x;
-        if tile_left > 3200.0 {
+        if tile_left > view_w + 40.0 {
             break;
         }
         if tile_left + loop_w < -20.0 {

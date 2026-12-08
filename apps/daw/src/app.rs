@@ -1,11 +1,11 @@
 //! Root `DawApp<H>` entity: coordinates `Project` state, lock-free `AudioEngine`,
-//! generic `PluginHost` scanning/hosting, idle-safe 20Hz playback polling,
-//! keyboard shortcuts, and smooth drag interactions.
+//! generic `PluginHost` scanning/hosting, vsync-locked smooth playback animation
+//! (0% idle CPU when stopped), keyboard shortcuts, and smooth drag interactions.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daw_core::{
     AudioClip, ClipId, ClipKind, DeviceId, EngineCommand, MeterLevel, MeterSnapshot, MidiClip,
@@ -13,7 +13,7 @@ use daw_core::{
     TransportSnapshot, beats_to_samples, samples_to_beats,
 };
 use daw_engine::{AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file};
-use daw_ui::{PanSession, ScrollResult, StudioPalette, TimelineViewport};
+use daw_ui::{PanSession, PlayheadClock, ScrollResult, StudioPalette, TimelineViewport};
 use gpui_kit::{
     component::resizable::{resizable_panel, v_resizable},
     *,
@@ -105,6 +105,10 @@ pub enum DragState {
         panel: ActivePanel,
         pan: PanSession,
     },
+    ScrubPlayhead {
+        panel: ActivePanel,
+        clip_start_beat: f64,
+    },
 }
 
 pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
@@ -113,10 +117,12 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub engine: Option<AudioEngine>,
     pub device_name: String,
     pub host: Arc<H>,
-    pub scanned_plugins: Vec<PluginDescriptor>,
+    pub scanned_plugins: Arc<[PluginDescriptor]>,
     pub scanning_plugins: bool,
     pub plugin_instances: HashMap<DeviceId, H::Instance>,
     pub transport: TransportSnapshot,
+    pub playhead_clock: PlayheadClock,
+    pub playhead_samples: f64,
     pub meters: MeterSnapshot,
     pub active_panel: ActivePanel,
     pub arrangement_view: TimelineViewport,
@@ -125,7 +131,8 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub selected_note_idx: Option<usize>,
     pub status_message: Option<String>,
     pub drag_state: Option<DragState>,
-    poll_task: Option<Task<()>>,
+    next_frame_scheduled: bool,
+    last_playback_frame: Instant,
 }
 
 impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
@@ -166,10 +173,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             engine,
             device_name,
             host,
-            scanned_plugins: Vec::new(),
+            scanned_plugins: Arc::from([]),
             scanning_plugins: false,
             plugin_instances: HashMap::new(),
             transport,
+            playhead_clock: PlayheadClock::new(),
+            playhead_samples: 0.0,
             meters: MeterSnapshot::default(),
             active_panel: ActivePanel::Arrangement,
             arrangement_view: TimelineViewport::new(36.0, 8.0, 320.0),
@@ -178,7 +187,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             selected_note_idx: None,
             status_message,
             drag_state: None,
-            poll_task: None,
+            next_frame_scheduled: false,
+            last_playback_frame: Instant::now(),
         };
 
         // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
@@ -187,19 +197,28 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     // -------------------------------------------------------------------------
-    // Transport & Idle-Safe Polling (0% CPU when stopped)
+    // Transport & Vsync-Locked Smooth Playback (0% CPU when stopped)
     // -------------------------------------------------------------------------
 
+    /// Smooth, sub-pixel playhead position in musical beats.
+    #[inline]
+    pub fn current_playhead_beat(&self) -> f64 {
+        let sr = self.transport.sample_rate.max(1) as f64;
+        let bpm = self.project.bpm.max(1.0);
+        (self.playhead_samples / sr) * (bpm / 60.0)
+    }
+
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
         if self.transport.is_playing {
             self.transport.is_playing = false;
-            self.poll_task = None; // Immediately cancel poll timer -> 0% idle CPU
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::Stop);
                 self.transport = eng.transport();
                 self.transport.is_playing = false;
                 eng.drain_retired();
             }
+            self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
             self.meters = MeterSnapshot::default();
             cx.notify();
         } else {
@@ -207,20 +226,23 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::Play);
             }
-            self.start_poll_loop(cx);
+            self.playhead_clock
+                .snap_to(self.transport.sample_position, now);
+            self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
             cx.notify();
         }
     }
 
     pub fn stop_and_rewind(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
         self.transport.is_playing = false;
         self.transport.sample_position = 0;
-        self.poll_task = None;
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::Stop);
             eng.send(EngineCommand::SeekSamples(0));
             eng.drain_retired();
         }
+        self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
         self.meters = MeterSnapshot::default();
         cx.notify();
     }
@@ -232,10 +254,79 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.project.bpm,
         );
         self.transport.sample_position = samples;
+        self.playhead_clock.snap_to(samples, Instant::now());
+        self.playhead_samples = samples as f64;
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::SeekSamples(samples));
         }
         cx.notify();
+    }
+
+    /// Begin a press-and-drag playhead scrub gesture on the Arrangement or Clip Detail ruler.
+    pub fn start_scrub(
+        &mut self,
+        panel: ActivePanel,
+        clip_start_beat: f64,
+        window_x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_panel = panel;
+        self.drag_state = Some(DragState::ScrubPlayhead {
+            panel,
+            clip_start_beat,
+        });
+        self.scrub_to_window_x(panel, clip_start_beat, window_x, cx);
+    }
+
+    fn scrub_to_window_x(
+        &mut self,
+        panel: ActivePanel,
+        clip_start_beat: f64,
+        window_x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let beat = match panel {
+            ActivePanel::Arrangement => {
+                let lx = self.arrangement_view.local_x(window_x);
+                self.arrangement_view.beat_at_local_x(lx)
+            }
+            ActivePanel::ClipDetail => {
+                let lx = self.detail_view.local_x(window_x);
+                clip_start_beat + self.detail_view.beat_at_local_x(lx)
+            }
+        };
+        self.seek_to_beat(beat, cx);
+    }
+
+    /// Auto-scroll the Clip Detail panel horizontally to follow the playhead
+    /// during playback whenever the selected clip is wider than the viewport.
+    fn follow_clip_detail_playhead(&mut self) {
+        if !self.transport.is_playing {
+            return;
+        }
+        if matches!(
+            self.drag_state,
+            Some(DragState::PanViewport {
+                panel: ActivePanel::ClipDetail,
+                ..
+            })
+        ) {
+            return;
+        }
+        let Some((tid, cid)) = self.project.selected_clip else {
+            return;
+        };
+        let Some(clip) = self.project.clip(tid, cid) else {
+            return;
+        };
+        let current_beat = self.current_playhead_beat();
+        if current_beat >= clip.start_beat && current_beat <= clip.start_beat + clip.length_beats {
+            let rel_beat = current_beat - clip.start_beat;
+            let px_per_beat = self.detail_view.px_per_beat;
+            let content_x = (rel_beat as f32) * px_per_beat;
+            let total_content_w = (clip.length_beats as f32) * px_per_beat;
+            self.detail_view.follow_x(content_x, total_content_w);
+        }
     }
 
     pub fn set_bpm(&mut self, bpm: f64, cx: &mut Context<Self>) {
@@ -437,38 +528,28 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    /// Starts a lightweight 20 Hz UI poll loop ONLY while playback is running.
-    /// Exits immediately when stopped so GPUI sleeps at ~0% CPU.
-    fn start_poll_loop(&mut self, cx: &mut Context<Self>) {
-        if self.poll_task.is_some() {
+    /// Schedule the next vsync-locked playback frame, capped to ~60 FPS on
+    /// 120 Hz ProMotion displays (every vsync on 60 Hz displays).
+    fn schedule_next_playback_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.next_frame_scheduled || !self.transport.is_playing {
             return;
         }
-        let task = cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
-
-            let keep_running = this
-                .update(cx, |app, cx| {
-                    if !app.transport.is_playing {
-                        app.poll_task = None;
-                        return false;
-                    }
-                    if let Some(ref mut eng) = app.engine {
-                        eng.drain_retired();
-                        app.transport = eng.transport();
-                        app.meters = eng.meters().clone();
-                    }
+        self.next_frame_scheduled = true;
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                this.next_frame_scheduled = false;
+                if !this.transport.is_playing {
+                    return;
+                }
+                if this.last_playback_frame.elapsed() >= Duration::from_millis(14) {
+                    this.last_playback_frame = Instant::now();
                     cx.notify();
-                    app.transport.is_playing
-                })
-                .unwrap_or(false);
-
-            if !keep_running {
-                break;
-            }
+                } else {
+                    this.schedule_next_playback_frame(window, cx);
+                }
+            });
         });
-        self.poll_task = Some(task);
     }
 
     // -------------------------------------------------------------------------
@@ -889,7 +970,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .await;
             found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             let _ = this.update(cx, |app, cx| {
-                app.scanned_plugins = found;
+                app.scanned_plugins = Arc::from(found);
                 app.scanning_plugins = false;
                 cx.notify();
             });
@@ -1173,6 +1254,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 self.viewport_mut(panel).update_pan(pan, ev.position);
                 cx.notify();
             }
+            DragState::ScrubPlayhead {
+                panel,
+                clip_start_beat,
+            } => {
+                self.scrub_to_window_x(panel, clip_start_beat, ev.position.x, cx);
+            }
         }
     }
 
@@ -1188,7 +1275,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             ) {
                 self.sync_engine();
                 cx.notify();
-            } else if matches!(drag, DragState::PanViewport { .. }) {
+            } else if matches!(
+                drag,
+                DragState::PanViewport { .. } | DragState::ScrubPlayhead { .. }
+            ) {
                 cx.notify();
             }
         }
@@ -1202,7 +1292,20 @@ impl<H: PluginHost + Send + Sync + 'static> Focusable for DawApp<H> {
 }
 
 impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.transport.is_playing {
+            if let Some(ref mut eng) = self.engine {
+                eng.drain_retired();
+                let mut snap = eng.transport();
+                // Keep UI playing state authoritative while `EngineCommand::Play` is in flight.
+                snap.is_playing = true;
+                self.transport = snap;
+                self.meters = eng.meters().clone();
+            }
+            self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
+            self.follow_clip_detail_playhead();
+            self.schedule_next_playback_frame(window, cx);
+        }
         div()
             .id("daw-root")
             .track_focus(&self.focus_handle)

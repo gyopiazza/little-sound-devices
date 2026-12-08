@@ -4,7 +4,9 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Instant;
 
+use daw_core::TransportSnapshot;
 use gpui_kit::{Bounds, Modifiers, Pixels, Point, ScrollEvent, ScrollHandle, point, px};
 
 /// Primary platform modifier: `Cmd` on macOS, `Ctrl` on Windows/Linux.
@@ -203,6 +205,144 @@ impl TimelineViewport {
             ScrollResult::Ignored
         }
     }
+
+    /// Auto-scroll horizontally to keep `content_x` centered in the viewport
+    /// whenever `total_content_w` exceeds the visible viewport width.
+    ///
+    /// Returns `true` if `scroll_x` changed.
+    pub fn follow_x(&mut self, content_x: f32, total_content_w: f32) -> bool {
+        let view_w = f32::from(self.bounds.get().size.width);
+        if view_w <= 1.0 || total_content_w <= view_w {
+            return false;
+        }
+        let max_scroll = (total_content_w - view_w).max(0.0);
+        let target = (content_x - view_w * 0.5).clamp(0.0, max_scroll);
+        if (target - self.scroll_x).abs() > 0.25 {
+            self.scroll_x = target;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Phase-locked sub-pixel playhead clock that interpolates smoothly between
+/// discrete audio-buffer `sample_position` updates so playheads glide at the
+/// native display refresh rate (60–120 Hz) without buffer-quantization judder.
+#[derive(Debug, Clone)]
+pub struct PlayheadClock {
+    anchor_samples: f64,
+    anchor_time: Instant,
+    last_engine_samples: u64,
+    last_output_samples: f64,
+    pending_seek: Option<(u64, Instant)>,
+    active: bool,
+}
+
+impl Default for PlayheadClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayheadClock {
+    pub fn new() -> Self {
+        Self {
+            anchor_samples: 0.0,
+            anchor_time: Instant::now(),
+            last_engine_samples: 0,
+            last_output_samples: 0.0,
+            pending_seek: None,
+            active: false,
+        }
+    }
+
+    /// Immediately snap the playhead to `sample_position` (e.g., on user seek or scrub).
+    /// When playback is running, briefly suppresses stale pre-seek engine snapshots
+    /// until the audio thread processes the seek command.
+    pub fn snap_to(&mut self, sample_position: u64, now: Instant) {
+        let pos = sample_position as f64;
+        self.anchor_samples = pos;
+        self.anchor_time = now;
+        self.last_engine_samples = sample_position;
+        self.last_output_samples = pos;
+        if self.active {
+            self.pending_seek = Some((sample_position, now));
+        } else {
+            self.pending_seek = None;
+        }
+    }
+
+    /// Compute the smooth interpolated playhead position in samples for the current frame.
+    pub fn sync(&mut self, transport: &TransportSnapshot, now: Instant) -> f64 {
+        if !transport.is_playing {
+            let pos = transport.sample_position as f64;
+            self.active = false;
+            self.pending_seek = None;
+            self.anchor_samples = pos;
+            self.anchor_time = now;
+            self.last_engine_samples = transport.sample_position;
+            self.last_output_samples = pos;
+            return pos;
+        }
+
+        let sr = transport.sample_rate.max(1) as f64;
+
+        if !self.active {
+            let pos = transport.sample_position as f64;
+            self.active = true;
+            self.pending_seek = None;
+            self.anchor_samples = pos;
+            self.anchor_time = now;
+            self.last_engine_samples = transport.sample_position;
+            self.last_output_samples = pos;
+            return pos;
+        }
+
+        let dt = now.saturating_duration_since(self.anchor_time).as_secs_f64();
+        let extrapolated = self.anchor_samples + dt * sr;
+
+        // While a seek command is in flight to the audio thread, ignore stale
+        // pre-seek snapshots until the audio thread reports near the target.
+        if let Some((target, seek_time)) = self.pending_seek {
+            let near_target = (transport.sample_position as f64 - target as f64).abs() <= sr * 0.15;
+            let timed_out = now.saturating_duration_since(seek_time).as_secs_f64() > 0.08;
+            if near_target || timed_out {
+                self.pending_seek = None;
+            } else {
+                let pos = extrapolated.max(self.last_output_samples);
+                self.last_output_samples = pos;
+                return pos;
+            }
+        }
+
+        if transport.sample_position != self.last_engine_samples {
+            let engine_pos = transport.sample_position as f64;
+            let err = engine_pos - extrapolated;
+            // Large discontinuity or backward jump -> snap cleanly.
+            if err.abs() > sr * 0.15 || transport.sample_position < self.last_engine_samples {
+                self.anchor_samples = engine_pos;
+                self.anchor_time = now;
+                self.last_engine_samples = transport.sample_position;
+                self.last_output_samples = engine_pos;
+                return engine_pos;
+            }
+            // Gently phase-lock to the real audio clock without stair-stepping.
+            let corrected = (extrapolated + err * 0.18).max(self.last_output_samples);
+            self.anchor_samples = corrected;
+            self.anchor_time = now;
+            self.last_engine_samples = transport.sample_position;
+            self.last_output_samples = corrected;
+            corrected
+        } else {
+            // Between audio buffer callbacks: extrapolate smoothly, bounded so a
+            // stalled audio thread cannot cause the playhead to run away.
+            let max_extrap = self.last_engine_samples as f64 + sr * 0.12;
+            let pos = extrapolated.min(max_extrap).max(self.last_output_samples);
+            self.last_output_samples = pos;
+            pos
+        }
+    }
 }
 
 #[cfg(test)]
@@ -261,7 +401,77 @@ mod tests {
         assert!((vp.scroll_x - 140.0).abs() < 1e-4);
 
         // Drag far right -> clamps cleanly at 0.0.
-        vp.update_pan(session, point(px(500.0), px(50.0)));
+        vp.update_pan(session, point(px(500.0), px(500.0)));
         assert_eq!(vp.scroll_x, 0.0);
+    }
+
+    #[test]
+    fn follow_x_only_scrolls_when_content_exceeds_viewport() {
+        let mut vp = TimelineViewport::new(64.0, 16.0, 480.0);
+        vp.bounds.set(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(500.0), px(150.0)),
+        ));
+
+        // Clip fits horizontally (400 <= 500): must not scroll.
+        assert!(!vp.follow_x(250.0, 400.0));
+        assert_eq!(vp.scroll_x, 0.0);
+
+        // Clip is wider than viewport (1200 > 500):
+        // Before midpoint (150 < 250) -> stays at 0.
+        assert!(!vp.follow_x(150.0, 1200.0));
+        assert_eq!(vp.scroll_x, 0.0);
+
+        // Past midpoint (450) -> centers at 450 - 250 = 200.
+        assert!(vp.follow_x(450.0, 1200.0));
+        assert!((vp.scroll_x - 200.0).abs() < 1e-3);
+
+        // Near end of clip (1150) -> clamps cleanly at max_scroll (1200 - 500 = 700).
+        assert!(vp.follow_x(1150.0, 1200.0));
+        assert!((vp.scroll_x - 700.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn playhead_clock_interpolates_monotonically_between_audio_blocks() {
+        use std::time::Duration;
+
+        let mut clock = PlayheadClock::new();
+        let t0 = Instant::now();
+        let mut snap = TransportSnapshot {
+            is_playing: true,
+            sample_position: 0,
+            sample_rate: 48_000,
+            bpm: 120.0,
+        };
+
+        // Frame 0 at t=0ms
+        let p0 = clock.sync(&snap, t0);
+        assert_eq!(p0, 0.0);
+
+        // Frame 1 at t=8.33ms (120Hz frame, audio block hasn't fired yet -> still 0)
+        let p1 = clock.sync(&snap, t0 + Duration::from_micros(8_333));
+        assert!(
+            p1 > 380.0 && p1 < 420.0,
+            "expected ~400 interpolated samples at 8.33ms, got {p1}"
+        );
+
+        // Frame 2 at t=16.67ms (audio block of 512 samples arrived)
+        snap.sample_position = 512;
+        let p2 = clock.sync(&snap, t0 + Duration::from_micros(16_667));
+        assert!(p2 > p1, "playhead must advance monotonically: {p2} <= {p1}");
+
+        // Seek while playing snaps immediately and ignores stale engine snapshot
+        clock.snap_to(96_000, t0 + Duration::from_millis(20));
+        let p3 = clock.sync(&snap, t0 + Duration::from_millis(28));
+        assert!(
+            p3 >= 96_000.0,
+            "expected seek position >= 96000 even with stale engine snapshot, got {p3}"
+        );
+
+        // Stopped returns exact engine sample position
+        snap.is_playing = false;
+        snap.sample_position = 48_000;
+        let p4 = clock.sync(&snap, t0 + Duration::from_millis(40));
+        assert_eq!(p4, 48_000.0);
     }
 }

@@ -16,5 +16,6 @@ pub use meter::PeakMeter;
 pub use slider::{HorizontalSlider, VerticalFader};
 pub use theme::{StudioPalette, format_db, format_pan, track_rgb};
 pub use viewport::{
-    PanSession, ScrollResult, TimelineViewport, is_pan_mod, is_primary_mod, wheel_zoom_factor,
+    PanSession, PlayheadClock, ScrollResult, TimelineViewport, is_pan_mod, is_primary_mod,
+    wheel_zoom_factor,
 };

@@ -1,7 +1,7 @@
 //! Fixed 38px top transport bar (Play/Stop, Rewind, BPM, Time Sig,
 //! MM:SS.mmm + Bar.Beat.16th readouts, horizontal zoom, audio device readout).
 
-use daw_core::{PluginHost, format_bars_beats, format_mm_ss_mmm, samples_to_beats};
+use daw_core::{PluginHost, format_bars_beats, format_mm_ss_mmm};
 use daw_ui::TogglePill;
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -14,8 +14,8 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
 ) -> impl IntoElement {
     let p = PALETTE;
     let sr = app.transport.sample_rate.max(1) as f64;
-    let secs = app.transport.sample_position as f64 / sr;
-    let beats = samples_to_beats(app.transport.sample_position, sr, app.project.bpm);
+    let secs = app.playhead_samples / sr;
+    let beats = app.current_playhead_beat();
     let time_mm_ss = format_mm_ss_mmm(secs);
     let bars_beats = format_bars_beats(beats, app.project.beats_per_bar);
     let is_playing = app.transport.is_playing;

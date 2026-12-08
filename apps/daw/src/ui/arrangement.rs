@@ -5,9 +5,11 @@
 //!   and 220px Right-Anchored Track Headers (drag-and-drop reorder, M/S, volume slider)
 //! - Bottom-anchored Return tracks + Master track pinned at the bottom.
 
+use std::sync::Arc;
+
 use daw_core::{
     Clip, ClipKind, PluginDescriptor, PluginHost, Track, TrackColor, TrackId, TrackKind,
-    format_mm_ss_mmm, samples_to_beats,
+    format_mm_ss_mmm,
 };
 use daw_ui::{TogglePill, is_pan_mod, track_rgb};
 use gpui_kit::{
@@ -75,23 +77,20 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
     let p = PALETTE;
-    let sr = app.transport.sample_rate.max(1) as f64;
     let bpm = app.project.bpm.max(1.0);
     let bpb = app.project.beats_per_bar.max(1);
     let px_per_beat = app.arrangement_view.px_per_beat;
     let scroll_x = app.arrangement_view.scroll_x;
-    let current_beat = samples_to_beats(app.transport.sample_position, sr, bpm);
+    let view_w = app.arrangement_view.width();
+    let current_beat = app.current_playhead_beat();
     let playhead_x = app.arrangement_view.beat_to_local_x(current_beat);
 
     let selected_id = app.project.selected_track;
     let selected_clip = app.project.selected_clip;
-    let plugins = app.scanned_plugins.clone();
-    let tracks = app.project.tracks.clone();
-    let returns = app.project.returns.clone();
-    let master = app.project.master.clone();
+    let plugins = &app.scanned_plugins;
 
-    let mut track_rows = Vec::with_capacity(tracks.len());
-    for (idx, track) in tracks.into_iter().enumerate() {
+    let mut track_rows = Vec::with_capacity(app.project.tracks.len());
+    for (idx, track) in app.project.tracks.iter().enumerate() {
         track_rows.push(render_user_track_row(
             track,
             idx + 1,
@@ -100,36 +99,44 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             bpb,
             px_per_beat,
             scroll_x,
+            view_w,
             playhead_x,
-            &plugins,
+            plugins,
             cx,
         ));
     }
 
-    let mut return_rows = Vec::with_capacity(returns.len());
-    for ret in returns {
+    let mut return_rows = Vec::with_capacity(app.project.returns.len());
+    for ret in &app.project.returns {
         return_rows.push(render_bus_track_row(
             ret,
             RETURN_ROW_H,
             selected_id,
             playhead_x,
-            &plugins,
+            plugins,
             cx,
         ));
     }
 
     let master_row = render_bus_track_row(
-        master,
+        &app.project.master,
         MASTER_ROW_H,
         selected_id,
         playhead_x,
-        &plugins,
+        plugins,
         cx,
     );
 
     let is_panning = matches!(
         app.drag_state,
         Some(DragState::PanViewport {
+            panel: ActivePanel::Arrangement,
+            ..
+        })
+    );
+    let is_scrubbing = matches!(
+        app.drag_state,
+        Some(DragState::ScrubPlayhead {
             panel: ActivePanel::Arrangement,
             ..
         })
@@ -144,6 +151,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         .flex_col()
         .overflow_hidden()
         .when(is_panning, |el| el.cursor_grabbing())
+        .when(is_scrubbing, |el| el.cursor_ew_resize())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
@@ -163,7 +171,9 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             bpb,
             px_per_beat,
             scroll_x,
+            view_w,
             playhead_x,
+            is_scrubbing,
             lane_bounds_cell,
             cx,
         ))
@@ -194,12 +204,15 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
     bpm: f64,
     beats_per_bar: u32,
     px_per_beat: f32,
     scroll_x: f32,
+    view_w: f32,
     playhead_x: f32,
+    is_scrubbing: bool,
     lane_bounds_cell: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -213,7 +226,7 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
     }
 
     let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
-    let visible_bars = (2200.0 / px_per_bar).ceil() as usize + bar_step * 2;
+    let visible_bars = ((view_w + 160.0) / px_per_bar).ceil() as usize + bar_step;
     let end_bar = first_bar + visible_bars;
 
     let mut ticks = Vec::new();
@@ -235,7 +248,7 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
         .border_color(rgb(p.border))
         .flex()
         .flex_row()
-        // Left Time Ruler area (click to seek)
+        // Left Time Ruler area (click & drag to scrub playhead)
         .child(
             div()
                 .id("arrangement-time-ruler")
@@ -244,6 +257,7 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
                 .h_full()
                 .overflow_hidden()
                 .cursor_pointer()
+                .when(is_scrubbing, |el| el.cursor_ew_resize())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
@@ -253,9 +267,8 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        let lx = this.arrangement_view.local_x(ev.position.x);
-                        let beat = this.arrangement_view.beat_at_local_x(lx);
-                        this.seek_to_beat(beat, cx);
+                        cx.stop_propagation();
+                        this.start_scrub(ActivePanel::Arrangement, 0.0, ev.position.x, cx);
                     }),
                 )
                 .child(
@@ -356,40 +369,40 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
 
 #[allow(clippy::too_many_arguments)]
 fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
-    track: Track,
+    track: &Track,
     track_number: usize,
     selected_id: TrackId,
     selected_clip: Option<(TrackId, daw_core::ClipId)>,
     beats_per_bar: u32,
     px_per_beat: f32,
     scroll_x: f32,
+    view_w: f32,
     playhead_x: f32,
-    plugins: &[PluginDescriptor],
+    plugins: &Arc<[PluginDescriptor]>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
     let track_id = track.id;
     let track_kind = track.kind;
     let is_selected = track_id == selected_id;
-    let clips = track.clips.clone();
-    let plugins_hdr = plugins.to_vec();
+    let plugins_hdr = Arc::clone(plugins);
     let app_lane = cx.entity().downgrade();
     let app_hdr = cx.entity().downgrade();
 
     // Compute visible bar grid lines for the lane
     let px_per_bar = px_per_beat * beats_per_bar as f32;
     let first_bar = (scroll_x / px_per_bar).floor().max(0.0) as usize;
-    let visible_bars = (2200.0 / px_per_bar).ceil() as usize + 2;
+    let visible_bars = ((view_w + 120.0) / px_per_bar).ceil() as usize + 1;
     let grid_xs: Vec<f32> = (first_bar..=(first_bar + visible_bars))
         .map(|b| (b as f32) * px_per_bar - scroll_x)
         .collect();
 
-    let mut clip_els = Vec::with_capacity(clips.len());
-    for clip in clips {
+    let mut clip_els = Vec::with_capacity(track.clips.len());
+    for clip in &track.clips {
         let is_clip_selected = selected_clip == Some((track_id, clip.id));
         clip_els.push(render_clip(
             track_id,
-            clip,
+            clip.clone(),
             is_clip_selected,
             px_per_beat,
             scroll_x,
@@ -733,18 +746,18 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
 
 /// Bottom-anchored Return or Master track row.
 fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
-    track: Track,
+    track: &Track,
     row_height: f32,
     selected_id: TrackId,
     playhead_x: f32,
-    plugins: &[PluginDescriptor],
+    plugins: &Arc<[PluginDescriptor]>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
     let track_id = track.id;
     let is_selected = track_id == selected_id;
     let is_master = track.kind == TrackKind::Master;
-    let plugins_hdr = plugins.to_vec();
+    let plugins_hdr = Arc::clone(plugins);
     let app_hdr = cx.entity().downgrade();
 
     div()

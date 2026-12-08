@@ -1,6 +1,8 @@
 //! Middle resizable Mixer Panel: horizontally scrollable vertical channel strips
 //! for Audio & MIDI tracks on the left, plus right-anchored Return & Master strips.
 
+use std::sync::Arc;
+
 use daw_core::{MeterLevel, PluginDescriptor, PluginHost, Track, TrackId, TrackKind};
 use daw_ui::{PeakMeter, TogglePill, format_db, track_rgb};
 use gpui_kit::{
@@ -20,7 +22,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
 ) -> impl IntoElement {
     let p = PALETTE;
     let selected_id = app.project.selected_track;
-    let plugins = app.scanned_plugins.clone();
+    let plugins = &app.scanned_plugins;
     let return_labels: Vec<(TrackId, String)> = app
         .project
         .returns
@@ -32,12 +34,8 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         })
         .collect();
 
-    let tracks = app.project.tracks.clone();
-    let returns = app.project.returns.clone();
-    let master = app.project.master.clone();
-
-    let mut track_strips = Vec::with_capacity(tracks.len());
-    for (idx, track) in tracks.into_iter().enumerate() {
+    let mut track_strips = Vec::with_capacity(app.project.tracks.len());
+    for (idx, track) in app.project.tracks.iter().enumerate() {
         let meter = app.meter_for(track.id);
         track_strips.push(render_channel_strip(
             track,
@@ -45,13 +43,13 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
             selected_id,
             meter,
             &return_labels,
-            &plugins,
+            plugins,
             cx,
         ));
     }
 
-    let mut return_strips = Vec::with_capacity(returns.len());
-    for ret in returns {
+    let mut return_strips = Vec::with_capacity(app.project.returns.len());
+    for ret in &app.project.returns {
         let meter = app.meter_for(ret.id);
         return_strips.push(render_channel_strip(
             ret,
@@ -59,19 +57,19 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
             selected_id,
             meter,
             &[],
-            &plugins,
+            plugins,
             cx,
         ));
     }
 
-    let master_meter = app.meter_for(master.id);
+    let master_meter = app.meter_for(app.project.master.id);
     let master_strip = render_channel_strip(
-        master,
+        &app.project.master,
         None,
         selected_id,
         master_meter,
         &[],
-        &plugins,
+        plugins,
         cx,
     );
 
@@ -114,12 +112,12 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
 }
 
 fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
-    track: Track,
+    track: &Track,
     track_index: Option<usize>,
     selected_id: TrackId,
     meter: MeterLevel,
     return_labels: &[(TrackId, String)],
-    plugins: &[PluginDescriptor],
+    plugins: &Arc<[PluginDescriptor]>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
@@ -128,7 +126,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
     let is_master = track.kind == TrackKind::Master;
     let is_return = track.kind == TrackKind::Return;
     let strip_w = if is_master { 88.0 } else { 82.0 };
-    let plugins_clone = plugins.to_vec();
+    let plugins_clone = Arc::clone(plugins);
     let app_weak = cx.entity().downgrade();
 
     div()
