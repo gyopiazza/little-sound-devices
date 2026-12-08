@@ -6,7 +6,7 @@ mod instance;
 pub mod platform;
 mod processor;
 
-pub use host::{HostError, RackPluginHost};
+pub use host::{HostError, RackPluginHost, run_scanner_cli};
 pub use instance::RackPluginInstance;
 pub use platform::{SpacebarMonitor, install_ctrl_c_handler};
 pub use processor::RackAudioProcessor;

@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 daw-core.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 truce-rack.workspace = true
 
 [target.'cfg(unix)'.dependencies]

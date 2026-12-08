@@ -9,13 +9,23 @@ use actions::{
     TogglePlay, Undo, setup_menus_and_keybindings,
 };
 use app::DawApp;
-use daw_host::{RackPluginHost, install_ctrl_c_handler};
+use daw_host::{RackPluginHost, install_ctrl_c_handler, run_scanner_cli};
 use gpui_kit::{
     component::{Theme, ThemeMode},
     *,
 };
 
 fn main() {
+    // Out-of-process plugin scanner mode: runs in a short-lived child process so
+    // unused third-party plugin binaries never dlopen into the main DAW process.
+    let args: Vec<String> = std::env::args().collect();
+    if args
+        .get(1)
+        .is_some_and(|a| a == "--scan-plugins" || a == "--scan-single")
+    {
+        std::process::exit(run_scanner_cli(&args[1..]));
+    }
+
     // Ensure Ctrl+C (SIGINT) in the terminal always terminates the app cleanly.
     install_ctrl_c_handler();
 
@@ -26,7 +36,7 @@ fn main() {
             Theme::change(ThemeMode::Dark, None, cx);
             setup_menus_and_keybindings(cx);
 
-            let host = Arc::new(RackPluginHost::new());
+            let host = Arc::new(RackPluginHost::with_current_exe());
             let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
