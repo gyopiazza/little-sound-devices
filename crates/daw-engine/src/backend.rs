@@ -2,7 +2,7 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, HostId, Stream, StreamConfig};
-use daw_core::{AudioBackend, AudioDeviceInfo};
+use daw_core::{AudioBackend, AudioConfig, AudioDeviceInfo, STANDARD_SAMPLE_RATES};
 
 /// Default pre-allocated scratch block size used when the host uses a dynamic buffer size.
 pub const DEFAULT_MAX_BLOCK_SIZE: usize = 4096;
@@ -23,6 +23,56 @@ impl CpalBackend {
         let config = device.default_output_config().ok()?;
         let name = device_display_name(&device);
         Some((name, config.sample_rate()))
+    }
+
+    /// Start an output stream honoring optional device name, sample rate, and fixed buffer size.
+    /// Returns `(stream, actual_sample_rate, max_block_size, resolved_device_name, applied_buffer_size)`.
+    pub fn start_output_stream_with_config<F>(
+        &self,
+        audio_cfg: &AudioConfig,
+        mut render_callback: F,
+    ) -> Result<(Stream, u32, usize, String, Option<u32>), String>
+    where
+        F: FnMut(&mut [f32], usize) + Send + 'static,
+    {
+        let (device, resolved_name) = self.find_output_device(audio_cfg.device_name.as_deref())?;
+        let default_cfg = device
+            .default_output_config()
+            .map_err(|e| format!("failed to query output config for '{resolved_name}': {e}"))?;
+
+        let sample_rate = audio_cfg.sample_rate.unwrap_or_else(|| default_cfg.sample_rate());
+        let channels = default_cfg.channels().max(1);
+        let requested_buf = audio_cfg.buffer_size.map(BufferSize::Fixed).unwrap_or(BufferSize::Default);
+
+        let ch_usize = channels as usize;
+        let config = StreamConfig {
+            channels,
+            sample_rate,
+            buffer_size: requested_buf,
+        };
+        let stream = device
+            .build_output_stream(
+                config,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    render_callback(data, ch_usize);
+                },
+                |err| {
+                    eprintln!("[daw-engine] audio stream error: {err}");
+                },
+                None,
+            )
+            .map_err(|e| format!("failed to build output stream on '{resolved_name}': {e}"))?;
+
+        stream
+            .play()
+            .map_err(|e| format!("failed to start output stream on '{resolved_name}': {e}"))?;
+
+        let max_block = audio_cfg
+            .buffer_size
+            .map(|b| (b as usize).max(DEFAULT_MAX_BLOCK_SIZE))
+            .unwrap_or(DEFAULT_MAX_BLOCK_SIZE);
+
+        Ok((stream, sample_rate, max_block, resolved_name, audio_cfg.buffer_size))
     }
 
     fn find_output_device(&self, device_name: Option<&str>) -> Result<(cpal::Device, String), String> {
@@ -64,6 +114,27 @@ fn host_display_name(id: HostId) -> String {
     id.name().to_string()
 }
 
+fn supported_rates_for_device(device: &cpal::Device, default_sr: u32) -> Vec<u32> {
+    let mut rates = Vec::new();
+    if let Ok(configs) = device.supported_output_configs() {
+        let ranges: Vec<(u32, u32)> = configs
+            .map(|c| (c.min_sample_rate(), c.max_sample_rate()))
+            .collect();
+        for &sr in STANDARD_SAMPLE_RATES {
+            if ranges.iter().any(|&(lo, hi)| sr >= lo && sr <= hi) {
+                rates.push(sr);
+            }
+        }
+    }
+    if rates.is_empty() {
+        rates.push(default_sr);
+    } else if !rates.contains(&default_sr) {
+        rates.push(default_sr);
+        rates.sort_unstable();
+    }
+    rates
+}
+
 impl AudioBackend for CpalBackend {
     type Stream = Stream;
     type Error = String;
@@ -90,6 +161,7 @@ impl AudioBackend for CpalBackend {
                     .default_output_config()
                     .map(|c| c.sample_rate())
                     .unwrap_or(48_000);
+                let supported_sample_rates = supported_rates_for_device(&dev, default_sample_rate);
                 let is_default =
                     host_id == default_host_id && default_dev_name.as_deref() == Some(name.as_str());
 
@@ -97,6 +169,7 @@ impl AudioBackend for CpalBackend {
                     name,
                     host_name: host_name.clone(),
                     default_sample_rate,
+                    supported_sample_rates,
                     is_default,
                 });
             }

@@ -193,13 +193,20 @@ impl TimelineViewport {
             return ScrollResult::Zoomed;
         }
         let delta = ev.delta.pixel_delta(px(20.0));
-        let dx: f32 = if ev.modifiers.shift {
-            -f32::from(delta.y) - f32::from(delta.x)
-        } else {
-            -f32::from(delta.x)
-        };
-        if dx.abs() > 0.1 {
-            self.scroll_x = (self.scroll_x + dx).max(0.0);
+        let raw_x = f32::from(delta.x);
+        let raw_y = f32::from(delta.y);
+        if ev.modifiers.shift {
+            let dx = -raw_y - raw_x;
+            if dx.abs() > 0.1 {
+                self.scroll_x = (self.scroll_x + dx).max(0.0);
+                return ScrollResult::Scrolled;
+            }
+            return ScrollResult::Ignored;
+        }
+        // Axis-lock: only treat as horizontal scroll when horizontal motion dominates
+        // vertical motion so trackpad swipes never drift diagonally.
+        if raw_x.abs() > raw_y.abs() && raw_x.abs() > 0.1 {
+            self.scroll_x = (self.scroll_x - raw_x).max(0.0);
             ScrollResult::Scrolled
         } else {
             ScrollResult::Ignored

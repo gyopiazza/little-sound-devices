@@ -50,6 +50,16 @@ pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
         .flex()
         .flex_col()
         .overflow_hidden()
+        // OS drag-and-drop for VST3 / CLAP / AU plugins directly onto the selected track
+        .drag_over::<ExternalPaths>(move |style, _, _, _| {
+            style
+                .border_2()
+                .border_color(rgb(p.accent))
+                .bg(rgb(0x232833))
+        })
+        .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
+            this.import_dropped_plugins(paths.paths().to_vec(), cx);
+        }))
         .context_menu(move |menu, window, cx| {
             let app_rescan = app_weak.clone();
             let menu = menu

@@ -6,15 +6,32 @@
 
 pub mod audio;
 pub mod engine;
+pub mod history;
 pub mod model;
 pub mod plugin;
+pub mod project_file;
+pub mod settings;
 pub mod time;
 
-pub use audio::{AudioBackend, AudioBuffer, AudioDeviceInfo, AudioProcessor, MidiEvent, MidiEventKind};
+pub use audio::{
+    AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MidiEvent,
+    MidiEventKind,
+};
 pub use engine::{EngineCommand, MeterLevel, MeterSnapshot, TrackRuntimeState, TransportSnapshot};
+pub use history::{FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
 pub use model::{
     AudioClip, Clip, ClipId, ClipKind, DeviceId, DeviceSlot, MidiClip, MidiNote, Project,
     SendLevel, Track, TrackColor, TrackId, TrackKind,
 };
-pub use plugin::{PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind};
-pub use time::{format_mm_ss_mmm, format_bars_beats, samples_to_beats, beats_to_samples};
+pub use plugin::{
+    PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginScanConfig,
+};
+pub use project_file::{
+    LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile,
+};
+pub use settings::{
+    DawSettings, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES, default_au_paths,
+    default_clap_paths, default_plugin_scan_config, default_vst3_paths, is_plugin_path,
+    latency_ms,
+};
+pub use time::{beats_to_samples, format_bars_beats, format_mm_ss_mmm, samples_to_beats};

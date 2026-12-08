@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use daw_core::{
-    AudioBackend, EngineCommand, MeterSnapshot, Project, Track, TrackRuntimeState,
-    TransportSnapshot,
+    AudioBackend, AudioConfig, AudioDeviceInfo, EngineCommand, MeterSnapshot, Project, Track,
+    TrackRuntimeState, TransportSnapshot,
 };
 
 use crate::backend::{CpalBackend, DEFAULT_MAX_BLOCK_SIZE};
@@ -23,54 +23,74 @@ pub struct AudioEngine {
     transport: Arc<SharedTransport>,
     sample_rate: u32,
     max_block_size: usize,
+    buffer_size: Option<u32>,
     device_name: String,
 }
 
 impl AudioEngine {
+    /// List available audio output devices across all enabled CPAL hosts.
+    pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
+        CpalBackend::new().list_output_devices()
+    }
+
     /// Start the audio engine on the default output device, falling back gracefully
     /// to offline/headless mode if no audio output device is available.
     pub fn start(sample_rate_hint: Option<u32>) -> Result<Self, String> {
-        let backend = CpalBackend::new();
-        let fallback_sr = sample_rate_hint.unwrap_or(48_000).max(1);
-
-        if let Some((probed_name, probed_sr)) = backend.probe_default_output() {
-            let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(CMD_QUEUE_CAPACITY);
-            let (drop_tx, drop_rx) = rtrb::RingBuffer::new(DROP_QUEUE_CAPACITY);
-            let (meter_tx, meter_rx) = create_meter_triple_buffer();
-            let transport = Arc::new(SharedTransport::new(probed_sr, 120.0));
-
-            let mut graph = AudioGraph::new(
-                probed_sr,
-                DEFAULT_MAX_BLOCK_SIZE,
-                cmd_rx,
-                drop_tx,
-                meter_tx,
-                transport.clone(),
-            );
-
-            match backend.start_output_stream(None, move |data, channels| {
-                graph.process_block(data, channels);
-            }) {
-                Ok((stream, actual_sr, max_block_size)) => {
-                    return Ok(Self {
-                        _stream: Some(stream),
-                        offline_graph: None,
-                        cmd_tx,
-                        drop_rx,
-                        meter_rx,
-                        transport,
-                        sample_rate: actual_sr,
-                        max_block_size,
-                        device_name: probed_name,
-                    });
-                }
-                Err(_) => {
-                    // Fall through to offline/headless mode below.
-                }
-            }
+        let cfg = AudioConfig {
+            device_name: None,
+            sample_rate: sample_rate_hint,
+            buffer_size: None,
+        };
+        match Self::start_with_config(&cfg) {
+            Ok(engine) => Ok(engine),
+            Err(_) => Ok(Self::start_offline(sample_rate_hint.unwrap_or(48_000).max(1), 512)),
         }
+    }
 
-        Ok(Self::start_offline(fallback_sr, 512))
+    /// Start the audio engine with explicit device / sample rate / buffer size settings.
+    pub fn start_with_config(audio_cfg: &AudioConfig) -> Result<Self, String> {
+        let backend = CpalBackend::new();
+        let initial_sr = audio_cfg
+            .sample_rate
+            .or_else(|| backend.probe_default_output().map(|(_, sr)| sr))
+            .unwrap_or(48_000)
+            .max(1);
+        let initial_max_block = audio_cfg
+            .buffer_size
+            .map(|b| (b as usize).max(DEFAULT_MAX_BLOCK_SIZE))
+            .unwrap_or(DEFAULT_MAX_BLOCK_SIZE);
+
+        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(CMD_QUEUE_CAPACITY);
+        let (drop_tx, drop_rx) = rtrb::RingBuffer::new(DROP_QUEUE_CAPACITY);
+        let (meter_tx, meter_rx) = create_meter_triple_buffer();
+        let transport = Arc::new(SharedTransport::new(initial_sr, 120.0));
+
+        let mut graph = AudioGraph::new(
+            initial_sr,
+            initial_max_block,
+            cmd_rx,
+            drop_tx,
+            meter_tx,
+            transport.clone(),
+        );
+
+        let (stream, actual_sr, max_block_size, resolved_name, applied_buf) =
+            backend.start_output_stream_with_config(audio_cfg, move |data, channels| {
+                graph.process_block(data, channels);
+            })?;
+
+        Ok(Self {
+            _stream: Some(stream),
+            offline_graph: None,
+            cmd_tx,
+            drop_rx,
+            meter_rx,
+            transport,
+            sample_rate: actual_sr,
+            max_block_size,
+            buffer_size: applied_buf,
+            device_name: resolved_name,
+        })
     }
 
     /// Start the engine in deterministic offline/headless mode (no hardware audio stream).
@@ -92,6 +112,7 @@ impl AudioEngine {
             transport,
             sample_rate: sr,
             max_block_size: block,
+            buffer_size: Some(block as u32),
             device_name: "Offline (Headless)".to_string(),
         }
     }
@@ -133,6 +154,11 @@ impl AudioEngine {
     #[inline]
     pub fn max_block_size(&self) -> usize {
         self.max_block_size
+    }
+
+    #[inline]
+    pub fn buffer_size(&self) -> Option<u32> {
+        self.buffer_size
     }
 
     #[inline]

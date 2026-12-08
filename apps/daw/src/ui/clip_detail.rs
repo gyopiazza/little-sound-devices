@@ -7,6 +7,7 @@
 //!   progressive zoom (`+`/`-` or `Ctrl/Cmd + scroll`), and pan (`Ctrl+Alt` / `Cmd+Option + drag`).
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use daw_core::{AudioClip, Clip, ClipKind, MidiClip, MidiNote, PluginHost, TrackColor, TrackId};
@@ -108,7 +109,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
     let scroll_x = app.detail_view.scroll_x;
     let view_w = app.detail_view.width();
     let snap_beats = app.detail_snap_beats;
-    let selected_note_idx = app.selected_note_idx;
+    let selected_note_indices = &app.selected_note_indices;
     let is_midi = matches!(clip.kind, ClipKind::Midi(_));
     let is_panning = matches!(
         app.drag_state,
@@ -157,10 +158,11 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
             scroll_x,
             view_w,
             snap_beats,
-            selected_note_idx,
+            selected_note_indices,
             rel_playhead_beat,
             &app.detail_view.vscroll,
             view_bounds_cell,
+            app.detail_vscroll_bounds.clone(),
             cx,
         )
         .into_any_element(),
@@ -655,10 +657,11 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     scroll_x: f32,
     view_w: f32,
     snap_beats: f64,
-    selected_note_idx: Option<usize>,
+    selected_note_indices: &BTreeSet<usize>,
     rel_playhead_beat: Option<f64>,
     vscroll_handle: &ScrollHandle,
     view_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    vscroll_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
@@ -721,7 +724,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
         if note.pitch < MIN_PITCH || note.pitch > MAX_PITCH {
             continue;
         }
-        let is_sel = selected_note_idx == Some(idx);
+        let is_sel = selected_note_indices.contains(&idx);
         let x = (note.start_beat as f32) * px_per_beat - scroll_x;
         let w = ((note.duration_beats as f32) * px_per_beat).max(10.0);
         if x + w < -20.0 || x > view_w + 40.0 {
@@ -740,18 +743,14 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                 .h(px(PIANO_ROW_H - 2.0))
                 .rounded(px(2.0))
                 .bg(track_rgb(clip_color))
-                .border_1()
-                .border_color(if is_sel {
-                    rgb(0xFFFFFF)
-                } else {
-                    rgb(0x141619)
-                })
+                .when(is_sel, |el| el.border_2().border_color(rgb(0xFFFFFF)))
+                .when(!is_sel, |el| el.border_1().border_color(rgb(0x141619)))
                 .cursor_grab()
                 .overflow_hidden()
                 .flex()
                 .items_center()
                 .pl(px(3.0))
-                // Left-click drag moves note (or pans if Ctrl+Alt / Cmd+Option held)
+                // Left-click selects (Shift+Click toggles multi-select); drag moves selected notes
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -761,7 +760,37 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                             this.start_pan(ActivePanel::ClipDetail, ev.position, true, cx);
                             return;
                         }
-                        this.selected_note_idx = Some(idx);
+                        if ev.modifiers.shift {
+                            if this.selected_note_indices.contains(&idx) {
+                                this.selected_note_indices.remove(&idx);
+                            } else {
+                                this.selected_note_indices.insert(idx);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if !this.selected_note_indices.contains(&idx) {
+                            this.selected_note_indices.clear();
+                            this.selected_note_indices.insert(idx);
+                        }
+                        this.snapshot_selected_notes_for_drag(track_id, clip_id);
+                        let sel_indices: Vec<usize> =
+                            this.selected_note_indices.iter().copied().collect();
+                        let label = if sel_indices.len() > 1 {
+                            "Move MIDI Notes"
+                        } else {
+                            "Move MIDI Note"
+                        };
+                        this.begin_drag_undo(
+                            label,
+                            daw_core::FocusTarget::MidiNote {
+                                track_id,
+                                clip_id,
+                                pitch: note.pitch,
+                                start_beat: note.start_beat,
+                                note_indices: sel_indices,
+                            },
+                        );
                         this.drag_state = Some(DragState::MoveMidiNote {
                             track_id,
                             clip_id,
@@ -771,6 +800,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                             orig_duration_beats: note.duration_beats,
                             start_x: ev.position.x,
                             start_y: ev.position.y,
+                            has_dragged: false,
                         });
                         cx.notify();
                     }),
@@ -812,7 +842,28 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                     this.start_pan(ActivePanel::ClipDetail, ev.position, true, cx);
                                     return;
                                 }
-                                this.selected_note_idx = Some(idx);
+                                if !this.selected_note_indices.contains(&idx) {
+                                    this.selected_note_indices.clear();
+                                    this.selected_note_indices.insert(idx);
+                                }
+                                this.snapshot_selected_notes_for_drag(track_id, clip_id);
+                                let sel_indices: Vec<usize> =
+                                    this.selected_note_indices.iter().copied().collect();
+                                let label = if sel_indices.len() > 1 {
+                                    "Resize MIDI Notes"
+                                } else {
+                                    "Resize MIDI Note"
+                                };
+                                this.begin_drag_undo(
+                                    label,
+                                    daw_core::FocusTarget::MidiNote {
+                                        track_id,
+                                        clip_id,
+                                        pitch: note.pitch,
+                                        start_beat: note.start_beat,
+                                        note_indices: sel_indices,
+                                    },
+                                );
                                 this.drag_state = Some(DragState::ResizeMidiNote {
                                     track_id,
                                     clip_id,
@@ -821,6 +872,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                     orig_start_beat: note.start_beat,
                                     orig_duration_beats: note.duration_beats,
                                     start_x: ev.position.x,
+                                    has_dragged: false,
                                 });
                                 cx.notify();
                             }),
@@ -864,18 +916,36 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     }
 
     div()
-        .id("clip-detail-piano-roll-vscroll")
-        .track_scroll(vscroll_handle)
+        .relative()
         .flex_1()
         .w_full()
-        .overflow_y_scroll()
-        .bg(rgb(0x181A1F))
+        .overflow_hidden()
+        .child(
+            canvas(
+                move |bounds, _w, _cx| {
+                    vscroll_bounds_cell.set(bounds);
+                },
+                |_bounds, _, _w, _cx| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
         .child(
             div()
-                .w_full()
-                .h(px(total_h))
-                .flex()
-                .flex_row()
+                .id("clip-detail-piano-roll-vscroll")
+                .track_scroll(vscroll_handle)
+                .size_full()
+                .overflow_y_scroll()
+                .bg(rgb(0x181A1F))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(total_h))
+                        .flex()
+                        .flex_row()
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                            this.handle_viewport_scroll(ActivePanel::ClipDetail, ev, cx);
+                        }))
                 // Left piano keys column
                 .child(
                     div()
@@ -961,6 +1031,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                         // Primary editable notes
                         .children(note_els),
                 ),
+        ),
         )
 }
 

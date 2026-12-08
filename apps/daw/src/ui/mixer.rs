@@ -84,6 +84,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         .child(
             div()
                 .id("mixer-tracks-scroll")
+                .track_scroll(&app.mixer_hscroll)
                 .flex_1()
                 .h_full()
                 .overflow_x_scroll()

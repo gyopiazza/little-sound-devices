@@ -3,10 +3,12 @@
 mod editor;
 mod host;
 mod instance;
+pub mod platform;
 mod processor;
 
 pub use host::{HostError, RackPluginHost};
 pub use instance::RackPluginInstance;
+pub use platform::{SpacebarMonitor, install_ctrl_c_handler};
 pub use processor::RackAudioProcessor;
 
 #[cfg(test)]

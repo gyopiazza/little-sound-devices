@@ -1,29 +1,38 @@
-//! Root `DawApp<H>` entity: coordinates `Project` state, lock-free `AudioEngine`,
+//! Root `DawApp<H>` entity: coordinates `Project` state, global `UndoHistory`,
+//! persistent `DawSettings`, `.sonomori` save/load, lock-free `AudioEngine`,
 //! generic `PluginHost` scanning/hosting, vsync-locked smooth playback animation
 //! (0% idle CPU when stopped), keyboard shortcuts, and smooth drag interactions.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use daw_core::{
-    AudioClip, ClipId, ClipKind, DeviceId, EngineCommand, MeterLevel, MeterSnapshot, MidiClip,
-    MidiNote, PluginDescriptor, PluginHost, PluginInstance as _, Project, TrackId, TrackKind,
-    TransportSnapshot, beats_to_samples, samples_to_beats,
+    AudioClip, AudioDeviceInfo, ClipId, ClipKind, DawSettings, DeviceId, EngineCommand,
+    FocusTarget, MeterLevel, MeterSnapshot, MidiClip, MidiNote, PROJECT_FILE_EXTENSION,
+    PluginDescriptor, PluginHost, PluginInstance as _, Project, ProjectFile, TrackId, TrackKind,
+    TransportSnapshot, UndoHistory, beats_to_samples, default_plugin_scan_config, is_plugin_path,
+    samples_to_beats,
 };
 use daw_engine::{AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file};
+use daw_host::SpacebarMonitor;
 use daw_ui::{PanSession, PlayheadClock, ScrollResult, StudioPalette, TimelineViewport};
 use gpui_kit::{
     component::resizable::{resizable_panel, v_resizable},
+    prelude::FluentBuilder,
     *,
 };
 
 use crate::ui::{
-    arrangement::render_arrangement_panel,
+    arrangement::{TRACK_ROW_H, render_arrangement_panel},
     clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H, render_clip_detail_panel},
     devices::render_devices_panel,
+    dialogs::render_unsaved_changes_dialog,
     mixer::render_mixer_panel,
+    settings::render_settings_panel,
     transport::render_transport_bar,
     widgets::MAX_VOLUME,
 };
@@ -33,6 +42,29 @@ use crate::ui::{
 pub enum ActivePanel {
     Arrangement,
     ClipDetail,
+}
+
+/// Active tab inside the Settings modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Audio,
+    Plugins,
+}
+
+/// Plugin format folder list identifier for Settings mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginPathKind {
+    Vst3 = 1,
+    Clap = 2,
+    Au = 3,
+}
+
+/// Action deferred while waiting for the user to respond to the Unsaved Changes dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingUnsavedAction {
+    Quit,
+    NewSong,
+    OpenSong,
 }
 
 /// Active pointer-drag gesture tracked at the root level so dragging remains
@@ -91,6 +123,7 @@ pub enum DragState {
         orig_duration_beats: f64,
         start_x: Pixels,
         start_y: Pixels,
+        has_dragged: bool,
     },
     ResizeMidiNote {
         track_id: TrackId,
@@ -100,6 +133,7 @@ pub enum DragState {
         orig_start_beat: f64,
         orig_duration_beats: f64,
         start_x: Pixels,
+        has_dragged: bool,
     },
     PanViewport {
         panel: ActivePanel,
@@ -114,6 +148,15 @@ pub enum DragState {
 pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub focus_handle: FocusHandle,
     pub project: Project,
+    pub project_path: Option<PathBuf>,
+    pub history: UndoHistory,
+    pending_drag_undo: Option<(String, Project, FocusTarget)>,
+    pub settings: DawSettings,
+    pub audio_devices: Vec<AudioDeviceInfo>,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub pending_unsaved_action: Option<PendingUnsavedAction>,
+    force_quit: bool,
     pub engine: Option<AudioEngine>,
     pub device_name: String,
     pub host: Arc<H>,
@@ -126,13 +169,19 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub meters: MeterSnapshot,
     pub active_panel: ActivePanel,
     pub arrangement_view: TimelineViewport,
+    pub arrangement_tracks_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub detail_view: TimelineViewport,
+    pub detail_vscroll_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub mixer_hscroll: ScrollHandle,
     pub detail_snap_beats: f64,
-    pub selected_note_idx: Option<usize>,
+    pub selected_note_indices: BTreeSet<usize>,
+    pub drag_orig_notes: Vec<(usize, MidiNote)>,
     pub status_message: Option<String>,
     pub drag_state: Option<DragState>,
     next_frame_scheduled: bool,
     last_playback_frame: Instant,
+    last_window_title: String,
+    _spacebar_monitor: Option<SpacebarMonitor>,
 }
 
 impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
@@ -140,20 +189,25 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let (mut engine, sample_rate, device_name, status_message) = match AudioEngine::start(None)
-        {
-            Ok(eng) => {
-                let sr = eng.sample_rate();
-                let name = eng.device_name().to_string();
-                (Some(eng), sr, name, None)
-            }
-            Err(err) => (
-                None,
-                48_000,
-                "No Audio Device".to_string(),
-                Some(format!("Audio init failed: {err}")),
-            ),
-        };
+        let settings = DawSettings::load_default();
+        let audio_devices = AudioEngine::list_output_devices();
+
+        let (mut engine, sample_rate, device_name, status_message) =
+            match AudioEngine::start_with_config(&settings.audio)
+                .or_else(|_| AudioEngine::start(settings.audio.sample_rate))
+            {
+                Ok(eng) => {
+                    let sr = eng.sample_rate();
+                    let name = eng.device_name().to_string();
+                    (Some(eng), sr, name, None)
+                }
+                Err(err) => (
+                    None,
+                    48_000,
+                    "No Audio Device".to_string(),
+                    Some(format!("Audio init failed: {err}")),
+                ),
+            };
 
         let project = Project::new_default(sample_rate);
         if let Some(ref mut eng) = engine {
@@ -167,9 +221,32 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             bpm: project.bpm,
         };
 
+        // Event-driven macOS Spacebar monitor for hosted plugin editor windows (0% idle CPU).
+        let (space_tx, space_rx) = async_channel::bounded::<()>(4);
+        let spacebar_monitor = Some(SpacebarMonitor::attach(move || {
+            let _ = space_tx.try_send(());
+        }));
+        cx.spawn(async move |this, cx| {
+            while space_rx.recv().await.is_ok() {
+                let _ = this.update(cx, |app, cx| {
+                    app.toggle_play(cx);
+                });
+            }
+        })
+        .detach();
+
         let mut app = Self {
             focus_handle,
             project,
+            project_path: None,
+            history: UndoHistory::new(),
+            pending_drag_undo: None,
+            settings,
+            audio_devices,
+            settings_open: false,
+            settings_tab: SettingsTab::Audio,
+            pending_unsaved_action: None,
+            force_quit: false,
             engine,
             device_name,
             host,
@@ -182,18 +259,778 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             meters: MeterSnapshot::default(),
             active_panel: ActivePanel::Arrangement,
             arrangement_view: TimelineViewport::new(36.0, 8.0, 320.0),
+            arrangement_tracks_bounds: Rc::new(Cell::new(Bounds::default())),
             detail_view: TimelineViewport::new(64.0, 16.0, 480.0),
+            detail_vscroll_bounds: Rc::new(Cell::new(Bounds::default())),
+            mixer_hscroll: ScrollHandle::new(),
             detail_snap_beats: 0.25,
-            selected_note_idx: None,
+            selected_note_indices: BTreeSet::new(),
+            drag_orig_notes: Vec::new(),
             status_message,
             drag_state: None,
             next_frame_scheduled: false,
             last_playback_frame: Instant::now(),
+            last_window_title: String::new(),
+            _spacebar_monitor: spacebar_monitor,
         };
 
         // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
         app.rescan_plugins(cx);
         app
+    }
+
+    fn compute_window_title(&self) -> String {
+        let dirty = if self.history.is_dirty() { " •" } else { "" };
+        format!("Sonomori DAW — {}{}", self.project.name, dirty)
+    }
+
+    fn sync_window_title(&mut self, window: &mut Window) {
+        let title = self.compute_window_title();
+        if title != self.last_window_title {
+            window.set_window_title(&title);
+            self.last_window_title = title;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Undo / Redo & Automatic View Switching / Scrolling
+    // -------------------------------------------------------------------------
+
+    pub fn begin_drag_undo(&mut self, label: impl Into<String>, focus_before: FocusTarget) {
+        self.pending_drag_undo = Some((label.into(), self.project.clone(), focus_before));
+    }
+
+    fn record_undo(
+        &mut self,
+        label: impl Into<String>,
+        before: Project,
+        focus_before: FocusTarget,
+        focus_after: FocusTarget,
+        dev_before: HashMap<DeviceId, Vec<u8>>,
+        dev_after: HashMap<DeviceId, Vec<u8>>,
+    ) {
+        self.history.push(
+            label,
+            before,
+            self.project.clone(),
+            focus_before,
+            focus_after,
+            dev_before,
+            dev_after,
+        );
+    }
+
+    fn capture_device_states(&self, device_ids: &[DeviceId]) -> HashMap<DeviceId, Vec<u8>> {
+        let mut out = HashMap::new();
+        for &id in device_ids {
+            if let Some(inst) = self.plugin_instances.get(&id) {
+                if let Ok(bytes) = inst.save_state() {
+                    if !bytes.is_empty() {
+                        out.insert(id, bytes);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn capture_all_device_states(&self) -> HashMap<DeviceId, Vec<u8>> {
+        let ids: Vec<DeviceId> = self.plugin_instances.keys().copied().collect();
+        self.capture_device_states(&ids)
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        let Some(restore) = self.history.undo() else {
+            return;
+        };
+        let label = restore.label.clone();
+        self.apply_restored_project(restore.project, &restore.device_states);
+        self.reveal_focus_target(&restore.focus);
+        self.status_message = Some(format!("Undid: {label}"));
+        cx.notify();
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        let Some(restore) = self.history.redo() else {
+            return;
+        };
+        let label = restore.label.clone();
+        self.apply_restored_project(restore.project, &restore.device_states);
+        self.reveal_focus_target(&restore.focus);
+        self.status_message = Some(format!("Redid: {label}"));
+        cx.notify();
+    }
+
+    /// Replace `self.project`, reconcile live hosted plugin instances with the new
+    /// device chains, and sync the audio engine.
+    fn apply_restored_project(
+        &mut self,
+        new_project: Project,
+        device_states: &HashMap<DeviceId, Vec<u8>>,
+    ) {
+        // Build set of desired (track_id, device_id) pairs in the restored project.
+        let mut desired_ids = HashSet::new();
+        let all_tracks = new_project
+            .tracks
+            .iter()
+            .chain(new_project.returns.iter())
+            .chain(std::iter::once(&new_project.master));
+        for track in all_tracks {
+            for dev in &track.devices {
+                desired_ids.insert(dev.id);
+            }
+        }
+
+        // Remove any live plugin instances no longer present in the restored project.
+        let to_remove: Vec<DeviceId> = self
+            .plugin_instances
+            .keys()
+            .copied()
+            .filter(|id| !desired_ids.contains(id))
+            .collect();
+        for dev_id in to_remove {
+            if let Some(tid) = self.find_device_track_in(&self.project, dev_id) {
+                if let Some(ref mut eng) = self.engine {
+                    eng.send(EngineCommand::RemoveDevice {
+                        track_id: tid,
+                        device_id: dev_id,
+                    });
+                }
+            }
+            if let Some(mut inst) = self.plugin_instances.remove(&dev_id) {
+                inst.close_editor();
+            }
+        }
+
+        self.project = new_project;
+        self.transport.bpm = self.project.bpm;
+        self.selected_note_indices.clear();
+        self.sync_engine();
+
+        // Instantiate any devices present in the restored project that aren't live yet,
+        // and sync bypass flags for all devices.
+        let sr = self
+            .engine
+            .as_ref()
+            .map(|e| e.sample_rate() as f64)
+            .unwrap_or(self.project.sample_rate as f64);
+        let max_block = self
+            .engine
+            .as_ref()
+            .map(|e| e.max_block_size())
+            .unwrap_or(512);
+
+        let device_specs: Vec<(TrackId, daw_core::DeviceSlot)> = self
+            .project
+            .tracks
+            .iter()
+            .chain(self.project.returns.iter())
+            .chain(std::iter::once(&self.project.master))
+            .flat_map(|t| t.devices.iter().cloned().map(move |d| (t.id, d)))
+            .collect();
+
+        for (track_id, slot) in device_specs {
+            if !self.plugin_instances.contains_key(&slot.id) {
+                if let Ok(mut inst) = self.host.instantiate(&slot.descriptor, sr, max_block) {
+                    if let Some(bytes) = device_states.get(&slot.id) {
+                        let _ = inst.load_state(bytes);
+                    }
+                    if let (Some(eng), Some(proc)) = (self.engine.as_mut(), inst.take_processor()) {
+                        eng.send(EngineCommand::InsertDevice {
+                            track_id,
+                            device_id: slot.id,
+                            processor: proc,
+                        });
+                    }
+                    self.plugin_instances.insert(slot.id, inst);
+                }
+            }
+            if let Some(ref mut eng) = self.engine {
+                eng.send(EngineCommand::SetDeviceBypass {
+                    track_id,
+                    device_id: slot.id,
+                    bypassed: slot.bypassed,
+                });
+            }
+        }
+    }
+
+    fn find_device_track_in(&self, project: &Project, device_id: DeviceId) -> Option<TrackId> {
+        project
+            .tracks
+            .iter()
+            .chain(project.returns.iter())
+            .chain(std::iter::once(&project.master))
+            .find(|t| t.devices.iter().any(|d| d.id == device_id))
+            .map(|t| t.id)
+    }
+
+    /// Switch selection and scroll Arrangement, Clip Detail, and Mixer to reveal `target`.
+    fn reveal_focus_target(&mut self, target: &FocusTarget) {
+        match target {
+            FocusTarget::Global => {}
+            &FocusTarget::Track { track_id } | &FocusTarget::Device { track_id, .. } => {
+                if self.project.track(track_id).is_some() {
+                    self.project.selected_track = track_id;
+                    self.scroll_arrangement_to_track(track_id);
+                    self.scroll_mixer_to_track(track_id);
+                }
+            }
+            &FocusTarget::Clip {
+                track_id,
+                clip_id,
+                start_beat,
+            } => {
+                let switched_clip = self.project.selected_clip != Some((track_id, clip_id));
+                if self.project.track(track_id).is_some() {
+                    self.project.selected_track = track_id;
+                    self.scroll_arrangement_to_track(track_id);
+                    self.scroll_mixer_to_track(track_id);
+                }
+                if let Some(clip) = self.project.clip(track_id, clip_id).cloned() {
+                    self.project.selected_clip = Some((track_id, clip_id));
+                    self.scroll_arrangement_to_beat(clip.start_beat, clip.length_beats);
+                    if switched_clip {
+                        self.detail_view.scroll_x = 0.0;
+                        self.center_piano_roll_on_clip(track_id, clip_id);
+                    }
+                } else {
+                    self.scroll_arrangement_to_beat(start_beat, 4.0);
+                }
+            }
+            FocusTarget::MidiNote {
+                track_id,
+                clip_id,
+                pitch,
+                start_beat,
+                note_indices,
+            } => {
+                let track_id = *track_id;
+                let clip_id = *clip_id;
+                let pitch = *pitch;
+                let start_beat = *start_beat;
+                let switched_clip = self.project.selected_clip != Some((track_id, clip_id));
+
+                if self.project.track(track_id).is_some() {
+                    self.project.selected_track = track_id;
+                    self.scroll_arrangement_to_track(track_id);
+                    self.scroll_mixer_to_track(track_id);
+                }
+                if let Some(clip) = self.project.clip(track_id, clip_id).cloned() {
+                    self.project.selected_clip = Some((track_id, clip_id));
+                    self.active_panel = ActivePanel::ClipDetail;
+                    self.scroll_arrangement_to_beat(clip.start_beat, clip.length_beats);
+
+                    // Highlight the undone/redone notes as selected so the user can
+                    // immediately see which notes were affected.
+                    self.selected_note_indices.clear();
+                    if let ClipKind::Midi(ref midi) = clip.kind {
+                        for &idx in note_indices {
+                            if idx < midi.notes.len() {
+                                self.selected_note_indices.insert(idx);
+                            }
+                        }
+                    }
+
+                    // Only scroll the piano roll if the note is actually outside the
+                    // current viewport (or if we just switched from a different clip).
+                    self.scroll_detail_to_note_if_needed(pitch, start_beat, switched_clip);
+                }
+            }
+        }
+    }
+
+    fn scroll_arrangement_to_track(&mut self, track_id: TrackId) {
+        let Some(idx) = self.project.tracks.iter().position(|t| t.id == track_id) else {
+            return;
+        };
+        let row_top = (idx as f32) * TRACK_ROW_H;
+        let row_bottom = row_top + TRACK_ROW_H;
+        let view_h = f32::from(self.arrangement_tracks_bounds.get().size.height).max(TRACK_ROW_H * 2.0);
+        // GPUI ScrollHandle offset.y is <= 0.0 (negative when scrolled down).
+        let current_top = -f32::from(self.arrangement_view.vscroll.offset().y);
+        let current_bottom = current_top + view_h;
+
+        if row_top < current_top || row_bottom > current_bottom {
+            let target_top = (row_top - (view_h - TRACK_ROW_H) * 0.5).max(0.0);
+            self.arrangement_view
+                .vscroll
+                .set_offset(point(px(0.0), px(-target_top)));
+        }
+    }
+
+    fn scroll_arrangement_to_beat(&mut self, start_beat: f64, length_beats: f64) {
+        let ppb = self.arrangement_view.px_per_beat.max(1.0);
+        let view_w = self.arrangement_view.width();
+        let clip_left = (start_beat as f32) * ppb;
+        let clip_right = ((start_beat + length_beats.max(1.0)) as f32) * ppb;
+        let vis_left = self.arrangement_view.scroll_x;
+        let vis_right = vis_left + view_w;
+
+        if clip_right < vis_left + 24.0 || clip_left > vis_right - 24.0 {
+            let center = (clip_left + clip_right) * 0.5;
+            self.arrangement_view.scroll_x = (center - view_w * 0.5).max(0.0);
+        }
+    }
+
+    fn scroll_detail_to_note_if_needed(&mut self, pitch: u8, start_beat: f64, force_center: bool) {
+        let row = (MAX_PITCH.saturating_sub(pitch.clamp(MIN_PITCH, MAX_PITCH))) as f32;
+        let row_top = row * PIANO_ROW_H;
+        let row_bottom = row_top + PIANO_ROW_H;
+        let view_h = f32::from(self.detail_vscroll_bounds.get().size.height).max(PIANO_ROW_H * 6.0);
+        let current_top = -f32::from(self.detail_view.vscroll.offset().y);
+        let current_bottom = current_top + view_h;
+
+        if force_center || row_top < current_top + PIANO_ROW_H || row_bottom > current_bottom - PIANO_ROW_H {
+            let target_y = (row_top - (view_h - PIANO_ROW_H) * 0.5).max(0.0);
+            self.detail_view
+                .vscroll
+                .set_offset(point(px(0.0), px(-target_y)));
+        }
+
+        let ppb = self.detail_view.px_per_beat.max(1.0);
+        let view_w = self.detail_view.width();
+        let note_x = (start_beat as f32) * ppb;
+        let vis_left = self.detail_view.scroll_x;
+        let vis_right = vis_left + view_w;
+        if force_center || note_x < vis_left + 16.0 || note_x > vis_right - 24.0 {
+            self.detail_view.scroll_x = (note_x - view_w * 0.35).max(0.0);
+        }
+    }
+
+    fn scroll_mixer_to_track(&mut self, track_id: TrackId) {
+        let Some(idx) = self.project.tracks.iter().position(|t| t.id == track_id) else {
+            return;
+        };
+        let strip_w = 83.0f32;
+        let target_x = ((idx as f32) * strip_w - strip_w).max(0.0);
+        self.mixer_hscroll
+            .set_offset(point(px(-target_x), px(0.0)));
+    }
+
+    // -------------------------------------------------------------------------
+    // File Operations (New / Open / Save / Save As) & Quit Guard
+    // -------------------------------------------------------------------------
+
+    pub fn request_new_song(&mut self, cx: &mut Context<Self>) {
+        if self.history.is_dirty() {
+            self.pending_unsaved_action = Some(PendingUnsavedAction::NewSong);
+            cx.notify();
+        } else {
+            self.reset_to_new_song_state(cx);
+        }
+    }
+
+    pub fn request_open_song(&mut self, cx: &mut Context<Self>) {
+        if self.history.is_dirty() {
+            self.pending_unsaved_action = Some(PendingUnsavedAction::OpenSong);
+            cx.notify();
+        } else {
+            self.open_song_dialog(cx);
+        }
+    }
+
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.force_quit || !self.history.is_dirty() {
+            self.shutdown_and_quit(cx);
+        } else {
+            self.pending_unsaved_action = Some(PendingUnsavedAction::Quit);
+            cx.notify();
+        }
+    }
+
+    pub fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.force_quit || !self.history.is_dirty() {
+            self.cleanup_before_exit();
+            cx.quit();
+            true
+        } else {
+            self.pending_unsaved_action = Some(PendingUnsavedAction::Quit);
+            self.sync_window_title(window);
+            cx.notify();
+            false
+        }
+    }
+
+    pub fn cancel_pending_unsaved_action(&mut self, cx: &mut Context<Self>) {
+        self.pending_unsaved_action = None;
+        cx.notify();
+    }
+
+    pub fn confirm_discard_and_proceed(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.pending_unsaved_action.take() else {
+            return;
+        };
+        match action {
+            PendingUnsavedAction::Quit => self.shutdown_and_quit(cx),
+            PendingUnsavedAction::NewSong => self.reset_to_new_song_state(cx),
+            PendingUnsavedAction::OpenSong => self.open_song_dialog(cx),
+        }
+    }
+
+    pub fn confirm_save_and_proceed(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.pending_unsaved_action.take() else {
+            return;
+        };
+        if let Some(path) = self.project_path.clone() {
+            if self.write_project_to_path(path, cx) {
+                self.proceed_after_save(action, cx);
+            }
+        } else {
+            self.save_project_as_then(Some(action), cx);
+        }
+    }
+
+    fn proceed_after_save(&mut self, action: PendingUnsavedAction, cx: &mut Context<Self>) {
+        match action {
+            PendingUnsavedAction::Quit => self.shutdown_and_quit(cx),
+            PendingUnsavedAction::NewSong => self.reset_to_new_song_state(cx),
+            PendingUnsavedAction::OpenSong => self.open_song_dialog(cx),
+        }
+    }
+
+    fn cleanup_before_exit(&mut self) {
+        self.transport.is_playing = false;
+        for (_, mut inst) in self.plugin_instances.drain() {
+            inst.close_editor();
+        }
+        self.engine = None;
+    }
+
+    fn shutdown_and_quit(&mut self, cx: &mut Context<Self>) {
+        self.force_quit = true;
+        self.cleanup_before_exit();
+        cx.quit();
+    }
+
+    pub fn save_project(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.project_path.clone() {
+            self.write_project_to_path(path, cx);
+        } else {
+            self.save_project_as_then(None, cx);
+        }
+    }
+
+    pub fn save_project_as(&mut self, cx: &mut Context<Self>) {
+        self.save_project_as_then(None, cx);
+    }
+
+    fn save_project_as_then(
+        &mut self,
+        follow_up: Option<PendingUnsavedAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let suggested = format!("{}.{}", self.project.name, PROJECT_FILE_EXTENSION);
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter("Sonomori Song", &[PROJECT_FILE_EXTENSION])
+                        .set_file_name(&suggested)
+                        .save_file()
+                })
+                .await;
+
+            if let Some(mut path) = picked {
+                if path.extension().is_none() {
+                    path.set_extension(PROJECT_FILE_EXTENSION);
+                }
+                let _ = this.update(cx, |app, cx| {
+                    let states = app.capture_all_device_states();
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        app.project.name = stem.to_string();
+                    }
+                    let pf = ProjectFile::from_project(&app.project, &states);
+                    match pf.save_to_path(&path) {
+                        Ok(()) => {
+                            app.project_path = Some(path.clone());
+                            app.history.mark_saved();
+                            app.status_message = Some(format!("Saved {}", app.project.name));
+                            if let Some(act) = follow_up {
+                                match act {
+                                    PendingUnsavedAction::Quit => app.shutdown_and_quit(cx),
+                                    PendingUnsavedAction::NewSong => {
+                                        app.reset_to_new_song_state(cx);
+                                    }
+                                    PendingUnsavedAction::OpenSong => {
+                                        app.open_song_dialog(cx);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            app.status_message = Some(format!("Save failed: {err}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn write_project_to_path(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        let states = self.capture_all_device_states();
+        let pf = ProjectFile::from_project(&self.project, &states);
+        match pf.save_to_path(&path) {
+            Ok(()) => {
+                self.project_path = Some(path);
+                self.history.mark_saved();
+                self.status_message = Some(format!("Saved {}", self.project.name));
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Save failed: {err}"));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn reset_to_new_song_state(&mut self, cx: &mut Context<Self>) {
+        self.stop_and_rewind(cx);
+        for (_, mut inst) in self.plugin_instances.drain() {
+            inst.close_editor();
+        }
+        let sr = self
+            .engine
+            .as_ref()
+            .map(|e| e.sample_rate())
+            .unwrap_or(48_000);
+        self.project = Project::new_default(sr);
+        self.project_path = None;
+        self.history.clear();
+        self.selected_note_indices.clear();
+        self.arrangement_view.scroll_x = 0.0;
+        self.detail_view.scroll_x = 0.0;
+        self.transport.bpm = self.project.bpm;
+        self.sync_engine();
+        self.status_message = Some("Created new song".to_string());
+        cx.notify();
+    }
+
+    fn open_song_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = rfd::FileDialog::new()
+                        .add_filter("Sonomori Song", &[PROJECT_FILE_EXTENSION])
+                        .pick_file()?;
+                    let res = ProjectFile::load_from_path(&path)
+                        .map(|pf| pf.into_project(load_audio_file));
+                    Some((path, res))
+                })
+                .await;
+
+            if let Some((path, res)) = loaded {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(loaded_proj) => {
+                        app.stop_and_rewind(cx);
+                        for (_, mut inst) in app.plugin_instances.drain() {
+                            inst.close_editor();
+                        }
+                        app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
+                        app.project_path = Some(path);
+                        app.history.clear();
+                        app.arrangement_view.scroll_x = 0.0;
+                        app.detail_view.scroll_x = 0.0;
+                        app.status_message = if loaded_proj.warnings.is_empty() {
+                            Some(format!("Opened {}", app.project.name))
+                        } else {
+                            Some(format!(
+                                "Opened {} ({} warning(s): {})",
+                                app.project.name,
+                                loaded_proj.warnings.len(),
+                                loaded_proj.warnings[0]
+                            ))
+                        };
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.status_message = Some(format!("Open failed: {err}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------------------------
+    // Settings Panel (Audio + Plugin Paths / Individual Plugins)
+    // -------------------------------------------------------------------------
+
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.audio_devices = AudioEngine::list_output_devices();
+        self.settings_open = true;
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        cx.notify();
+    }
+
+    pub fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
+        self.audio_devices = AudioEngine::list_output_devices();
+        cx.notify();
+    }
+
+    pub fn set_audio_device(&mut self, device_name: Option<String>, cx: &mut Context<Self>) {
+        self.settings.audio.device_name = device_name;
+        self.apply_audio_settings(cx);
+    }
+
+    pub fn set_audio_sample_rate(&mut self, sample_rate: Option<u32>, cx: &mut Context<Self>) {
+        self.settings.audio.sample_rate = sample_rate;
+        self.apply_audio_settings(cx);
+    }
+
+    pub fn set_audio_buffer_size(&mut self, buffer_size: Option<u32>, cx: &mut Context<Self>) {
+        self.settings.audio.buffer_size = buffer_size;
+        self.apply_audio_settings(cx);
+    }
+
+    fn apply_audio_settings(&mut self, cx: &mut Context<Self>) {
+        let _ = self.settings.save_default();
+        let was_playing = self.transport.is_playing;
+        let saved_pos = self.transport.sample_position;
+        let device_states = self.capture_all_device_states();
+
+        for (_, mut inst) in self.plugin_instances.drain() {
+            inst.close_editor();
+        }
+        self.engine = None;
+
+        match AudioEngine::start_with_config(&self.settings.audio) {
+            Ok(mut eng) => {
+                let sr = eng.sample_rate();
+                let name = eng.device_name().to_string();
+                self.project.sample_rate = sr;
+                self.transport.sample_rate = sr;
+                self.device_name = name;
+                eng.sync_project(&self.project);
+                eng.send(EngineCommand::SeekSamples(saved_pos));
+                self.engine = Some(eng);
+
+                // Re-instantiate plugins prepared for the new sample rate / block size.
+                let project_clone = self.project.clone();
+                self.apply_restored_project(project_clone, &device_states);
+
+                if was_playing {
+                    self.transport.is_playing = true;
+                    if let Some(ref mut eng) = self.engine {
+                        eng.send(EngineCommand::Play);
+                    }
+                }
+                self.status_message = Some(format!("Audio: {} ({} Hz)", self.device_name, sr));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Audio config failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn add_plugin_path_dialog(&mut self, kind: PluginPathKind, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let folder = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_folder() })
+                .await;
+            if let Some(dir) = folder {
+                let _ = this.update(cx, |app, cx| {
+                    let list = match kind {
+                        PluginPathKind::Vst3 => &mut app.settings.plugins.vst3_paths,
+                        PluginPathKind::Clap => &mut app.settings.plugins.clap_paths,
+                        PluginPathKind::Au => &mut app.settings.plugins.au_paths,
+                    };
+                    if !list.contains(&dir) {
+                        list.push(dir);
+                        let _ = app.settings.save_default();
+                        app.rescan_plugins(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn remove_plugin_path(&mut self, kind: PluginPathKind, idx: usize, cx: &mut Context<Self>) {
+        let list = match kind {
+            PluginPathKind::Vst3 => &mut self.settings.plugins.vst3_paths,
+            PluginPathKind::Clap => &mut self.settings.plugins.clap_paths,
+            PluginPathKind::Au => &mut self.settings.plugins.au_paths,
+        };
+        if idx < list.len() {
+            list.remove(idx);
+            let _ = self.settings.save_default();
+            self.rescan_plugins(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_au_scanning(&mut self, cx: &mut Context<Self>) {
+        self.settings.plugins.scan_au_registry = !self.settings.plugins.scan_au_registry;
+        let _ = self.settings.save_default();
+        self.rescan_plugins(cx);
+        cx.notify();
+    }
+
+    pub fn reset_plugin_paths_to_defaults(&mut self, cx: &mut Context<Self>) {
+        let indiv = std::mem::take(&mut self.settings.plugins.individual_plugins);
+        self.settings.plugins = default_plugin_scan_config();
+        self.settings.plugins.individual_plugins = indiv;
+        let _ = self.settings.save_default();
+        self.rescan_plugins(cx);
+        cx.notify();
+    }
+
+    pub fn add_individual_plugin_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(target_os = "macos")]
+                    let exts = &["vst3", "clap", "component"][..];
+                    #[cfg(not(target_os = "macos"))]
+                    let exts = &["vst3", "clap"][..];
+                    rfd::FileDialog::new()
+                        .add_filter("Audio Plugins", exts)
+                        .pick_files()
+                })
+                .await;
+
+            if let Some(paths) = picked {
+                let _ = this.update(cx, |app, cx| {
+                    let mut added = false;
+                    for p in paths {
+                        if app.settings.add_individual_plugin(p) {
+                            added = true;
+                        }
+                    }
+                    if added {
+                        let _ = app.settings.save_default();
+                        app.rescan_plugins(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn remove_individual_plugin(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.settings.plugins.individual_plugins.len() {
+            self.settings.plugins.individual_plugins.remove(idx);
+            let _ = self.settings.save_default();
+            self.rescan_plugins(cx);
+            cx.notify();
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -331,10 +1168,29 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     pub fn set_bpm(&mut self, bpm: f64, cx: &mut Context<Self>) {
         let clamped = bpm.clamp(30.0, 300.0);
+        if (self.project.bpm - clamped).abs() < 1e-6 {
+            return;
+        }
+        let record = self.pending_drag_undo.is_none();
+        let before = if record {
+            Some(self.project.clone())
+        } else {
+            None
+        };
         self.project.bpm = clamped;
         self.transport.bpm = clamped;
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::SetBpm(clamped));
+        }
+        if let Some(before) = before {
+            self.record_undo(
+                "Change BPM",
+                before,
+                FocusTarget::Global,
+                FocusTarget::Global,
+                HashMap::new(),
+                HashMap::new(),
+            );
         }
         cx.notify();
     }
@@ -355,9 +1211,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.zoom_panel_selection(ActivePanel::ClipDetail, 1.0 / 1.25, cx);
     }
 
-    /// Progressively zoom `panel` around its current selection (selected clip or
-    /// playhead in Arrangement; selected MIDI note, playhead inside clip, or
-    /// viewport center in Clip Detail).
     pub fn zoom_panel_selection(
         &mut self,
         panel: ActivePanel,
@@ -388,8 +1241,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .selected_clip
                 .and_then(|(tid, cid)| self.project.clip(tid, cid))
                 .and_then(|clip| {
-                    if let (ClipKind::Midi(midi), Some(idx)) = (&clip.kind, self.selected_note_idx)
-                    {
+                    if let (ClipKind::Midi(midi), Some(&idx)) = (
+                        &clip.kind,
+                        self.selected_note_indices.iter().next(),
+                    ) {
                         if let Some(note) = midi.notes.get(idx) {
                             return Some((note.start_beat + note.duration_beats * 0.5) as f32);
                         }
@@ -414,8 +1269,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    /// Unified wheel/trackpad zoom (`Ctrl/Cmd + scroll`) and horizontal scroll handler
-    /// shared by Arrangement, Waveform, and Piano Roll views.
     pub fn handle_viewport_scroll(
         &mut self,
         panel: ActivePanel,
@@ -429,13 +1282,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 cx.notify();
             }
             ScrollResult::Scrolled => {
+                cx.stop_propagation();
                 cx.notify();
             }
             ScrollResult::Ignored => {}
         }
     }
 
-    /// Begin a unified modifier click-drag pan session on `panel`.
     pub fn start_pan(
         &mut self,
         panel: ActivePanel,
@@ -462,7 +1315,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let changed = self.project.selected_clip != Some((track_id, clip_id));
         if changed {
             self.project.selected_clip = Some((track_id, clip_id));
-            self.selected_note_idx = None;
+            self.selected_note_indices.clear();
             self.detail_view.scroll_x = 0.0;
             self.center_piano_roll_on_clip(track_id, clip_id);
         }
@@ -482,7 +1335,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let (lo, hi) = midi
                 .notes
                 .iter()
-                .fold((MAX_PITCH, MIN_PITCH), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));
+                .fold((MAX_PITCH, MIN_PITCH), |(a, b), n| {
+                    (a.min(n.pitch), b.max(n.pitch))
+                });
             ((lo as u16 + hi as u16) / 2) as u8
         };
         let row = (MAX_PITCH.saturating_sub(center_pitch)) as f32;
@@ -499,8 +1354,32 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         note: MidiNote,
         cx: &mut Context<Self>,
     ) {
+        let before = self.project.clone();
         if let Some(idx) = self.project.add_midi_note(track_id, clip_id, note) {
-            self.selected_note_idx = Some(idx);
+            self.selected_note_indices.clear();
+            self.selected_note_indices.insert(idx);
+            let focus_before = FocusTarget::MidiNote {
+                track_id,
+                clip_id,
+                pitch: note.pitch,
+                start_beat: note.start_beat,
+                note_indices: Vec::new(),
+            };
+            let focus_after = FocusTarget::MidiNote {
+                track_id,
+                clip_id,
+                pitch: note.pitch,
+                start_beat: note.start_beat,
+                note_indices: vec![idx],
+            };
+            self.record_undo(
+                "Add MIDI Note",
+                before,
+                focus_before,
+                focus_after,
+                HashMap::new(),
+                HashMap::new(),
+            );
             self.sync_engine();
             cx.notify();
         }
@@ -513,18 +1392,110 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         note_idx: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.project.remove_midi_note(track_id, clip_id, note_idx) {
-            self.selected_note_idx = None;
+        self.delete_midi_notes(track_id, clip_id, &[note_idx], cx);
+    }
+
+    pub fn delete_midi_notes(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        indices: &[usize],
+        cx: &mut Context<Self>,
+    ) {
+        if indices.is_empty() {
+            return;
+        }
+        let mut sorted: Vec<usize> = indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+
+        let anchor_note = self.project.clip(track_id, clip_id).and_then(|c| {
+            if let ClipKind::Midi(m) = &c.kind {
+                sorted.first().and_then(|&i| m.notes.get(i).copied())
+            } else {
+                None
+            }
+        });
+
+        let before = self.project.clone();
+        let mut removed_any = false;
+        // Remove in descending index order so earlier indices stay valid.
+        for &idx in sorted.iter().rev() {
+            if self.project.remove_midi_note(track_id, clip_id, idx) {
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            self.selected_note_indices.clear();
+            let (focus_before, focus_after) = match anchor_note {
+                Some(n) => (
+                    FocusTarget::MidiNote {
+                        track_id,
+                        clip_id,
+                        pitch: n.pitch,
+                        start_beat: n.start_beat,
+                        note_indices: sorted.clone(),
+                    },
+                    FocusTarget::MidiNote {
+                        track_id,
+                        clip_id,
+                        pitch: n.pitch,
+                        start_beat: n.start_beat,
+                        note_indices: Vec::new(),
+                    },
+                ),
+                None => (
+                    FocusTarget::Clip {
+                        track_id,
+                        clip_id,
+                        start_beat: 0.0,
+                    },
+                    FocusTarget::Clip {
+                        track_id,
+                        clip_id,
+                        start_beat: 0.0,
+                    },
+                ),
+            };
+            let label = if sorted.len() == 1 {
+                "Delete MIDI Note"
+            } else {
+                "Delete MIDI Notes"
+            };
+            self.record_undo(
+                label,
+                before,
+                focus_before,
+                focus_after,
+                HashMap::new(),
+                HashMap::new(),
+            );
             self.sync_engine();
             cx.notify();
         }
     }
 
     pub fn delete_selected_midi_note(&mut self, cx: &mut Context<Self>) {
-        if let (Some((track_id, clip_id)), Some(note_idx)) =
-            (self.project.selected_clip, self.selected_note_idx)
-        {
-            self.delete_midi_note(track_id, clip_id, note_idx, cx);
+        if let Some((track_id, clip_id)) = self.project.selected_clip {
+            if !self.selected_note_indices.is_empty() {
+                let indices: Vec<usize> = self.selected_note_indices.iter().copied().collect();
+                self.delete_midi_notes(track_id, clip_id, &indices, cx);
+            }
+        }
+    }
+
+    /// Snapshot all currently selected notes in `(track_id, clip_id)` at drag start
+    /// so multi-note moves and resizes preserve relative offsets and durations.
+    pub fn snapshot_selected_notes_for_drag(&mut self, track_id: TrackId, clip_id: ClipId) {
+        self.drag_orig_notes.clear();
+        if let Some(clip) = self.project.clip(track_id, clip_id) {
+            if let ClipKind::Midi(midi) = &clip.kind {
+                for &idx in &self.selected_note_indices {
+                    if let Some(&note) = midi.notes.get(idx) {
+                        self.drag_orig_notes.push((idx, note));
+                    }
+                }
+            }
         }
     }
 
@@ -564,7 +1535,19 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn add_track(&mut self, kind: TrackKind, cx: &mut Context<Self>) {
-        self.project.add_track(kind, None);
+        let before = self.project.clone();
+        let prev_track = self.project.selected_track;
+        let new_id = self.project.add_track(kind, None);
+        self.record_undo(
+            "Add Track",
+            before,
+            FocusTarget::Track {
+                track_id: prev_track,
+            },
+            FocusTarget::Track { track_id: new_id },
+            HashMap::new(),
+            HashMap::new(),
+        );
         self.sync_engine();
         cx.notify();
     }
@@ -573,21 +1556,37 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if track_id == Project::MASTER_ID {
             return;
         }
-        if let Some(track) = self.project.track(track_id) {
-            let device_ids: Vec<DeviceId> = track.devices.iter().map(|d| d.id).collect();
-            for dev_id in device_ids {
-                if let Some(ref mut eng) = self.engine {
-                    eng.send(EngineCommand::RemoveDevice {
-                        track_id,
-                        device_id: dev_id,
-                    });
-                }
-                if let Some(mut inst) = self.plugin_instances.remove(&dev_id) {
-                    inst.close_editor();
-                }
+        let before = self.project.clone();
+        let device_ids: Vec<DeviceId> = self
+            .project
+            .track(track_id)
+            .map(|t| t.devices.iter().map(|d| d.id).collect())
+            .unwrap_or_default();
+        let dev_before = self.capture_device_states(&device_ids);
+
+        for dev_id in &device_ids {
+            if let Some(ref mut eng) = self.engine {
+                eng.send(EngineCommand::RemoveDevice {
+                    track_id,
+                    device_id: *dev_id,
+                });
+            }
+            if let Some(mut inst) = self.plugin_instances.remove(dev_id) {
+                inst.close_editor();
             }
         }
         if self.project.remove_track(track_id) {
+            let next_track = self.project.selected_track;
+            self.record_undo(
+                "Delete Track",
+                before,
+                FocusTarget::Track { track_id },
+                FocusTarget::Track {
+                    track_id: next_track,
+                },
+                dev_before,
+                HashMap::new(),
+            );
             self.sync_engine();
             cx.notify();
         }
@@ -605,7 +1604,19 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let Some(to_idx) = self.project.tracks.iter().position(|t| t.id == target_id) else {
             return;
         };
+        let before = self.project.clone();
         if self.project.reorder_track(from_idx, to_idx) {
+            let focus = FocusTarget::Track {
+                track_id: dragged_id,
+            };
+            self.record_undo(
+                "Reorder Track",
+                before,
+                focus.clone(),
+                focus,
+                HashMap::new(),
+                HashMap::new(),
+            );
             self.sync_engine();
             cx.notify();
         }
@@ -640,23 +1651,43 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn toggle_mute(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        let before = self.project.clone();
         if let Some(track) = self.project.track_mut(track_id) {
             track.muted = !track.muted;
             let muted = track.muted;
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::SetMute { track_id, muted });
             }
+            let focus = FocusTarget::Track { track_id };
+            self.record_undo(
+                "Toggle Mute",
+                before,
+                focus.clone(),
+                focus,
+                HashMap::new(),
+                HashMap::new(),
+            );
             cx.notify();
         }
     }
 
     pub fn toggle_solo(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        let before = self.project.clone();
         if let Some(track) = self.project.track_mut(track_id) {
             track.soloed = !track.soloed;
             let soloed = track.soloed;
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::SetSolo { track_id, soloed });
             }
+            let focus = FocusTarget::Track { track_id };
+            self.record_undo(
+                "Toggle Solo",
+                before,
+                focus.clone(),
+                focus,
+                HashMap::new(),
+                HashMap::new(),
+            );
             cx.notify();
         }
     }
@@ -703,15 +1734,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "Audio Clip".to_string());
-                    Some((file_name, load_audio_file(&path)))
+                    let loaded = load_audio_file(&path);
+                    Some((path, file_name, loaded))
                 })
                 .await;
 
-            if let Some((file_name, load_res)) = result {
+            if let Some((path, file_name, load_res)) = result {
                 let _ = this.update(cx, |app, cx| match load_res {
                     Ok(buffer) => {
+                        let before = app.project.clone();
                         let length_beats = (buffer.duration_secs() * bpm / 60.0).max(0.25);
-                        app.project.add_clip(
+                        if let Some(cid) = app.project.add_clip(
                             track_id,
                             file_name.clone(),
                             start_beat,
@@ -719,9 +1752,23 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             ClipKind::Audio(AudioClip {
                                 buffer: Arc::new(buffer),
                                 file_name,
+                                source_path: Some(path),
                                 offset_secs: 0.0,
                             }),
-                        );
+                        ) {
+                            app.record_undo(
+                                "Add Audio Clip",
+                                before,
+                                FocusTarget::Track { track_id },
+                                FocusTarget::Clip {
+                                    track_id,
+                                    clip_id: cid,
+                                    start_beat,
+                                },
+                                HashMap::new(),
+                                HashMap::new(),
+                            );
+                        }
                         app.status_message = None;
                         app.sync_engine();
                         cx.notify();
@@ -736,9 +1783,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         .detach();
     }
 
-    /// Create a 4-bar MIDI clip with a musical Cmaj7 -> Am7 -> Fmaj7 -> G7 pattern
-    /// so users can immediately audition MIDI instruments.
+    /// Create a 4-bar MIDI clip with a musical Cmaj7 -> Am7 -> Fmaj7 -> G7 pattern.
     pub fn add_midi_clip(&mut self, track_id: TrackId, start_beat: f64, cx: &mut Context<Self>) {
+        let before = self.project.clone();
         let chords: [(f64, [u8; 4]); 4] = [
             (0.0, [60, 64, 67, 71]),  // Cmaj7
             (4.0, [57, 60, 64, 67]),  // Am7
@@ -764,14 +1811,44 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             ClipKind::Midi(MidiClip { notes }),
         ) {
             self.center_piano_roll_on_clip(track_id, cid);
+            self.record_undo(
+                "Add MIDI Clip",
+                before,
+                FocusTarget::Track { track_id },
+                FocusTarget::Clip {
+                    track_id,
+                    clip_id: cid,
+                    start_beat,
+                },
+                HashMap::new(),
+                HashMap::new(),
+            );
         }
         self.sync_engine();
         cx.notify();
     }
 
     pub fn remove_clip(&mut self, track_id: TrackId, clip_id: ClipId, cx: &mut Context<Self>) {
+        let start_beat = self
+            .project
+            .clip(track_id, clip_id)
+            .map(|c| c.start_beat)
+            .unwrap_or(0.0);
+        let before = self.project.clone();
         if self.project.remove_clip(track_id, clip_id) {
-            self.selected_note_idx = None;
+            self.selected_note_indices.clear();
+            self.record_undo(
+                "Delete Clip",
+                before,
+                FocusTarget::Clip {
+                    track_id,
+                    clip_id,
+                    start_beat,
+                },
+                FocusTarget::Track { track_id },
+                HashMap::new(),
+                HashMap::new(),
+            );
             self.sync_engine();
             cx.notify();
         }
@@ -802,6 +1879,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some((file_name, load_res)) = result {
                 let _ = this.update(cx, |app, cx| match load_res {
                     Ok(loaded) => {
+                        let before = app.project.clone();
                         if let Some(cid) = app.project.add_clip(
                             track_id,
                             file_name,
@@ -810,8 +1888,20 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             ClipKind::Midi(loaded.clip),
                         ) {
                             app.center_piano_roll_on_clip(track_id, cid);
+                            app.record_undo(
+                                "Import MIDI Clip",
+                                before,
+                                FocusTarget::Track { track_id },
+                                FocusTarget::Clip {
+                                    track_id,
+                                    clip_id: cid,
+                                    start_beat,
+                                },
+                                HashMap::new(),
+                                HashMap::new(),
+                            );
                         }
-                        app.selected_note_idx = None;
+                        app.selected_note_indices.clear();
                         app.status_message = None;
                         app.sync_engine();
                         cx.notify();
@@ -827,7 +1917,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     /// Import audio or MIDI files dropped from the OS onto `track_id` at `drop_beat`.
-    /// Validates that dropped files match the target track type (Audio vs MIDI).
     pub fn import_dropped_files(
         &mut self,
         track_id: TrackId,
@@ -866,6 +1955,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx.spawn(async move |this, cx| {
             enum DecodedDrop {
                 Audio {
+                    path: PathBuf,
                     name: String,
                     buffer: daw_core::AudioBuffer,
                 },
@@ -887,7 +1977,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                                 .unwrap_or_else(|| "Imported Clip".to_string());
                             match track_kind {
                                 TrackKind::Audio => load_audio_file(&path)
-                                    .map(|buffer| DecodedDrop::Audio { name, buffer }),
+                                    .map(|buffer| DecodedDrop::Audio { path, name, buffer }),
                                 TrackKind::Midi => load_midi_file(&path)
                                     .map(|loaded| DecodedDrop::Midi { name, loaded }),
                                 _ => Err("cannot drop clips on bus tracks".into()),
@@ -898,15 +1988,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                let before = app.project.clone();
                 let mut cursor_beat = drop_beat.max(0.0);
                 let mut imported = 0usize;
+                let mut last_clip: Option<(ClipId, f64)> = None;
                 let mut last_err: Option<String> = None;
 
                 for res in decoded {
                     match res {
-                        Ok(DecodedDrop::Audio { name, buffer }) => {
+                        Ok(DecodedDrop::Audio { path, name, buffer }) => {
                             let len_beats = (buffer.duration_secs() * bpm / 60.0).max(0.25);
-                            app.project.add_clip(
+                            if let Some(cid) = app.project.add_clip(
                                 track_id,
                                 name.clone(),
                                 cursor_beat,
@@ -914,9 +2006,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                                 ClipKind::Audio(AudioClip {
                                     buffer: Arc::new(buffer),
                                     file_name: name,
+                                    source_path: Some(path),
                                     offset_secs: 0.0,
                                 }),
-                            );
+                            ) {
+                                last_clip = Some((cid, cursor_beat));
+                            }
                             cursor_beat += len_beats;
                             imported += 1;
                         }
@@ -930,6 +2025,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                                 ClipKind::Midi(loaded.clip),
                             ) {
                                 app.center_piano_roll_on_clip(track_id, cid);
+                                last_clip = Some((cid, cursor_beat));
                             }
                             cursor_beat += len_beats;
                             imported += 1;
@@ -941,8 +2037,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
 
                 if imported > 0 {
-                    app.selected_note_idx = None;
+                    app.selected_note_indices.clear();
                     app.status_message = last_err;
+                    let focus_after = match last_clip {
+                        Some((clip_id, start_beat)) => FocusTarget::Clip {
+                            track_id,
+                            clip_id,
+                            start_beat,
+                        },
+                        None => FocusTarget::Track { track_id },
+                    };
+                    app.record_undo(
+                        "Import Clip",
+                        before,
+                        FocusTarget::Track { track_id },
+                        focus_after,
+                        HashMap::new(),
+                        HashMap::new(),
+                    );
                     app.sync_engine();
                 } else if let Some(err) = last_err {
                     app.status_message = Some(format!("Import failed: {err}"));
@@ -954,7 +2066,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     // -------------------------------------------------------------------------
-    // Plugin Hosting (generic over `PluginHost`)
+    // Plugin Hosting (generic over `PluginHost`) & Drag-and-Drop Plugins
     // -------------------------------------------------------------------------
 
     pub fn rescan_plugins(&mut self, cx: &mut Context<Self>) {
@@ -963,15 +2075,89 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         self.scanning_plugins = true;
         let host = self.host.clone();
+        let config = self.settings.plugins.clone();
         cx.spawn(async move |this, cx| {
             let mut found = cx
                 .background_executor()
-                .spawn(async move { host.scan_plugins() })
+                .spawn(async move { host.scan_plugins_with_config(&config) })
                 .await;
             found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             let _ = this.update(cx, |app, cx| {
                 app.scanned_plugins = Arc::from(found);
                 app.scanning_plugins = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Drag-and-drop VST3 / CLAP / AU plugin files/bundles from the OS directly onto
+    /// the Devices panel: registers each plugin individually in Settings, adds it to
+    /// the catalog, and loads/enables it on the currently selected track.
+    pub fn import_dropped_plugins(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let plugin_paths: Vec<PathBuf> = paths.into_iter().filter(|p| is_plugin_path(p)).collect();
+        if plugin_paths.is_empty() {
+            self.status_message =
+                Some("Drop .vst3, .clap, or .component plugins onto the Devices panel".to_string());
+            cx.notify();
+            return;
+        }
+
+        let track_id = self.project.selected_track;
+        let mut settings_changed = false;
+        for p in &plugin_paths {
+            if self.settings.add_individual_plugin(p.clone()) {
+                settings_changed = true;
+            }
+        }
+        if settings_changed {
+            let _ = self.settings.save_default();
+        }
+
+        let host = self.host.clone();
+        cx.spawn(async move |this, cx| {
+            let scanned: Vec<Result<Vec<PluginDescriptor>, String>> = cx
+                .background_executor()
+                .spawn(async move {
+                    plugin_paths
+                        .into_iter()
+                        .map(|p| host.scan_single_plugin(&p).map_err(|e| e.to_string()))
+                        .collect()
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let mut added_descs = Vec::new();
+                let mut last_err = None;
+                for res in scanned {
+                    match res {
+                        Ok(descs) => added_descs.extend(descs),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+
+                if added_descs.is_empty() {
+                    app.status_message = Some(
+                        last_err.unwrap_or_else(|| "No compatible plugins found in dropped file".into()),
+                    );
+                    cx.notify();
+                    return;
+                }
+
+                // Merge into scanned_plugins catalog (deduplicated & sorted)
+                let mut merged: Vec<PluginDescriptor> = app.scanned_plugins.to_vec();
+                for desc in &added_descs {
+                    if !merged.iter().any(|existing| existing.id == desc.id) {
+                        merged.push(desc.clone());
+                    }
+                }
+                merged.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                app.scanned_plugins = Arc::from(merged);
+
+                // Instantiate & enable each dropped plugin on the selected track
+                for desc in added_descs {
+                    app.insert_plugin(track_id, desc, cx);
+                }
                 cx.notify();
             });
         })
@@ -995,8 +2181,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .map(|e| e.max_block_size())
             .unwrap_or(512);
 
+        let plugin_name = descriptor.name.clone();
         match self.host.instantiate(&descriptor, sr, max_block) {
             Ok(mut instance) => {
+                let before = self.project.clone();
                 let processor = instance.take_processor();
                 if let Some(device_id) = self.project.add_device(track_id, descriptor) {
                     if let (Some(eng), Some(proc)) = (self.engine.as_mut(), processor) {
@@ -1006,7 +2194,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             processor: proc,
                         });
                     }
+                    let dev_after = instance
+                        .save_state()
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| HashMap::from([(device_id, b)]))
+                        .unwrap_or_default();
                     self.plugin_instances.insert(device_id, instance);
+                    self.record_undo(
+                        format!("Add {plugin_name}"),
+                        before,
+                        FocusTarget::Track { track_id },
+                        FocusTarget::Device {
+                            track_id,
+                            device_id,
+                        },
+                        HashMap::new(),
+                        dev_after,
+                    );
                     self.status_message = None;
                 }
             }
@@ -1023,6 +2228,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         device_id: DeviceId,
         cx: &mut Context<Self>,
     ) {
+        let before = self.project.clone();
+        let dev_before = self.capture_device_states(&[device_id]);
         if self.project.remove_device(track_id, device_id) {
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::RemoveDevice {
@@ -1034,6 +2241,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some(mut inst) = self.plugin_instances.remove(&device_id) {
                 inst.close_editor();
             }
+            self.record_undo(
+                "Remove Device",
+                before,
+                FocusTarget::Device {
+                    track_id,
+                    device_id,
+                },
+                FocusTarget::Track { track_id },
+                dev_before,
+                HashMap::new(),
+            );
             cx.notify();
         }
     }
@@ -1044,6 +2262,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         device_id: DeviceId,
         cx: &mut Context<Self>,
     ) {
+        let before = self.project.clone();
         if let Some(track) = self.project.track_mut(track_id) {
             if let Some(dev) = track.devices.iter_mut().find(|d| d.id == device_id) {
                 dev.bypassed = !dev.bypassed;
@@ -1055,6 +2274,18 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         bypassed,
                     });
                 }
+                let focus = FocusTarget::Device {
+                    track_id,
+                    device_id,
+                };
+                self.record_undo(
+                    "Toggle Device Bypass",
+                    before,
+                    focus.clone(),
+                    focus,
+                    HashMap::new(),
+                    HashMap::new(),
+                );
                 cx.notify();
             }
         }
@@ -1152,7 +2383,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
                 let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
-                // Snap lightly to 0.25-beat (16th note) grid
                 let snapped = ((start_beat + delta_beats) * 4.0).round() / 4.0;
                 if self.project.move_clip(track_id, clip_id, snapped.max(0.0)) {
                     cx.notify();
@@ -1167,7 +2397,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
                 let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
-                let snapped_len = (((orig_length_beats + delta_beats) * 4.0).round() / 4.0).max(0.25);
+                let snapped_len =
+                    (((orig_length_beats + delta_beats) * 4.0).round() / 4.0).max(0.25);
                 if self
                     .project
                     .resize_clip(track_id, clip_id, orig_start_beat, snapped_len)
@@ -1205,23 +2436,64 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 orig_duration_beats,
                 start_x,
                 start_y,
+                has_dragged,
             } => {
+                const DRAG_THRESHOLD_PX: f32 = 3.0;
                 let dx: f32 = (ev.position.x - start_x).into();
                 let dy: f32 = (ev.position.y - start_y).into();
+                if !has_dragged {
+                    if dx.abs() < DRAG_THRESHOLD_PX && dy.abs() < DRAG_THRESHOLD_PX {
+                        return;
+                    }
+                    self.drag_state = Some(DragState::MoveMidiNote {
+                        track_id,
+                        clip_id,
+                        note_idx,
+                        orig_pitch,
+                        orig_start_beat,
+                        orig_duration_beats,
+                        start_x,
+                        start_y,
+                        has_dragged: true,
+                    });
+                }
                 let snap = self.detail_snap_beats.max(0.125);
                 let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
-                let new_start = (((orig_start_beat + delta_beats) / snap).round() * snap).max(0.0);
+                let snapped_anchor =
+                    (((orig_start_beat + delta_beats) / snap).round() * snap).max(0.0);
+                let beat_shift = snapped_anchor - orig_start_beat;
                 let delta_rows = (dy / PIANO_ROW_H).round() as i32;
-                let new_pitch =
-                    (orig_pitch as i32 - delta_rows).clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
-                if self.project.update_midi_note(
-                    track_id,
-                    clip_id,
-                    note_idx,
-                    new_pitch,
-                    new_start,
-                    orig_duration_beats,
-                ) {
+
+                let mut updated = false;
+                if self.drag_orig_notes.is_empty() {
+                    let new_pitch = (orig_pitch as i32 - delta_rows)
+                        .clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
+                    updated = self.project.update_midi_note(
+                        track_id,
+                        clip_id,
+                        note_idx,
+                        new_pitch,
+                        snapped_anchor,
+                        orig_duration_beats,
+                    );
+                } else {
+                    for &(idx, orig) in &self.drag_orig_notes {
+                        let new_pitch = (orig.pitch as i32 - delta_rows)
+                            .clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
+                        let new_start = (orig.start_beat + beat_shift).max(0.0);
+                        if self.project.update_midi_note(
+                            track_id,
+                            clip_id,
+                            idx,
+                            new_pitch,
+                            new_start,
+                            orig.duration_beats,
+                        ) {
+                            updated = true;
+                        }
+                    }
+                }
+                if updated {
                     cx.notify();
                 }
             }
@@ -1233,20 +2505,57 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 orig_start_beat,
                 orig_duration_beats,
                 start_x,
+                has_dragged,
             } => {
+                const DRAG_THRESHOLD_PX: f32 = 3.0;
                 let dx: f32 = (ev.position.x - start_x).into();
+                if !has_dragged {
+                    if dx.abs() < DRAG_THRESHOLD_PX {
+                        return;
+                    }
+                    self.drag_state = Some(DragState::ResizeMidiNote {
+                        track_id,
+                        clip_id,
+                        note_idx,
+                        orig_pitch,
+                        orig_start_beat,
+                        orig_duration_beats,
+                        start_x,
+                        has_dragged: true,
+                    });
+                }
                 let snap = self.detail_snap_beats.max(0.125);
                 let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
-                let new_dur =
+                let new_anchor_dur =
                     (((orig_duration_beats + delta_beats) / snap).round() * snap).max(snap);
-                if self.project.update_midi_note(
-                    track_id,
-                    clip_id,
-                    note_idx,
-                    orig_pitch,
-                    orig_start_beat,
-                    new_dur,
-                ) {
+                let dur_shift = new_anchor_dur - orig_duration_beats;
+
+                let mut updated = false;
+                if self.drag_orig_notes.is_empty() {
+                    updated = self.project.update_midi_note(
+                        track_id,
+                        clip_id,
+                        note_idx,
+                        orig_pitch,
+                        orig_start_beat,
+                        new_anchor_dur,
+                    );
+                } else {
+                    for &(idx, orig) in &self.drag_orig_notes {
+                        let new_dur = (orig.duration_beats + dur_shift).max(snap);
+                        if self.project.update_midi_note(
+                            track_id,
+                            clip_id,
+                            idx,
+                            orig.pitch,
+                            orig.start_beat,
+                            new_dur,
+                        ) {
+                            updated = true;
+                        }
+                    }
+                }
+                if updated {
                     cx.notify();
                 }
             }
@@ -1264,15 +2573,33 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     fn handle_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let pending_undo = self.pending_drag_undo.take();
         if let Some(drag) = self.drag_state.take() {
-            if matches!(
-                drag,
+            if let Some((label, before, focus_before)) = pending_undo {
+                let (changed, focus_after) = self.evaluate_drag_change(drag, &before);
+                if changed {
+                    self.record_undo(
+                        label,
+                        before,
+                        focus_before,
+                        focus_after,
+                        HashMap::new(),
+                        HashMap::new(),
+                    );
+                }
+            }
+            self.drag_orig_notes.clear();
+
+            let needs_sync = match drag {
                 DragState::MoveClip { .. }
-                    | DragState::ResizeClipRight { .. }
-                    | DragState::ResizeClipLeft { .. }
-                    | DragState::MoveMidiNote { .. }
-                    | DragState::ResizeMidiNote { .. }
-            ) {
+                | DragState::ResizeClipRight { .. }
+                | DragState::ResizeClipLeft { .. } => true,
+                DragState::MoveMidiNote { has_dragged, .. }
+                | DragState::ResizeMidiNote { has_dragged, .. } => has_dragged,
+                _ => false,
+            };
+
+            if needs_sync {
                 self.sync_engine();
                 cx.notify();
             } else if matches!(
@@ -1280,6 +2607,139 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 DragState::PanViewport { .. } | DragState::ScrubPlayhead { .. }
             ) {
                 cx.notify();
+            }
+        } else {
+            self.drag_orig_notes.clear();
+        }
+    }
+
+    fn evaluate_drag_change(&self, drag: DragState, before: &Project) -> (bool, FocusTarget) {
+        match drag {
+            DragState::Volume { track_id, .. } => {
+                let old_v = before.track(track_id).map(|t| t.volume).unwrap_or(0.0);
+                let new_v = self
+                    .project
+                    .track(track_id)
+                    .map(|t| t.volume)
+                    .unwrap_or(0.0);
+                ((old_v - new_v).abs() > 1e-4, FocusTarget::Track { track_id })
+            }
+            DragState::Pan { track_id, .. } => {
+                let old_p = before.track(track_id).map(|t| t.pan).unwrap_or(0.0);
+                let new_p = self.project.track(track_id).map(|t| t.pan).unwrap_or(0.0);
+                ((old_p - new_p).abs() > 1e-4, FocusTarget::Track { track_id })
+            }
+            DragState::Send {
+                track_id,
+                return_id,
+                ..
+            } => {
+                let get_send = |p: &Project| {
+                    p.track(track_id)
+                        .and_then(|t| t.sends.iter().find(|s| s.return_id == return_id))
+                        .map(|s| s.amount)
+                        .unwrap_or(0.0)
+                };
+                (
+                    (get_send(before) - get_send(&self.project)).abs() > 1e-4,
+                    FocusTarget::Track { track_id },
+                )
+            }
+            DragState::Bpm { .. } => (
+                (before.bpm - self.project.bpm).abs() > 1e-4,
+                FocusTarget::Global,
+            ),
+            DragState::MoveClip {
+                track_id, clip_id, ..
+            }
+            | DragState::ResizeClipLeft {
+                track_id, clip_id, ..
+            }
+            | DragState::ResizeClipRight {
+                track_id, clip_id, ..
+            } => {
+                let old_c = before.clip(track_id, clip_id);
+                let new_c = self.project.clip(track_id, clip_id);
+                match (old_c, new_c) {
+                    (Some(a), Some(b)) => {
+                        let changed = (a.start_beat - b.start_beat).abs() > 1e-4
+                            || (a.length_beats - b.length_beats).abs() > 1e-4;
+                        (
+                            changed,
+                            FocusTarget::Clip {
+                                track_id,
+                                clip_id,
+                                start_beat: b.start_beat,
+                            },
+                        )
+                    }
+                    _ => (false, FocusTarget::Track { track_id }),
+                }
+            }
+            DragState::MoveMidiNote {
+                track_id,
+                clip_id,
+                note_idx,
+                has_dragged,
+                ..
+            }
+            | DragState::ResizeMidiNote {
+                track_id,
+                clip_id,
+                note_idx,
+                has_dragged,
+                ..
+            } => {
+                if !has_dragged {
+                    return (false, FocusTarget::Global);
+                }
+                let affected_indices: Vec<usize> = if self.drag_orig_notes.is_empty() {
+                    vec![note_idx]
+                } else {
+                    self.drag_orig_notes.iter().map(|&(i, _)| i).collect()
+                };
+                let get_note = |p: &Project, i: usize| {
+                    p.clip(track_id, clip_id).and_then(|c| {
+                        if let ClipKind::Midi(m) = &c.kind {
+                            m.notes.get(i).copied()
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let changed = affected_indices.iter().any(|&i| {
+                    match (get_note(before, i), get_note(&self.project, i)) {
+                        (Some(a), Some(b)) => {
+                            a.pitch != b.pitch
+                                || (a.start_beat - b.start_beat).abs() > 1e-4
+                                || (a.duration_beats - b.duration_beats).abs() > 1e-4
+                        }
+                        _ => false,
+                    }
+                });
+                match get_note(&self.project, note_idx) {
+                    Some(b) => (
+                        changed,
+                        FocusTarget::MidiNote {
+                            track_id,
+                            clip_id,
+                            pitch: b.pitch,
+                            start_beat: b.start_beat,
+                            note_indices: affected_indices,
+                        },
+                    ),
+                    None => (
+                        false,
+                        FocusTarget::Clip {
+                            track_id,
+                            clip_id,
+                            start_beat: 0.0,
+                        },
+                    ),
+                }
+            }
+            DragState::PanViewport { .. } | DragState::ScrubPlayhead { .. } => {
+                (false, FocusTarget::Global)
             }
         }
     }
@@ -1293,6 +2753,8 @@ impl<H: PluginHost + Send + Sync + 'static> Focusable for DawApp<H> {
 
 impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_window_title(window);
+
         if self.transport.is_playing {
             if let Some(ref mut eng) = self.engine {
                 eng.drain_retired();
@@ -1306,22 +2768,39 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             self.follow_clip_detail_playhead();
             self.schedule_next_playback_frame(window, cx);
         }
+
+        let settings_open = self.settings_open;
+        let pending_unsaved = self.pending_unsaved_action;
+
         div()
             .id("daw-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(rgb(StudioPalette::DARK.bg_dark))
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Spacebar: Play/Stop; +/= and -: zoom active panel around selection;
-            // Delete/Backspace: delete selected piano roll note
+            // Escape closes modals; +/= and -: zoom active panel; Delete/Backspace: delete note
+            // (Space, Cmd/Ctrl+Z/Y/Q/N/O/S/, are handled globally via GPUI actions in actions.rs)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 match ev.keystroke.key.as_str() {
-                    "space" => this.toggle_play(cx),
-                    "backspace" | "delete" => this.delete_selected_midi_note(cx),
-                    "+" | "=" => this.zoom_panel_selection(this.active_panel, 1.25, cx),
-                    "-" | "_" => this.zoom_panel_selection(this.active_panel, 1.0 / 1.25, cx),
+                    "escape" => {
+                        if this.pending_unsaved_action.is_some() {
+                            this.cancel_pending_unsaved_action(cx);
+                        } else if this.settings_open {
+                            this.close_settings(cx);
+                        }
+                    }
+                    "backspace" | "delete" if !this.settings_open && this.pending_unsaved_action.is_none() => {
+                        this.delete_selected_midi_note(cx);
+                    }
+                    "+" | "=" if !this.settings_open && this.pending_unsaved_action.is_none() => {
+                        this.zoom_panel_selection(this.active_panel, 1.25, cx);
+                    }
+                    "-" | "_" if !this.settings_open && this.pending_unsaved_action.is_none() => {
+                        this.zoom_panel_selection(this.active_panel, 1.0 / 1.25, cx);
+                    }
                     _ => {}
                 }
             }))
@@ -1365,5 +2844,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                         ),
                 ),
             )
+            // Settings Modal Overlay
+            .when(settings_open, |el| el.child(render_settings_panel(self, cx)))
+            // Unsaved Changes Confirmation Modal Overlay
+            .when_some(pending_unsaved, |el, action| {
+                el.child(render_unsaved_changes_dialog(self, action, cx))
+            })
     }
 }

@@ -82,7 +82,19 @@ pub struct AudioDeviceInfo {
     pub name: String,
     pub host_name: String,
     pub default_sample_rate: u32,
+    pub supported_sample_rates: Vec<u32>,
     pub is_default: bool,
+}
+
+/// User-selected audio output stream configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AudioConfig {
+    /// Specific output device name, or `None` for the OS default device.
+    pub device_name: Option<String>,
+    /// Requested sample rate in Hz, or `None` for the device's default sample rate.
+    pub sample_rate: Option<u32>,
+    /// Requested fixed buffer size in frames (e.g. 64..=2048), or `None` for device default.
+    pub buffer_size: Option<u32>,
 }
 
 /// Zero-cost real-time audio processor trait implemented by hosted plugins

@@ -4,6 +4,8 @@ use truce_rack::core::editor::PluginEditor;
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::ffi::c_void;
 
     use objc2::rc::Retained;
@@ -14,6 +16,14 @@ mod imp {
 
     const DEFAULT_WIDTH: u32 = 800;
     const DEFAULT_HEIGHT: u32 = 500;
+
+    thread_local! {
+        static HOSTED_WINDOWS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    }
+
+    pub(crate) fn is_hosted_plugin_window(window_ptr: usize) -> bool {
+        HOSTED_WINDOWS.with(|set| set.borrow().contains(&window_ptr))
+    }
 
     /// Native macOS `NSWindow` hosting an embedded plugin `NSView`.
     ///
@@ -94,6 +104,11 @@ mod imp {
             window.center();
             window.makeKeyAndOrderFront(None);
 
+            let win_ptr = Retained::as_ptr(&window) as usize;
+            HOSTED_WINDOWS.with(|set| {
+                set.borrow_mut().insert(win_ptr);
+            });
+
             Ok(Self { window })
         }
 
@@ -108,6 +123,10 @@ mod imp {
         }
 
         pub(crate) fn close(&self) {
+            let win_ptr = Retained::as_ptr(&self.window) as usize;
+            HOSTED_WINDOWS.with(|set| {
+                set.borrow_mut().remove(&win_ptr);
+            });
             if MainThreadMarker::new().is_some() {
                 self.window.close();
             }
@@ -146,6 +165,8 @@ mod imp {
 }
 
 pub(crate) use imp::NativeEditorWindow;
+#[cfg(target_os = "macos")]
+pub(crate) use imp::is_hosted_plugin_window;
 
 /// Helper invoked by `RackPluginInstance::open_editor`.
 pub(crate) fn open_native_window(

@@ -1,21 +1,24 @@
 //! Arrangement-only DAW domain model (Tracks, Returns, Master, Clips, Devices).
 
+use std::path::PathBuf;
 use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioBuffer;
 use crate::plugin::{PluginDescriptor, PluginFormat};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TrackId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClipId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeviceId(pub u64);
 
 /// Track kind in our Ableton-inspired DAW.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrackKind {
     Audio,
     Midi,
@@ -25,7 +28,7 @@ pub enum TrackKind {
 }
 
 /// Ableton-inspired pastel/vibrant track header colors (0xRRGGBB).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackColor(pub u32);
 
 impl TrackColor {
@@ -50,7 +53,7 @@ impl TrackColor {
 }
 
 /// A single MIDI note inside a `MidiClip`, positioned relative to the clip start (in beats).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MidiNote {
     pub pitch: u8,
     pub velocity: u8,
@@ -63,12 +66,14 @@ pub struct MidiNote {
 pub struct AudioClip {
     pub buffer: Arc<AudioBuffer>,
     pub file_name: String,
+    /// Original on-disk path of the audio file (used for project save/load).
+    pub source_path: Option<PathBuf>,
     /// Trim offset into `buffer` in seconds.
     pub offset_secs: f64,
 }
 
 /// A MIDI clip on a MIDI track.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MidiClip {
     pub notes: Vec<MidiNote>,
 }
@@ -96,7 +101,7 @@ pub struct Clip {
 }
 
 /// Post-fader send amount from a track to a specific Return track.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SendLevel {
     pub return_id: TrackId,
     /// Linear send gain in `0.0..=1.0`.
@@ -104,13 +109,14 @@ pub struct SendLevel {
 }
 
 /// A device/plugin inserted in a track's device chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSlot {
     pub id: DeviceId,
     pub name: String,
     pub format: PluginFormat,
     pub descriptor: PluginDescriptor,
     pub bypassed: bool,
+    #[serde(default)]
     pub editor_open: bool,
 }
 
@@ -199,6 +205,16 @@ impl Project {
         project.add_return(Some("B Delay".to_string()));
         project.selected_track = t1;
         project
+    }
+
+    #[inline]
+    pub fn next_id_value(&self) -> u64 {
+        self.next_id
+    }
+
+    #[inline]
+    pub fn set_next_id(&mut self, next_id: u64) {
+        self.next_id = next_id.max(2);
     }
 
     #[inline]

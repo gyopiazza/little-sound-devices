@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+async-channel.workspace = true
 daw-core.workspace = true
 daw-engine.workspace = true
 daw-host.workspace = true

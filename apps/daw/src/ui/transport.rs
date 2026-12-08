@@ -104,6 +104,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                                         cx.stop_propagation();
+                                        this.begin_drag_undo("Change BPM", daw_core::FocusTarget::Global);
                                         this.drag_state = Some(DragState::Bpm {
                                             start_bpm: bpm,
                                             start_y: ev.position.y,
@@ -217,21 +218,27 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                                 })),
                         ),
                 )
-                // Audio output device pill
+                // Audio output device pill (click to open Audio Settings)
                 .child(
                     div()
+                        .id("btn-transport-audio-settings")
                         .px(px(8.0))
                         .h(px(22.0))
                         .max_w(px(180.0))
                         .rounded(px(3.0))
                         .bg(rgb(p.bg_panel))
+                        .hover(|s| s.bg(rgb(p.bg_surface)))
                         .border_1()
                         .border_color(rgb(p.border))
                         .flex()
                         .items_center()
+                        .cursor_pointer()
                         .truncate()
                         .text_size(px(10.5))
                         .text_color(rgb(p.text_muted))
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.open_settings(cx);
+                        }))
                         .child(app.device_name.clone()),
                 ),
         )

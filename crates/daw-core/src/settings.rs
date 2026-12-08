@@ -1,0 +1,224 @@
+//! Persistent DAW settings (Audio interface/latency/sample rate + Plugin search paths
+//! & individual plugins) with OS-standard defaults across macOS, Windows, and Linux.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::audio::AudioConfig;
+use crate::plugin::PluginScanConfig;
+
+/// Standard buffer sizes offered in the Audio Settings UI (in frames).
+pub const STANDARD_BUFFER_SIZES: &[u32] = &[64, 128, 256, 512, 1024, 2048];
+
+/// Standard sample rates offered in the Audio Settings UI (in Hz).
+pub const STANDARD_SAMPLE_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000];
+
+/// Root persistent settings for Sonomori DAW.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DawSettings {
+    #[serde(default)]
+    pub audio: AudioConfig,
+    #[serde(default = "default_plugin_scan_config")]
+    pub plugins: PluginScanConfig,
+}
+
+impl Default for DawSettings {
+    fn default() -> Self {
+        Self {
+            audio: AudioConfig::default(),
+            plugins: default_plugin_scan_config(),
+        }
+    }
+}
+
+impl DawSettings {
+    /// OS-standard config file path (`<config_dir>/sonomori-daw/settings.json`).
+    pub fn default_config_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("sonomori-daw").join("settings.json"))
+    }
+
+    /// Load settings from disk, falling back cleanly to OS defaults if absent or unreadable.
+    pub fn load_default() -> Self {
+        Self::default_config_path()
+            .and_then(|p| Self::load_from(&p).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read settings '{}': {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("failed to parse settings '{}': {e}", path.display()))
+    }
+
+    /// Persist settings to the default OS config path.
+    pub fn save_default(&self) -> Result<(), String> {
+        let path = Self::default_config_path()
+            .ok_or_else(|| "could not determine OS config directory".to_string())?;
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create config dir '{}': {e}", parent.display()))?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize settings: {e}"))?;
+        std::fs::write(path, json)
+            .map_err(|e| format!("failed to write settings '{}': {e}", path.display()))
+    }
+
+    /// Register an individual plugin bundle/file path (deduplicated). Returns `true` if newly added.
+    pub fn add_individual_plugin(&mut self, path: PathBuf) -> bool {
+        let normalized = std::fs::canonicalize(&path).unwrap_or(path);
+        if self
+            .plugins
+            .individual_plugins
+            .iter()
+            .any(|p| p == &normalized)
+        {
+            return false;
+        }
+        self.plugins.individual_plugins.push(normalized);
+        true
+    }
+}
+
+/// Build the standard plugin search paths for the current operating system.
+pub fn default_plugin_scan_config() -> PluginScanConfig {
+    PluginScanConfig {
+        vst3_paths: default_vst3_paths(),
+        clap_paths: default_clap_paths(),
+        au_paths: default_au_paths(),
+        scan_au_registry: cfg!(target_os = "macos"),
+        individual_plugins: Vec::new(),
+    }
+}
+
+/// Standard VST3 installation directories for the current OS.
+pub fn default_vst3_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            out.push(home.join("Library/Audio/Plug-Ins/VST3"));
+        }
+        out.push(PathBuf::from("/Library/Audio/Plug-Ins/VST3"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            out.push(PathBuf::from(local).join("Programs\\Common\\VST3"));
+        }
+        if let Some(common) = std::env::var_os("CommonProgramFiles") {
+            out.push(PathBuf::from(common).join("VST3"));
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            out.push(home.join(".vst3"));
+        }
+        out.push(PathBuf::from("/usr/lib/vst3"));
+        out.push(PathBuf::from("/usr/local/lib/vst3"));
+    }
+    out
+}
+
+/// Standard CLAP installation directories for the current OS.
+pub fn default_clap_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            out.push(home.join("Library/Audio/Plug-Ins/CLAP"));
+        }
+        out.push(PathBuf::from("/Library/Audio/Plug-Ins/CLAP"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            out.push(PathBuf::from(local).join("Programs\\Common\\CLAP"));
+        }
+        if let Some(common) = std::env::var_os("CommonProgramFiles") {
+            out.push(PathBuf::from(common).join("CLAP"));
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            out.push(home.join(".clap"));
+        }
+        out.push(PathBuf::from("/usr/lib/clap"));
+        out.push(PathBuf::from("/usr/local/lib/clap"));
+    }
+    out
+}
+
+/// Standard AudioUnit (`.component`) directories (macOS only; empty on other OSs).
+pub fn default_au_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            out.push(home.join("Library/Audio/Plug-Ins/Components"));
+        }
+        out.push(PathBuf::from("/Library/Audio/Plug-Ins/Components"));
+    }
+    out
+}
+
+/// Returns `true` if `path` looks like a supported plugin bundle or binary (`.vst3`, `.clap`, `.component`).
+pub fn is_plugin_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    #[cfg(target_os = "macos")]
+    {
+        matches!(lower.as_str(), "vst3" | "clap" | "component")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        matches!(lower.as_str(), "vst3" | "clap")
+    }
+}
+
+/// Compute single-buffer audio latency in milliseconds.
+#[inline]
+pub fn latency_ms(buffer_frames: u32, sample_rate: u32) -> f64 {
+    if sample_rate == 0 {
+        0.0
+    } else {
+        (buffer_frames as f64 / sample_rate as f64) * 1000.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_dedup_individual_plugins() {
+        let mut s = DawSettings::default();
+        assert!(!s.plugins.vst3_paths.is_empty());
+        assert!(!s.plugins.clap_paths.is_empty());
+
+        let fake_plugin = PathBuf::from("/tmp/nonexistent-test-synth.vst3");
+        assert!(s.add_individual_plugin(fake_plugin.clone()));
+        assert!(!s.add_individual_plugin(fake_plugin.clone()));
+        assert_eq!(s.plugins.individual_plugins.len(), 1);
+
+        let json = serde_json::to_string_pretty(&s).unwrap();
+        let parsed: DawSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(s, parsed);
+    }
+
+    #[test]
+    fn latency_calculation_is_accurate() {
+        let ms = latency_ms(256, 48_000);
+        assert!((ms - 5.3333).abs() < 0.01);
+    }
+}

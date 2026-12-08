@@ -1215,6 +1215,7 @@ mod tests {
             kind: ClipKind::Audio(AudioClip {
                 buffer: audio_buf,
                 file_name: "dc.wav".into(),
+                source_path: None,
                 offset_secs: 0.0,
             }),
         };
@@ -1370,6 +1371,7 @@ mod tests {
             kind: ClipKind::Audio(AudioClip {
                 buffer: buf,
                 file_name: "ramp.wav".into(),
+                source_path: None,
                 offset_secs: 0.0,
             }),
         };
@@ -1418,6 +1420,7 @@ mod tests {
             kind: ClipKind::Audio(AudioClip {
                 buffer: audio_buf,
                 file_name: "loop.wav".into(),
+                source_path: None,
                 offset_secs: 0.0,
             }),
         };

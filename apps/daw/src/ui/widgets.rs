@@ -27,6 +27,7 @@ pub fn volume_h_slider<H: PluginHost + Send + Sync + 'static>(
         .label(format_db(volume))
         .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
             cx.stop_propagation();
+            this.begin_drag_undo("Change Volume", daw_core::FocusTarget::Track { track_id });
             this.drag_state = Some(DragState::Volume {
                 track_id,
                 start_val: volume,
@@ -52,6 +53,7 @@ pub fn volume_v_fader<H: PluginHost + Send + Sync + 'static>(
         .height(height)
         .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
             cx.stop_propagation();
+            this.begin_drag_undo("Change Volume", daw_core::FocusTarget::Track { track_id });
             this.drag_state = Some(DragState::Volume {
                 track_id,
                 start_val: volume,
@@ -81,6 +83,7 @@ pub fn send_h_slider<H: PluginHost + Send + Sync + 'static>(
         .label(format!("{label} {pct}%"))
         .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
             cx.stop_propagation();
+            this.begin_drag_undo("Change Send", daw_core::FocusTarget::Track { track_id });
             this.drag_state = Some(DragState::Send {
                 track_id,
                 return_id,
@@ -104,6 +107,7 @@ pub fn pan_h_slider<H: PluginHost + Send + Sync + 'static>(
         .label(format_pan(pan))
         .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
             cx.stop_propagation();
+            this.begin_drag_undo("Change Pan", daw_core::FocusTarget::Track { track_id });
             this.drag_state = Some(DragState::Pan {
                 track_id,
                 start_val: pan,

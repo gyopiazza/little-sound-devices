@@ -8,5 +8,9 @@ license.workspace = true
 [dependencies]
 arc-swap.workspace = true
 atomic_float.workspace = true
+base64.workspace = true
+dirs.workspace = true
 rtrb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 triple_buffer.workspace = true

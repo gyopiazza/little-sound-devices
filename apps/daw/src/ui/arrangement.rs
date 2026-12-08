@@ -21,7 +21,7 @@ use gpui_kit::{
 use crate::app::{ActivePanel, DawApp, DragState};
 use crate::ui::widgets::{HEADER_WIDTH, PALETTE, append_track_plugin_submenus, volume_h_slider};
 
-const TRACK_ROW_H: f32 = 58.0;
+pub const TRACK_ROW_H: f32 = 58.0;
 const RETURN_ROW_H: f32 = 40.0;
 const MASTER_ROW_H: f32 = 44.0;
 const RULER_H: f32 = 24.0;
@@ -142,6 +142,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         })
     );
     let lane_bounds_cell = app.arrangement_view.bounds.clone();
+    let tracks_bounds_cell = app.arrangement_tracks_bounds.clone();
 
     div()
         .id("daw-arrangement-panel")
@@ -181,13 +182,33 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         .child(
             div()
                 .id("arrangement-tracks-scroll")
+                .relative()
                 .track_scroll(&app.arrangement_view.vscroll)
                 .flex_1()
                 .w_full()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .children(track_rows),
+                .child(
+                    canvas(
+                        move |bounds, _w, _cx| {
+                            tracks_bounds_cell.set(bounds);
+                        },
+                        |_bounds, _, _w, _cx| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                            this.handle_viewport_scroll(ActivePanel::Arrangement, ev, cx);
+                        }))
+                        .children(track_rows),
+                ),
         )
         // 3. Bottom-Anchored Returns + Master Section (pinned, never scrolled out)
         .child(
@@ -1120,6 +1141,14 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                     return;
                 }
                 this.select_clip(track_id, clip_id, cx);
+                this.begin_drag_undo(
+                    "Move Clip",
+                    daw_core::FocusTarget::Clip {
+                        track_id,
+                        clip_id,
+                        start_beat,
+                    },
+                );
                 this.drag_state = Some(DragState::MoveClip {
                     track_id,
                     clip_id,
@@ -1189,6 +1218,14 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                             return;
                         }
                         this.select_clip(track_id, clip_id, cx);
+                        this.begin_drag_undo(
+                            "Resize Clip",
+                            daw_core::FocusTarget::Clip {
+                                track_id,
+                                clip_id,
+                                start_beat,
+                            },
+                        );
                         this.drag_state = Some(DragState::ResizeClipLeft {
                             track_id,
                             clip_id,
@@ -1219,6 +1256,14 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                             return;
                         }
                         this.select_clip(track_id, clip_id, cx);
+                        this.begin_drag_undo(
+                            "Resize Clip",
+                            daw_core::FocusTarget::Clip {
+                                track_id,
+                                clip_id,
+                                start_beat,
+                            },
+                        );
                         this.drag_state = Some(DragState::ResizeClipRight {
                             track_id,
                             clip_id,

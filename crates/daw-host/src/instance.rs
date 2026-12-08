@@ -86,6 +86,16 @@ impl PluginInstance for RackPluginInstance {
     fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
         self.processor.take()
     }
+
+    fn save_state(&self) -> Result<Vec<u8>, String> {
+        let plugin = self.plugin.lock();
+        plugin.save_state().map_err(|e| e.to_string())
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut plugin = self.plugin.lock();
+        plugin.load_state(bytes).map_err(|e| e.to_string())
+    }
 }
 
 impl Drop for RackPluginInstance {

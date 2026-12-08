@@ -1675,6 +1675,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 name = "daw"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "daw-core",
  "daw-engine",
  "daw-host",
@@ -1690,7 +1691,11 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "atomic_float",
+ "base64 0.23.1",
+ "dirs 6.0.0",
  "rtrb",
+ "serde",
+ "serde_json",
  "triple_buffer",
 ]
 
@@ -1712,7 +1717,9 @@ dependencies = [
 name = "daw-host"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "daw-core",
+ "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",

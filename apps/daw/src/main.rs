@@ -1,21 +1,30 @@
+mod actions;
 mod app;
 mod ui;
 
 use std::sync::Arc;
 
+use actions::{
+    NewSong, OpenSettings, OpenSong, Redo, RequestQuit, SaveSong, SaveSongAs, StopAndRewind,
+    TogglePlay, Undo, setup_menus_and_keybindings,
+};
 use app::DawApp;
-use daw_host::RackPluginHost;
+use daw_host::{RackPluginHost, install_ctrl_c_handler};
 use gpui_kit::{
     component::{Theme, ThemeMode},
     *,
 };
 
 fn main() {
+    // Ensure Ctrl+C (SIGINT) in the terminal always terminates the app cleanly.
+    install_ctrl_c_handler();
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            setup_menus_and_keybindings(cx);
 
             let host = Arc::new(RackPluginHost::new());
             let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
@@ -23,15 +32,48 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.0), px(560.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Sonomori DAW — Arrangement".into()),
+                    title: Some("Sonomori DAW — Untitled Set".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             };
 
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| DawApp::new(host, window, cx))
+            let (_window_handle, app_entity) = gpui_kit::open_window(options, cx, |window, cx| {
+                let app_entity = cx.new(|cx| DawApp::new(host, window, cx));
+                let weak = app_entity.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |app, cx| app.should_close_window(window, cx))
+                        .unwrap_or(true)
+                });
+                app_entity
             })
             .expect("failed to open DAW window");
+
+            // Route global menu bar & shortcut actions directly to `DawApp` without
+            // re-borrowing the `Window` (which is already borrowed during key dispatch).
+            macro_rules! bind_app_action {
+                ($action:ty, |$app:ident, $cx:ident| $body:expr) => {{
+                    let entity = app_entity.downgrade();
+                    cx.on_action(move |_: &$action, cx| {
+                        let _ = entity.update(cx, |$app, $cx| {
+                            $body;
+                        });
+                    });
+                }};
+            }
+
+            bind_app_action!(NewSong, |app, cx| app.request_new_song(cx));
+            bind_app_action!(OpenSong, |app, cx| app.request_open_song(cx));
+            bind_app_action!(SaveSong, |app, cx| app.save_project(cx));
+            bind_app_action!(SaveSongAs, |app, cx| app.save_project_as(cx));
+            bind_app_action!(OpenSettings, |app, cx| app.open_settings(cx));
+            bind_app_action!(RequestQuit, |app, cx| app.request_quit(cx));
+            bind_app_action!(Undo, |app, cx| app.undo(cx));
+            bind_app_action!(Redo, |app, cx| app.redo(cx));
+            bind_app_action!(TogglePlay, |app, cx| app.toggle_play(cx));
+            bind_app_action!(StopAndRewind, |app, cx| app.stop_and_rewind(cx));
+
+            // Bring app to foreground on macOS so menus and keyboard shortcuts are active immediately.
+            cx.activate(true);
         });
 }

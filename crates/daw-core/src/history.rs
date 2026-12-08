@@ -1,0 +1,306 @@
+//! Global snapshot-based Undo/Redo history with focus targets so the UI can
+//! automatically switch views and scroll to the affected track, clip, note, or device.
+
+use std::collections::HashMap;
+
+use crate::model::{ClipId, DeviceId, Project, TrackId};
+
+/// Maximum number of undo steps retained in memory.
+pub const DEFAULT_MAX_HISTORY: usize = 128;
+
+/// Describes what part of the project an edit touched so Undo/Redo can switch
+/// to and scroll the relevant view into sight.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FocusTarget {
+    /// Project-wide change (e.g., BPM).
+    Global,
+    /// A track was added, deleted, reordered, or its mixer controls changed.
+    Track { track_id: TrackId },
+    /// A clip was added, deleted, moved, or resized.
+    Clip {
+        track_id: TrackId,
+        clip_id: ClipId,
+        start_beat: f64,
+    },
+    /// A MIDI note (or set of notes) inside a clip was added, deleted, moved, or resized.
+    MidiNote {
+        track_id: TrackId,
+        clip_id: ClipId,
+        pitch: u8,
+        start_beat: f64,
+        note_indices: Vec<usize>,
+    },
+    /// A device/plugin on a track was inserted, removed, or bypassed.
+    Device {
+        track_id: TrackId,
+        device_id: DeviceId,
+    },
+}
+
+/// A single reversible edit captured as before/after `Project` snapshots.
+///
+/// Cloning `Project` is lightweight because `AudioBuffer` payloads are `Arc`-shared.
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub label: String,
+    pub before: Project,
+    pub after: Project,
+    pub focus_before: FocusTarget,
+    pub focus_after: FocusTarget,
+    /// Optional serialized plugin state blobs keyed by `DeviceId` captured
+    /// before/after an edit so undoing a device removal can restore its patch.
+    pub device_states_before: HashMap<DeviceId, Vec<u8>>,
+    pub device_states_after: HashMap<DeviceId, Vec<u8>>,
+    /// Monotonic revision ID of the `before` state.
+    pub rev_before: u64,
+    /// Monotonic revision ID of the `after` state.
+    pub rev_after: u64,
+}
+
+/// Result returned when applying an undo or redo step.
+#[derive(Debug, Clone)]
+pub struct HistoryRestore {
+    pub label: String,
+    pub project: Project,
+    pub focus: FocusTarget,
+    pub device_states: HashMap<DeviceId, Vec<u8>>,
+}
+
+/// Global DAW undo/redo manager with clean/dirty revision tracking.
+#[derive(Debug, Clone)]
+pub struct UndoHistory {
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
+    max_entries: usize,
+    next_rev: u64,
+    current_rev: u64,
+    saved_rev: u64,
+}
+
+impl Default for UndoHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UndoHistory {
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_MAX_HISTORY)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            max_entries: max_entries.max(1),
+            next_rev: 1,
+            current_rev: 0,
+            saved_rev: 0,
+        }
+    }
+
+    /// Clear all history and mark the current state as clean (e.g., on New or Open).
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.next_rev = 1;
+        self.current_rev = 0;
+        self.saved_rev = 0;
+    }
+
+    /// Mark the current revision as saved (clears the dirty flag).
+    pub fn mark_saved(&mut self) {
+        self.saved_rev = self.current_rev;
+    }
+
+    /// Whether the project has unsaved modifications relative to the last save/open/new.
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.current_rev != self.saved_rev
+    }
+
+    #[inline]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    #[inline]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo_stack.last().map(|e| e.label.as_str())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo_stack.last().map(|e| e.label.as_str())
+    }
+
+    /// Record a completed mutation. Clears the redo stack and advances the revision.
+    pub fn push(
+        &mut self,
+        label: impl Into<String>,
+        before: Project,
+        after: Project,
+        focus_before: FocusTarget,
+        focus_after: FocusTarget,
+        device_states_before: HashMap<DeviceId, Vec<u8>>,
+        device_states_after: HashMap<DeviceId, Vec<u8>>,
+    ) {
+        let rev_before = self.current_rev;
+        let rev_after = self.next_rev;
+        self.next_rev += 1;
+        self.current_rev = rev_after;
+
+        self.redo_stack.clear();
+        self.undo_stack.push(HistoryEntry {
+            label: label.into(),
+            before,
+            after,
+            focus_before,
+            focus_after,
+            device_states_before,
+            device_states_after,
+            rev_before,
+            rev_after,
+        });
+
+        if self.undo_stack.len() > self.max_entries {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    /// Pop the most recent edit and return the project state + focus target to restore.
+    pub fn undo(&mut self) -> Option<HistoryRestore> {
+        let entry = self.undo_stack.pop()?;
+        self.current_rev = entry.rev_before;
+        let restore = HistoryRestore {
+            label: entry.label.clone(),
+            project: entry.before.clone(),
+            focus: entry.focus_before.clone(),
+            device_states: entry.device_states_before.clone(),
+        };
+        self.redo_stack.push(entry);
+        Some(restore)
+    }
+
+    /// Re-apply the most recently undone edit and return the project state + focus target.
+    pub fn redo(&mut self) -> Option<HistoryRestore> {
+        let entry = self.redo_stack.pop()?;
+        self.current_rev = entry.rev_after;
+        let restore = HistoryRestore {
+            label: entry.label.clone(),
+            project: entry.after.clone(),
+            focus: entry.focus_after.clone(),
+            device_states: entry.device_states_after.clone(),
+        };
+        self.undo_stack.push(entry);
+        Some(restore)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ClipKind, MidiClip, TrackKind};
+
+    #[test]
+    fn undo_redo_tracks_dirty_state_and_focus_targets() {
+        let mut history = UndoHistory::new();
+        assert!(!history.is_dirty());
+        assert!(!history.can_undo());
+        assert!(!history.can_redo());
+
+        let p0 = Project::new_default(48_000);
+        let mut p1 = p0.clone();
+        let tid = p1.tracks[0].id;
+        let cid1 = p1
+            .add_clip(tid, "Clip 1", 0.0, 4.0, ClipKind::Midi(MidiClip { notes: vec![] }))
+            .unwrap();
+        history.push(
+            "Add Clip 1",
+            p0.clone(),
+            p1.clone(),
+            FocusTarget::Track { track_id: tid },
+            FocusTarget::Clip {
+                track_id: tid,
+                clip_id: cid1,
+                start_beat: 0.0,
+            },
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert!(history.is_dirty());
+
+        // Second edit on another track/clip
+        let mut p2 = p1.clone();
+        let tid2 = p2.add_track(TrackKind::Midi, Some("3 MIDI".into()));
+        let cid2 = p2
+            .add_clip(tid2, "Clip 2", 8.0, 4.0, ClipKind::Midi(MidiClip { notes: vec![] }))
+            .unwrap();
+        history.push(
+            "Add Clip 2",
+            p1.clone(),
+            p2.clone(),
+            FocusTarget::Clip {
+                track_id: tid,
+                clip_id: cid1,
+                start_beat: 0.0,
+            },
+            FocusTarget::Clip {
+                track_id: tid2,
+                clip_id: cid2,
+                start_beat: 8.0,
+            },
+            HashMap::new(),
+            HashMap::new(),
+        );
+
+        // Undo second edit -> returns focus to Clip 1
+        let r1 = history.undo().unwrap();
+        assert_eq!(r1.project.tracks.len(), p1.tracks.len());
+        assert_eq!(
+            r1.focus,
+            FocusTarget::Clip {
+                track_id: tid,
+                clip_id: cid1,
+                start_beat: 0.0,
+            }
+        );
+        assert!(history.is_dirty());
+
+        // Undo first edit -> back to saved revision 0, so clean again!
+        let r0 = history.undo().unwrap();
+        assert_eq!(r0.project.tracks[0].clips.len(), 0);
+        assert!(!history.is_dirty());
+
+        // Redo first edit -> dirty again, focuses Clip 1
+        let redo1 = history.redo().unwrap();
+        assert!(history.is_dirty());
+        assert_eq!(
+            redo1.focus,
+            FocusTarget::Clip {
+                track_id: tid,
+                clip_id: cid1,
+                start_beat: 0.0,
+            }
+        );
+
+        // Mark saved at revision 1, then redo -> dirty, then undo -> clean
+        history.mark_saved();
+        assert!(!history.is_dirty());
+        let redo2 = history.redo().unwrap();
+        assert!(history.is_dirty());
+        assert_eq!(
+            redo2.focus,
+            FocusTarget::Clip {
+                track_id: tid2,
+                clip_id: cid2,
+                start_beat: 8.0,
+            }
+        );
+        let _ = history.undo().unwrap();
+        assert!(!history.is_dirty());
+    }
+}
