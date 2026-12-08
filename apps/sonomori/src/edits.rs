@@ -54,6 +54,16 @@ impl PatternEdits {
         }
     }
 
+    pub fn has_flams(&self) -> bool {
+        self.flams
+            .iter()
+            .any(|lane| lane.iter().any(Option::is_some))
+    }
+
+    pub fn clear_flams(&mut self) {
+        self.flams = [[None; MAX_STEPS]; LANES];
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -247,5 +257,24 @@ mod tests {
         assert_eq!(next_flam(1), 2);
         assert_eq!(next_flam(2), 3);
         assert_eq!(next_flam(3), 0);
+    }
+
+    #[test]
+    fn clear_flams_resets_flam_overrides_without_touching_velocities() {
+        let mut edits = PatternEdits::default();
+        assert!(!edits.has_flams());
+        edits.set(Lane::Low.index(), 0, 1.0);
+        edits.set_flam(Lane::Mid.index(), 4, 2);
+        assert!(edits.has_flams());
+
+        edits.clear_flams();
+        assert!(!edits.has_flams());
+
+        let mut pattern = Pattern::default();
+        pattern.lanes[Lane::Mid.index()].velocity[4] = 0.8;
+        pattern.lanes[Lane::Mid.index()].flam[4] = 0;
+        edits.apply(&mut pattern);
+        assert_eq!(pattern.lanes[Lane::Low.index()].velocity[0], 1.0);
+        assert_eq!(pattern.lanes[Lane::Mid.index()].flam[4], 0);
     }
 }

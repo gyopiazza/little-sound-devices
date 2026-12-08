@@ -66,8 +66,17 @@ pub(super) fn sample_title(title: &str, subtitle: &str) -> El<'static> {
     .into()
 }
 
-pub(super) fn centered_label(text: &str, size: f32, color: Color, width: Length) -> El<'static> {
-    centered_label_weighted(text, size, color, TextWeight::Medium, width)
+pub(super) fn control_label(text: &str, size: f32, height: f32, color: Color) -> El<'static> {
+    widget(
+        text,
+        size,
+        color,
+        HAlign::Center,
+        VAlign::Middle,
+        TextWeight::Medium,
+        height,
+        Length::Fill,
+    )
 }
 
 pub(super) fn centered_label_weighted(
@@ -294,7 +303,7 @@ impl canvas::Program<Message, Theme, Renderer> for SampleTitlePlate {
             HAlign::Left,
             VAlign::Middle,
             1.1,
-            TextWeight::Bold,
+            TextWeight::Regular,
             &cache.truncated,
         );
         Vec::new()
@@ -310,7 +319,7 @@ fn measure_single_line_width(label: &str, text_size: f32) -> f32 {
         bounds: Size::INFINITE,
         size: Pixels(text_size),
         line_height: LineHeight::Relative(1.1),
-        font: scene::font(TextWeight::Bold),
+        font: scene::font(TextWeight::Regular),
         align_x: Alignment::Left,
         align_y: Vertical::Center,
         shaping: Shaping::Basic,

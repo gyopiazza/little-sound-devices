@@ -48,7 +48,14 @@ const COLUMN_GAP: f32 = 6.0;
 const ROW_GAP: f32 = 8.0;
 const HEADER_HEIGHT: f32 = 46.0;
 const FOOTER_HEIGHT: f32 = 24.0;
-const FADER_HEIGHT: f32 = 122.0;
+/// Height of one row in the 2-row control deck (small knob: label + gap + dial + gap + value).
+const DECK_ROW_HEIGHT: f32 =
+    kit::CAPTION_LINE * 2.0 + kit::CAPTION_GAP * 2.0 + SKIN.tokens.knob_small.diameter;
+/// Vertical separation between Row 1 and Row 2 in the control deck.
+const DECK_ROW_GAP: f32 = 20.0;
+/// Fader track height chosen so the full fader column matches the exact 2-row deck band height.
+const FADER_HEIGHT: f32 =
+    DECK_ROW_HEIGHT * 2.0 + DECK_ROW_GAP - kit::CAPTION_LINE * 2.0 - kit::CAPTION_GAP * 2.0;
 const LANE_TAG_WIDTH: f32 = 61.0;
 const METER_WIDTH: f32 = 76.0;
 const METER_HEIGHT: f32 = 18.0;
@@ -890,7 +897,7 @@ impl Surface for Face<'_> {
         body(&mut nested);
         self.push(
             column(nested.children)
-                .spacing(10.0)
+                .spacing(DECK_ROW_GAP)
                 .width(Length::Fill)
                 .align_x(iced::alignment::Horizontal::Center),
         );
@@ -1024,8 +1031,18 @@ impl Surface for Face<'_> {
     fn knob_row(&mut self, body: impl FnOnce(&mut Self)) {
         let mut nested = Face::new(self.chrome, self.shared.clone());
         body(&mut nested);
+        let cells: Vec<El<'static>> = nested
+            .children
+            .into_iter()
+            .map(|child| {
+                container(child)
+                    .width(Length::FillPortion(1))
+                    .center_x(Length::Fill)
+                    .into()
+            })
+            .collect();
         self.push(
-            row(nested.children)
+            row(cells)
                 .spacing(SKIN.tokens.space.control)
                 .width(Length::Fill)
                 .align_y(iced::alignment::Vertical::Center),
@@ -1109,14 +1126,22 @@ impl Surface for Face<'_> {
             ui::core::scene::TextWeight::Bold,
             Length::Fixed(38.0),
         );
-        let pill = row([dec_btn.0, readout, inc_btn.0])
-            .spacing(1.0)
-            .width(Length::Shrink)
-            .align_y(iced::alignment::Vertical::Center);
-        let caption = plate::centered_label(label, 11.0, DECK_MUTED, Length::Fill);
+        let pill = container(
+            row([dec_btn.0, readout, inc_btn.0])
+                .spacing(1.0)
+                .width(Length::Shrink)
+                .align_y(iced::alignment::Vertical::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(SKIN.tokens.knob_small.diameter))
+        .center_x(Length::Fill)
+        .center_y(Length::Fixed(SKIN.tokens.knob_small.diameter));
+        let caption =
+            plate::control_label(label, kit::CAPTION_SIZE, kit::CAPTION_LINE, DECK_MUTED);
+        let spacer = iced::widget::Space::new().height(Length::Fixed(kit::CAPTION_LINE));
         self.push_interactive(
-            column([pill.into(), caption])
-                .spacing(4.0)
+            column([caption, pill.into(), spacer.into()])
+                .spacing(kit::CAPTION_GAP)
                 .width(Length::Fill)
                 .align_x(iced::alignment::Horizontal::Center),
         );
@@ -1160,14 +1185,22 @@ impl Surface for Face<'_> {
             }
             pills.push(el);
         }
-        let bar = row(pills)
-            .spacing(4.0)
-            .width(Length::Shrink)
-            .align_y(iced::alignment::Vertical::Center);
-        let caption = plate::centered_label(label, 11.0, DECK_MUTED, Length::Fill);
-        self.push_interactive(
-            column([bar.into(), caption])
+        let bar = container(
+            row(pills)
                 .spacing(4.0)
+                .width(Length::Shrink)
+                .align_y(iced::alignment::Vertical::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(SKIN.tokens.knob_small.diameter))
+        .center_x(Length::Fill)
+        .center_y(Length::Fixed(SKIN.tokens.knob_small.diameter));
+        let caption =
+            plate::control_label(label, kit::CAPTION_SIZE, kit::CAPTION_LINE, DECK_MUTED);
+        let spacer = iced::widget::Space::new().height(Length::Fixed(kit::CAPTION_LINE));
+        self.push_interactive(
+            column([caption, bar.into(), spacer.into()])
+                .spacing(kit::CAPTION_GAP)
                 .width(Length::Fill)
                 .align_x(iced::alignment::Horizontal::Center),
         );
@@ -1602,9 +1635,10 @@ mod tests {
         let gaps = |count: u32| count as f32 * super::COLUMN_GAP;
         let header = super::HEADER_HEIGHT;
         let wave = editor::WAVE_HEIGHT;
-        let small_knob = super::kit::CAPTION_LINE * 2.0 + super::kit::CAPTION_GAP * 2.0 + 48.0;
+        let small_knob = super::DECK_ROW_HEIGHT;
         let deck_header = line(super::CARD_TITLE);
-        let deck_2rows = 20.0 + deck_header + super::COLUMN_GAP + small_knob * 2.0 + 10.0;
+        let deck_2rows =
+            20.0 + deck_header + super::COLUMN_GAP + small_knob * 2.0 + super::DECK_ROW_GAP;
         let deck_faders = 20.0
             + deck_header
             + super::COLUMN_GAP

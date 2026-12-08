@@ -125,7 +125,7 @@ impl Default for GenParams {
             density: LIBRARY_DENSITY,
             syncopation: LIBRARY_SYNC,
             symmetry: LIBRARY_SYMMETRY,
-            sound_var: 0.25,
+            sound_var: 0.0,
             pattern_var: LIBRARY_VARIATION,
             decay: 0.55,
             pitch: 0.0,
@@ -654,16 +654,40 @@ fn shape_hit(
     if velocity <= 0.0 || density <= opens_at(lane, quarter, velocity) {
         return 0.0;
     }
-    let offbeat = is_offbeat(place);
-    let sync_floor = if sync >= LIBRARY_SYNC {
-        0.0
-    } else {
-        (LIBRARY_SYNC - sync) / (LIBRARY_SYNC + 1.0)
-    };
-    if offbeat && sync_floor > 0.0 && velocity <= sync_floor {
-        return 0.0;
+    if is_offbeat(place) && sync < LIBRARY_SYNC {
+        let amount = ((LIBRARY_SYNC - sync) / (LIBRARY_SYNC + 1.0)).clamp(0.0, 1.0);
+        if amount >= sync_drops_at(place, lane, quarter, velocity) {
+            return 0.0;
+        }
     }
     velocity
+}
+
+/// Negative-syncopation amount (`0..=1`, from knob `0%` down to `-50%`) at
+/// which an offbeat note drops out of a library phrase.
+///
+/// Sixteenth-note offbeats drop first (`0.04..0.58`), followed by eighth-note
+/// offbeats (`0.42..0.96`). Spreading each band by bar position, lane, and
+/// velocity ensures flat-velocity MIDI phrases thin progressively across the
+/// full negative range instead of dropping all at once near `-50%`.
+fn sync_drops_at(place: Place, lane: Lane, quarter: f32, velocity: f32) -> f32 {
+    let (start, end) = if place.sixteenth {
+        (0.04, 0.62)
+    } else if place.eighth_off {
+        (0.45, 1.0)
+    } else {
+        (0.15, 0.98)
+    };
+    let fraction = (quarter / 4.0).clamp(0.0, 1.0);
+    let lane_bias = match lane {
+        Lane::Extra => 0.0,
+        Lane::High => 0.33,
+        Lane::Mid => 0.67,
+        Lane::Low => 1.0,
+    };
+    let along = ((1.0 - fraction) * 0.50 + lane_bias * 0.30 + velocity.clamp(0.0, 1.0) * 0.20)
+        .clamp(0.0, 1.0);
+    start + along * (end - start)
 }
 
 /// Density at which this note joins the phrase.
@@ -2383,6 +2407,7 @@ mod tests {
             &slices,
             &GenParams {
                 groove: 1,
+                sound_var: 0.25,
                 ..GenParams::default()
             },
         );
@@ -2391,6 +2416,7 @@ mod tests {
             &GenParams {
                 groove: 1,
                 seed: 99,
+                sound_var: 0.25,
                 ..GenParams::default()
             },
         );
@@ -2759,6 +2785,45 @@ mod tests {
             }
         }
         assert!(added > 0, "syncopation added no offbeats");
+    }
+
+    #[test]
+    fn negative_syncopation_thins_offbeats_progressively() {
+        let slices = dummy_slices(4);
+        let beat = Beat::FourFour;
+        let offbeat_hits = |knob: f32| -> usize {
+            let sync = sync_macro(knob);
+            let mut total = 0;
+            for groove in 1..=grooves::COUNT as u16 {
+                let pat = generate(
+                    &slices,
+                    &GenParams {
+                        groove,
+                        syncopation: sync,
+                        pattern_var: 0.0,
+                        ..GenParams::default()
+                    },
+                );
+                for lane in 0..LANES {
+                    for step in 0..pat.steps {
+                        if is_offbeat(beat.place(step)) && pat.lanes[lane].velocity[step] > 0.0 {
+                            total += 1;
+                        }
+                    }
+                }
+            }
+            total
+        };
+        let at_0 = offbeat_hits(0.0);
+        let at_15 = offbeat_hits(-0.15);
+        let at_30 = offbeat_hits(-0.30);
+        let at_45 = offbeat_hits(-0.45);
+        let at_50 = offbeat_hits(-0.50);
+        assert!(at_0 > at_15, "expected thinning by -15%: {at_0} vs {at_15}");
+        assert!(at_15 > at_30, "expected thinning by -30%: {at_15} vs {at_30}");
+        assert!(at_30 > at_45, "expected thinning by -45%: {at_30} vs {at_45}");
+        assert!(at_45 > at_50, "expected thinning by -50%: {at_45} vs {at_50}");
+        assert_eq!(at_50, 0, "expected all offbeats removed at -50%");
     }
 
     #[test]

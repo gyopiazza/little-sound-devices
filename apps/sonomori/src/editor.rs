@@ -738,7 +738,7 @@ impl SonomoriEditor {
                 let audible = mix.is_audible(lane);
                 let shift = ui.shift_held();
                 ui.animate_lane(shown.steps as u16);
-                ui.hint("Click: velocity  ·  Shift+Click: flam  ·  Space: play");
+                ui.hint("Click: velocity  ·  Shift+Click: flam");
                 ui.canvas(
                     Breadth::Fill,
                     LANE_HEIGHT,
@@ -830,7 +830,7 @@ impl SonomoriEditor {
 
         ui.deck_row(|ui| {
             ui.deck_section(3, "SLICE", &slice_meta, |ui| {
-                ui.row(|ui| {
+                ui.knob_row(|ui| {
                     ui.hint("Position — Select which slices are assigned to lanes  ·  Drag to adjust, double-click to reset");
                     ui.hero_knob("Position", &params.slice_position, setter);
                     ui.col(|ui| {
@@ -880,7 +880,7 @@ impl SonomoriEditor {
                         ui.hint("Swing — Delay off-beat steps for a shuffled groove  ·  Drag to adjust, double-click to reset");
                         ui.param_knob("Swing", &params.swing, setter);
                     });
-                    ui.row(|ui| {
+                    ui.knob_row(|ui| {
                         ui.hint("Bars — Set the pattern length to 1 or 2 bars");
                         bars_click = ui.segmented("Bars", &["1", "2"], bars_idx);
                         ui.hint("Beat — Choose the time signature and step subdivision");
@@ -1108,12 +1108,18 @@ impl SonomoriEditor {
         if groove == self.held_groove {
             return;
         }
+        let had_flams = self.edits.has_flams();
         if !macros_centered(&self.params) {
+            self.undo_edits = Some(self.edits.clone());
             remember(&self.params, &mut self.undo);
             if let Some(saved) = self.undo.as_mut() {
                 saved.groove = self.held_groove;
             }
             center_macros(setter, &self.params);
+        }
+        if had_flams {
+            self.edits.clear_flams();
+            self.store_edits();
         }
         self.held_groove = groove;
     }
@@ -1652,15 +1658,17 @@ fn paint_lane(
         if velocity > 0.0 && flam > 0 {
             let parts = usize::from(flam.min(3)) + 1;
             let bar_w = (cell_w * 0.08).clamp(1.2, 2.2);
+            let notch_inset = 6.0;
+            let notch_h = (height - notch_inset * 2.0).max(1.0);
             for split in 1..parts {
                 let x = cell_rect.left() + cell_w * (split as f32 / parts as f32) - bar_w * 0.5;
                 let notch = Rect::from_min_size(
                     Point {
                         x,
-                        y: cell_rect.top() + 2.0,
+                        y: cell_rect.top() + notch_inset,
                     },
                     bar_w,
-                    (height - 4.0).max(1.0),
+                    notch_h,
                 );
                 painter.fill(notch, 0.5, LANE_WELL);
             }
