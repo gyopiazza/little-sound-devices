@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use atomic_float::AtomicF64;
 use daw_core::{
-    beats_to_samples, AudioProcessor, ClipKind, DeviceId, EngineCommand, MeterLevel, MeterSnapshot,
-    MidiEvent, MidiEventKind, Project, TrackId, TrackKind, TrackRuntimeState, TransportSnapshot,
+    beats_to_samples, samples_to_beats, AudioProcessor, ClipKind, DeviceId, EngineCommand,
+    MeterLevel, MeterSnapshot, MidiEvent, MidiEventKind, Project, TrackId, TrackKind,
+    TrackRuntimeState, TransportSnapshot,
 };
 
 /// Maximum number of Audio/MIDI tracks supported without RT allocation.
@@ -883,15 +884,27 @@ fn mix_audio_clips(
             continue;
         }
 
+        let loop_len_samples = beats_to_samples(clip.loop_length_beats.max(0.25), sr_f64, bpm);
+        let looped = loop_len_samples > 0 && clip_len > loop_len_samples;
+
         let start_frame = clip_start.saturating_sub(block_start) as usize;
         let end_frame = (clip_end.min(block_end) - block_start) as usize;
 
         if buf.sample_rate == engine_sr && audio.offset_secs <= 0.0 {
             // Fast 1:1 copy path (no resampling).
             for f in start_frame..end_frame {
-                let src_idx = (block_start + f as u64 - clip_start) as usize;
+                let rel = block_start + f as u64 - clip_start;
+                let src_idx = if looped {
+                    (rel % loop_len_samples) as usize
+                } else {
+                    rel as usize
+                };
                 if src_idx >= buf_frames {
-                    break;
+                    if looped {
+                        continue;
+                    } else {
+                        break;
+                    }
                 }
                 out_l[f] += buf.left[src_idx];
                 out_r[f] += buf.right[src_idx];
@@ -904,11 +917,20 @@ fn mix_audio_clips(
             let last_idx = buf_frames - 1;
 
             for f in start_frame..end_frame {
-                let rel_engine = (block_start + f as u64 - clip_start) as f64;
+                let rel = block_start + f as u64 - clip_start;
+                let rel_engine = if looped {
+                    (rel % loop_len_samples) as f64
+                } else {
+                    rel as f64
+                };
                 let src_pos = offset_src + rel_engine * ratio;
                 let idx0 = src_pos as usize;
                 if idx0 >= buf_frames {
-                    break;
+                    if looped {
+                        continue;
+                    } else {
+                        break;
+                    }
                 }
                 let frac = (src_pos - idx0 as f64) as f32;
                 let idx1 = (idx0 + 1).min(last_idx);
@@ -940,53 +962,80 @@ fn collect_midi_events(
         }
 
         let clip_end_beat = clip.start_beat + clip.length_beats;
+        let loop_len = clip.loop_length_beats.max(0.25);
+        let block_start_beat = samples_to_beats(block_start, sr_f64, bpm);
+        let block_end_beat = samples_to_beats(block_end, sr_f64, bpm);
 
-        for note in &midi_clip.notes {
-            let note_start_beat = clip.start_beat + note.start_beat;
-            if note_start_beat >= clip_end_beat {
-                continue;
+        let first_iter = ((block_start_beat - clip.start_beat).max(0.0) / loop_len).floor() as u64;
+        let last_iter =
+            ((block_end_beat.min(clip_end_beat) - clip.start_beat).max(0.0) / loop_len).floor()
+                as u64;
+
+        for iter in first_iter.saturating_sub(1)..=last_iter {
+            let iter_start_beat = clip.start_beat + (iter as f64) * loop_len;
+            if iter_start_beat >= clip_end_beat {
+                break;
             }
-            let note_end_beat = (note_start_beat + note.duration_beats).min(clip_end_beat);
-            let on_sample = beats_to_samples(note_start_beat, sr_f64, bpm);
-            let off_sample = beats_to_samples(note_end_beat, sr_f64, bpm);
+            let iter_end_beat = (iter_start_beat + loop_len).min(clip_end_beat);
 
-            if on_sample >= block_start && on_sample < block_end {
-                push_midi(
-                    midi_buf,
-                    MidiEvent {
-                        sample_offset: (on_sample - block_start) as u32,
-                        kind: MidiEventKind::NoteOn {
-                            channel: 0,
-                            note: note.pitch,
-                            velocity: note.velocity,
-                        },
-                    },
-                );
-                let p = (note.pitch & 0x7F) as usize;
-                active_notes[p / 64] |= 1u64 << (p % 64);
-            }
+            for note in &midi_clip.notes {
+                if note.start_beat >= loop_len {
+                    continue;
+                }
+                let note_start_beat = iter_start_beat + note.start_beat;
+                if note_start_beat >= iter_end_beat {
+                    continue;
+                }
+                let note_end_beat = (note_start_beat + note.duration_beats).min(iter_end_beat);
+                let on_sample = beats_to_samples(note_start_beat, sr_f64, bpm);
+                let off_sample = beats_to_samples(note_end_beat, sr_f64, bpm);
 
-            if off_sample >= block_start && off_sample < block_end {
-                push_midi(
-                    midi_buf,
-                    MidiEvent {
-                        sample_offset: (off_sample - block_start) as u32,
-                        kind: MidiEventKind::NoteOff {
-                            channel: 0,
-                            note: note.pitch,
-                            velocity: 0,
+                if on_sample >= block_start && on_sample < block_end {
+                    push_midi(
+                        midi_buf,
+                        MidiEvent {
+                            sample_offset: (on_sample - block_start) as u32,
+                            kind: MidiEventKind::NoteOn {
+                                channel: 0,
+                                note: note.pitch,
+                                velocity: note.velocity,
+                            },
                         },
-                    },
-                );
-                let p = (note.pitch & 0x7F) as usize;
-                active_notes[p / 64] &= !(1u64 << (p % 64));
+                    );
+                    let p = (note.pitch & 0x7F) as usize;
+                    active_notes[p / 64] |= 1u64 << (p % 64);
+                }
+
+                if off_sample >= block_start && off_sample < block_end {
+                    push_midi(
+                        midi_buf,
+                        MidiEvent {
+                            sample_offset: (off_sample - block_start) as u32,
+                            kind: MidiEventKind::NoteOff {
+                                channel: 0,
+                                note: note.pitch,
+                                velocity: 0,
+                            },
+                        },
+                    );
+                    let p = (note.pitch & 0x7F) as usize;
+                    active_notes[p / 64] &= !(1u64 << (p % 64));
+                }
             }
         }
     }
 
     track.active_notes = active_notes;
     if midi_buf.len() > 1 {
-        midi_buf.sort_unstable_by_key(|e| e.sample_offset);
+        // Order NoteOff before NoteOn when both occur on the exact same sample (clean loop retrigger).
+        midi_buf.sort_unstable_by_key(|e| {
+            let order = match e.kind {
+                MidiEventKind::NoteOff { .. } => 0u8,
+                MidiEventKind::ControlChange { .. } => 1u8,
+                MidiEventKind::NoteOn { .. } => 2u8,
+            };
+            (e.sample_offset, order)
+        });
     }
 }
 
@@ -1161,6 +1210,7 @@ mod tests {
             name: "Audio".into(),
             start_beat: 0.0,
             length_beats: 4.0,
+            loop_length_beats: 4.0,
             color: TrackColor::PALETTE[0],
             kind: ClipKind::Audio(AudioClip {
                 buffer: audio_buf,
@@ -1174,6 +1224,7 @@ mod tests {
             name: "Midi".into(),
             start_beat: 0.0,
             length_beats: 4.0,
+            loop_length_beats: 4.0,
             color: TrackColor::PALETTE[1],
             kind: ClipKind::Midi(MidiClip {
                 notes: vec![MidiNote {
@@ -1314,6 +1365,7 @@ mod tests {
             name: "Ramp".into(),
             start_beat: 0.0,
             length_beats: 1.0,
+            loop_length_beats: 1.0,
             color: TrackColor::PALETTE[0],
             kind: ClipKind::Audio(AudioClip {
                 buffer: buf,
@@ -1346,5 +1398,91 @@ mod tests {
         assert!((out[0] - 0.0).abs() < 1e-4);
         assert!((out[2] - 0.25).abs() < 1e-4, "expected 0.25, got {}", out[2]);
         assert!((out[4] - 0.5).abs() < 1e-4, "expected 0.5, got {}", out[4]);
+    }
+
+    #[test]
+    fn loops_audio_and_midi_clips_across_loop_boundaries() {
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(sr, 256);
+
+        // At 120 BPM, 0.25 beats = 6000 samples. Buffer has 6000 samples of 0.4.
+        // Loop length is 0.25 beats, total clip length is 0.5 beats (2 loops = 12000 samples).
+        let audio_buf = Arc::new(AudioBuffer::from_stereo(sr, vec![0.4; 6000], vec![0.4; 6000]));
+        let audio_clip = Clip {
+            id: ClipId(1),
+            name: "LoopAudio".into(),
+            start_beat: 0.0,
+            length_beats: 0.5,
+            loop_length_beats: 0.25,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Audio(AudioClip {
+                buffer: audio_buf,
+                file_name: "loop.wav".into(),
+                offset_secs: 0.0,
+            }),
+        };
+
+        let midi_clip = Clip {
+            id: ClipId(2),
+            name: "LoopMidi".into(),
+            start_beat: 0.0,
+            length_beats: 0.5,
+            loop_length_beats: 0.25,
+            color: TrackColor::PALETTE[1],
+            kind: ClipKind::Midi(MidiClip {
+                notes: vec![MidiNote {
+                    pitch: 69,
+                    velocity: 100,
+                    start_beat: 0.0,
+                    duration_beats: 0.125,
+                }],
+            }),
+        };
+
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![
+                    TrackRuntimeState {
+                        id: TrackId(2),
+                        kind: TrackKind::Audio,
+                        volume: 1.0,
+                        pan: 0.0,
+                        muted: false,
+                        soloed: false,
+                        clips: vec![audio_clip],
+                        sends: Vec::new(),
+                    },
+                    TrackRuntimeState {
+                        id: TrackId(3),
+                        kind: TrackKind::Midi,
+                        volume: 1.0,
+                        pan: 0.0,
+                        muted: false,
+                        soloed: false,
+                        clips: vec![midi_clip],
+                        sends: Vec::new(),
+                    },
+                ],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(3),
+                device_id: DeviceId(50),
+                processor: Box::new(TestToneSynth::new()),
+            })
+            .unwrap();
+        // Seek right to the start of the 2nd loop iteration (sample 6000 = beat 0.25).
+        cmd_tx.push(EngineCommand::SeekSamples(6000)).unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let mut out = vec![0.0f32; 256 * 2];
+        graph.process_block(&mut out, 2);
+
+        // Both the looped audio clip (0.4 DC) AND the retriggered MIDI note (sine wave) should sound!
+        let peak = out.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
+        assert!(peak > 0.65, "expected looped audio + retriggered synth, got {peak}");
     }
 }

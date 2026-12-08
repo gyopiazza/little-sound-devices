@@ -84,6 +84,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
     let playhead_x = (current_beat as f32) * px_per_beat - scroll_x;
 
     let selected_id = app.project.selected_track;
+    let selected_clip = app.project.selected_clip;
     let plugins = app.scanned_plugins.clone();
     let tracks = app.project.tracks.clone();
     let returns = app.project.returns.clone();
@@ -95,6 +96,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             track,
             idx + 1,
             selected_id,
+            selected_clip,
             bpb,
             px_per_beat,
             scroll_x,
@@ -322,6 +324,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     track: Track,
     track_number: usize,
     selected_id: TrackId,
+    selected_clip: Option<(TrackId, daw_core::ClipId)>,
     beats_per_bar: u32,
     px_per_beat: f32,
     scroll_x: f32,
@@ -348,7 +351,15 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
 
     let mut clip_els = Vec::with_capacity(clips.len());
     for clip in clips {
-        clip_els.push(render_clip(track_id, clip, px_per_beat, scroll_x, cx));
+        let is_clip_selected = selected_clip == Some((track_id, clip.id));
+        clip_els.push(render_clip(
+            track_id,
+            clip,
+            is_clip_selected,
+            px_per_beat,
+            scroll_x,
+            cx,
+        ));
     }
 
     div()
@@ -379,8 +390,29 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                         this.select_track(track_id, cx);
                     }),
                 )
+                // Cross-platform OS file drag-and-drop (macOS, Windows, Linux)
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style
+                        .border_2()
+                        .border_color(rgb(p.accent))
+                        .bg(rgb(0x2D333E))
+                })
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                    let drop_x: f32 = window.mouse_position().x.into();
+                    let raw_beat =
+                        ((drop_x + this.timeline_scroll_x) / this.px_per_beat.max(1.0)).max(0.0)
+                            as f64;
+                    let snapped_beat = (raw_beat * 4.0).round() / 4.0;
+                    this.import_dropped_files(
+                        track_id,
+                        paths.paths().to_vec(),
+                        snapped_beat,
+                        cx,
+                    );
+                }))
                 .context_menu(move |menu, _window, _cx| {
                     let a_clip = app_lane.clone();
+                    let a_midi_file = app_lane.clone();
                     let a_audio = app_lane.clone();
                     let a_midi = app_lane.clone();
                     let a_ret = app_lane.clone();
@@ -396,15 +428,21 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                 },
                             ),
                         ),
-                        TrackKind::Midi => menu.item(
-                            PopupMenuItem::new("Add MIDI Clip (4 Bars)").on_click(
+                        TrackKind::Midi => menu
+                            .item(PopupMenuItem::new("Add MIDI Clip (4 Bars)").on_click(
                                 move |_, _w, cx| {
                                     let _ = a_clip.update(cx, |this, cx| {
                                         this.add_midi_clip(track_id, 0.0, cx);
                                     });
                                 },
-                            ),
-                        ),
+                            ))
+                            .item(PopupMenuItem::new("Import MIDI File...").on_click(
+                                move |_, _w, cx| {
+                                    let _ = a_midi_file.update(cx, |this, cx| {
+                                        this.add_midi_clip_dialog(track_id, 0.0, cx);
+                                    });
+                                },
+                            )),
                         _ => menu,
                     };
 
@@ -503,6 +541,12 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                 })
                 .on_drop(cx.listener(move |this, dragged: &DraggedTrack, _w, cx| {
                     this.reorder_track_by_id(dragged.track_id, track_id, cx);
+                }))
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.border_2().border_color(rgb(p.accent))
+                })
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, _w, cx| {
+                    this.import_dropped_files(track_id, paths.paths().to_vec(), 0.0, cx);
                 }))
                 .context_menu(move |menu, window, cx| {
                     let a1 = app_hdr.clone();
@@ -838,10 +882,12 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-/// Render an Audio or MIDI clip on a track's arrangement lane.
+/// Render an Audio or MIDI clip on a track's arrangement lane with loop tiling,
+/// vertical repeat dividers, selection highlight, and edge-drag loop handles.
 fn render_clip<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
     clip: Clip,
+    is_selected: bool,
     px_per_beat: f32,
     scroll_x: f32,
     cx: &mut Context<DawApp<H>>,
@@ -849,10 +895,127 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
     let p = PALETTE;
     let clip_id = clip.id;
     let start_beat = clip.start_beat;
+    let length_beats = clip.length_beats.max(0.25);
+    let loop_beats = clip.loop_length_beats.max(0.25);
     let clip_x = (start_beat as f32) * px_per_beat - scroll_x;
-    let clip_w = ((clip.length_beats as f32) * px_per_beat).max(20.0);
+    let clip_w = ((length_beats as f32) * px_per_beat).max(20.0);
+    let loop_w = ((loop_beats as f32) * px_per_beat).max(8.0);
     let body_h = TRACK_ROW_H - 20.0;
     let app_weak = cx.entity().downgrade();
+
+    // Compute vertical repeat divider positions (where the clip loops).
+    let repeat_count = ((length_beats / loop_beats).ceil() as usize).clamp(1, 64);
+    let mut repeat_xs = Vec::new();
+    for k in 1..repeat_count {
+        let rx = (k as f32) * loop_w;
+        if rx < clip_w - 2.0 {
+            repeat_xs.push(rx);
+        }
+    }
+
+    let content_el = match clip.kind {
+        ClipKind::Audio(audio) => {
+            let peaks = &audio.buffer.peaks;
+            let max_bars_per_loop = ((loop_w / 3.0).floor() as usize).clamp(1, 64);
+            let mut single_loop_bars = Vec::with_capacity(max_bars_per_loop);
+            if !peaks.is_empty() {
+                let step = peaks.len() as f32 / max_bars_per_loop as f32;
+                for i in 0..max_bars_per_loop {
+                    let start = (i as f32 * step) as usize;
+                    let end = (((i + 1) as f32 * step).ceil() as usize).min(peaks.len());
+                    let mut amp = 0.0f32;
+                    for &(mn, mx) in &peaks[start..end.max(start + 1).min(peaks.len())] {
+                        amp = amp.max(mn.abs()).max(mx.abs());
+                    }
+                    single_loop_bars.push(amp.clamp(0.05, 1.0));
+                }
+            }
+
+            let mut tiles = Vec::with_capacity(repeat_count);
+            for tile_idx in 0..repeat_count {
+                let tile_left = (tile_idx as f32) * loop_w;
+                if tile_left >= clip_w {
+                    break;
+                }
+                let bars_copy = single_loop_bars.clone();
+                let color = clip.color;
+                tiles.push(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(tile_left))
+                        .w(px(loop_w))
+                        .px(px(2.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(1.0))
+                        .children(bars_copy.into_iter().map(move |amp| {
+                            div()
+                                .flex_1()
+                                .h(px((amp * (body_h - 4.0)).max(2.0)))
+                                .rounded(px(1.0))
+                                .bg(track_rgb(color))
+                        })),
+                );
+            }
+
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .overflow_hidden()
+                .children(tiles)
+                .into_any_element()
+        }
+        ClipKind::Midi(midi) => {
+            let (min_p, max_p) = midi
+                .notes
+                .iter()
+                .fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+            let span = (max_p.saturating_sub(min_p)).max(12) as f32;
+            let usable_h = (body_h - 6.0).max(10.0);
+
+            let mut note_els = Vec::new();
+            for tile_idx in 0..repeat_count {
+                let tile_left = (tile_idx as f32) * loop_w;
+                if tile_left >= clip_w {
+                    break;
+                }
+                for note in &midi.notes {
+                    if note.start_beat >= loop_beats {
+                        continue;
+                    }
+                    let note_end = (note.start_beat + note.duration_beats).min(loop_beats);
+                    let x = tile_left + ((note.start_beat / loop_beats) as f32) * loop_w;
+                    let w = ((((note_end - note.start_beat) / loop_beats) as f32) * loop_w)
+                        .max(3.0);
+                    let norm_y = 1.0 - ((note.pitch.saturating_sub(min_p) as f32) / span);
+                    let y = 2.0 + norm_y * (usable_h - 4.0);
+                    note_els.push(
+                        div()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .w(px(w))
+                            .h(px(3.5))
+                            .rounded(px(1.0))
+                            .bg(track_rgb(clip.color)),
+                    );
+                }
+            }
+
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .overflow_hidden()
+                .children(note_els)
+                .into_any_element()
+        }
+    };
 
     div()
         .id(("clip", clip_id.0))
@@ -862,9 +1025,17 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
         .left(px(clip_x))
         .w(px(clip_w))
         .rounded(px(3.0))
-        .bg(rgb(0x2D3139))
+        .bg(if is_selected {
+            rgb(0x363B46)
+        } else {
+            rgb(0x2D3139)
+        })
         .border_1()
-        .border_color(track_rgb(clip.color))
+        .border_color(if is_selected {
+            rgb(0xF0F3F8)
+        } else {
+            track_rgb(clip.color)
+        })
         .overflow_hidden()
         .cursor_grab()
         .flex()
@@ -873,7 +1044,7 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                 cx.stop_propagation();
-                this.select_track(track_id, cx);
+                this.select_clip(track_id, clip_id, cx);
                 this.drag_state = Some(DragState::MoveClip {
                     track_id,
                     clip_id,
@@ -901,6 +1072,7 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                 .bg(track_rgb(clip.color))
                 .flex()
                 .items_center()
+                .justify_between()
                 .child(
                     div()
                         .truncate()
@@ -910,72 +1082,66 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                         .child(clip.name.clone()),
                 ),
         )
-        // Clip content: lightweight waveform bars (Audio) or note bars (MIDI)
-        .child(match clip.kind {
-            ClipKind::Audio(audio) => {
-                let peaks = &audio.buffer.peaks;
-                // Cap bar count to keep rendering lightweight (~96 bars max per clip)
-                let max_bars = ((clip_w / 3.0).floor() as usize).clamp(1, 96);
-                let mut bars = Vec::with_capacity(max_bars);
-                if !peaks.is_empty() {
-                    let step = peaks.len() as f32 / max_bars as f32;
-                    for i in 0..max_bars {
-                        let start = (i as f32 * step) as usize;
-                        let end = (((i + 1) as f32 * step).ceil() as usize).min(peaks.len());
-                        let mut amp = 0.0f32;
-                        for &(mn, mx) in &peaks[start..end.max(start + 1).min(peaks.len())] {
-                            amp = amp.max(mn.abs()).max(mx.abs());
-                        }
-                        bars.push(amp.clamp(0.05, 1.0));
-                    }
-                }
-                div()
-                    .flex_1()
-                    .w_full()
-                    .px(px(2.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(1.0))
-                    .children(bars.into_iter().map(|amp| {
-                        div()
-                            .flex_1()
-                            .h(px((amp * (body_h - 4.0)).max(2.0)))
-                            .rounded(px(1.0))
-                            .bg(track_rgb(clip.color))
-                    }))
-                    .into_any_element()
-            }
-            ClipKind::Midi(midi) => {
-                let len_beats = clip.length_beats.max(0.25);
-                let (min_p, max_p) = midi
-                    .notes
-                    .iter()
-                    .fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
-                let span = (max_p.saturating_sub(min_p)).max(12) as f32;
-                let usable_h = (body_h - 6.0).max(10.0);
-
-                div()
-                    .relative()
-                    .flex_1()
-                    .w_full()
-                    .overflow_hidden()
-                    .children(midi.notes.into_iter().map(|note| {
-                        let x = ((note.start_beat / len_beats) as f32) * clip_w;
-                        let w = (((note.duration_beats / len_beats) as f32) * clip_w).max(3.0);
-                        let norm_y = 1.0 - ((note.pitch.saturating_sub(min_p) as f32) / span);
-                        let y = 2.0 + norm_y * (usable_h - 4.0);
-                        div()
-                            .absolute()
-                            .left(px(x))
-                            .top(px(y))
-                            .w(px(w))
-                            .h(px(3.5))
-                            .rounded(px(1.0))
-                            .bg(track_rgb(clip.color))
-                    }))
-                    .into_any_element()
-            }
-        })
+        // Clip content (tiled across loop repeats)
+        .child(content_el)
+        // Vertical loop repeat divider lines spanning the full clip height
+        .children(repeat_xs.into_iter().map(|rx| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(rx))
+                .w(px(1.5))
+                .bg(rgba(0xFFFFFF99))
+        }))
+        // Left edge resize/trim handle
+        .child(
+            div()
+                .id(("clip-edge-l", clip_id.0))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(6.0))
+                .cursor_ew_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.select_clip(track_id, clip_id, cx);
+                        this.drag_state = Some(DragState::ResizeClipLeft {
+                            track_id,
+                            clip_id,
+                            orig_start_beat: start_beat,
+                            orig_length_beats: length_beats,
+                            start_x: ev.position.x,
+                        });
+                    }),
+                ),
+        )
+        // Right edge loop/resize handle
+        .child(
+            div()
+                .id(("clip-edge-r", clip_id.0))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(7.0))
+                .cursor_ew_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.select_clip(track_id, clip_id, cx);
+                        this.drag_state = Some(DragState::ResizeClipRight {
+                            track_id,
+                            clip_id,
+                            orig_start_beat: start_beat,
+                            orig_length_beats: length_beats,
+                            start_x: ev.position.x,
+                        });
+                    }),
+                ),
+        )
 }

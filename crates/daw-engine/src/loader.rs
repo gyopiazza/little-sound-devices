@@ -1,9 +1,9 @@
-//! Audio file decoding via Symphonia into planar stereo `AudioBuffer`.
+//! Audio (Symphonia) and Standard MIDI File (SMF) decoding.
 
 use std::fs::File;
 use std::path::Path;
 
-use daw_core::AudioBuffer;
+use daw_core::{AudioBuffer, MidiClip, MidiNote};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -152,6 +152,217 @@ pub fn load_audio_file(path: &Path) -> Result<AudioBuffer, String> {
     AudioLoader::load_audio_file(path)
 }
 
+/// Supported audio file extensions (lowercase).
+pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "aiff", "aif", "flac", "mp3", "ogg", "m4a", "aac"];
+
+/// Supported MIDI file extensions (lowercase).
+pub const MIDI_EXTENSIONS: &[&str] = &["mid", "midi"];
+
+/// Returns `true` if `path` has a supported audio extension.
+pub fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| AUDIO_EXTENSIONS.iter().any(|&a| ext.eq_ignore_ascii_case(a)))
+}
+
+/// Returns `true` if `path` has a supported MIDI extension.
+pub fn is_midi_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| MIDI_EXTENSIONS.iter().any(|&m| ext.eq_ignore_ascii_case(m)))
+}
+
+/// Decoded Standard MIDI File payload: notes relative to beat 0 plus suggested clip length in beats.
+#[derive(Debug, Clone)]
+pub struct LoadedMidi {
+    pub clip: MidiClip,
+    pub length_beats: f64,
+}
+
+/// Parse a Standard MIDI File (`.mid` / `.midi`, Format 0 or 1) into a [`LoadedMidi`].
+pub fn load_midi_file(path: &Path) -> Result<LoadedMidi, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    parse_midi_bytes(&bytes).map_err(|e| format!("invalid MIDI '{}': {e}", path.display()))
+}
+
+/// Parse raw Standard MIDI File bytes into [`LoadedMidi`].
+pub fn parse_midi_bytes(bytes: &[u8]) -> Result<LoadedMidi, String> {
+    if bytes.len() < 14 || &bytes[0..4] != b"MThd" {
+        return Err("missing MThd header".into());
+    }
+    let header_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if header_len < 6 || 8 + header_len > bytes.len() {
+        return Err("truncated MThd header".into());
+    }
+    let track_count = u16::from_be_bytes([bytes[10], bytes[11]]) as usize;
+    let division_raw = u16::from_be_bytes([bytes[12], bytes[13]]);
+    if (division_raw & 0x8000) != 0 {
+        return Err("SMPTE timecode MIDI division is not supported".into());
+    }
+    let tpq = (division_raw & 0x7FFF).max(1) as f64;
+
+    let mut pos = 8 + header_len;
+    let mut notes = Vec::new();
+    let mut max_end_tick: u64 = 0;
+
+    for _ in 0..track_count {
+        if pos + 8 > bytes.len() {
+            break;
+        }
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_be_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        let chunk_end = (pos + chunk_len).min(bytes.len());
+        let track_bytes = &bytes[pos..chunk_end];
+        pos = chunk_end;
+
+        if chunk_id != b"MTrk" {
+            continue;
+        }
+
+        // Active note stacks indexed by (channel * 128 + pitch) -> Vec<(start_tick, velocity)>
+        let mut active: Vec<Vec<(u64, u8)>> = vec![Vec::new(); 16 * 128];
+        let mut cur = 0usize;
+        let mut tick: u64 = 0;
+        let mut running_status: u8 = 0;
+
+        while cur < track_bytes.len() {
+            let Some(delta) = read_vlq(track_bytes, &mut cur) else {
+                break;
+            };
+            tick = tick.saturating_add(delta);
+            if cur >= track_bytes.len() {
+                break;
+            }
+
+            let status = if (track_bytes[cur] & 0x80) != 0 {
+                let s = track_bytes[cur];
+                cur += 1;
+                if s < 0xF0 {
+                    running_status = s;
+                }
+                s
+            } else {
+                if running_status == 0 {
+                    break;
+                }
+                running_status
+            };
+
+            match status {
+                0x80..=0xEF => {
+                    let msg = status & 0xF0;
+                    let ch = (status & 0x0F) as usize;
+                    let data_len = match msg {
+                        0xC0 | 0xD0 => 1,
+                        _ => 2,
+                    };
+                    if cur + data_len > track_bytes.len() {
+                        break;
+                    }
+                    let d1 = track_bytes[cur] & 0x7F;
+                    let d2 = if data_len == 2 {
+                        track_bytes[cur + 1] & 0x7F
+                    } else {
+                        0
+                    };
+                    cur += data_len;
+
+                    let key = ch * 128 + d1 as usize;
+                    if msg == 0x90 && d2 > 0 {
+                        active[key].push((tick, d2));
+                    } else if msg == 0x80 || (msg == 0x90 && d2 == 0) {
+                        if let Some((start_tick, vel)) = active[key].pop() {
+                            let dur_ticks = tick.saturating_sub(start_tick).max(1);
+                            notes.push(MidiNote {
+                                pitch: d1,
+                                velocity: vel,
+                                start_beat: start_tick as f64 / tpq,
+                                duration_beats: (dur_ticks as f64 / tpq).max(0.0625),
+                            });
+                            max_end_tick = max_end_tick.max(tick);
+                        }
+                    }
+                }
+                0xFF => {
+                    // Meta event: 0xFF <type> <vlq len> <data>
+                    if cur >= track_bytes.len() {
+                        break;
+                    }
+                    let _meta_type = track_bytes[cur];
+                    cur += 1;
+                    let Some(len) = read_vlq(track_bytes, &mut cur) else {
+                        break;
+                    };
+                    cur = (cur + len as usize).min(track_bytes.len());
+                }
+                0xF0 | 0xF7 => {
+                    // SysEx event: <vlq len> <data>
+                    let Some(len) = read_vlq(track_bytes, &mut cur) else {
+                        break;
+                    };
+                    cur = (cur + len as usize).min(track_bytes.len());
+                }
+                _ => break,
+            }
+        }
+
+        // Flush any unclosed notes at the final track tick.
+        for (key, stack) in active.into_iter().enumerate() {
+            let pitch = (key % 128) as u8;
+            for (start_tick, vel) in stack {
+                let end_tick = tick.max(start_tick + (tpq as u64 / 4).max(1));
+                notes.push(MidiNote {
+                    pitch,
+                    velocity: vel,
+                    start_beat: start_tick as f64 / tpq,
+                    duration_beats: ((end_tick - start_tick) as f64 / tpq).max(0.0625),
+                });
+                max_end_tick = max_end_tick.max(end_tick);
+            }
+        }
+        max_end_tick = max_end_tick.max(tick);
+    }
+
+    notes.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+
+    let raw_beats = max_end_tick as f64 / tpq;
+    // Round clip length up to whole beats (or 4.0 beats minimum if empty).
+    let length_beats = if raw_beats <= 0.0 {
+        4.0
+    } else {
+        raw_beats.ceil().max(1.0)
+    };
+
+    Ok(LoadedMidi {
+        clip: MidiClip { notes },
+        length_beats,
+    })
+}
+
+fn read_vlq(bytes: &[u8], cur: &mut usize) -> Option<u64> {
+    let mut val: u64 = 0;
+    for _ in 0..4 {
+        let b = *bytes.get(*cur)?;
+        *cur += 1;
+        val = (val << 7) | u64::from(b & 0x7F);
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+    }
+    Some(val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +416,42 @@ mod tests {
         assert!((stereo.right[0] + 0.5).abs() < 1e-3);
         assert!(stereo.left[1].abs() < 1e-4);
         assert!((stereo.right[1] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parses_standard_midi_bytes() {
+        // Minimal Format 0 SMF: 480 TPQ, C4 (60) at beat 0 for 1 beat, E4 (64) at beat 1 for 2 beats.
+        let mut smf: Vec<u8> = Vec::new();
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&0u16.to_be_bytes()); // format 0
+        smf.extend_from_slice(&1u16.to_be_bytes()); // 1 track
+        smf.extend_from_slice(&480u16.to_be_bytes()); // 480 TPQ
+
+        let mut trk: Vec<u8> = Vec::new();
+        // Delta 0: NoteOn ch0, pitch 60, vel 100
+        trk.extend_from_slice(&[0x00, 0x90, 60, 100]);
+        // Delta 480 (VLQ: 0x83, 0x60): NoteOff ch0, pitch 60, vel 0
+        trk.extend_from_slice(&[0x83, 0x60, 0x80, 60, 0]);
+        // Delta 0: NoteOn ch0, pitch 64, vel 90
+        trk.extend_from_slice(&[0x00, 0x90, 64, 90]);
+        // Delta 960 (VLQ: 0x87, 0x40): NoteOn vel 0 (= NoteOff)
+        trk.extend_from_slice(&[0x87, 0x40, 0x90, 64, 0]);
+        // End of track
+        trk.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&(trk.len() as u32).to_be_bytes());
+        smf.extend_from_slice(&trk);
+
+        let loaded = parse_midi_bytes(&smf).expect("parse smf");
+        assert_eq!(loaded.clip.notes.len(), 2);
+        assert_eq!(loaded.clip.notes[0].pitch, 60);
+        assert!((loaded.clip.notes[0].start_beat - 0.0).abs() < 1e-6);
+        assert!((loaded.clip.notes[0].duration_beats - 1.0).abs() < 1e-6);
+        assert_eq!(loaded.clip.notes[1].pitch, 64);
+        assert!((loaded.clip.notes[1].start_beat - 1.0).abs() < 1e-6);
+        assert!((loaded.clip.notes[1].duration_beats - 2.0).abs() < 1e-6);
+        assert_eq!(loaded.length_beats, 3.0);
     }
 }

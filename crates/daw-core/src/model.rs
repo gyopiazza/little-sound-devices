@@ -86,8 +86,11 @@ pub struct Clip {
     pub name: String,
     /// Position on the arrangement timeline in beats.
     pub start_beat: f64,
-    /// Duration on the arrangement timeline in beats.
+    /// Total duration on the arrangement timeline in beats (may exceed `loop_length_beats` when looped).
     pub length_beats: f64,
+    /// Duration of one loop iteration in beats. When `length_beats > loop_length_beats`,
+    /// playback and visuals repeat every `loop_length_beats`.
+    pub loop_length_beats: f64,
     pub color: TrackColor,
     pub kind: ClipKind,
 }
@@ -166,6 +169,8 @@ pub struct Project {
     /// Singleton Master track (always present, cannot be added or deleted).
     pub master: Track,
     pub selected_track: TrackId,
+    /// Currently selected clip `(track_id, clip_id)` displayed in the Clip Detail panel.
+    pub selected_clip: Option<(TrackId, ClipId)>,
     next_id: u64,
 }
 
@@ -182,6 +187,7 @@ impl Project {
             returns: Vec::new(),
             master: Track::new(Self::MASTER_ID, "Master", TrackKind::Master, TrackColor::MASTER),
             selected_track: Self::MASTER_ID,
+            selected_clip: None,
             next_id: 2,
         };
 
@@ -261,6 +267,9 @@ impl Project {
         }
         if let Some(pos) = self.tracks.iter().position(|t| t.id == id) {
             self.tracks.remove(pos);
+            if self.selected_clip.is_some_and(|(tid, _)| tid == id) {
+                self.selected_clip = None;
+            }
             if self.selected_track == id {
                 self.selected_track = self
                     .tracks
@@ -331,34 +340,139 @@ impl Project {
         let clip_id = ClipId(self.alloc_id());
         let track = self.tracks.iter_mut().find(|t| t.id == track_id)?;
         let color = track.color;
+        let len = length_beats.max(0.25);
         track.clips.push(Clip {
             id: clip_id,
             name: name.into(),
             start_beat: start_beat.max(0.0),
-            length_beats: length_beats.max(0.25),
+            length_beats: len,
+            loop_length_beats: len,
             color,
             kind,
         });
+        self.selected_track = track_id;
+        self.selected_clip = Some((track_id, clip_id));
         Some(clip_id)
+    }
+
+    pub fn clip(&self, track_id: TrackId, clip_id: ClipId) -> Option<&Clip> {
+        self.tracks
+            .iter()
+            .find(|t| t.id == track_id)?
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+    }
+
+    pub fn clip_mut(&mut self, track_id: TrackId, clip_id: ClipId) -> Option<&mut Clip> {
+        self.tracks
+            .iter_mut()
+            .find(|t| t.id == track_id)?
+            .clips
+            .iter_mut()
+            .find(|c| c.id == clip_id)
     }
 
     pub fn remove_clip(&mut self, track_id: TrackId, clip_id: ClipId) -> bool {
         if let Some(track) = self.tracks.iter_mut().find(|t| t.id == track_id) {
             let before = track.clips.len();
             track.clips.retain(|c| c.id != clip_id);
-            return track.clips.len() != before;
+            if track.clips.len() != before {
+                if self.selected_clip == Some((track_id, clip_id)) {
+                    self.selected_clip = None;
+                }
+                return true;
+            }
         }
         false
     }
 
     pub fn move_clip(&mut self, track_id: TrackId, clip_id: ClipId, new_start_beat: f64) -> bool {
-        if let Some(track) = self.tracks.iter_mut().find(|t| t.id == track_id) {
-            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
-                clip.start_beat = new_start_beat.max(0.0);
-                return true;
-            }
+        if let Some(clip) = self.clip_mut(track_id, clip_id) {
+            clip.start_beat = new_start_beat.max(0.0);
+            return true;
         }
         false
+    }
+
+    /// Resize a clip's arrangement start and/or length (preserves `loop_length_beats` so
+    /// extending `length_beats` past `loop_length_beats` loops the clip).
+    pub fn resize_clip(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        new_start_beat: f64,
+        new_length_beats: f64,
+    ) -> bool {
+        if let Some(clip) = self.clip_mut(track_id, clip_id) {
+            clip.start_beat = new_start_beat.max(0.0);
+            clip.length_beats = new_length_beats.max(0.25);
+            return true;
+        }
+        false
+    }
+
+    pub fn add_midi_note(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        note: MidiNote,
+    ) -> Option<usize> {
+        let clip = self.clip_mut(track_id, clip_id)?;
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            return None;
+        };
+        let sanitized = MidiNote {
+            pitch: note.pitch.min(127),
+            velocity: note.velocity.clamp(1, 127),
+            start_beat: note.start_beat.max(0.0),
+            duration_beats: note.duration_beats.max(0.0625),
+        };
+        midi.notes.push(sanitized);
+        Some(midi.notes.len() - 1)
+    }
+
+    pub fn remove_midi_note(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_idx: usize,
+    ) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            return false;
+        };
+        if note_idx < midi.notes.len() {
+            midi.notes.remove(note_idx);
+            return true;
+        }
+        false
+    }
+
+    pub fn update_midi_note(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_idx: usize,
+        pitch: u8,
+        start_beat: f64,
+        duration_beats: f64,
+    ) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            return false;
+        };
+        let Some(note) = midi.notes.get_mut(note_idx) else {
+            return false;
+        };
+        note.pitch = pitch.min(127);
+        note.start_beat = start_beat.max(0.0);
+        note.duration_beats = duration_beats.max(0.0625);
+        true
     }
 
     pub fn add_device(&mut self, track_id: TrackId, descriptor: PluginDescriptor) -> Option<DeviceId> {
@@ -418,5 +532,49 @@ mod tests {
         assert!(p.reorder_track(0, 1));
         assert_eq!(p.tracks[0].id, second);
         assert_eq!(p.tracks[1].id, first);
+    }
+
+    #[test]
+    fn clip_selection_resize_and_midi_edits() {
+        let mut p = Project::new_default(48_000);
+        let midi_tid = p.tracks[0].id;
+        let cid = p
+            .add_clip(
+                midi_tid,
+                "Pattern",
+                0.0,
+                4.0,
+                ClipKind::Midi(MidiClip { notes: Vec::new() }),
+            )
+            .unwrap();
+        assert_eq!(p.selected_clip, Some((midi_tid, cid)));
+        assert_eq!(p.clip(midi_tid, cid).unwrap().loop_length_beats, 4.0);
+
+        // Extending length_beats preserves loop_length_beats for looping.
+        assert!(p.resize_clip(midi_tid, cid, 0.0, 12.0));
+        let clip = p.clip(midi_tid, cid).unwrap();
+        assert_eq!(clip.length_beats, 12.0);
+        assert_eq!(clip.loop_length_beats, 4.0);
+
+        // MIDI note CRUD.
+        let idx = p
+            .add_midi_note(
+                midi_tid,
+                cid,
+                MidiNote {
+                    pitch: 60,
+                    velocity: 100,
+                    start_beat: 0.5,
+                    duration_beats: 1.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(idx, 0);
+        assert!(p.update_midi_note(midi_tid, cid, 0, 64, 1.0, 1.5));
+        assert!(p.remove_midi_note(midi_tid, cid, 0));
+
+        // Removing clip clears selected_clip.
+        assert!(p.remove_clip(midi_tid, cid));
+        assert_eq!(p.selected_clip, None);
     }
 }

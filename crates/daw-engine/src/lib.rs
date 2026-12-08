@@ -11,4 +11,7 @@ pub use graph::{
     create_meter_triple_buffer, AudioGraph, RetiredResource, SharedTransport,
     MAX_DEVICES_PER_TRACK, MAX_MIDI_EVENTS, MAX_RETURNS, MAX_TRACKS,
 };
-pub use loader::{load_audio_file, AudioLoader};
+pub use loader::{
+    is_audio_file, is_midi_file, load_audio_file, load_midi_file, parse_midi_bytes, AudioLoader,
+    LoadedMidi, AUDIO_EXTENSIONS, MIDI_EXTENSIONS,
+};

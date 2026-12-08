@@ -3,6 +3,7 @@
 //! keyboard shortcuts, and smooth drag interactions.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use daw_core::{
     MidiNote, PluginDescriptor, PluginHost, PluginInstance as _, Project, TrackId, TrackKind,
     TransportSnapshot, beats_to_samples,
 };
-use daw_engine::{AudioEngine, load_audio_file};
+use daw_engine::{AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file};
 use daw_ui::StudioPalette;
 use gpui_kit::{
     component::resizable::{resizable_panel, v_resizable},
@@ -20,6 +21,7 @@ use gpui_kit::{
 
 use crate::ui::{
     arrangement::render_arrangement_panel,
+    clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H, render_clip_detail_panel},
     devices::render_devices_panel,
     mixer::render_mixer_panel,
     transport::render_transport_bar,
@@ -59,6 +61,39 @@ pub enum DragState {
         start_beat: f64,
         start_x: Pixels,
     },
+    ResizeClipRight {
+        track_id: TrackId,
+        clip_id: ClipId,
+        orig_start_beat: f64,
+        orig_length_beats: f64,
+        start_x: Pixels,
+    },
+    ResizeClipLeft {
+        track_id: TrackId,
+        clip_id: ClipId,
+        orig_start_beat: f64,
+        orig_length_beats: f64,
+        start_x: Pixels,
+    },
+    MoveMidiNote {
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_idx: usize,
+        orig_pitch: u8,
+        orig_start_beat: f64,
+        orig_duration_beats: f64,
+        start_x: Pixels,
+        start_y: Pixels,
+    },
+    ResizeMidiNote {
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_idx: usize,
+        orig_pitch: u8,
+        orig_start_beat: f64,
+        orig_duration_beats: f64,
+        start_x: Pixels,
+    },
 }
 
 pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
@@ -74,6 +109,10 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub meters: MeterSnapshot,
     pub px_per_beat: f32,
     pub timeline_scroll_x: f32,
+    pub detail_px_per_beat: f32,
+    pub detail_snap_beats: f64,
+    pub selected_note_idx: Option<usize>,
+    pub piano_roll_scroll: ScrollHandle,
     pub status_message: Option<String>,
     pub drag_state: Option<DragState>,
     poll_task: Option<Task<()>>,
@@ -124,6 +163,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             meters: MeterSnapshot::default(),
             px_per_beat: 36.0,
             timeline_scroll_x: 0.0,
+            detail_px_per_beat: 64.0,
+            detail_snap_beats: 0.25,
+            selected_note_idx: None,
+            piano_roll_scroll: ScrollHandle::new(),
             status_message,
             drag_state: None,
             poll_task: None,
@@ -204,6 +247,90 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
         self.px_per_beat = (self.px_per_beat / 1.25).clamp(12.0, 140.0);
         cx.notify();
+    }
+
+    pub fn detail_zoom_in(&mut self, cx: &mut Context<Self>) {
+        self.detail_px_per_beat = (self.detail_px_per_beat * 1.25).clamp(24.0, 240.0);
+        cx.notify();
+    }
+
+    pub fn detail_zoom_out(&mut self, cx: &mut Context<Self>) {
+        self.detail_px_per_beat = (self.detail_px_per_beat / 1.25).clamp(24.0, 240.0);
+        cx.notify();
+    }
+
+    pub fn set_detail_snap(&mut self, snap_beats: f64, cx: &mut Context<Self>) {
+        self.detail_snap_beats = snap_beats.clamp(0.125, 4.0);
+        cx.notify();
+    }
+
+    pub fn select_clip(&mut self, track_id: TrackId, clip_id: ClipId, cx: &mut Context<Self>) {
+        self.project.selected_track = track_id;
+        let changed = self.project.selected_clip != Some((track_id, clip_id));
+        if changed {
+            self.project.selected_clip = Some((track_id, clip_id));
+            self.selected_note_idx = None;
+            self.center_piano_roll_on_clip(track_id, clip_id);
+        }
+        cx.notify();
+    }
+
+    fn center_piano_roll_on_clip(&self, track_id: TrackId, clip_id: ClipId) {
+        let Some(clip) = self.project.clip(track_id, clip_id) else {
+            return;
+        };
+        let ClipKind::Midi(midi) = &clip.kind else {
+            return;
+        };
+        let center_pitch = if midi.notes.is_empty() {
+            64u8 // E4
+        } else {
+            let (lo, hi) = midi
+                .notes
+                .iter()
+                .fold((MAX_PITCH, MIN_PITCH), |(a, b), n| (a.min(n.pitch), b.max(n.pitch)));
+            ((lo as u16 + hi as u16) / 2) as u8
+        };
+        let row = (MAX_PITCH.saturating_sub(center_pitch)) as f32;
+        let target_y = (row * PIANO_ROW_H - 65.0).max(0.0);
+        self.piano_roll_scroll
+            .set_offset(point(px(0.0), px(-target_y)));
+    }
+
+    pub fn add_midi_note(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        note: MidiNote,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = self.project.add_midi_note(track_id, clip_id, note) {
+            self.selected_note_idx = Some(idx);
+            self.sync_engine();
+            cx.notify();
+        }
+    }
+
+    pub fn delete_midi_note(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project.remove_midi_note(track_id, clip_id, note_idx) {
+            self.selected_note_idx = None;
+            self.sync_engine();
+            cx.notify();
+        }
+    }
+
+    pub fn delete_selected_midi_note(&mut self, cx: &mut Context<Self>) {
+        if let (Some((track_id, clip_id)), Some(note_idx)) =
+            (self.project.selected_clip, self.selected_note_idx)
+        {
+            self.delete_midi_note(track_id, clip_id, note_idx, cx);
+        }
     }
 
     /// Starts a lightweight 20 Hz UI poll loop ONLY while playback is running.
@@ -444,22 +571,201 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 });
             }
         }
-        self.project.add_clip(
+        if let Some(cid) = self.project.add_clip(
             track_id,
             "MIDI Clip (4 Bars)",
             start_beat,
             16.0,
             ClipKind::Midi(MidiClip { notes }),
-        );
+        ) {
+            self.center_piano_roll_on_clip(track_id, cid);
+        }
         self.sync_engine();
         cx.notify();
     }
 
     pub fn remove_clip(&mut self, track_id: TrackId, clip_id: ClipId, cx: &mut Context<Self>) {
         if self.project.remove_clip(track_id, clip_id) {
+            self.selected_note_idx = None;
             self.sync_engine();
             cx.notify();
         }
+    }
+
+    /// Open native file dialog and import a `.mid`/`.midi` file on a background thread.
+    pub fn add_midi_clip_dialog(
+        &mut self,
+        track_id: TrackId,
+        start_beat: f64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = rfd::FileDialog::new()
+                        .add_filter("MIDI", &["mid", "midi"])
+                        .pick_file()?;
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "MIDI Clip".to_string());
+                    Some((file_name, load_midi_file(&path)))
+                })
+                .await;
+
+            if let Some((file_name, load_res)) = result {
+                let _ = this.update(cx, |app, cx| match load_res {
+                    Ok(loaded) => {
+                        if let Some(cid) = app.project.add_clip(
+                            track_id,
+                            file_name,
+                            start_beat,
+                            loaded.length_beats,
+                            ClipKind::Midi(loaded.clip),
+                        ) {
+                            app.center_piano_roll_on_clip(track_id, cid);
+                        }
+                        app.selected_note_idx = None;
+                        app.status_message = None;
+                        app.sync_engine();
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.status_message = Some(format!("MIDI load failed: {err}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Import audio or MIDI files dropped from the OS onto `track_id` at `drop_beat`.
+    /// Validates that dropped files match the target track type (Audio vs MIDI).
+    pub fn import_dropped_files(
+        &mut self,
+        track_id: TrackId,
+        paths: Vec<PathBuf>,
+        drop_beat: f64,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(track_kind) = self.project.track(track_id).map(|t| t.kind) else {
+            return;
+        };
+
+        let matching: Vec<PathBuf> = match track_kind {
+            TrackKind::Audio => paths.iter().filter(|p| is_audio_file(p)).cloned().collect(),
+            TrackKind::Midi => paths.iter().filter(|p| is_midi_file(p)).cloned().collect(),
+            TrackKind::Return | TrackKind::Master => Vec::new(),
+        };
+
+        if matching.is_empty() {
+            let has_audio = paths.iter().any(|p| is_audio_file(p));
+            let has_midi = paths.iter().any(|p| is_midi_file(p));
+            self.status_message = Some(if has_audio && track_kind == TrackKind::Midi {
+                "Drop audio files onto an Audio track".to_string()
+            } else if has_midi && track_kind == TrackKind::Audio {
+                "Drop MIDI files onto a MIDI track".to_string()
+            } else {
+                "Unsupported file type (drop WAV/MP3/FLAC/AIFF/OGG or MID)".to_string()
+            });
+            cx.notify();
+            return;
+        }
+
+        let bpm = self.project.bpm.max(1.0);
+        cx.spawn(async move |this, cx| {
+            enum DecodedDrop {
+                Audio {
+                    name: String,
+                    buffer: daw_core::AudioBuffer,
+                },
+                Midi {
+                    name: String,
+                    loaded: daw_engine::LoadedMidi,
+                },
+            }
+
+            let decoded: Vec<Result<DecodedDrop, String>> = cx
+                .background_executor()
+                .spawn(async move {
+                    matching
+                        .into_iter()
+                        .map(|path| {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "Imported Clip".to_string());
+                            match track_kind {
+                                TrackKind::Audio => load_audio_file(&path)
+                                    .map(|buffer| DecodedDrop::Audio { name, buffer }),
+                                TrackKind::Midi => load_midi_file(&path)
+                                    .map(|loaded| DecodedDrop::Midi { name, loaded }),
+                                _ => Err("cannot drop clips on bus tracks".into()),
+                            }
+                        })
+                        .collect()
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let mut cursor_beat = drop_beat.max(0.0);
+                let mut imported = 0usize;
+                let mut last_err: Option<String> = None;
+
+                for res in decoded {
+                    match res {
+                        Ok(DecodedDrop::Audio { name, buffer }) => {
+                            let len_beats = (buffer.duration_secs() * bpm / 60.0).max(0.25);
+                            app.project.add_clip(
+                                track_id,
+                                name.clone(),
+                                cursor_beat,
+                                len_beats,
+                                ClipKind::Audio(AudioClip {
+                                    buffer: Arc::new(buffer),
+                                    file_name: name,
+                                    offset_secs: 0.0,
+                                }),
+                            );
+                            cursor_beat += len_beats;
+                            imported += 1;
+                        }
+                        Ok(DecodedDrop::Midi { name, loaded }) => {
+                            let len_beats = loaded.length_beats.max(0.25);
+                            if let Some(cid) = app.project.add_clip(
+                                track_id,
+                                name,
+                                cursor_beat,
+                                len_beats,
+                                ClipKind::Midi(loaded.clip),
+                            ) {
+                                app.center_piano_roll_on_clip(track_id, cid);
+                            }
+                            cursor_beat += len_beats;
+                            imported += 1;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
+                    }
+                }
+
+                if imported > 0 {
+                    app.selected_note_idx = None;
+                    app.status_message = last_err;
+                    app.sync_engine();
+                } else if let Some(err) = last_err {
+                    app.status_message = Some(format!("Import failed: {err}"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // -------------------------------------------------------------------------
@@ -667,12 +973,111 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     cx.notify();
                 }
             }
+            DragState::ResizeClipRight {
+                track_id,
+                clip_id,
+                orig_start_beat,
+                orig_length_beats,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let delta_beats = (dx / self.px_per_beat.max(1.0)) as f64;
+                let snapped_len = (((orig_length_beats + delta_beats) * 4.0).round() / 4.0).max(0.25);
+                if self
+                    .project
+                    .resize_clip(track_id, clip_id, orig_start_beat, snapped_len)
+                {
+                    cx.notify();
+                }
+            }
+            DragState::ResizeClipLeft {
+                track_id,
+                clip_id,
+                orig_start_beat,
+                orig_length_beats,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let delta_beats = (dx / self.px_per_beat.max(1.0)) as f64;
+                let orig_end = orig_start_beat + orig_length_beats;
+                let max_start = (orig_end - 0.25).max(0.0);
+                let new_start =
+                    (((orig_start_beat + delta_beats) * 4.0).round() / 4.0).clamp(0.0, max_start);
+                let new_len = (orig_end - new_start).max(0.25);
+                if self
+                    .project
+                    .resize_clip(track_id, clip_id, new_start, new_len)
+                {
+                    cx.notify();
+                }
+            }
+            DragState::MoveMidiNote {
+                track_id,
+                clip_id,
+                note_idx,
+                orig_pitch,
+                orig_start_beat,
+                orig_duration_beats,
+                start_x,
+                start_y,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let dy: f32 = (ev.position.y - start_y).into();
+                let snap = self.detail_snap_beats.max(0.125);
+                let delta_beats = (dx / self.detail_px_per_beat.max(1.0)) as f64;
+                let new_start = (((orig_start_beat + delta_beats) / snap).round() * snap).max(0.0);
+                let delta_rows = (dy / PIANO_ROW_H).round() as i32;
+                let new_pitch =
+                    (orig_pitch as i32 - delta_rows).clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
+                if self.project.update_midi_note(
+                    track_id,
+                    clip_id,
+                    note_idx,
+                    new_pitch,
+                    new_start,
+                    orig_duration_beats,
+                ) {
+                    cx.notify();
+                }
+            }
+            DragState::ResizeMidiNote {
+                track_id,
+                clip_id,
+                note_idx,
+                orig_pitch,
+                orig_start_beat,
+                orig_duration_beats,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let snap = self.detail_snap_beats.max(0.125);
+                let delta_beats = (dx / self.detail_px_per_beat.max(1.0)) as f64;
+                let new_dur =
+                    (((orig_duration_beats + delta_beats) / snap).round() * snap).max(snap);
+                if self.project.update_midi_note(
+                    track_id,
+                    clip_id,
+                    note_idx,
+                    orig_pitch,
+                    orig_start_beat,
+                    new_dur,
+                ) {
+                    cx.notify();
+                }
+            }
         }
     }
 
     fn handle_mouse_up(&mut self, cx: &mut Context<Self>) {
         if let Some(drag) = self.drag_state.take() {
-            if matches!(drag, DragState::MoveClip { .. }) {
+            if matches!(
+                drag,
+                DragState::MoveClip { .. }
+                    | DragState::ResizeClipRight { .. }
+                    | DragState::ResizeClipLeft { .. }
+                    | DragState::MoveMidiNote { .. }
+                    | DragState::ResizeMidiNote { .. }
+            ) {
                 self.sync_engine();
                 cx.notify();
             }
@@ -696,10 +1101,12 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Spacebar toggles Play / Stop
+            // Spacebar toggles Play / Stop; Delete/Backspace deletes selected piano roll note
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                if ev.keystroke.key == "space" {
-                    this.toggle_play(cx);
+                match ev.keystroke.key.as_str() {
+                    "space" => this.toggle_play(cx),
+                    "backspace" | "delete" => this.delete_selected_midi_note(cx),
+                    _ => {}
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
@@ -713,25 +1120,31 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             )
             // Fixed 38px Top Transport Bar
             .child(render_transport_bar(self, cx))
-            // 3 Vertically Resizable Panels: Arrangement, Mixer, Devices
+            // 4 Vertically Resizable Panels: Arrangement, Clip Detail, Mixer, Devices
             .child(
                 div().flex_1().w_full().overflow_hidden().child(
                     v_resizable("daw-v-split")
                         .child(
                             resizable_panel()
-                                .size_range(px(160.0)..Pixels::MAX)
+                                .size_range(px(140.0)..Pixels::MAX)
                                 .child(render_arrangement_panel(self, cx)),
                         )
                         .child(
                             resizable_panel()
-                                .size(px(210.0))
-                                .size_range(px(130.0)..Pixels::MAX)
+                                .size(px(190.0))
+                                .size_range(px(110.0)..Pixels::MAX)
+                                .child(render_clip_detail_panel(self, cx)),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(px(195.0))
+                                .size_range(px(120.0)..Pixels::MAX)
                                 .child(render_mixer_panel(self, cx)),
                         )
                         .child(
                             resizable_panel()
-                                .size(px(130.0))
-                                .size_range(px(100.0)..Pixels::MAX)
+                                .size(px(120.0))
+                                .size_range(px(96.0)..Pixels::MAX)
                                 .child(render_devices_panel(self, cx)),
                         ),
                 ),
