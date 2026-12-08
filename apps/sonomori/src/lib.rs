@@ -350,6 +350,7 @@ impl Plugin for Sonomori {
         let start_beats = block.start;
 
         let swing = self.params.swing.value();
+        self.engine.set_polyphonic(self.params.polyphonic.value());
         let frames = buffer.samples();
         let channels = buffer.channels();
         let beats_per_sample = beats_from_samples(1.0, bpm, sample_rate as f64);

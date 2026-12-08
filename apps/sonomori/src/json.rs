@@ -172,6 +172,21 @@ impl<'a> Cursor<'a> {
         Ok(values)
     }
 
+    pub fn bool(&mut self) -> Result<bool, Error> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b't') => {
+                self.expect_literal(b"true")?;
+                Ok(true)
+            }
+            Some(b'f') => {
+                self.expect_literal(b"false")?;
+                Ok(false)
+            }
+            _ => Err(Error),
+        }
+    }
+
     pub fn skip_value(&mut self) -> Result<(), Error> {
         self.skip_ws();
         match self.peek() {

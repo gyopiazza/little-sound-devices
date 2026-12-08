@@ -12,8 +12,8 @@ use ui::kit::skins::{
 };
 use ui::kit::{
     ButtonContent, ButtonShape, ButtonSize, Gesture, KnobSize, KnobVariant, Palette, Radii, Skin,
-    Tokens, Track, button, fader, knob, panel, recessed_fader_painter, recessed_knob_painter,
-    ring_fader_painter,
+    Tokens, Track, button, fader, flat_switch_painter, knob, panel, recessed_fader_painter,
+    recessed_knob_painter, recessed_switch_painter, ring_fader_painter, switch,
 };
 use ui::nice_plug_iced::iced::advanced::layout::{self, Layout};
 use ui::nice_plug_iced::iced::advanced::overlay;
@@ -43,6 +43,7 @@ pub enum Section {
     All,
     Tokens,
     Buttons,
+    Switches,
     Knobs,
     Faders,
     Panels,
@@ -54,6 +55,7 @@ impl Section {
         Self::All,
         Self::Tokens,
         Self::Buttons,
+        Self::Switches,
         Self::Knobs,
         Self::Faders,
         Self::Panels,
@@ -65,6 +67,7 @@ impl Section {
             Self::All => "All",
             Self::Tokens => "Tokens",
             Self::Buttons => "Buttons",
+            Self::Switches => "Switches",
             Self::Knobs => "Knobs",
             Self::Faders => "Faders",
             Self::Panels => "Panels",
@@ -87,6 +90,8 @@ pub struct DemoState {
     pub section: Section,
     /// Interactive toggle states for the button showcase.
     pub buttons: [bool; 14],
+    /// Interactive toggle states for the binary switch showcase.
+    pub switches: [bool; 8],
     /// Interactive normalized values (0.0..=1.0) for the knob showcase.
     pub knobs: [f32; 13],
     /// Default normalized values for double-click / Cmd-click reset.
@@ -142,6 +147,7 @@ impl Default for DemoState {
                 false, true, false, true, false, true, false, true, false, true, false, true,
                 false, true,
             ],
+            switches: [false, true, false, true, true, true, true, true],
             knobs: knob_defaults,
             knob_defaults,
             knob_drag_origin: knob_defaults,
@@ -225,6 +231,16 @@ impl DemoState {
                     self.last_event = format!(
                         "Button \"{label}\" -> {}",
                         if *slot { "active" } else { "idle" }
+                    );
+                }
+            }
+            Message::ToggleSwitch(index, label, next) => {
+                if let Some(slot) = self.switches.get_mut(index) {
+                    *slot = next;
+                    self.interaction_count += 1;
+                    self.last_event = format!(
+                        "Switch \"{label}\" -> {}",
+                        if next { "on" } else { "off" }
                     );
                 }
             }
@@ -321,6 +337,7 @@ pub enum Message {
     ResetTokens,
     SelectSection(Section),
     ToggleButton(usize, &'static str),
+    ToggleSwitch(usize, &'static str, bool),
     KnobGesture(usize, &'static str, Gesture),
     FaderGesture(usize, &'static str, Gesture),
     ResetAll,
@@ -419,6 +436,9 @@ pub fn render_storybook(state: &DemoState) -> El<'_> {
     }
     if state.section.shows(Section::Buttons) {
         sections.push(render_buttons_section(state, skin));
+    }
+    if state.section.shows(Section::Switches) {
+        sections.push(render_switches_section(state, skin));
     }
     if state.section.shows(Section::Knobs) {
         sections.push(render_knobs_section(state, skin));
@@ -891,6 +911,111 @@ fn render_large_knob_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
         )),
     ]
     .spacing(12.0);
+
+    skin.panel(content).into()
+}
+
+fn render_switches_section<'a>(state: &'a DemoState, skin: Skin) -> El<'a> {
+    let theme = skin.tokens;
+
+    let basic_row = cull(
+        column![
+            section_sublabel("States · Bare, Flanking Labels, Caption & Disabled", &theme),
+            row![
+                skin.switch(state.switches[0], |v| {
+                    Message::ToggleSwitch(0, "Bare Off", v)
+                })
+                .caption("BARE"),
+                skin.switch(state.switches[1], |v| {
+                    Message::ToggleSwitch(1, "Bare On", v)
+                })
+                .caption("ACTIVE"),
+                skin.switch(state.switches[2], |v| {
+                    Message::ToggleSwitch(2, "Voice Mode", v)
+                })
+                .labels("Mono", "Poly")
+                .caption("VOICES"),
+                skin.switch(state.switches[3], |v| {
+                    Message::ToggleSwitch(3, "Clock Sync", v)
+                })
+                .labels("Int", "Host")
+                .caption("CLOCK"),
+                skin.switch(false, |v| Message::ToggleSwitch(0, "Disabled Off", v))
+                    .labels("Off", "On")
+                    .caption("DIS OFF")
+                    .disabled(true),
+                skin.switch(true, |v| Message::ToggleSwitch(1, "Disabled On", v))
+                    .labels("Off", "On")
+                    .caption("DIS ON")
+                    .disabled(true),
+            ]
+            .spacing(20.0)
+            .align_y(Vertical::Bottom),
+        ]
+        .spacing(8.0),
+    );
+
+    let custom_tokens = Tokens {
+        palette: Palette {
+            accent: Color::from_rgba8(168, 112, 255, 1.0),
+            ..theme.palette
+        },
+        ..theme
+    };
+
+    let tiers_row = cull(
+        column![
+            section_sublabel("3-Tier Customization · Tokens, Style & Painters", &theme),
+            row![
+                custom_tokens
+                    .switch(state.switches[4], |v| {
+                        Message::ToggleSwitch(4, "Tier 1 Tokens", v)
+                    })
+                    .labels("A", "B")
+                    .caption("TIER 1 TOKENS"),
+                skin.switch(state.switches[5], |v| {
+                    Message::ToggleSwitch(5, "Tier 2 Style", v)
+                })
+                .labels("Dry", "Wet")
+                .caption("TIER 2 STYLE")
+                .style(|tokens, status| {
+                    let base = switch::default_style(tokens, status);
+                    switch::Style {
+                        track_on: Color::from_rgba8(42, 168, 130, 1.0),
+                        indicator: Color::from_rgba8(94, 240, 196, 1.0),
+                        border: Color::from_rgba8(68, 212, 168, 1.0),
+                        ..base
+                    }
+                }),
+                skin.switch(state.switches[6], |v| {
+                    Message::ToggleSwitch(6, "Tier 3 Recessed", v)
+                })
+                .labels("Off", "On")
+                .caption("RECESSED")
+                .painter(recessed_switch_painter),
+                skin.switch(state.switches[7], |v| {
+                    Message::ToggleSwitch(7, "Tier 3 Flat", v)
+                })
+                .labels("Off", "On")
+                .caption("FLAT")
+                .painter(flat_switch_painter),
+            ]
+            .spacing(20.0)
+            .align_y(Vertical::Bottom),
+        ]
+        .spacing(8.0),
+    );
+
+    let content = column![
+        section_header(
+            "SWITCHES (BINARY TOGGLES)",
+            "Pill switches with optional flanking labels, captions, disabled state, and 3-tier painters · Click track to toggle or click a label to select",
+            &theme,
+        ),
+        basic_row,
+        tiers_row,
+    ]
+    .spacing(16.0);
 
     skin.panel(content).into()
 }
@@ -1563,6 +1688,13 @@ mod tests {
         let before = state.buttons[0];
         state.apply(&Message::ToggleButton(0, "Play"));
         assert_eq!(state.buttons[0], !before);
+
+        // Toggle switch
+        assert!(!state.switches[2]);
+        state.apply(&Message::ToggleSwitch(2, "Voice Mode", true));
+        assert!(state.switches[2]);
+        state.apply(&Message::ToggleSwitch(2, "Voice Mode", false));
+        assert!(!state.switches[2]);
 
         // Knob drag + cancel restores origin
         let origin = state.knobs[1];

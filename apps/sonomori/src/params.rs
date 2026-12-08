@@ -56,6 +56,8 @@ pub struct SonomoriParams {
     pub seed: IntParam,
     #[id = "audition"]
     pub audition: BoolParam,
+    #[id = "polyphonic"]
+    pub polyphonic: BoolParam,
     #[id = "low_mute"]
     pub low_mute: BoolParam,
     #[id = "mid_mute"]
@@ -186,6 +188,20 @@ impl Default for SonomoriParams {
                 },
             ),
             audition: BoolParam::new("Audition", false),
+            polyphonic: BoolParam::new("Polyphonic", false)
+                .with_value_to_string(Arc::new(|v| {
+                    if v { "Poly" } else { "Mono" }.to_string()
+                }))
+                .with_string_to_value(Arc::new(|text| {
+                    let s = text.trim();
+                    if s.eq_ignore_ascii_case("poly") || s.eq_ignore_ascii_case("polyphonic") || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") {
+                        Some(true)
+                    } else if s.eq_ignore_ascii_case("mono") || s.eq_ignore_ascii_case("monophonic") || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })),
             low_mute: BoolParam::new("Low Mute", false),
             mid_mute: BoolParam::new("Mid Mute", false),
             high_mute: BoolParam::new("High Mute", false),
@@ -226,6 +242,7 @@ impl SonomoriParams {
         hash = mix_int(hash, &self.groove);
         hash = mix_int(hash, &self.seed);
         hash = mix_bool(hash, &self.audition);
+        hash = mix_bool(hash, &self.polyphonic);
         hash = mix_bool(hash, &self.low_mute);
         hash = mix_bool(hash, &self.mid_mute);
         hash = mix_bool(hash, &self.high_mute);
@@ -314,6 +331,7 @@ pub struct ParamValues {
     pub output: f32,
     pub seed: i32,
     pub groove: i32,
+    pub polyphonic: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +364,7 @@ const SEED: u32 = 1 << 14;
 const GROOVE: u32 = 1 << 15;
 const SLICE_POSITION: u32 = 1 << 16;
 const SLICE_SHIFT: u32 = 1 << 17;
+const POLYPHONIC: u32 = 1 << 18;
 const ALL_PARAMS: u32 = DENSITY
     | SYNCOPATION
     | SYMMETRY
@@ -363,7 +382,8 @@ const ALL_PARAMS: u32 = DENSITY
     | SEED
     | GROOVE
     | SLICE_POSITION
-    | SLICE_SHIFT;
+    | SLICE_SHIFT
+    | POLYPHONIC;
 
 impl Default for ParamValues {
     fn default() -> Self {
@@ -392,6 +412,7 @@ impl ParamValues {
             output: params.output.value(),
             seed: params.seed.value(),
             groove: params.groove.value(),
+            polyphonic: params.polyphonic.value(),
         }
     }
 
@@ -414,6 +435,7 @@ impl ParamValues {
         set_float(setter, &params.output, self.output);
         set_int(setter, &params.seed, self.seed);
         set_int(setter, &params.groove, self.groove);
+        set_bool(setter, &params.polyphonic, self.polyphonic);
     }
 
     pub(crate) fn write_json(&self) -> String {
@@ -448,6 +470,7 @@ impl ParamValues {
             format!("    \"output\": {}", json::format_number(self.output)),
             format!("    \"seed\": {}", self.seed),
             format!("    \"groove\": {}", self.groove),
+            format!("    \"polyphonic\": {}", self.polyphonic),
         ];
         format!("{{\n{}\n  }}", fields.join(",\n"))
     }
@@ -456,8 +479,8 @@ impl ParamValues {
     pub(crate) fn read(cursor: &mut Cursor<'_>) -> Result<Self, ReadError> {
         cursor.expect(b'{')?;
         let mut values = Self::default();
-        // Groove and slice picking controls arrived after version 2.
-        let mut seen = GROOVE | SLICE_POSITION | SLICE_SHIFT;
+        // Groove, slice picking, and polyphonic controls arrived after version 2.
+        let mut seen = GROOVE | SLICE_POSITION | SLICE_SHIFT | POLYPHONIC;
         let mut invalid = false;
         cursor.object(|cursor, key| {
             match key {
@@ -535,6 +558,10 @@ impl ParamValues {
                 "groove" => {
                     values.groove = read_i32(cursor, &mut invalid)?;
                     seen |= GROOVE;
+                }
+                "polyphonic" => {
+                    values.polyphonic = cursor.bool()?;
+                    seen |= POLYPHONIC;
                 }
                 _ => cursor.skip_value()?,
             }

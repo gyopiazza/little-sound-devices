@@ -825,6 +825,8 @@ impl SonomoriEditor {
         let mut shift_step = 0i32;
         let mut bars_click = None;
         let mut beat_step = 0i32;
+        let poly = params.polyphonic.value();
+        let mut poly_toggle = None;
 
         ui.deck_row(|ui| {
             ui.deck_section(3, "SLICE", &slice_meta, |ui| {
@@ -892,20 +894,28 @@ impl SonomoriEditor {
                 });
             });
 
-            ui.deck_section(4, "SOUND", "", |ui| {
-                ui.fader_row(|ui| {
-                    ui.hint("Pitch — Transpose slice playback in semitones  ·  Drag to adjust, double-click to reset");
-                    ui.param_fader("Pitch", &params.pitch, true, setter);
-                    ui.hint("Decay — Control the envelope length of each hit  ·  Drag to adjust, double-click to reset");
-                    ui.param_fader("Decay", &params.decay, false, setter);
-                    ui.hint("Tone — Tilt filter shaping brightness and warmth  ·  Drag to adjust, double-click to reset");
-                    ui.param_fader("Tone", &params.tone, false, setter);
-                    ui.hint("Sound Variation — Per-hit pitch, decay, and tone humanization  ·  Drag to adjust, double-click to reset");
-                    ui.param_fader("Var", &params.sound_var, false, setter);
-                    ui.hint("Output — Master output gain  ·  Drag to adjust, double-click to reset");
-                    ui.param_fader("Out", &params.output, false, setter);
-                });
-            });
+            ui.deck_section_with_header(
+                4,
+                "SOUND",
+                |ui| {
+                    ui.hint("Voice Mode — Mono chokes previous hits in each lane; Poly lets slices ring out through their full decay");
+                    poly_toggle = ui.switch(poly, "Mono", "Poly");
+                },
+                |ui| {
+                    ui.fader_row(|ui| {
+                        ui.hint("Pitch — Transpose slice playback in semitones  ·  Drag to adjust, double-click to reset");
+                        ui.param_fader("Pitch", &params.pitch, true, setter);
+                        ui.hint("Decay — Control the envelope length of each hit  ·  Drag to adjust, double-click to reset");
+                        ui.param_fader("Decay", &params.decay, false, setter);
+                        ui.hint("Tone — Tilt filter shaping brightness and warmth  ·  Drag to adjust, double-click to reset");
+                        ui.param_fader("Tone", &params.tone, false, setter);
+                        ui.hint("Sound Variation — Per-hit pitch, decay, and tone humanization  ·  Drag to adjust, double-click to reset");
+                        ui.param_fader("Var", &params.sound_var, false, setter);
+                        ui.hint("Output — Master output gain  ·  Drag to adjust, double-click to reset");
+                        ui.param_fader("Out", &params.output, false, setter);
+                    });
+                },
+            );
         });
 
         if shift_step != 0 {
@@ -919,6 +929,9 @@ impl SonomoriEditor {
         if beat_step != 0 {
             let next = (beat_idx + beat_step).clamp(0, crate::score::Beat::COUNT - 1);
             set_int(setter, &params.beat, next);
+        }
+        if let Some(next) = poly_toggle {
+            set_bool(setter, &params.polyphonic, next);
         }
     }
 

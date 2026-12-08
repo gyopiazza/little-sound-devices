@@ -19,6 +19,7 @@ use super::knob::{
     self, Gesture, Knob, KnobPainterFn, KnobSize, KnobVariant, Track, recessed_knob_painter,
 };
 use super::panel::{self, Panel};
+use super::switch::{self, Switch, SwitchPainterFn, recessed_switch_painter};
 use super::tokens::Tokens;
 
 /// Complete visual skin combining Tier 1 [`Tokens`], Tier 2 per-widget
@@ -33,6 +34,8 @@ pub struct Skin {
     pub knob_painter: KnobPainterFn,
     pub fader_style: fn(&Tokens, fader::Status) -> fader::Style,
     pub fader_painter: FaderPainterFn,
+    pub switch_style: fn(&Tokens, switch::Status) -> switch::Style,
+    pub switch_painter: SwitchPainterFn,
 }
 
 impl Skin {
@@ -47,6 +50,8 @@ impl Skin {
         knob_painter: recessed_knob_painter,
         fader_style: fader::default_style,
         fader_painter: recessed_fader_painter,
+        switch_style: switch::default_style,
+        switch_painter: recessed_switch_painter,
     };
 
     /// Wraps custom [`Tokens`] with the built-in default widget styles and
@@ -121,6 +126,18 @@ impl Skin {
             .tokens(self.tokens)
             .style_fn(self.fader_style)
             .painter(self.fader_painter)
+    }
+
+    /// Builds a binary [`Switch`] with this skin's tokens, style, and painter.
+    pub fn switch<Message, F>(&self, checked: bool, on_toggle: F) -> Switch<Message, F>
+    where
+        Message: 'static,
+        F: Fn(bool) -> Message + 'static,
+    {
+        switch::switch(checked, on_toggle)
+            .tokens(self.tokens)
+            .style_fn(self.switch_style)
+            .painter(self.switch_painter)
     }
 
     /// Builds a [`Knob`] with this skin's tokens, style, and painter.
@@ -251,6 +268,10 @@ mod tests {
             .into();
         let _f: Element<'static, (), iced::Theme, Renderer> = FLAT_SKIN
             .fader(0.5, "50%", "DECAY", 88.0, |_| ())
+            .into();
+        let _s: Element<'static, (), iced::Theme, Renderer> = FLAT_SKIN
+            .switch(true, |_| ())
+            .labels("Mono", "Poly")
             .into();
     }
 

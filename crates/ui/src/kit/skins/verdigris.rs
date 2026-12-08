@@ -7,8 +7,8 @@ use nice_plug_iced::iced::{Color, Point, Radians, Size};
 use crate::kit::knob::{SWEEP, SWEEP_START};
 use crate::kit::tokens::verdigris;
 use crate::kit::{
-    KnobPaintState, Skin, Tokens, button, fader, flat_button_painter, knob, panel,
-    ring_fader_painter,
+    KnobPaintState, Skin, Tokens, button, fader, flat_button_painter, flat_switch_painter, knob,
+    panel, ring_fader_painter, switch,
 };
 
 use super::SkinPreset;
@@ -164,6 +164,70 @@ pub fn verdigris_fader_style(tokens: &Tokens, status: fader::Status) -> fader::S
     }
 }
 
+pub fn verdigris_switch_style(tokens: &Tokens, status: switch::Status) -> switch::Style {
+    let base = switch::default_style(tokens, status);
+    match status {
+        switch::Status::Disabled => switch::Style {
+            track_off: Color::from_rgba(0.06, 0.20, 0.20, 0.08),
+            track_on: Color::from_rgba(0.06, 0.20, 0.20, 0.24),
+            border: Color::from_rgba(0.05, 0.18, 0.18, 0.18),
+            thumb: tokens.palette.surface,
+            thumb_edge: Color {
+                a: 0.35,
+                ..tokens.palette.muted
+            },
+            label_active: Color {
+                a: 0.45,
+                ..tokens.palette.muted
+            },
+            label_inactive: Color {
+                a: 0.30,
+                ..tokens.palette.muted
+            },
+            ..base
+        },
+        switch::Status::Pressed => switch::Style {
+            track_off: Color::from_rgba(0.05, 0.18, 0.18, 0.28),
+            track_on: verdigris::DEEP_INK,
+            border: verdigris::DEEP_INK,
+            thumb: verdigris::HEADER_LIGHT,
+            thumb_edge: verdigris::DEEP_INK,
+            label_active: tokens.palette.text,
+            label_inactive: Color {
+                a: 0.65,
+                ..tokens.palette.muted
+            },
+            ..base
+        },
+        switch::Status::Hovered => switch::Style {
+            track_off: Color::from_rgba(0.06, 0.20, 0.20, 0.22),
+            track_on: verdigris::DEEP_INK,
+            border: verdigris::DEEP_INK,
+            thumb: verdigris::HEADER_LIGHT,
+            thumb_edge: verdigris::DEEP_INK,
+            label_active: tokens.palette.text,
+            label_inactive: Color {
+                a: 0.72,
+                ..tokens.palette.muted
+            },
+            ..base
+        },
+        switch::Status::Idle => switch::Style {
+            track_off: Color::from_rgba(0.06, 0.20, 0.20, 0.14),
+            track_on: verdigris::DEEP_INK,
+            border: Color::from_rgba(0.05, 0.18, 0.18, 0.42),
+            thumb: verdigris::HEADER_LIGHT,
+            thumb_edge: verdigris::DEEP_INK,
+            label_active: tokens.palette.text,
+            label_inactive: Color {
+                a: 0.58,
+                ..tokens.palette.muted
+            },
+            ..base
+        },
+    }
+}
+
 /// Tier 3 crisp thin-line vector dial painter: subtle 270° outer value arc,
 /// clean circular outline ring, and radial needle reaching the rim.
 pub fn line_dial_knob_painter(
@@ -257,6 +321,8 @@ pub const SKIN: Skin = Skin {
     knob_painter: line_dial_knob_painter,
     fader_style: verdigris_fader_style,
     fader_painter: ring_fader_painter,
+    switch_style: verdigris_switch_style,
+    switch_painter: flat_switch_painter,
 };
 
 pub const PRESET: SkinPreset = SkinPreset {

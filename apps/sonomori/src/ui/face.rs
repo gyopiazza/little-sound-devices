@@ -317,6 +317,15 @@ pub trait Surface: Sized {
     /// One columnar module in the control deck with uppercase header and optional meta.
     fn deck_section(&mut self, portion: u16, title: &str, meta: &str, body: impl FnOnce(&mut Self));
 
+    /// One columnar module in the control deck with custom right-aligned header controls.
+    fn deck_section_with_header(
+        &mut self,
+        portion: u16,
+        title: &str,
+        header_right: impl FnOnce(&mut Self),
+        body: impl FnOnce(&mut Self),
+    );
+
     /// One horizontal row of knobs inside a control section.
     fn knob_row(&mut self, body: impl FnOnce(&mut Self));
 
@@ -348,6 +357,9 @@ pub trait Surface: Sized {
 
     /// Segmented toggle pill group with a label underneath. Returns clicked index.
     fn segmented(&mut self, label: &str, options: &[&str], active: usize) -> Option<usize>;
+
+    /// Binary toggle switch with flanking off/on labels. Returns `Some(next)` when toggled.
+    fn switch(&mut self, checked: bool, off_label: &str, on_label: &str) -> Option<bool>;
 
     /// Read-only disabled rotary control (e.g. BPM synced to the DAW host).
     fn disabled_knob(&mut self, label: &str, fraction: f32, readout: &str);

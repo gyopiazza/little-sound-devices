@@ -5,7 +5,9 @@ use nice_plug_iced::iced::{Color, Point, Radians, Size};
 
 use crate::kit::knob::{SWEEP, SWEEP_START};
 use crate::kit::tokens::teal_synth;
-use crate::kit::{KnobPaintState, Skin, Tokens, button, knob, panel, ring_fader_painter};
+use crate::kit::{
+    KnobPaintState, Skin, Tokens, button, flat_switch_painter, knob, panel, ring_fader_painter,
+};
 
 use super::SkinPreset;
 
@@ -122,6 +124,7 @@ pub const SKIN: Skin = Skin {
     knob_style: knob::default_style,
     knob_painter: flat_arc_knob_painter,
     fader_painter: ring_fader_painter,
+    switch_painter: flat_switch_painter,
     ..Skin::DEFAULT
 };
 

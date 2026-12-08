@@ -6,9 +6,9 @@ const ATTACK_SAMPLES: u32 = 8;
 const GHOST_ATTACK_SAMPLES: u32 = 24;
 const END_FADE_SAMPLES: f64 = 64.0;
 const VOICE_GAIN_SCALE: f32 = 0.66;
-/// Overlapping voices per lane so fast grooves and flams ring out naturally
-/// instead of hard-choking the previous hit (matching XLN Life's voice pool).
-const VOICES_PER_LANE: usize = 3;
+/// Overlapping voices per lane so fast grooves, flams, and polyphonic mode
+/// ring out naturally without prematurely stealing tails.
+const VOICES_PER_LANE: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Voice {
@@ -26,6 +26,9 @@ struct Voice {
     env: f32,
     attack_left: u32,
     attack_len: u32,
+    /// Full-level hold samples after attack before exponential decay begins
+    /// (`u32::MAX` = hold for the entire slice at 100% decay).
+    hold_left: u32,
     /// Fast percussive attack-boost envelope (inspired by Life's `AmpEnvTransient`),
     /// giving even smooth/tonal slices a crisp drum-like transient snap over ~14 ms.
     punch_env: f32,
@@ -70,6 +73,7 @@ impl Default for Voice {
             env: 0.0,
             attack_left: 0,
             attack_len: ATTACK_SAMPLES,
+            hold_left: 0,
             punch_env: 0.0,
             punch_decay: 0.99,
             decay: 1.0,
@@ -141,10 +145,14 @@ pub struct Engine {
     sample_rate: f32,
     /// Stop-envelope step. Cached so a playing block does not divide per sample.
     fade_step: f32,
+    /// When `false` (Mono), a new hit in a lane gracefully chokes older voices
+    /// in that lane (after the 20 ms flam grace window). When `true` (Poly),
+    /// overlapping voices ring out through their full decay.
+    polyphonic: bool,
     voices: [[Voice; VOICES_PER_LANE]; LANES],
     latest_voice: [u8; LANES],
     /// Click-to-preview ignores the transport fade. The lane voices do not.
-    preview: Voice,
+    preview: [Voice; VOICES_PER_LANE],
     /// Per-lane round-robin hit counter for multi-slice lanes.
     lane_rr: [u8; LANES],
     /// Monotonic per-lane trigger counter (`0` = idle) so the playhead overlay
@@ -191,9 +199,10 @@ impl Engine {
         Self {
             sample_rate,
             fade_step: fade_step(sample_rate),
+            polyphonic: false,
             voices: [[Voice::default(); VOICES_PER_LANE]; LANES],
             latest_voice: [0; LANES],
-            preview: Voice::default(),
+            preview: [Voice::default(); VOICES_PER_LANE],
             lane_rr: [0; LANES],
             lane_hit_id: [0; LANES],
             flams: [PendingFlam::default(); LANES],
@@ -215,10 +224,14 @@ impl Engine {
         self.sample_rate
     }
 
+    pub fn set_polyphonic(&mut self, polyphonic: bool) {
+        self.polyphonic = polyphonic;
+    }
+
     pub fn reset(&mut self) {
         self.voices = [[Voice::default(); VOICES_PER_LANE]; LANES];
         self.latest_voice = [0; LANES];
-        self.preview = Voice::default();
+        self.preview = [Voice::default(); VOICES_PER_LANE];
         self.lane_rr = [0; LANES];
         self.lane_hit_id = [0; LANES];
         self.flams = [PendingFlam::default(); LANES];
@@ -240,7 +253,7 @@ impl Engine {
             .iter()
             .any(|pool| pool.iter().any(|voice| voice.active))
             || self.flams.iter().any(|flam| flam.remaining > 0)
-            || self.preview.active
+            || self.preview.iter().any(|voice| voice.active)
             || self.stop_env > 0.0
     }
 
@@ -491,14 +504,16 @@ impl Engine {
                                 }
                             }
                         }
-                        if self.preview.active {
-                            self.preview.render_chunk(
-                                audio,
-                                true,
-                                fade_step,
-                                &mut mix_l[..n],
-                                &mut mix_r[..n],
-                            );
+                        for voice in &mut self.preview {
+                            if voice.active {
+                                voice.render_chunk(
+                                    audio,
+                                    true,
+                                    fade_step,
+                                    &mut mix_l[..n],
+                                    &mut mix_r[..n],
+                                );
+                            }
                         }
                     }
 
@@ -674,9 +689,13 @@ impl Engine {
                 left += sum_l;
                 right += sum_r;
             }
-            let (preview_l, preview_r) = self.preview.render(audio);
-            left += preview_l;
-            right += preview_r;
+            for voice in &mut self.preview {
+                if voice.active {
+                    let (preview_l, preview_r) = voice.render(audio);
+                    left += preview_l;
+                    right += preview_r;
+                }
+            }
         }
 
         let master = (
@@ -768,10 +787,10 @@ impl Engine {
         let vel = velocity.clamp(0.0, 1.0);
         let slot = played.slot_for_velocity(vel, rr);
 
-        // Graceful cut-by-self choking on Low, High, and Extra lanes (with Life's
-        // 20 ms `MuteSlotsBlockTime` grace window so flams/rolls never self-choke).
-        // Mid (snare) stays polyphonic so snare tails breathe naturally.
-        if lane_index != Lane::Mid.index() {
+        // In monophonic mode, gracefully choke older voices in the same lane
+        // (preserving a 20 ms grace window so sub-step flams/rolls never self-choke).
+        // In polyphonic mode, previous voices ring out through their full decay.
+        if !self.polyphonic {
             let grace = (0.020 * self.sample_rate) as u32;
             for voice in &mut self.voices[lane_index] {
                 if voice.active && voice.age_samples > grace {
@@ -829,8 +848,7 @@ impl Engine {
         );
     }
 
-    fn pick_voice(&self, lane_index: usize) -> usize {
-        let pool = &self.voices[lane_index];
+    fn pick_voice_in(pool: &[Voice; VOICES_PER_LANE]) -> usize {
         if let Some(idle) = pool.iter().position(|voice| !voice.active) {
             return idle;
         }
@@ -841,11 +859,23 @@ impl Engine {
             .unwrap_or(0)
     }
 
+    fn pick_voice(&self, lane_index: usize) -> usize {
+        Self::pick_voice_in(&self.voices[lane_index])
+    }
+
     fn trigger_preview(&mut self, audio: Option<Audio<'_>>, preview: Preview) {
         let Some(audio) = audio else {
             return;
         };
-        self.preview.trigger(
+        if !self.polyphonic {
+            for voice in &mut self.preview {
+                if voice.active {
+                    voice.choking = true;
+                }
+            }
+        }
+        let idx = Self::pick_voice_in(&self.preview);
+        self.preview[idx].trigger(
             audio,
             preview.start,
             preview.end,
@@ -895,8 +925,9 @@ impl Voice {
         self.env = 0.0;
         self.attack_len = attack_len.max(1);
         self.attack_left = self.attack_len;
+        let full_slice = decay >= 0.995;
         let min_extend_samples = (0.012 * audio.sample_rate) as usize;
-        self.extend = allow_extend && span >= min_extend_samples;
+        self.extend = allow_extend && !full_slice && span >= min_extend_samples;
         self.in_tail = false;
         self.reverse = false;
         if self.extend {
@@ -910,18 +941,30 @@ impl Voice {
             self.loop_fade = END_FADE_SAMPLES;
         }
 
-        // Concave percussive decay + fast transient punch envelope (matching Life's
-        // `AmpEnvDecay` + `AmpEnvTransient` so even sustained tonal/drone slices
-        // snap like tight drum hits).
+        // Smooth Hold + Decay envelope across 0%..100%:
+        // - Below 15% Decay: tight percussive decay (no hold).
+        // - 15%..100% Decay: linear hold progression from 0% to 100% of the
+        //   slice's duration, followed by a gentle exponential release tail
+        //   (-40 dB over `seconds`), so the fader feels even across its travel.
+        // - At 100% Decay: holds at full level from slice start to slice end.
         let slice_seconds = span as f32 / audio.sample_rate;
-        let target_seconds = 0.045 + decay * decay * 1.15;
-        let seconds = if self.extend {
-            target_seconds
+        if full_slice {
+            self.hold_left = u32::MAX;
+            self.decay = 1.0;
         } else {
-            target_seconds.min(slice_seconds.max(0.045))
-        };
-        let samples = (seconds * host_rate).max(1.0);
-        self.decay = 0.001f32.powf(1.0 / samples);
+            let hold_t = ((decay - 0.15) / 0.85).clamp(0.0, 1.0);
+            let hold_seconds = slice_seconds * hold_t;
+            self.hold_left = (hold_seconds * host_rate).round().max(0.0) as u32;
+
+            let target_seconds = 0.045 + decay.powf(1.35) * 1.15;
+            let seconds = if self.extend {
+                target_seconds
+            } else {
+                target_seconds.min(slice_seconds.max(0.045))
+            };
+            let samples = (seconds * host_rate).max(1.0);
+            self.decay = 0.01f32.powf(1.0 / samples);
+        }
         self.punch_env = punch_boost.max(0.0);
         self.punch_decay = 0.01f32.powf(1.0 / (0.014 * host_rate).max(1.0));
         self.gain = gain;
@@ -971,13 +1014,15 @@ impl Voice {
             return;
         }
 
+        let holding_chunk = self.hold_left >= n as u32;
         if audible
             && self.mute_env == 1.0
             && self.attack_left == 0
+            && (self.hold_left == 0 || holding_chunk)
             && !self.choking
             && self.punch_env == 0.0
         {
-            let decay = self.decay;
+            let decay = if holding_chunk { 1.0 } else { self.decay };
             let env_end = self.env * decay.powi(n as i32);
             if env_end >= 0.0008 {
                 let inc = self.increment;
@@ -1092,6 +1137,9 @@ impl Voice {
                                 self.lp_r = if lp_r.abs() < 1.0e-20 { 0.0 } else { lp_r };
                             }
                         }
+                        if holding_chunk && self.hold_left != u32::MAX {
+                            self.hold_left -= n as u32;
+                        }
                         self.age_samples = self.age_samples.saturating_add(n as u32);
                         self.env = env_end;
                         self.pos = pos_next;
@@ -1156,6 +1204,9 @@ impl Voice {
                         self.hp_r = if hp_r.abs() < 1.0e-20 { 0.0 } else { hp_r };
                         self.lp_l = if lp_l.abs() < 1.0e-20 { 0.0 } else { lp_l };
                         self.lp_r = if lp_r.abs() < 1.0e-20 { 0.0 } else { lp_r };
+                    }
+                    if holding_chunk && self.hold_left != u32::MAX {
+                        self.hold_left -= n as u32;
                     }
                     self.age_samples = self.age_samples.saturating_add(n as u32);
                     self.env = env_end;
@@ -1260,6 +1311,11 @@ impl Voice {
         if self.attack_left > 0 {
             self.attack_left -= 1;
             self.env = 1.0 - self.attack_left as f32 / self.attack_len as f32;
+        } else if self.hold_left > 0 {
+            if self.hold_left != u32::MAX {
+                self.hold_left -= 1;
+            }
+            self.env = 1.0;
         } else {
             self.env *= self.decay;
             if self.env < 0.0008 {
@@ -2196,5 +2252,353 @@ mod tests {
                 dt * 1e6 / blocks as f64
             );
         }
+    }
+
+    #[test]
+    fn mono_mode_chokes_previous_voice_and_poly_mode_lets_voices_overlap() {
+        let sample_rate = 44_100.0;
+        let len = 44_100usize;
+        let wave: Vec<f32> = (0..len)
+            .map(|i| (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sample_rate).sin() * 0.5)
+            .collect();
+        let audio = Audio {
+            sample_rate,
+            left: &wave,
+            right: &wave,
+        };
+        let mut pattern = Pattern::default();
+        pattern.steps = 16;
+        for lane in 0..LANES {
+            pattern.lanes[lane].start = 0;
+            pattern.lanes[lane].end = len;
+            pattern.lanes[lane].decay = 1.0;
+            pattern.lanes[lane].gain = 1.0;
+            pattern.lanes[lane].velocity[0] = 0.9;
+            pattern.lanes[lane].velocity[1] = 0.9;
+        }
+        let audible = crate::score::LaneMix::default().audible_mask();
+        // 120 BPM => 1 step (16th) = 0.25 beats = 0.125 s = 5512.5 samples (> 20 ms grace).
+        let bps = 2.0 / sample_rate as f64;
+        let step_frames = 5513usize;
+
+        // Mono mode (default): second hit chokes first voice across all lanes (including Mid).
+        let mut mono_engine = Engine::new(sample_rate);
+        mono_engine.set_polyphonic(false);
+        mono_engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            audible,
+            0.0,
+            bps,
+            0.5,
+            None,
+            step_frames,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        // Advance into step 1 + 600 samples (~13.6 ms > 8 ms choke fade).
+        mono_engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            audible,
+            step_frames as f64 * bps,
+            bps,
+            0.5,
+            None,
+            600,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        for lane in 0..LANES {
+            let active = mono_engine.voices[lane].iter().filter(|v| v.active).count();
+            assert_eq!(
+                active, 1,
+                "lane {lane} should have only 1 active voice in Mono mode"
+            );
+        }
+
+        // Poly mode: second hit does NOT choke first voice, so both ring out together.
+        let mut poly_engine = Engine::new(sample_rate);
+        poly_engine.set_polyphonic(true);
+        poly_engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            audible,
+            0.0,
+            bps,
+            0.5,
+            None,
+            step_frames,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        poly_engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            audible,
+            step_frames as f64 * bps,
+            bps,
+            0.5,
+            None,
+            600,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        for lane in 0..LANES {
+            let active = poly_engine.voices[lane].iter().filter(|v| v.active).count();
+            assert_eq!(
+                active, 2,
+                "lane {lane} should have 2 overlapping active voices in Poly mode"
+            );
+        }
+
+        // Click-to-preview also respects Mono vs Poly for the same slice.
+        let preview = Preview {
+            start: 0,
+            end: len,
+            norm_gain: 1.0,
+        };
+        let mut mono_prev = Engine::new(sample_rate);
+        mono_prev.set_polyphonic(false);
+        mono_prev.render_block(
+            Some(audio),
+            &pattern,
+            false,
+            audible,
+            0.0,
+            bps,
+            0.5,
+            Some(preview),
+            2000,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        mono_prev.render_block(
+            Some(audio),
+            &pattern,
+            false,
+            audible,
+            0.0,
+            bps,
+            0.5,
+            Some(preview),
+            600,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        assert_eq!(
+            mono_prev.preview.iter().filter(|v| v.active).count(),
+            1,
+            "Mono preview should choke previous preview voice"
+        );
+
+        let mut poly_prev = Engine::new(sample_rate);
+        poly_prev.set_polyphonic(true);
+        poly_prev.render_block(
+            Some(audio),
+            &pattern,
+            false,
+            audible,
+            0.0,
+            bps,
+            0.5,
+            Some(preview),
+            2000,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        poly_prev.render_block(
+            Some(audio),
+            &pattern,
+            false,
+            audible,
+            0.0,
+            bps,
+            0.5,
+            Some(preview),
+            600,
+            |_| 1.0,
+            |_, _, _| {},
+        );
+        assert_eq!(
+            poly_prev.preview.iter().filter(|v| v.active).count(),
+            2,
+            "Poly preview should let repeated clicks on the same slice overlap"
+        );
+    }
+
+    #[test]
+    fn poly_mode_audibly_overlaps_previous_slice_tail_with_new_hit() {
+        let sample_rate = 44_100.0;
+        let step_frames = 5513usize; // 125ms = 1 sixteenth at 120 BPM
+        let len = step_frames * 4;
+        // First 125ms = 220 Hz, second 125ms = 1760 Hz (distinct tail frequency).
+        let wave: Vec<f32> = (0..len)
+            .map(|i| {
+                let freq = if i < step_frames { 220.0 } else { 1760.0 };
+                (2.0 * std::f32::consts::PI * freq * i as f32 / sample_rate).sin() * 0.5
+            })
+            .collect();
+        let audio = Audio {
+            sample_rate,
+            left: &wave,
+            right: &wave,
+        };
+        let mut pattern = Pattern::default();
+        pattern.steps = 16;
+        pattern.lanes[0].start = 0;
+        pattern.lanes[0].end = len;
+        pattern.lanes[0].decay = 0.95;
+        pattern.lanes[0].gain = 1.0;
+        pattern.lanes[0].tone = 1.0;
+        pattern.lanes[0].velocity[0] = 0.9;
+        pattern.lanes[0].velocity[1] = 0.9;
+
+        let audible = crate::score::LaneMix::default().audible_mask();
+        let bps = 2.0 / sample_rate as f64;
+
+        let run = |poly: bool| -> f32 {
+            let mut engine = Engine::new(sample_rate);
+            engine.set_polyphonic(poly);
+            engine.render_block(
+                Some(audio),
+                &pattern,
+                true,
+                audible,
+                0.0,
+                bps,
+                0.5,
+                None,
+                step_frames,
+                |_| 1.0,
+                |_, _, _| {},
+            );
+            let mut out = vec![0.0f32; step_frames];
+            engine.render_block(
+                Some(audio),
+                &pattern,
+                true,
+                audible,
+                step_frames as f64 * bps,
+                bps,
+                0.5,
+                None,
+                step_frames,
+                |_| 1.0,
+                |i, l, _| out[i] = l,
+            );
+            // Goertzel / DFT magnitude at 1760 Hz over samples 1000..4500 (after 8ms choke).
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (k, &s) in out[1000..4500].iter().enumerate() {
+                let phase = 2.0 * std::f64::consts::PI * 1760.0 * k as f64 / sample_rate as f64;
+                re += s as f64 * phase.cos();
+                im += s as f64 * phase.sin();
+            }
+            ((re * re + im * im).sqrt() / 3500.0) as f32
+        };
+
+        let mono_tail = run(false);
+        let poly_tail = run(true);
+        println!("mono 1760Hz tail={mono_tail:.6}, poly 1760Hz tail={poly_tail:.6}");
+        assert!(mono_tail < 0.002, "mono should choke tail: {mono_tail}");
+        assert!(
+            poly_tail > mono_tail * 20.0 && poly_tail > 0.03,
+            "poly should overlap tail with new hit: mono={mono_tail}, poly={poly_tail}"
+        );
+    }
+
+    #[test]
+    fn full_decay_plays_large_slice_from_start_to_end_and_overlaps_in_poly() {
+        let sample_rate = 44_100.0;
+        // 2-second slice (like ~10% sensitivity)
+        let len = (sample_rate * 2.0) as usize;
+        let wave: Vec<f32> = (0..len)
+            .map(|i| (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sample_rate).sin() * 0.5)
+            .collect();
+        let audio = Audio {
+            sample_rate,
+            left: &wave,
+            right: &wave,
+        };
+        let mut pattern = Pattern::default();
+        pattern.steps = 16;
+        pattern.lanes[0].start = 0;
+        pattern.lanes[0].end = len;
+        pattern.lanes[0].decay = 1.0;
+        pattern.lanes[0].gain = 1.0;
+        pattern.lanes[0].tone = 1.0;
+        pattern.lanes[0].velocity[0] = 0.9;
+
+        let audible = crate::score::LaneMix::default().audible_mask();
+        // Slow enough that step 0 does not retrigger during the 2.1s render.
+        let bps = 0.1 / sample_rate as f64;
+        let mut engine = Engine::new(sample_rate);
+        engine.set_polyphonic(false);
+        let mut out = vec![0.0f32; len + 4096];
+        engine.render_block(
+            Some(audio),
+            &pattern,
+            true,
+            audible,
+            0.0,
+            bps,
+            0.5,
+            None,
+            out.len(),
+            |_| 1.0,
+            |i, l, _| out[i] = l,
+        );
+        // Near the end of the 2s slice (~1.9s), it should still be at full volume.
+        let late_peak = out[(len - 4410)..(len - 200)]
+            .iter()
+            .fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(
+            late_peak > 0.2,
+            "100% decay should play full 2s slice to the end without fading out, got {late_peak}"
+        );
+        // After the slice ends, the voice should stop cleanly.
+        assert!(
+            !engine.voices[0].iter().any(|v| v.active),
+            "100% decay should stop cleanly at slice end"
+        );
+
+        // Verify smooth, progressive decay across 50% -> 75% -> 90% -> 98% -> 100%
+        // (no sudden cliff between 98% and 100%).
+        let energy_for = |decay: f32| -> f32 {
+            let mut p = pattern;
+            p.lanes[0].decay = decay;
+            let mut eng = Engine::new(sample_rate);
+            let mut buf = vec![0.0f32; len];
+            eng.render_block(
+                Some(audio),
+                &p,
+                true,
+                audible,
+                0.0,
+                bps,
+                0.5,
+                None,
+                buf.len(),
+                |_| 1.0,
+                |i, l, _| buf[i] = l,
+            );
+            buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32
+        };
+        let e50 = energy_for(0.50);
+        let e75 = energy_for(0.75);
+        let e90 = energy_for(0.90);
+        let e98 = energy_for(0.98);
+        let e100 = energy_for(1.00);
+        assert!(e50 < e75 && e75 < e90 && e90 < e98 && e98 <= e100,
+            "decay energy should increase monotonically: 50%={e50}, 75%={e75}, 90%={e90}, 98%={e98}, 100%={e100}");
+        assert!(
+            e98 > e100 * 0.85,
+            "98% decay should be close to 100% without a cliff: 98%={e98}, 100%={e100}"
+        );
     }
 }

@@ -1690,7 +1690,12 @@ fn lane_decay(seed: u32, lane: Lane, global: f32, sound_var: f32) -> f32 {
         Lane::Mid => 0.80,
         Lane::Extra => 0.68,
     };
-    (global * role + spread).clamp(0.05, 1.0)
+    // Progressively open every lane's role multiplier toward 1.0 above 25% Decay
+    // so the fader responds evenly across its travel instead of bunching at the top.
+    let open = ((global - 0.25) / 0.75).clamp(0.0, 1.0);
+    let effective_role = role + (1.0 - role) * open;
+    let effective_spread = spread * (1.0 - open);
+    (global * effective_role + effective_spread).clamp(0.05, 1.0)
 }
 
 fn lane_tone(seed: u32, lane: Lane, global: f32, sound_var: f32) -> f32 {

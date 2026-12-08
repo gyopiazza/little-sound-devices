@@ -17,6 +17,7 @@ pub mod knob;
 pub mod panel;
 pub mod skin;
 pub mod skins;
+pub mod switch;
 pub mod tokens;
 
 use nice_plug_iced::iced::{self, Element, Length, Renderer};
@@ -34,11 +35,15 @@ pub use knob::{
 };
 pub use panel::{Panel, panel, panel_sized};
 pub use skin::Skin;
+pub use switch::{
+    Switch, SwitchPaintState, SwitchPainterFn, flat_switch_painter, recessed_switch_painter,
+    switch,
+};
 pub use tokens::{
     BODY_SIZE, BUTTON_RECT_HEIGHT, BUTTON_ROUND_SIZE, BUTTON_SMALL_RECT_HEIGHT, ButtonMetrics,
     CAPTION_GAP, CAPTION_LINE, CAPTION_SIZE, DEFAULT_FONT, FADER_METRICS, FIGMA_HOLE, FaderMetrics,
-    HEADING_SIZE, KnobMetrics, MONO_FONT, PALETTE, Palette, RADII, Radii, SPACE, Space, TYPOGRAPHY,
-    TokenPreset, Tokens, Typography, metrics_fit,
+    HEADING_SIZE, KnobMetrics, MONO_FONT, PALETTE, Palette, RADII, Radii, SPACE, SWITCH_METRICS,
+    Space, SwitchMetrics, TYPOGRAPHY, TokenPreset, Tokens, Typography, metrics_fit,
 };
 
 impl Tokens {
@@ -121,5 +126,14 @@ impl Tokens {
         F: Fn(Gesture) -> Message + 'static,
     {
         fader::fader(value, readout, name, height, on_gesture).tokens(*self)
+    }
+
+    /// Builds a binary [`Switch`] pre-configured with these tokens.
+    pub fn switch<Message, F>(&self, checked: bool, on_toggle: F) -> Switch<Message, F>
+    where
+        Message: 'static,
+        F: Fn(bool) -> Message + 'static,
+    {
+        switch::switch(checked, on_toggle).tokens(*self)
     }
 }

@@ -452,6 +452,35 @@ pub const FADER_METRICS: FaderMetrics = FaderMetrics {
     thumb_stroke: 1.6,
 };
 
+/// Geometry of a binary [`super::switch::Switch`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwitchMetrics {
+    /// Width of the pill track in logical pixels (excluding `shadow_pad`).
+    pub track_width: f32,
+    /// Height of the pill track in logical pixels (excluding `shadow_pad`).
+    pub track_height: f32,
+    /// Inset between the track edge and the sliding thumb in logical pixels.
+    pub thumb_pad: f32,
+    /// Clear margin around the track so recessed shadows and lips never clip.
+    pub shadow_pad: f32,
+    /// Border stroke width on flat/outlined switch painters.
+    pub border_width: f32,
+    /// Gap between flanking off/on labels and the switch track.
+    pub label_gap: f32,
+    /// Font size of flanking off/on labels in logical pixels.
+    pub label_size: f32,
+}
+
+pub const SWITCH_METRICS: SwitchMetrics = SwitchMetrics {
+    track_width: 34.0,
+    track_height: 18.0,
+    thumb_pad: 2.5,
+    shadow_pad: 1.5,
+    border_width: 1.25,
+    label_gap: 6.0,
+    label_size: 11.0,
+};
+
 /// Complete design-token set for the widget kit.
 ///
 /// Stored by value (`Copy`) in each widget, defaulting to [`Tokens::DEFAULT`],
@@ -473,6 +502,7 @@ pub struct Tokens {
     pub button_regular: ButtonMetrics,
     pub button_small: ButtonMetrics,
     pub fader: FaderMetrics,
+    pub switch: SwitchMetrics,
 }
 
 impl Tokens {
@@ -491,6 +521,7 @@ impl Tokens {
         button_regular: BUTTON_REGULAR,
         button_small: BUTTON_SMALL,
         fader: FADER_METRICS,
+        switch: SWITCH_METRICS,
     };
 }
 

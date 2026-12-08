@@ -101,6 +101,7 @@ pub(super) struct Screen {
 
 struct Chrome {
     pressed: Cell<Option<u32>>,
+    switch_val: Cell<Option<(u32, bool)>>,
     canvas: Cell<Option<(u32, f32, f32)>>,
     drag: Cell<Option<DragMem>>,
     knob_drag: Cell<Option<knob::Drag>>,
@@ -125,6 +126,7 @@ struct Chrome {
 #[derive(Clone, Debug)]
 pub(super) enum Message {
     Press(u32),
+    Switch(u32, bool),
     Poll,
     WindowAttached {
         drop_key: usize,
@@ -229,6 +231,7 @@ impl Screen {
     pub(super) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Press(id) => self.chrome.pressed.set(Some(id)),
+            Message::Switch(id, next) => self.chrome.switch_val.set(Some((id, next))),
             Message::Poll => {}
             Message::WindowAttached {
                 drop_key,
@@ -297,8 +300,9 @@ impl Screen {
             let base = editor.chrome_key();
             let pump = editor.wants_pump();
             drop(editor);
-            let pending =
-                self.chrome.pressed.get().is_some() || self.chrome.canvas.get().is_some();
+            let pending = self.chrome.pressed.get().is_some()
+                || self.chrome.switch_val.get().is_some()
+                || self.chrome.canvas.get().is_some();
             let key = if pending {
                 self.chrome.bump(base)
             } else {
@@ -590,6 +594,7 @@ impl Chrome {
     fn new() -> Self {
         Self {
             pressed: Cell::new(None),
+            switch_val: Cell::new(None),
             canvas: Cell::new(None),
             drag: Cell::new(None),
             knob_drag: Cell::new(None),
@@ -628,6 +633,7 @@ impl Chrome {
 
     fn end_input(&self) {
         self.pressed.set(None);
+        self.switch_val.set(None);
         self.canvas.set(None);
     }
 
@@ -927,7 +933,67 @@ impl Surface for Face<'_> {
         if controls > 0 {
             self.chrome.note_group(controls);
         }
-        let header = plate::header(title, meta, CARD_TITLE, CARD_META);
+        let header = container(plate::header(title, meta, CARD_TITLE, CARD_META))
+            .width(Length::Fill)
+            .height(Length::Fixed(21.0))
+            .center_y(Length::Fixed(21.0))
+            .into();
+        let center = container(
+            column(nested.children)
+                .spacing(COLUMN_GAP)
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill);
+        let content = column([header, center.into()])
+            .spacing(COLUMN_GAP)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        self.push(
+            container(content)
+                .padding(iced::Padding {
+                    top: 10.0,
+                    right: 12.0,
+                    bottom: 10.0,
+                    left: 12.0,
+                })
+                .width(Length::FillPortion(portion))
+                .height(Length::Fill),
+        );
+    }
+
+    fn deck_section_with_header(
+        &mut self,
+        portion: u16,
+        title: &str,
+        header_right: impl FnOnce(&mut Self),
+        body: impl FnOnce(&mut Self),
+    ) {
+        let before = self.chrome.control_count();
+        let mut header_face = Face::new(self.chrome, self.shared.clone());
+        header_right(&mut header_face);
+        let mut nested = Face::new(self.chrome, self.shared.clone());
+        body(&mut nested);
+        let controls = self.chrome.control_count().saturating_sub(before);
+        if controls > 0 {
+            self.chrome.note_group(controls);
+        }
+        let mut header_items: Vec<El<'static>> = Vec::with_capacity(header_face.children.len() + 1);
+        header_items.push(plate::header(title, "", CARD_TITLE, CARD_META));
+        header_items.extend(header_face.children);
+        let header = container(
+            row(header_items)
+                .spacing(ROW_GAP)
+                .width(Length::Fill)
+                .align_y(iced::alignment::Vertical::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(21.0))
+        .center_y(Length::Fixed(21.0))
+        .into();
         let center = container(
             column(nested.children)
                 .spacing(COLUMN_GAP)
@@ -1106,6 +1172,23 @@ impl Surface for Face<'_> {
                 .align_x(iced::alignment::Horizontal::Center),
         );
         clicked
+    }
+
+    fn switch(&mut self, checked: bool, off_label: &str, on_label: &str) -> Option<bool> {
+        let id = self.chrome.alloc();
+        let toggled = self
+            .chrome
+            .switch_val
+            .get()
+            .and_then(|(stored, next)| (stored == id).then_some(next));
+        if toggled.is_some() {
+            self.chrome.wants_frame.set(true);
+        }
+        self.push_interactive(
+            SKIN.switch(checked, move |next| Message::Switch(id, next))
+                .labels(off_label, on_label),
+        );
+        toggled
     }
 
     fn disabled_knob(&mut self, label: &str, fraction: f32, readout: &str) {
