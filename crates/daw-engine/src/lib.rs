@@ -4,6 +4,7 @@ pub mod backend;
 pub mod engine;
 pub mod graph;
 pub mod loader;
+pub mod midi;
 
 pub use backend::{CpalBackend, DEFAULT_MAX_BLOCK_SIZE};
 pub use engine::AudioEngine;
@@ -14,4 +15,8 @@ pub use graph::{
 pub use loader::{
     is_audio_file, is_midi_file, load_audio_file, load_midi_file, parse_midi_bytes, AudioLoader,
     LoadedMidi, AUDIO_EXTENSIONS, MIDI_EXTENSIONS,
+};
+pub use midi::{
+    encode_raw_midi, list_midi_input_ports, list_midi_output_ports, parse_raw_midi,
+    IncomingMidiEvent, MidiRuntime, OutgoingMidiEvent,
 };

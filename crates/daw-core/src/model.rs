@@ -120,6 +120,223 @@ pub struct DeviceSlot {
     pub editor_open: bool,
 }
 
+/// Input monitoring mode for Audio and MIDI tracks (Ableton Live model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MonitorMode {
+    /// Always monitor incoming input (muting clip playback on this track).
+    In,
+    /// Monitor incoming input when the track is armed; otherwise play clips.
+    #[default]
+    Auto,
+    /// Never monitor incoming input (only play clips).
+    Off,
+}
+
+/// Hardware audio channel selection (1-based channel indices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioChannel {
+    /// Stereo pair starting at 1-based channel `first` (e.g. `Stereo(1)` => "1/2").
+    Stereo(u16),
+    /// Mono channel at 1-based index `ch` (e.g. `Mono(1)` => "1").
+    Mono(u16),
+}
+
+impl Default for AudioChannel {
+    fn default() -> Self {
+        Self::Stereo(1)
+    }
+}
+
+impl AudioChannel {
+    pub fn label(self) -> String {
+        match self {
+            Self::Stereo(ch) => format!("{}/{}", ch, ch + 1),
+            Self::Mono(ch) => format!("{ch}"),
+        }
+    }
+
+    #[inline]
+    pub fn is_stereo(self) -> bool {
+        matches!(self, Self::Stereo(_))
+    }
+}
+
+/// Audio input source for an Audio track.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioInputSource {
+    NoInput,
+    #[default]
+    ExtIn,
+    Track(TrackId),
+}
+
+/// Audio output destination for an Audio, MIDI (with instrument), Return, or Master track.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioOutputDest {
+    #[default]
+    Master,
+    SendsOnly,
+    ExtOut,
+    Track(TrackId),
+}
+
+/// MIDI input source for a MIDI track.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MidiInputSource {
+    NoInput,
+    #[default]
+    AllIns,
+    Device(String),
+    Track(TrackId),
+}
+
+/// MIDI input channel filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MidiChannelFilter {
+    #[default]
+    All,
+    /// 1-based MIDI channel (`1..=16`).
+    Channel(u8),
+}
+
+impl MidiChannelFilter {
+    pub fn label(self) -> String {
+        match self {
+            Self::All => "All Ch.".to_string(),
+            Self::Channel(ch) => format!("Ch. {ch}"),
+        }
+    }
+
+    /// Returns `true` if a 0-based MIDI event channel (`0..=15`) passes this filter.
+    #[inline]
+    pub fn matches_zero_based(self, zero_based_ch: u8) -> bool {
+        match self {
+            Self::All => true,
+            Self::Channel(ch) => ch.saturating_sub(1) == zero_based_ch,
+        }
+    }
+}
+
+/// MIDI output destination for a MIDI track without an audio-generating instrument.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MidiOutputDest {
+    #[default]
+    NoOutput,
+    Device(String),
+    Track(TrackId),
+}
+
+/// Per-track routing & I/O configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackRouting {
+    #[serde(default)]
+    pub monitor: MonitorMode,
+    #[serde(default)]
+    pub audio_in: AudioInputSource,
+    #[serde(default)]
+    pub audio_in_channel: AudioChannel,
+    #[serde(default)]
+    pub audio_out: AudioOutputDest,
+    #[serde(default)]
+    pub audio_out_channel: AudioChannel,
+    #[serde(default)]
+    pub midi_in: MidiInputSource,
+    #[serde(default)]
+    pub midi_in_channel: MidiChannelFilter,
+    #[serde(default)]
+    pub midi_out: MidiOutputDest,
+    /// 1-based MIDI output channel (`1..=16`).
+    #[serde(default = "default_midi_out_channel")]
+    pub midi_out_channel: u8,
+}
+
+fn default_midi_out_channel() -> u8 {
+    1
+}
+
+impl Default for TrackRouting {
+    fn default() -> Self {
+        Self::default_for(TrackKind::Audio)
+    }
+}
+
+impl TrackRouting {
+    pub fn default_for(kind: TrackKind) -> Self {
+        match kind {
+            TrackKind::Audio => Self {
+                monitor: MonitorMode::Auto,
+                audio_in: AudioInputSource::ExtIn,
+                audio_in_channel: AudioChannel::Stereo(1),
+                audio_out: AudioOutputDest::Master,
+                audio_out_channel: AudioChannel::Stereo(1),
+                midi_in: MidiInputSource::NoInput,
+                midi_in_channel: MidiChannelFilter::All,
+                midi_out: MidiOutputDest::NoOutput,
+                midi_out_channel: 1,
+            },
+            TrackKind::Midi => Self {
+                monitor: MonitorMode::Auto,
+                audio_in: AudioInputSource::NoInput,
+                audio_in_channel: AudioChannel::Stereo(1),
+                audio_out: AudioOutputDest::Master,
+                audio_out_channel: AudioChannel::Stereo(1),
+                midi_in: MidiInputSource::AllIns,
+                midi_in_channel: MidiChannelFilter::All,
+                midi_out: MidiOutputDest::NoOutput,
+                midi_out_channel: 1,
+            },
+            TrackKind::Return => Self {
+                monitor: MonitorMode::Off,
+                audio_in: AudioInputSource::NoInput,
+                audio_in_channel: AudioChannel::Stereo(1),
+                audio_out: AudioOutputDest::Master,
+                audio_out_channel: AudioChannel::Stereo(1),
+                midi_in: MidiInputSource::NoInput,
+                midi_in_channel: MidiChannelFilter::All,
+                midi_out: MidiOutputDest::NoOutput,
+                midi_out_channel: 1,
+            },
+            TrackKind::Master => Self {
+                monitor: MonitorMode::Off,
+                audio_in: AudioInputSource::NoInput,
+                audio_in_channel: AudioChannel::Stereo(1),
+                audio_out: AudioOutputDest::ExtOut,
+                audio_out_channel: AudioChannel::Stereo(1),
+                midi_in: MidiInputSource::NoInput,
+                midi_in_channel: MidiChannelFilter::All,
+                midi_out: MidiOutputDest::NoOutput,
+                midi_out_channel: 1,
+            },
+        }
+    }
+
+    /// Returns `true` if this track has an active input source (controls Monitor visibility).
+    #[inline]
+    pub fn has_input(&self, kind: TrackKind) -> bool {
+        match kind {
+            TrackKind::Audio => self.audio_in != AudioInputSource::NoInput,
+            TrackKind::Midi => self.midi_in != MidiInputSource::NoInput,
+            TrackKind::Return | TrackKind::Master => false,
+        }
+    }
+
+    /// Clear any references to a deleted track ID.
+    pub fn clear_references_to(&mut self, deleted_id: TrackId) {
+        if self.audio_in == AudioInputSource::Track(deleted_id) {
+            self.audio_in = AudioInputSource::NoInput;
+        }
+        if self.audio_out == AudioOutputDest::Track(deleted_id) {
+            self.audio_out = AudioOutputDest::Master;
+        }
+        if self.midi_in == MidiInputSource::Track(deleted_id) {
+            self.midi_in = MidiInputSource::NoInput;
+        }
+        if self.midi_out == MidiOutputDest::Track(deleted_id) {
+            self.midi_out = MidiOutputDest::NoOutput;
+        }
+    }
+}
+
 /// A track (Audio, MIDI, Return, or Master).
 #[derive(Debug, Clone)]
 pub struct Track {
@@ -127,12 +344,14 @@ pub struct Track {
     pub name: String,
     pub kind: TrackKind,
     pub color: TrackColor,
-    /// Linear gain (`0.0..=2.0`, default `0.85` ≈ -1.4 dB, unity `1.0` = 0 dB).
+    /// Linear gain (`0.0..=2.0`, default `1.0` = 0.0 dB unity).
     pub volume: f32,
     /// Stereo pan (`-1.0` = hard left, `0.0` = center, `1.0` = hard right).
     pub pan: f32,
     pub muted: bool,
     pub soloed: bool,
+    pub armed: bool,
+    pub routing: TrackRouting,
     pub clips: Vec<Clip>,
     pub sends: Vec<SendLevel>,
     pub devices: Vec<DeviceSlot>,
@@ -145,10 +364,12 @@ impl Track {
             name: name.into(),
             kind,
             color,
-            volume: 0.85,
+            volume: 1.0,
             pan: 0.0,
             muted: false,
             soloed: false,
+            armed: false,
+            routing: TrackRouting::default_for(kind),
             clips: Vec::new(),
             sends: Vec::new(),
             devices: Vec::new(),
@@ -283,6 +504,12 @@ impl Project {
         }
         if let Some(pos) = self.tracks.iter().position(|t| t.id == id) {
             self.tracks.remove(pos);
+            for t in &mut self.tracks {
+                t.routing.clear_references_to(id);
+            }
+            for r in &mut self.returns {
+                r.routing.clear_references_to(id);
+            }
             if self.selected_clip.is_some_and(|(tid, _)| tid == id) {
                 self.selected_clip = None;
             }
@@ -299,6 +526,10 @@ impl Project {
             self.returns.remove(pos);
             for t in &mut self.tracks {
                 t.sends.retain(|s| s.return_id != id);
+                t.routing.clear_references_to(id);
+            }
+            for r in &mut self.returns {
+                r.routing.clear_references_to(id);
             }
             if self.selected_track == id {
                 self.selected_track = self

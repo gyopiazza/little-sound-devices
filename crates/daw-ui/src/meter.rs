@@ -1,7 +1,7 @@
 //! Reusable stereo peak level meter component.
 
 use daw_core::MeterLevel;
-use gpui_kit::*;
+use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::theme::StudioPalette;
 
@@ -9,7 +9,7 @@ use crate::theme::StudioPalette;
 #[derive(IntoElement)]
 pub struct PeakMeter {
     level: MeterLevel,
-    height: f32,
+    height: Option<f32>,
     channel_width: f32,
     palette: StudioPalette,
 }
@@ -18,14 +18,20 @@ impl PeakMeter {
     pub fn new(level: MeterLevel) -> Self {
         Self {
             level,
-            height: 92.0,
+            height: Some(92.0),
             channel_width: 4.0,
             palette: StudioPalette::DARK,
         }
     }
 
     pub fn height(mut self, height: f32) -> Self {
-        self.height = height;
+        self.height = Some(height);
+        self
+    }
+
+    /// Stretch to fill all available vertical space (`h_full()`).
+    pub fn fill_height(mut self) -> Self {
+        self.height = None;
         self
     }
 
@@ -43,9 +49,9 @@ impl PeakMeter {
 impl RenderOnce for PeakMeter {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
+        let height = self.height;
         let bar = |val: f32| {
             let clamped = val.clamp(0.0, 1.0);
-            let fill_h = clamped * self.height;
             let color = if clamped > 0.95 {
                 p.meter_red
             } else if clamped > 0.72 {
@@ -56,7 +62,8 @@ impl RenderOnce for PeakMeter {
             div()
                 .relative()
                 .w(px(self.channel_width))
-                .h(px(self.height))
+                .when_some(height, |el, h| el.h(px(h)))
+                .when(height.is_none(), |el| el.h_full())
                 .rounded(px(1.0))
                 .bg(rgb(p.bg_dark))
                 .overflow_hidden()
@@ -66,7 +73,7 @@ impl RenderOnce for PeakMeter {
                         .bottom_0()
                         .left_0()
                         .right_0()
-                        .h(px(fill_h))
+                        .h(relative(clamped))
                         .bg(rgb(color)),
                 )
         };
@@ -75,7 +82,8 @@ impl RenderOnce for PeakMeter {
             .flex()
             .flex_row()
             .gap(px(1.5))
-            .h(px(self.height))
+            .when_some(height, |el, h| el.h(px(h)))
+            .when(height.is_none(), |el| el.h_full())
             .child(bar(self.level.left))
             .child(bar(self.level.right))
     }

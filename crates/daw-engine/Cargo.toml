@@ -15,6 +15,7 @@ arc-swap.workspace = true
 atomic_float.workspace = true
 cpal.workspace = true
 daw-core.workspace = true
+midir.workspace = true
 parking_lot.workspace = true
 rtrb.workspace = true
 symphonia.workspace = true

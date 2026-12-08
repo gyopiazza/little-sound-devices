@@ -76,25 +76,71 @@ pub struct MidiEvent {
     pub kind: MidiEventKind,
 }
 
-/// Information about a host audio output device.
+/// Information about a host audio input or output device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDeviceInfo {
     pub name: String,
     pub host_name: String,
     pub default_sample_rate: u32,
     pub supported_sample_rates: Vec<u32>,
+    pub channels: u16,
     pub is_default: bool,
 }
 
-/// User-selected audio output stream configuration.
+/// User-selected audio stream configuration (output + optional input interface).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioConfig {
-    /// Specific output device name, or `None` for the OS default device.
+    /// Specific output device name, or `None` for the OS default output device.
     pub device_name: Option<String>,
+    /// Specific input device name, or `None` for the OS default input device.
+    #[serde(default)]
+    pub input_device_name: Option<String>,
     /// Requested sample rate in Hz, or `None` for the device's default sample rate.
     pub sample_rate: Option<u32>,
     /// Requested fixed buffer size in frames (e.g. 64..=2048), or `None` for device default.
     pub buffer_size: Option<u32>,
+}
+
+/// User-selected MIDI port enablement configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MidiConfig {
+    /// MIDI input port names explicitly disabled for Track input.
+    /// All discovered MIDI input ports are enabled by default unless listed here.
+    #[serde(default)]
+    pub disabled_inputs: Vec<String>,
+    /// MIDI output port names explicitly enabled for Track output.
+    #[serde(default)]
+    pub enabled_outputs: Vec<String>,
+}
+
+impl MidiConfig {
+    #[inline]
+    pub fn is_input_enabled(&self, port_name: &str) -> bool {
+        !self.disabled_inputs.iter().any(|p| p == port_name)
+    }
+
+    pub fn set_input_enabled(&mut self, port_name: &str, enabled: bool) {
+        if enabled {
+            self.disabled_inputs.retain(|p| p != port_name);
+        } else if !self.disabled_inputs.iter().any(|p| p == port_name) {
+            self.disabled_inputs.push(port_name.to_string());
+        }
+    }
+
+    #[inline]
+    pub fn is_output_enabled(&self, port_name: &str) -> bool {
+        self.enabled_outputs.iter().any(|p| p == port_name)
+    }
+
+    pub fn set_output_enabled(&mut self, port_name: &str, enabled: bool) {
+        if enabled {
+            if !self.enabled_outputs.iter().any(|p| p == port_name) {
+                self.enabled_outputs.push(port_name.to_string());
+            }
+        } else {
+            self.enabled_outputs.retain(|p| p != port_name);
+        }
+    }
 }
 
 /// Zero-cost real-time audio processor trait implemented by hosted plugins

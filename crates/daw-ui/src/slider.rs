@@ -1,10 +1,14 @@
 //! Reusable horizontal audio slider and vertical mixer fader components.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::theme::StudioPalette;
 
 type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+type FaderMouseDownHandler = Box<dyn Fn(&MouseDownEvent, f32, &mut Window, &mut App) + 'static>;
 
 /// Reusable horizontal slider (`RenderOnce`) for volume, pan, send, or parameter controls.
 ///
@@ -18,7 +22,7 @@ pub struct HorizontalSlider {
     max: f32,
     unity: Option<f32>,
     bipolar: bool,
-    width: f32,
+    width: Option<f32>,
     height: f32,
     label: Option<SharedString>,
     fill_color: u32,
@@ -37,7 +41,7 @@ impl HorizontalSlider {
             max,
             unity: None,
             bipolar: false,
-            width: 100.0,
+            width: Some(100.0),
             height: 16.0,
             label: None,
             fill_color: palette.accent_dim,
@@ -58,7 +62,13 @@ impl HorizontalSlider {
     }
 
     pub fn width(mut self, width: f32) -> Self {
-        self.width = width;
+        self.width = Some(width);
+        self
+    }
+
+    /// Stretch to fill the parent's full width (`w_full()`).
+    pub fn fill_width(mut self) -> Self {
+        self.width = None;
         self
     }
 
@@ -102,27 +112,25 @@ impl RenderOnce for HorizontalSlider {
         let norm = ((self.value - self.min) / span).clamp(0.0, 1.0);
         let p = self.palette;
 
-        let (fill_left, fill_w) = if self.bipolar {
-            let mid = self.width * 0.5;
-            let pos = norm * self.width;
-            if pos >= mid {
-                (mid, pos - mid)
+        let (fill_left_rel, fill_w_rel) = if self.bipolar {
+            if norm >= 0.5 {
+                (0.5, norm - 0.5)
             } else {
-                (pos, mid - pos)
+                (norm, 0.5 - norm)
             }
         } else {
-            (0.0, norm * self.width)
+            (0.0, norm)
         };
 
-        let thumb_x = (norm * self.width - 1.0).clamp(0.0, (self.width - 2.0).max(0.0));
-        let unity_x = self
+        let unity_rel = self
             .unity
-            .map(|u| (((u - self.min) / span).clamp(0.0, 1.0)) * self.width);
+            .map(|u| ((u - self.min) / span).clamp(0.0, 1.0));
 
         div()
             .id(self.id)
             .relative()
-            .w(px(self.width))
+            .when_some(self.width, |el, w| el.w(px(w)))
+            .when(self.width.is_none(), |el| el.w_full())
             .h(px(self.height))
             .rounded(px(2.0))
             .bg(rgb(p.bg_dark))
@@ -139,29 +147,29 @@ impl RenderOnce for HorizontalSlider {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(fill_left))
-                    .w(px(fill_w))
+                    .left(relative(fill_left_rel))
+                    .w(relative(fill_w_rel))
                     .bg(rgb(self.fill_color)),
             )
             // Optional center / unity tick
-            .when_some(unity_x, |el, ux| {
+            .when_some(unity_rel, |el, ur| {
                 el.child(
                     div()
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left(px(ux))
+                        .left(relative(ur))
                         .w(px(1.0))
                         .bg(rgb(p.border_strong)),
                 )
             })
-            .when(self.bipolar && unity_x.is_none(), |el| {
+            .when(self.bipolar && unity_rel.is_none(), |el| {
                 el.child(
                     div()
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left(px(self.width * 0.5))
+                        .left(relative(0.5))
                         .w(px(1.0))
                         .bg(rgb(p.border_strong)),
                 )
@@ -172,7 +180,8 @@ impl RenderOnce for HorizontalSlider {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(thumb_x))
+                    .left(relative(norm))
+                    .ml(px(-1.0))
                     .w(px(2.0))
                     .bg(rgb(self.thumb_color)),
             )
@@ -202,9 +211,10 @@ pub struct VerticalFader {
     max: f32,
     unity: Option<f32>,
     width: f32,
-    height: f32,
+    height: Option<f32>,
     palette: StudioPalette,
     on_mouse_down: Option<MouseDownHandler>,
+    on_mouse_down_with_travel: Option<FaderMouseDownHandler>,
 }
 
 impl VerticalFader {
@@ -216,9 +226,10 @@ impl VerticalFader {
             max,
             unity: None,
             width: 22.0,
-            height: 92.0,
+            height: Some(92.0),
             palette: StudioPalette::DARK,
             on_mouse_down: None,
+            on_mouse_down_with_travel: None,
         }
     }
 
@@ -233,7 +244,13 @@ impl VerticalFader {
     }
 
     pub fn height(mut self, height: f32) -> Self {
-        self.height = height;
+        self.height = Some(height);
+        self
+    }
+
+    /// Stretch to fill all available vertical space (`h_full()`).
+    pub fn fill_height(mut self) -> Self {
+        self.height = None;
         self
     }
 
@@ -249,6 +266,16 @@ impl VerticalFader {
         self.on_mouse_down = Some(Box::new(handler));
         self
     }
+
+    /// Like [`Self::on_mouse_down`], also passing the exact rendered vertical travel
+    /// distance in pixels (`actual_height - thumb_h`) for 1:1 mouse tracking.
+    pub fn on_mouse_down_with_travel(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, f32, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_mouse_down_with_travel = Some(Box::new(handler));
+        self
+    }
 }
 
 impl RenderOnce for VerticalFader {
@@ -256,19 +283,20 @@ impl RenderOnce for VerticalFader {
         let span = (self.max - self.min).max(f32::EPSILON);
         let norm = ((self.value - self.min) / span).clamp(0.0, 1.0);
         let thumb_h = 10.0;
-        let usable_h = (self.height - thumb_h).max(1.0);
-        let thumb_top = (1.0 - norm) * usable_h;
-        let unity_top = self.unity.map(|u| {
-            let un = ((u - self.min) / span).clamp(0.0, 1.0);
-            (1.0 - un) * usable_h + thumb_h * 0.5
-        });
+        let unity_rel = self
+            .unity
+            .map(|u| 1.0 - ((u - self.min) / span).clamp(0.0, 1.0));
         let p = self.palette;
+        let measured_h = Rc::new(Cell::new(self.height.unwrap_or(92.0)));
+        let measured_h_paint = Rc::clone(&measured_h);
+        let measured_h_click = Rc::clone(&measured_h);
 
         div()
             .id(self.id)
             .relative()
             .w(px(self.width))
-            .h(px(self.height))
+            .when_some(self.height, |el, h| el.h(px(h)))
+            .when(self.height.is_none(), |el| el.h_full())
             .flex()
             .items_center()
             .justify_center()
@@ -276,44 +304,71 @@ impl RenderOnce for VerticalFader {
             .when_some(self.on_mouse_down, |el, handler| {
                 el.on_mouse_down(MouseButton::Left, handler)
             })
+            .when_some(self.on_mouse_down_with_travel, |el, handler| {
+                el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    let travel = (measured_h_click.get() - thumb_h).max(1.0);
+                    handler(ev, travel, window, cx);
+                })
+            })
+            // Measure actual rendered height for 1:1 mouse drag tracking
+            .child(
+                canvas(
+                    move |bounds, _w, _cx| {
+                        measured_h_paint.set(f32::from(bounds.size.height));
+                    },
+                    |_bounds, _, _w, _cx| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             // Center rail
             .child(
                 div()
                     .w(px(3.0))
-                    .h(px(self.height))
+                    .h_full()
                     .rounded(px(1.5))
                     .bg(rgb(p.bg_dark))
                     .border_1()
                     .border_color(rgb(p.border)),
             )
-            // Unity tick
-            .when_some(unity_top, |el, ut| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(2.0))
-                        .right(px(2.0))
-                        .top(px(ut))
-                        .h(px(1.0))
-                        .bg(rgb(p.border_strong)),
-                )
-            })
-            // Fader cap
+            // Usable travel track (inset bottom by thumb_h so relative(0..1) maps cleanly)
             .child(
                 div()
                     .absolute()
-                    .left(px(1.0))
-                    .right(px(1.0))
-                    .top(px(thumb_top))
-                    .h(px(thumb_h))
-                    .rounded(px(2.0))
-                    .bg(rgb(p.text_primary))
-                    .border_1()
-                    .border_color(rgb(p.bg_dark))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().w(px(12.0)).h(px(1.5)).bg(rgb(p.bg_dark))),
+                    .top_0()
+                    .bottom(px(thumb_h))
+                    .left_0()
+                    .right_0()
+                    // Unity tick (centered vertically on the thumb center)
+                    .when_some(unity_rel, |el, ur| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(2.0))
+                                .right(px(2.0))
+                                .top(relative(ur))
+                                .mt(px(thumb_h * 0.5))
+                                .h(px(1.0))
+                                .bg(rgb(p.border_strong)),
+                        )
+                    })
+                    // Fader cap
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(1.0))
+                            .right(px(1.0))
+                            .top(relative(1.0 - norm))
+                            .h(px(thumb_h))
+                            .rounded(px(2.0))
+                            .bg(rgb(p.text_primary))
+                            .border_1()
+                            .border_color(rgb(p.bg_dark))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().w(px(12.0)).h(px(1.5)).bg(rgb(p.bg_dark))),
+                    ),
             )
     }
 }

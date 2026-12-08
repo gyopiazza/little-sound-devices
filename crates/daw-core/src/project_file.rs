@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioBuffer;
 use crate::model::{
     AudioClip, Clip, ClipId, ClipKind, DeviceId, DeviceSlot, MidiClip, Project, SendLevel, Track,
-    TrackColor, TrackId, TrackKind,
+    TrackColor, TrackId, TrackKind, TrackRouting,
 };
 use crate::plugin::{PluginDescriptor, PluginFormat};
 
@@ -48,6 +48,10 @@ pub struct SavedTrack {
     pub pan: f32,
     pub muted: bool,
     pub soloed: bool,
+    #[serde(default)]
+    pub armed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<TrackRouting>,
     pub clips: Vec<SavedClip>,
     pub sends: Vec<SendLevel>,
     pub devices: Vec<SavedDevice>,
@@ -208,6 +212,8 @@ impl SavedTrack {
             pan: track.pan,
             muted: track.muted,
             soloed: track.soloed,
+            armed: track.armed,
+            routing: Some(track.routing.clone()),
             clips: track.clips.iter().map(SavedClip::from_clip).collect(),
             sends: track.sends.clone(),
             devices: track
@@ -278,6 +284,10 @@ impl SavedTrack {
             pan: self.pan,
             muted: self.muted,
             soloed: self.soloed,
+            armed: self.armed,
+            routing: self
+                .routing
+                .unwrap_or_else(|| TrackRouting::default_for(self.kind)),
             clips,
             sends: self.sends,
             devices,

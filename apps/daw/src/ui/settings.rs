@@ -92,11 +92,26 @@ pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
                                             )
                                             .active_bg(p.accent)
                                             .inactive_bg(p.bg_surface)
-                                            .width(72.0)
+                                            .width(68.0)
                                             .height(24.0)
                                             .on_click(cx.listener(|this, _, _w, cx| {
                                                 this.settings_tab = SettingsTab::Audio;
                                                 this.refresh_audio_devices(cx);
+                                            })),
+                                        )
+                                        .child(
+                                            TogglePill::new(
+                                                "settings-tab-midi",
+                                                "MIDI",
+                                                active_tab == SettingsTab::Midi,
+                                            )
+                                            .active_bg(p.accent)
+                                            .inactive_bg(p.bg_surface)
+                                            .width(64.0)
+                                            .height(24.0)
+                                            .on_click(cx.listener(|this, _, _w, cx| {
+                                                this.settings_tab = SettingsTab::Midi;
+                                                this.refresh_midi_ports(cx);
                                             })),
                                         )
                                         .child(
@@ -107,7 +122,7 @@ pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
                                             )
                                             .active_bg(p.accent)
                                             .inactive_bg(p.bg_surface)
-                                            .width(78.0)
+                                            .width(74.0)
                                             .height(24.0)
                                             .on_click(cx.listener(|this, _, _w, cx| {
                                                 this.settings_tab = SettingsTab::Plugins;
@@ -150,6 +165,9 @@ pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
                             SettingsTab::Audio => {
                                 render_audio_settings_tab(app, cx).into_any_element()
                             }
+                            SettingsTab::Midi => {
+                                render_midi_settings_tab(app, cx).into_any_element()
+                            }
                             SettingsTab::Plugins => {
                                 render_plugins_settings_tab(app, cx).into_any_element()
                             }
@@ -175,6 +193,7 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
     };
 
     let selected_device = app.settings.audio.device_name.clone();
+    let selected_input_device = app.settings.audio.input_device_name.clone();
     let selected_sr = app.settings.audio.sample_rate;
     let selected_buf = app.settings.audio.buffer_size;
 
@@ -239,8 +258,9 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
         let dev_name = dev.name.clone();
         let is_selected = selected_device.as_deref() == Some(dev_name.as_str());
         let subtitle = format!(
-            "{} · {} Hz{}",
+            "{} · {} ch · {} Hz{}",
             dev.host_name,
+            dev.channels,
             dev.default_sample_rate,
             if dev.is_default { " · Default" } else { "" }
         );
@@ -346,6 +366,112 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
                 .child(section_title("Audio Output Interface"))
                 .child(div().flex().flex_col().gap(px(4.0)).children(device_rows)),
         )
+        // Input Interface section
+        .child({
+            let mut input_rows = Vec::new();
+            let is_in_default = selected_input_device.is_none();
+            input_rows.push(
+                div()
+                    .id("audio-in-dev-system-default")
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(4.0))
+                    .bg(if is_in_default {
+                        rgb(p.bg_selected)
+                    } else {
+                        rgb(p.bg_panel)
+                    })
+                    .hover(|s| s.bg(rgb(p.bg_surface)))
+                    .border_1()
+                    .border_color(if is_in_default {
+                        rgb(p.accent)
+                    } else {
+                        rgb(p.border)
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.set_audio_input_device(None, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text_primary))
+                            .child("System Default Input"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(p.text_muted))
+                            .child("Auto"),
+                    ),
+            );
+            for (idx, dev) in app.audio_input_devices.iter().enumerate() {
+                let dev_name = dev.name.clone();
+                let is_selected = selected_input_device.as_deref() == Some(dev_name.as_str());
+                let subtitle = format!(
+                    "{} · {} ch · {} Hz{}",
+                    dev.host_name,
+                    dev.channels,
+                    dev.default_sample_rate,
+                    if dev.is_default { " · Default" } else { "" }
+                );
+                input_rows.push(
+                    div()
+                        .id(("audio-in-dev-row", idx))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(4.0))
+                        .bg(if is_selected {
+                            rgb(p.bg_selected)
+                        } else {
+                            rgb(p.bg_panel)
+                        })
+                        .hover(|s| s.bg(rgb(p.bg_surface)))
+                        .border_1()
+                        .border_color(if is_selected {
+                            rgb(p.accent)
+                        } else {
+                            rgb(p.border)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _w, cx| {
+                            this.set_audio_input_device(Some(dev_name.clone()), cx);
+                        }))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.text_primary))
+                                .child(dev.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.0))
+                                .text_color(rgb(p.text_muted))
+                                .child(subtitle),
+                        ),
+                );
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_title("Audio Input Interface"))
+                .child(div().flex().flex_col().gap(px(4.0)).children(input_rows))
+        })
         // Sample Rate section
         .child(
             div()
@@ -422,6 +548,209 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
                             }))
                         })),
                 ),
+        )
+}
+
+fn render_midi_settings_tab<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement {
+    let p = PALETTE;
+    let enabled_in = app
+        .midi_input_ports
+        .iter()
+        .filter(|name| app.settings.midi.is_input_enabled(name))
+        .count();
+    let enabled_out = app
+        .midi_output_ports
+        .iter()
+        .filter(|name| app.settings.midi.is_output_enabled(name))
+        .count();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(18.0))
+        // Summary banner
+        .child(
+            div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(5.0))
+                .bg(rgb(p.bg_dark))
+                .border_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(p.text_muted))
+                                .child("MIDI PORTS"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.accent))
+                                .child(format!(
+                                    "{enabled_in}/{} inputs active · {enabled_out}/{} outputs active",
+                                    app.midi_input_ports.len(),
+                                    app.midi_output_ports.len()
+                                )),
+                        ),
+                )
+                .child(
+                    TogglePill::new("btn-refresh-midi-ports", "Refresh MIDI Ports", false)
+                        .inactive_bg(p.bg_surface)
+                        .height(22.0)
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.refresh_midi_ports(cx);
+                        })),
+                ),
+        )
+        // MIDI Inputs section
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_title("MIDI Inputs (Track)"))
+                .when(app.midi_input_ports.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(p.bg_panel))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .text_size(px(11.0))
+                            .text_color(rgb(p.text_muted))
+                            .child("No MIDI input devices detected. Connect a MIDI controller and click Refresh."),
+                    )
+                })
+                .children(app.midi_input_ports.iter().enumerate().map(|(idx, port_name)| {
+                    let enabled = app.settings.midi.is_input_enabled(port_name);
+                    let name_clone = port_name.clone();
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(p.bg_panel))
+                        .border_1()
+                        .border_color(if enabled {
+                            rgb(p.border_strong)
+                        } else {
+                            rgb(p.border)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if enabled {
+                                    rgb(p.text_primary)
+                                } else {
+                                    rgb(p.text_muted)
+                                })
+                                .child(port_name.clone()),
+                        )
+                        .child(
+                            TogglePill::new(
+                                ("midi-in-track-toggle", idx),
+                                if enabled { "Track: On" } else { "Track: Off" },
+                                enabled,
+                            )
+                            .active_bg(p.accent)
+                            .inactive_bg(p.bg_surface)
+                            .width(74.0)
+                            .height(22.0)
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.toggle_midi_input_port(name_clone.clone(), cx);
+                            })),
+                        )
+                })),
+        )
+        // MIDI Outputs section
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_title("MIDI Outputs (Track)"))
+                .when(app.midi_output_ports.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(p.bg_panel))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .text_size(px(11.0))
+                            .text_color(rgb(p.text_muted))
+                            .child("No MIDI output ports detected."),
+                    )
+                })
+                .children(app.midi_output_ports.iter().enumerate().map(|(idx, port_name)| {
+                    let enabled = app.settings.midi.is_output_enabled(port_name);
+                    let name_clone = port_name.clone();
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(p.bg_panel))
+                        .border_1()
+                        .border_color(if enabled {
+                            rgb(p.border_strong)
+                        } else {
+                            rgb(p.border)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if enabled {
+                                    rgb(p.text_primary)
+                                } else {
+                                    rgb(p.text_muted)
+                                })
+                                .child(port_name.clone()),
+                        )
+                        .child(
+                            TogglePill::new(
+                                ("midi-out-track-toggle", idx),
+                                if enabled { "Track: On" } else { "Track: Off" },
+                                enabled,
+                            )
+                            .active_bg(p.accent)
+                            .inactive_bg(p.bg_surface)
+                            .width(74.0)
+                            .height(22.0)
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.toggle_midi_output_port(name_clone.clone(), cx);
+                            })),
+                        )
+                })),
         )
 }
 

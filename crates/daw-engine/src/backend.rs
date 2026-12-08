@@ -75,6 +75,121 @@ impl CpalBackend {
         Ok((stream, sample_rate, max_block, resolved_name, audio_cfg.buffer_size))
     }
 
+    /// List available audio input devices across all enabled CPAL hosts.
+    pub fn list_input_devices(&self) -> Vec<AudioDeviceInfo> {
+        let default_host_id = cpal::default_host().id();
+        let default_dev_name = cpal::default_host()
+            .default_input_device()
+            .map(|d| device_display_name(&d));
+
+        let mut out = Vec::new();
+        for host_id in cpal::available_hosts() {
+            let Ok(host) = cpal::host_from_id(host_id) else {
+                continue;
+            };
+            let host_name = host_display_name(host_id);
+            let Ok(devices) = host.input_devices() else {
+                continue;
+            };
+
+            for dev in devices {
+                let name = device_display_name(&dev);
+                let cfg = dev.default_input_config().ok();
+                let default_sample_rate = cfg.as_ref().map(|c| c.sample_rate()).unwrap_or(48_000);
+                let channels = cfg.as_ref().map(|c| c.channels().max(1)).unwrap_or(2);
+                let supported_sample_rates = supported_input_rates_for_device(&dev, default_sample_rate);
+                let is_default =
+                    host_id == default_host_id && default_dev_name.as_deref() == Some(name.as_str());
+
+                out.push(AudioDeviceInfo {
+                    name,
+                    host_name: host_name.clone(),
+                    default_sample_rate,
+                    supported_sample_rates,
+                    channels,
+                    is_default,
+                });
+            }
+        }
+        out
+    }
+
+    /// Start an audio input capture stream pushing interleaved `f32` samples into `tx`.
+    /// Returns `(stream, input_channels, resolved_device_name)`.
+    pub fn start_input_stream_with_config(
+        &self,
+        audio_cfg: &AudioConfig,
+        mut tx: rtrb::Producer<f32>,
+    ) -> Result<(Stream, usize, String), String> {
+        let (device, resolved_name) =
+            self.find_input_device(audio_cfg.input_device_name.as_deref())?;
+        let default_cfg = device
+            .default_input_config()
+            .map_err(|e| format!("failed to query input config for '{resolved_name}': {e}"))?;
+
+        let sample_rate = audio_cfg.sample_rate.unwrap_or_else(|| default_cfg.sample_rate());
+        let channels = default_cfg.channels().max(1);
+        let requested_buf = audio_cfg
+            .buffer_size
+            .map(BufferSize::Fixed)
+            .unwrap_or(BufferSize::Default);
+
+        let config = StreamConfig {
+            channels,
+            sample_rate,
+            buffer_size: requested_buf,
+        };
+        let stream = device
+            .build_input_stream(
+                config,
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    for &sample in data {
+                        if tx.push(sample).is_err() {
+                            break;
+                        }
+                    }
+                },
+                |err| {
+                    eprintln!("[daw-engine] audio input stream error: {err}");
+                },
+                None,
+            )
+            .map_err(|e| format!("failed to build input stream on '{resolved_name}': {e}"))?;
+
+        stream
+            .play()
+            .map_err(|e| format!("failed to start input stream on '{resolved_name}': {e}"))?;
+
+        Ok((stream, channels as usize, resolved_name))
+    }
+
+    fn find_input_device(&self, device_name: Option<&str>) -> Result<(cpal::Device, String), String> {
+        if let Some(target_name) = device_name {
+            for host_id in cpal::available_hosts() {
+                let Ok(host) = cpal::host_from_id(host_id) else {
+                    continue;
+                };
+                let Ok(devices) = host.input_devices() else {
+                    continue;
+                };
+                for dev in devices {
+                    let name = device_display_name(&dev);
+                    if name == target_name {
+                        return Ok((dev, name));
+                    }
+                }
+            }
+            return Err(format!("audio input device '{target_name}' not found"));
+        }
+
+        let host = cpal::default_host();
+        let dev = host
+            .default_input_device()
+            .ok_or_else(|| "no default audio input device available".to_string())?;
+        let name = device_display_name(&dev);
+        Ok((dev, name))
+    }
+
     fn find_output_device(&self, device_name: Option<&str>) -> Result<(cpal::Device, String), String> {
         if let Some(target_name) = device_name {
             for host_id in cpal::available_hosts() {
@@ -135,6 +250,27 @@ fn supported_rates_for_device(device: &cpal::Device, default_sr: u32) -> Vec<u32
     rates
 }
 
+fn supported_input_rates_for_device(device: &cpal::Device, default_sr: u32) -> Vec<u32> {
+    let mut rates = Vec::new();
+    if let Ok(configs) = device.supported_input_configs() {
+        let ranges: Vec<(u32, u32)> = configs
+            .map(|c| (c.min_sample_rate(), c.max_sample_rate()))
+            .collect();
+        for &sr in STANDARD_SAMPLE_RATES {
+            if ranges.iter().any(|&(lo, hi)| sr >= lo && sr <= hi) {
+                rates.push(sr);
+            }
+        }
+    }
+    if rates.is_empty() {
+        rates.push(default_sr);
+    } else if !rates.contains(&default_sr) {
+        rates.push(default_sr);
+        rates.sort_unstable();
+    }
+    rates
+}
+
 impl AudioBackend for CpalBackend {
     type Stream = Stream;
     type Error = String;
@@ -157,10 +293,9 @@ impl AudioBackend for CpalBackend {
 
             for dev in devices {
                 let name = device_display_name(&dev);
-                let default_sample_rate = dev
-                    .default_output_config()
-                    .map(|c| c.sample_rate())
-                    .unwrap_or(48_000);
+                let cfg = dev.default_output_config().ok();
+                let default_sample_rate = cfg.as_ref().map(|c| c.sample_rate()).unwrap_or(48_000);
+                let channels = cfg.as_ref().map(|c| c.channels().max(1)).unwrap_or(2);
                 let supported_sample_rates = supported_rates_for_device(&dev, default_sample_rate);
                 let is_default =
                     host_id == default_host_id && default_dev_name.as_deref() == Some(name.as_str());
@@ -170,6 +305,7 @@ impl AudioBackend for CpalBackend {
                     host_name: host_name.clone(),
                     default_sample_rate,
                     supported_sample_rates,
+                    channels,
                     is_default,
                 });
             }

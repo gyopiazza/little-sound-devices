@@ -5,10 +5,13 @@ use std::sync::Arc;
 
 use atomic_float::AtomicF64;
 use daw_core::{
-    beats_to_samples, samples_to_beats, AudioProcessor, ClipKind, DeviceId, EngineCommand,
-    MeterLevel, MeterSnapshot, MidiEvent, MidiEventKind, Project, TrackId, TrackKind,
-    TrackRuntimeState, TransportSnapshot,
+    AudioChannel, AudioInputSource, AudioOutputDest, AudioProcessor, ClipKind, DeviceId,
+    EngineCommand, MeterLevel, MeterSnapshot, MidiEvent, MidiEventKind, MidiInputSource,
+    MidiOutputDest, MonitorMode, Project, TrackId, TrackKind, TrackRouting, TrackRuntimeState,
+    TransportSnapshot, beats_to_samples, samples_to_beats,
 };
+
+use crate::midi::{IncomingMidiEvent, OutgoingMidiEvent};
 
 /// Maximum number of Audio/MIDI tracks supported without RT allocation.
 pub const MAX_TRACKS: usize = 128;
@@ -184,6 +187,10 @@ impl DeviceChain {
 
 /// Maximum number of queued live MIDI audition events per track per block (inline, zero alloc).
 const MAX_LIVE_MIDI_EVENTS: usize = 32;
+/// Maximum number of external MIDI events drained per audio block.
+const MAX_EXT_MIDI_PER_BLOCK: usize = 256;
+/// Maximum hardware channels supported for direct `Ext. Out` / `Ext. In`.
+const MAX_HW_CHANNELS: usize = 16;
 
 struct TrackNode {
     state: TrackRuntimeState,
@@ -193,6 +200,12 @@ struct TrackNode {
     pending_all_notes_off: bool,
     live_midi: [Option<MidiEventKind>; MAX_LIVE_MIDI_EVENTS],
     live_midi_len: usize,
+    /// MIDI events pushed to this track from another track's `MidiOutputDest::Track`.
+    routed_midi: [Option<MidiEvent>; MAX_LIVE_MIDI_EVENTS],
+    routed_midi_len: usize,
+    /// Snapshot of MIDI events processed by this track in the current block (for `MidiInputSource::Track`).
+    last_midi: [Option<MidiEvent>; MAX_LIVE_MIDI_EVENTS],
+    last_midi_len: usize,
 }
 
 impl TrackNode {
@@ -204,6 +217,47 @@ impl TrackNode {
             pending_all_notes_off: false,
             live_midi: [None; MAX_LIVE_MIDI_EVENTS],
             live_midi_len: 0,
+            routed_midi: [None; MAX_LIVE_MIDI_EVENTS],
+            routed_midi_len: 0,
+            last_midi: [None; MAX_LIVE_MIDI_EVENTS],
+            last_midi_len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_monitoring(&self) -> bool {
+        if !self.state.routing.has_input(self.state.kind) {
+            return false;
+        }
+        match self.state.routing.monitor {
+            MonitorMode::In => true,
+            MonitorMode::Auto => self.state.armed,
+            MonitorMode::Off => false,
+        }
+    }
+
+    #[inline]
+    fn push_routed_midi(&mut self, event: MidiEvent) {
+        if self.routed_midi_len < MAX_LIVE_MIDI_EVENTS {
+            self.routed_midi[self.routed_midi_len] = Some(event);
+            self.routed_midi_len += 1;
+        }
+    }
+
+    fn drain_routed_midi_to(&mut self, midi_buf: &mut Vec<MidiEvent>) {
+        for slot in &mut self.routed_midi[..self.routed_midi_len] {
+            if let Some(ev) = slot.take() {
+                push_midi(midi_buf, ev);
+            }
+        }
+        self.routed_midi_len = 0;
+    }
+
+    fn record_last_midi(&mut self, midi_buf: &[MidiEvent]) {
+        self.last_midi_len = 0;
+        for &ev in midi_buf.iter().take(MAX_LIVE_MIDI_EVENTS) {
+            self.last_midi[self.last_midi_len] = Some(ev);
+            self.last_midi_len += 1;
         }
     }
 
@@ -306,11 +360,27 @@ pub struct AudioGraph {
 
     track_left: Vec<f32>,
     track_right: Vec<f32>,
+    /// Per-track post-fader output bus (for `AudioInputSource::Track`).
+    track_out_left: Vec<Vec<f32>>,
+    track_out_right: Vec<Vec<f32>>,
+    /// Per-track routed input bus (for `AudioOutputDest::Track`).
+    track_in_bus_left: Vec<Vec<f32>>,
+    track_in_bus_right: Vec<Vec<f32>>,
     return_left: [Vec<f32>; MAX_RETURNS],
     return_right: [Vec<f32>; MAX_RETURNS],
     master_left: Vec<f32>,
     master_right: Vec<f32>,
     midi_buf: Vec<MidiEvent>,
+
+    /// Optional lock-free external audio input stream consumer (interleaved `f32`).
+    ext_in_rx: Option<rtrb::Consumer<f32>>,
+    ext_in_channels: usize,
+    ext_in_buf: Vec<f32>,
+
+    /// Optional lock-free external MIDI input/output ring buffers.
+    midi_in_rx: Option<rtrb::Consumer<IncomingMidiEvent>>,
+    midi_in_frame: Vec<IncomingMidiEvent>,
+    midi_out_tx: Option<rtrb::Producer<OutgoingMidiEvent>>,
 
     cmd_rx: rtrb::Consumer<EngineCommand>,
     drop_tx: rtrb::Producer<RetiredResource>,
@@ -335,6 +405,10 @@ impl AudioGraph {
             pan: 0.0,
             muted: false,
             soloed: false,
+            armed: false,
+            routing: TrackRouting::default_for(TrackKind::Master),
+            midi_in_port: None,
+            midi_out_port: None,
             clips: Vec::new(),
             sends: Vec::new(),
         };
@@ -351,11 +425,21 @@ impl AudioGraph {
             saved_devices: Vec::with_capacity(MAX_TRACKS),
             track_left: vec![0.0; block],
             track_right: vec![0.0; block],
+            track_out_left: (0..MAX_TRACKS).map(|_| vec![0.0; block]).collect(),
+            track_out_right: (0..MAX_TRACKS).map(|_| vec![0.0; block]).collect(),
+            track_in_bus_left: (0..MAX_TRACKS).map(|_| vec![0.0; block]).collect(),
+            track_in_bus_right: (0..MAX_TRACKS).map(|_| vec![0.0; block]).collect(),
             return_left: std::array::from_fn(|_| vec![0.0; block]),
             return_right: std::array::from_fn(|_| vec![0.0; block]),
             master_left: vec![0.0; block],
             master_right: vec![0.0; block],
             midi_buf: Vec::with_capacity(MAX_MIDI_EVENTS),
+            ext_in_rx: None,
+            ext_in_channels: 0,
+            ext_in_buf: vec![0.0; block * MAX_HW_CHANNELS],
+            midi_in_rx: None,
+            midi_in_frame: Vec::with_capacity(MAX_EXT_MIDI_PER_BLOCK),
+            midi_out_tx: None,
             cmd_rx,
             drop_tx,
             meter_tx,
@@ -363,6 +447,22 @@ impl AudioGraph {
         };
         graph.transport.store(false, 0, graph.sample_rate, graph.bpm);
         graph
+    }
+
+    /// Attach an external hardware audio input ring buffer (called off the RT thread before streaming).
+    pub fn set_audio_input(&mut self, rx: rtrb::Consumer<f32>, channels: usize) {
+        self.ext_in_rx = Some(rx);
+        self.ext_in_channels = channels.clamp(1, MAX_HW_CHANNELS);
+    }
+
+    /// Attach external MIDI input/output lock-free ring buffers (called off the RT thread before streaming).
+    pub fn set_midi_io(
+        &mut self,
+        midi_in_rx: rtrb::Consumer<IncomingMidiEvent>,
+        midi_out_tx: rtrb::Producer<OutgoingMidiEvent>,
+    ) {
+        self.midi_in_rx = Some(midi_in_rx);
+        self.midi_out_tx = Some(midi_out_tx);
     }
 
     /// Resize pre-allocated scratch buffers and prepare all loaded devices.
@@ -375,6 +475,13 @@ impl AudioGraph {
 
         self.track_left.resize(block, 0.0);
         self.track_right.resize(block, 0.0);
+        for i in 0..MAX_TRACKS {
+            self.track_out_left[i].resize(block, 0.0);
+            self.track_out_right[i].resize(block, 0.0);
+            self.track_in_bus_left[i].resize(block, 0.0);
+            self.track_in_bus_right[i].resize(block, 0.0);
+        }
+        self.ext_in_buf.resize(block * MAX_HW_CHANNELS, 0.0);
         for i in 0..MAX_RETURNS {
             self.return_left[i].resize(block, 0.0);
             self.return_right[i].resize(block, 0.0);
@@ -399,6 +506,11 @@ impl AudioGraph {
         self.master.devices.has_active()
             || self.tracks.iter().any(|t| t.devices.has_active())
             || self.returns.iter().any(|r| r.devices.has_active())
+    }
+
+    #[inline]
+    fn has_any_monitoring_track(&self) -> bool {
+        self.tracks.iter().any(|t| t.is_monitoring())
     }
 
     fn find_track_mut(&mut self, track_id: TrackId) -> Option<&mut TrackNode> {
@@ -454,6 +566,10 @@ impl AudioGraph {
                     pending_all_notes_off: false,
                     live_midi: [None; MAX_LIVE_MIDI_EVENTS],
                     live_midi_len: 0,
+                    routed_midi: [None; MAX_LIVE_MIDI_EVENTS],
+                    routed_midi_len: 0,
+                    last_midi: [None; MAX_LIVE_MIDI_EVENTS],
+                    last_midi_len: 0,
                 });
             } else {
                 let mut devs = devices;
@@ -533,6 +649,28 @@ impl AudioGraph {
                         t.state.soloed = soloed;
                     }
                 }
+                EngineCommand::SetArmed { track_id, armed } => {
+                    if let Some(t) = self.find_track_mut(track_id) {
+                        t.state.armed = armed;
+                    }
+                }
+                EngineCommand::SetMonitorMode { track_id, monitor } => {
+                    if let Some(t) = self.find_track_mut(track_id) {
+                        t.state.routing.monitor = monitor;
+                    }
+                }
+                EngineCommand::SetTrackRouting {
+                    track_id,
+                    routing,
+                    midi_in_port,
+                    midi_out_port,
+                } => {
+                    if let Some(t) = self.find_track_mut(track_id) {
+                        t.state.routing = routing;
+                        t.state.midi_in_port = midi_in_port;
+                        t.state.midi_out_port = midi_out_port;
+                    }
+                }
                 EngineCommand::SetSend {
                     track_id,
                     return_id,
@@ -610,8 +748,18 @@ impl AudioGraph {
             return;
         }
 
-        // Fast idle path: near-0% CPU when stopped and no active plugins are loaded.
-        if !self.is_playing && !self.has_any_active_device() {
+        // Fast idle path: near-0% CPU when stopped and no active plugins or monitoring tracks.
+        if !self.is_playing
+            && !self.has_any_active_device()
+            && !self.has_any_monitoring_track()
+        {
+            // Drain any unread external audio/MIDI inputs so ring buffers stay fresh.
+            if let Some(ref mut rx) = self.ext_in_rx {
+                while rx.pop().is_ok() {}
+            }
+            if let Some(ref mut rx) = self.midi_in_rx {
+                while rx.pop().is_ok() {}
+            }
             out_interleaved.fill(0.0);
             for t in &mut self.tracks {
                 t.active_notes = [0, 0];
@@ -645,13 +793,40 @@ impl AudioGraph {
         let block_start = self.sample_position;
         let block_end = block_start + frames as u64;
 
-        // Zero master and active return buses.
+        // Zero output, master, and active return buses.
+        out_interleaved.fill(0.0);
         self.master_left[..frames].fill(0.0);
         self.master_right[..frames].fill(0.0);
         let active_returns = self.returns.len().min(MAX_RETURNS);
         for r in 0..active_returns {
             self.return_left[r][..frames].fill(0.0);
             self.return_right[r][..frames].fill(0.0);
+        }
+
+        // Drain external hardware audio input into pre-allocated scratch buffer.
+        let ext_in_ch = self.ext_in_channels;
+        if let Some(ref mut rx) = self.ext_in_rx {
+            let needed = (frames * ext_in_ch).min(self.ext_in_buf.len());
+            self.ext_in_buf[..needed].fill(0.0);
+            for sample in &mut self.ext_in_buf[..needed] {
+                if let Ok(v) = rx.pop() {
+                    *sample = v;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Drain external MIDI input events for this block.
+        self.midi_in_frame.clear();
+        if let Some(ref mut rx) = self.midi_in_rx {
+            while self.midi_in_frame.len() < self.midi_in_frame.capacity() {
+                if let Ok(ev) = rx.pop() {
+                    self.midi_in_frame.push(ev);
+                } else {
+                    break;
+                }
+            }
         }
 
         let any_track_soloed = self.tracks.iter().any(|t| t.state.soloed);
@@ -662,42 +837,154 @@ impl AudioGraph {
         meter_buf.return_meters.clear();
 
         // 1. Process Audio & MIDI tracks.
-        for track in &mut self.tracks {
-            let audible = !track.state.muted && (!any_track_soloed || track.state.soloed);
-            let has_devices = track.devices.has_active();
+        let track_count = self.tracks.len().min(MAX_TRACKS);
+        for track_idx in 0..track_count {
+            let audible = !self.tracks[track_idx].state.muted
+                && (!any_track_soloed || self.tracks[track_idx].state.soloed);
+            let has_devices = self.tracks[track_idx].devices.has_active();
+            let monitoring = self.tracks[track_idx].is_monitoring();
 
-            if !audible && !has_devices {
+            if !audible && !has_devices && !monitoring {
+                self.track_out_left[track_idx][..frames].fill(0.0);
+                self.track_out_right[track_idx][..frames].fill(0.0);
+                self.track_in_bus_left[track_idx][..frames].fill(0.0);
+                self.track_in_bus_right[track_idx][..frames].fill(0.0);
+                self.tracks[track_idx].last_midi_len = 0;
                 if meter_buf.track_meters.len() < meter_buf.track_meters.capacity() {
                     meter_buf
                         .track_meters
-                        .push((track.state.id, MeterLevel::default()));
+                        .push((self.tracks[track_idx].state.id, MeterLevel::default()));
                 }
                 continue;
             }
 
             let t_l = &mut self.track_left[..frames];
             let t_r = &mut self.track_right[..frames];
-            t_l.fill(0.0);
-            t_r.fill(0.0);
+            // Seed with any audio pushed to this track via another track's `AudioOutputDest::Track`.
+            let in_bus_l = &mut self.track_in_bus_left[track_idx][..frames];
+            let in_bus_r = &mut self.track_in_bus_right[track_idx][..frames];
+            t_l.copy_from_slice(in_bus_l);
+            t_r.copy_from_slice(in_bus_r);
+            in_bus_l.fill(0.0);
+            in_bus_r.fill(0.0);
+
             self.midi_buf.clear();
 
-            if track.pending_all_notes_off {
-                track.flush_active_notes_to_midi(&mut self.midi_buf);
+            if self.tracks[track_idx].pending_all_notes_off {
+                self.tracks[track_idx].flush_active_notes_to_midi(&mut self.midi_buf);
             }
 
-            if track.live_midi_len > 0 {
+            if self.tracks[track_idx].live_midi_len > 0 {
                 if audible {
-                    track.drain_live_midi_to(&mut self.midi_buf);
+                    self.tracks[track_idx].drain_live_midi_to(&mut self.midi_buf);
                 } else {
-                    track.live_midi_len = 0;
+                    self.tracks[track_idx].live_midi_len = 0;
                 }
             }
 
-            if is_playing && audible {
-                match track.state.kind {
+            // Drain any MIDI pushed to this track via another track's `MidiOutputDest::Track`.
+            if self.tracks[track_idx].routed_midi_len > 0 {
+                if audible || monitoring {
+                    self.tracks[track_idx].drain_routed_midi_to(&mut self.midi_buf);
+                } else {
+                    self.tracks[track_idx].routed_midi_len = 0;
+                }
+            }
+
+            let track_kind = self.tracks[track_idx].state.kind;
+
+            // Input monitoring (Audio From / MIDI From)
+            if monitoring {
+                match track_kind {
+                    TrackKind::Audio => match self.tracks[track_idx].state.routing.audio_in {
+                        AudioInputSource::ExtIn => {
+                            if ext_in_ch > 0 {
+                                mix_ext_audio_in(
+                                    &self.ext_in_buf,
+                                    ext_in_ch,
+                                    self.tracks[track_idx].state.routing.audio_in_channel,
+                                    t_l,
+                                    t_r,
+                                    frames,
+                                );
+                            }
+                        }
+                        AudioInputSource::Track(src_id) => {
+                            if let Some(src_idx) = self.tracks[..track_count]
+                                .iter()
+                                .position(|t| t.state.id == src_id && t.state.id != self.tracks[track_idx].state.id)
+                            {
+                                let s_l = &self.track_out_left[src_idx][..frames];
+                                let s_r = &self.track_out_right[src_idx][..frames];
+                                for i in 0..frames {
+                                    t_l[i] += s_l[i];
+                                    t_r[i] += s_r[i];
+                                }
+                            }
+                        }
+                        AudioInputSource::NoInput => {}
+                    },
+                    TrackKind::Midi => {
+                        let ch_filter = self.tracks[track_idx].state.routing.midi_in_channel;
+                        match self.tracks[track_idx].state.routing.midi_in {
+                            MidiInputSource::AllIns => {
+                                for incoming in &self.midi_in_frame {
+                                    if ch_filter.matches_zero_based(midi_event_channel(incoming.event)) {
+                                        push_midi(
+                                            &mut self.midi_buf,
+                                            MidiEvent {
+                                                sample_offset: 0,
+                                                kind: incoming.event,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            MidiInputSource::Device(_) => {
+                                if let Some(target_port) = self.tracks[track_idx].state.midi_in_port {
+                                    for incoming in &self.midi_in_frame {
+                                        if incoming.port_idx == target_port
+                                            && ch_filter.matches_zero_based(midi_event_channel(incoming.event))
+                                        {
+                                            push_midi(
+                                                &mut self.midi_buf,
+                                                MidiEvent {
+                                                    sample_offset: 0,
+                                                    kind: incoming.event,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            MidiInputSource::Track(src_id) => {
+                                if let Some(src_idx) = self.tracks[..track_count]
+                                    .iter()
+                                    .position(|t| t.state.id == src_id && t.state.id != self.tracks[track_idx].state.id)
+                                {
+                                    let len = self.tracks[src_idx].last_midi_len;
+                                    for i in 0..len {
+                                        if let Some(ev) = self.tracks[src_idx].last_midi[i] {
+                                            if ch_filter.matches_zero_based(midi_event_channel(ev.kind)) {
+                                                push_midi(&mut self.midi_buf, ev);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            MidiInputSource::NoInput => {}
+                        }
+                    }
+                    TrackKind::Return | TrackKind::Master => {}
+                }
+            }
+
+            // Clip playback (muted while actively monitoring input, matching Ableton Live)
+            if is_playing && audible && !monitoring {
+                match track_kind {
                     TrackKind::Audio => {
                         mix_audio_clips(
-                            &track.state.clips,
+                            &self.tracks[track_idx].state.clips,
                             t_l,
                             t_r,
                             block_start,
@@ -708,7 +995,7 @@ impl AudioGraph {
                     }
                     TrackKind::Midi => {
                         collect_midi_events(
-                            track,
+                            &mut self.tracks[track_idx],
                             &mut self.midi_buf,
                             block_start,
                             block_end,
@@ -720,8 +1007,13 @@ impl AudioGraph {
                 }
             }
 
+            // Record MIDI events processed on this track so downstream tracks can tap `MIDI From`.
+            if track_kind == TrackKind::Midi {
+                self.tracks[track_idx].record_last_midi(&self.midi_buf);
+            }
+
             if has_devices {
-                track.devices.process_in_place(
+                self.tracks[track_idx].devices.process_in_place(
                     t_l,
                     t_r,
                     &self.midi_buf,
@@ -731,27 +1023,104 @@ impl AudioGraph {
                 );
             }
 
+            // MIDI To routing (when a MIDI track has no audio devices or routes MIDI out)
+            if track_kind == TrackKind::Midi && audible && !self.midi_buf.is_empty() {
+                let out_ch = self.tracks[track_idx]
+                    .state
+                    .routing
+                    .midi_out_channel
+                    .clamp(1, 16)
+                    - 1;
+                match self.tracks[track_idx].state.routing.midi_out {
+                    MidiOutputDest::Device(_) => {
+                        if let (Some(port_idx), Some(ref mut tx)) = (
+                            self.tracks[track_idx].state.midi_out_port,
+                            self.midi_out_tx.as_mut(),
+                        ) {
+                            for ev in &self.midi_buf {
+                                let _ = tx.push(OutgoingMidiEvent {
+                                    port_idx,
+                                    event: rewrite_midi_channel(ev.kind, out_ch),
+                                });
+                            }
+                        }
+                    }
+                    MidiOutputDest::Track(dest_id) => {
+                        if let Some(dest_idx) = self.tracks[..track_count]
+                            .iter()
+                            .position(|t| t.state.id == dest_id && t.state.id != self.tracks[track_idx].state.id)
+                        {
+                            for ev in &self.midi_buf {
+                                self.tracks[dest_idx].push_routed_midi(MidiEvent {
+                                    sample_offset: ev.sample_offset,
+                                    kind: rewrite_midi_channel(ev.kind, out_ch),
+                                });
+                            }
+                        }
+                    }
+                    MidiOutputDest::NoOutput => {}
+                }
+            }
+
             let mut peak_l = 0.0f32;
             let mut peak_r = 0.0f32;
 
             if audible {
-                let (pan_l, pan_r) = pan_gains(track.state.pan);
-                let gain_l = track.state.volume * pan_l;
-                let gain_r = track.state.volume * pan_r;
+                let (pan_l, pan_r) = pan_gains(self.tracks[track_idx].state.pan);
+                let gain_l = self.tracks[track_idx].state.volume * pan_l;
+                let gain_r = self.tracks[track_idx].state.volume * pan_r;
 
+                let out_l = &mut self.track_out_left[track_idx][..frames];
+                let out_r = &mut self.track_out_right[track_idx][..frames];
                 for i in 0..frames {
                     let l = t_l[i] * gain_l;
                     let r = t_r[i] * gain_r;
                     t_l[i] = l;
                     t_r[i] = r;
+                    out_l[i] = l;
+                    out_r[i] = r;
                     peak_l = peak_l.max(l.abs());
                     peak_r = peak_r.max(r.abs());
-                    self.master_left[i] += l;
-                    self.master_right[i] += r;
+                }
+
+                // Route main audio output according to `AudioOutputDest`.
+                match self.tracks[track_idx].state.routing.audio_out {
+                    AudioOutputDest::Master => {
+                        for i in 0..frames {
+                            self.master_left[i] += t_l[i];
+                            self.master_right[i] += t_r[i];
+                        }
+                    }
+                    AudioOutputDest::SendsOnly => {
+                        // Intentionally bypasses Master; sends below still receive signal.
+                    }
+                    AudioOutputDest::ExtOut => {
+                        add_to_hw_out(
+                            out_interleaved,
+                            channels,
+                            self.tracks[track_idx].state.routing.audio_out_channel,
+                            t_l,
+                            t_r,
+                            frames,
+                        );
+                    }
+                    AudioOutputDest::Track(dest_id) => {
+                        if let Some(dest_idx) = self.tracks[..track_count]
+                            .iter()
+                            .position(|t| t.state.id == dest_id && t.state.id != self.tracks[track_idx].state.id)
+                        {
+                            let d_l = &mut self.track_in_bus_left[dest_idx][..frames];
+                            let d_r = &mut self.track_in_bus_right[dest_idx][..frames];
+                            for i in 0..frames {
+                                d_l[i] += t_l[i];
+                                d_r[i] += t_r[i];
+                            }
+                        }
+                    }
                 }
 
                 // Post-fader sends to Return buses.
-                for send in &track.state.sends {
+                for send in &self.tracks[track_idx].state.sends {
                     if send.amount <= 0.0 {
                         continue;
                     }
@@ -768,11 +1137,14 @@ impl AudioGraph {
                         }
                     }
                 }
+            } else {
+                self.track_out_left[track_idx][..frames].fill(0.0);
+                self.track_out_right[track_idx][..frames].fill(0.0);
             }
 
             if meter_buf.track_meters.len() < meter_buf.track_meters.capacity() {
                 meter_buf.track_meters.push((
-                    track.state.id,
+                    self.tracks[track_idx].state.id,
                     MeterLevel {
                         left: peak_l,
                         right: peak_r,
@@ -804,10 +1176,31 @@ impl AudioGraph {
                 for i in 0..frames {
                     let l = r_l[i] * gain_l;
                     let r = r_r[i] * gain_r;
+                    r_l[i] = l;
+                    r_r[i] = r;
                     peak_l = peak_l.max(l.abs());
                     peak_r = peak_r.max(r.abs());
-                    self.master_left[i] += l;
-                    self.master_right[i] += r;
+                }
+
+                match ret.state.routing.audio_out {
+                    AudioOutputDest::Master => {
+                        for i in 0..frames {
+                            self.master_left[i] += r_l[i];
+                            self.master_right[i] += r_r[i];
+                        }
+                    }
+                    AudioOutputDest::SendsOnly => {}
+                    AudioOutputDest::ExtOut => {
+                        add_to_hw_out(
+                            out_interleaved,
+                            channels,
+                            ret.state.routing.audio_out_channel,
+                            r_l,
+                            r_r,
+                            frames,
+                        );
+                    }
+                    AudioOutputDest::Track(_) => {}
                 }
             }
 
@@ -835,37 +1228,33 @@ impl AudioGraph {
         let mut master_peak_l = 0.0f32;
         let mut master_peak_r = 0.0f32;
 
-        if self.master.state.muted {
-            out_interleaved.fill(0.0);
-        } else {
+        if !self.master.state.muted {
             let (pan_l, pan_r) = pan_gains(self.master.state.pan);
             let gain_l = self.master.state.volume * pan_l;
             let gain_r = self.master.state.volume * pan_r;
 
             for i in 0..frames {
-                let l = (m_l[i] * gain_l).clamp(-1.0, 1.0);
-                let r = (m_r[i] * gain_r).clamp(-1.0, 1.0);
+                let l = m_l[i] * gain_l;
+                let r = m_r[i] * gain_r;
+                m_l[i] = l;
+                m_r[i] = r;
                 master_peak_l = master_peak_l.max(l.abs());
                 master_peak_r = master_peak_r.max(r.abs());
-
-                let base = i * channels;
-                match channels {
-                    1 => {
-                        out_interleaved[base] = 0.5 * (l + r);
-                    }
-                    2 => {
-                        out_interleaved[base] = l;
-                        out_interleaved[base + 1] = r;
-                    }
-                    _ => {
-                        out_interleaved[base] = l;
-                        out_interleaved[base + 1] = r;
-                        for ch in 2..channels {
-                            out_interleaved[base + ch] = 0.0;
-                        }
-                    }
-                }
             }
+
+            add_to_hw_out(
+                out_interleaved,
+                channels,
+                self.master.state.routing.audio_out_channel,
+                m_l,
+                m_r,
+                frames,
+            );
+        }
+
+        // Final output safety clamp across all hardware output channels.
+        for s in out_interleaved.iter_mut() {
+            *s = s.clamp(-1.0, 1.0);
         }
 
         meter_buf.master_meter = MeterLevel {
@@ -1084,6 +1473,117 @@ fn collect_midi_events(
     }
 }
 
+#[inline]
+fn midi_event_channel(kind: MidiEventKind) -> u8 {
+    match kind {
+        MidiEventKind::NoteOn { channel, .. }
+        | MidiEventKind::NoteOff { channel, .. }
+        | MidiEventKind::ControlChange { channel, .. } => channel & 0x0F,
+    }
+}
+
+#[inline]
+fn rewrite_midi_channel(kind: MidiEventKind, new_channel: u8) -> MidiEventKind {
+    let ch = new_channel & 0x0F;
+    match kind {
+        MidiEventKind::NoteOn { note, velocity, .. } => MidiEventKind::NoteOn {
+            channel: ch,
+            note,
+            velocity,
+        },
+        MidiEventKind::NoteOff { note, velocity, .. } => MidiEventKind::NoteOff {
+            channel: ch,
+            note,
+            velocity,
+        },
+        MidiEventKind::ControlChange {
+            controller, value, ..
+        } => MidiEventKind::ControlChange {
+            channel: ch,
+            controller,
+            value,
+        },
+    }
+}
+
+fn mix_ext_audio_in(
+    ext_in: &[f32],
+    in_channels: usize,
+    channel: AudioChannel,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+    frames: usize,
+) {
+    if in_channels == 0 {
+        return;
+    }
+    match channel {
+        AudioChannel::Stereo(first) => {
+            let c0 = (first.saturating_sub(1) as usize).min(in_channels - 1);
+            let c1 = (c0 + 1).min(in_channels - 1);
+            for i in 0..frames {
+                let base = i * in_channels;
+                if base + c1 < ext_in.len() {
+                    out_l[i] += ext_in[base + c0];
+                    out_r[i] += ext_in[base + c1];
+                }
+            }
+        }
+        AudioChannel::Mono(ch) => {
+            let c = (ch.saturating_sub(1) as usize).min(in_channels - 1);
+            for i in 0..frames {
+                let base = i * in_channels;
+                if base + c < ext_in.len() {
+                    let s = ext_in[base + c];
+                    out_l[i] += s;
+                    out_r[i] += s;
+                }
+            }
+        }
+    }
+}
+
+fn add_to_hw_out(
+    out_interleaved: &mut [f32],
+    hw_channels: usize,
+    channel: AudioChannel,
+    in_l: &[f32],
+    in_r: &[f32],
+    frames: usize,
+) {
+    if hw_channels == 0 {
+        return;
+    }
+    if hw_channels == 1 {
+        for i in 0..frames {
+            out_interleaved[i] += 0.5 * (in_l[i] + in_r[i]);
+        }
+        return;
+    }
+    match channel {
+        AudioChannel::Stereo(first) => {
+            let c0 = first.saturating_sub(1) as usize;
+            let c1 = c0 + 1;
+            if c1 < hw_channels {
+                for i in 0..frames {
+                    let base = i * hw_channels;
+                    out_interleaved[base + c0] += in_l[i];
+                    out_interleaved[base + c1] += in_r[i];
+                }
+            }
+        }
+        AudioChannel::Mono(ch) => {
+            let c = ch.saturating_sub(1) as usize;
+            if c < hw_channels {
+                for i in 0..frames {
+                    let base = i * hw_channels;
+                    out_interleaved[base + c] += 0.5 * (in_l[i] + in_r[i]);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use daw_core::{AudioProcessor, MidiEvent, MidiEventKind};
@@ -1224,6 +1724,27 @@ mod tests {
             pan: 0.0,
             muted: false,
             soloed: false,
+            armed: false,
+            routing: TrackRouting::default_for(TrackKind::Master),
+            midi_in_port: None,
+            midi_out_port: None,
+            clips: Vec::new(),
+            sends: Vec::new(),
+        }
+    }
+
+    fn simple_track(id: TrackId, kind: TrackKind) -> TrackRuntimeState {
+        TrackRuntimeState {
+            id,
+            kind,
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            soloed: false,
+            armed: false,
+            routing: TrackRouting::default_for(kind),
+            midi_in_port: None,
+            midi_out_port: None,
             clips: Vec::new(),
             sends: Vec::new(),
         }
@@ -1284,43 +1805,24 @@ mod tests {
 
         let tracks = vec![
             TrackRuntimeState {
-                id: audio_track_id,
-                kind: TrackKind::Audio,
-                volume: 1.0,
-                pan: 0.0,
-                muted: false,
-                soloed: false,
                 clips: vec![audio_clip],
                 sends: vec![SendLevel {
                     return_id,
                     amount: 0.5, // sends 0.125 to return
                 }],
+                ..simple_track(audio_track_id, TrackKind::Audio)
             },
             TrackRuntimeState {
-                id: midi_track_id,
-                kind: TrackKind::Midi,
-                volume: 1.0,
-                pan: 0.0,
-                muted: false,
-                soloed: false,
                 clips: vec![midi_clip],
                 sends: vec![SendLevel {
                     return_id,
                     amount: 0.0,
                 }],
+                ..simple_track(midi_track_id, TrackKind::Midi)
             },
         ];
 
-        let returns = vec![TrackRuntimeState {
-            id: return_id,
-            kind: TrackKind::Return,
-            volume: 1.0,
-            pan: 0.0,
-            muted: false,
-            soloed: false,
-            clips: Vec::new(),
-            sends: Vec::new(),
-        }];
+        let returns = vec![simple_track(return_id, TrackKind::Return)];
 
         cmd_tx
             .push(EngineCommand::SyncTracks {
@@ -1424,14 +1926,8 @@ mod tests {
         cmd_tx
             .push(EngineCommand::SyncTracks {
                 tracks: vec![TrackRuntimeState {
-                    id: TrackId(2),
-                    kind: TrackKind::Audio,
-                    volume: 1.0,
-                    pan: 0.0,
-                    muted: false,
-                    soloed: false,
                     clips: vec![clip],
-                    sends: Vec::new(),
+                    ..simple_track(TrackId(2), TrackKind::Audio)
                 }],
                 returns: Vec::new(),
                 master: simple_master(),
@@ -1491,24 +1987,12 @@ mod tests {
             .push(EngineCommand::SyncTracks {
                 tracks: vec![
                     TrackRuntimeState {
-                        id: TrackId(2),
-                        kind: TrackKind::Audio,
-                        volume: 1.0,
-                        pan: 0.0,
-                        muted: false,
-                        soloed: false,
                         clips: vec![audio_clip],
-                        sends: Vec::new(),
+                        ..simple_track(TrackId(2), TrackKind::Audio)
                     },
                     TrackRuntimeState {
-                        id: TrackId(3),
-                        kind: TrackKind::Midi,
-                        volume: 1.0,
-                        pan: 0.0,
-                        muted: false,
-                        soloed: false,
                         clips: vec![midi_clip],
-                        sends: Vec::new(),
+                        ..simple_track(TrackId(3), TrackKind::Midi)
                     },
                 ],
                 returns: Vec::new(),
@@ -1540,16 +2024,7 @@ mod tests {
 
         cmd_tx
             .push(EngineCommand::SyncTracks {
-                tracks: vec![TrackRuntimeState {
-                    id: TrackId(2),
-                    kind: TrackKind::Midi,
-                    volume: 1.0,
-                    pan: 0.0,
-                    muted: false,
-                    soloed: false,
-                    clips: Vec::new(),
-                    sends: Vec::new(),
-                }],
+                tracks: vec![simple_track(TrackId(2), TrackKind::Midi)],
                 returns: Vec::new(),
                 master: simple_master(),
             })
@@ -1593,5 +2068,159 @@ mod tests {
         graph.process_block(&mut out, 2);
         let peak_off = out.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
         assert!(peak_off < 1e-5, "expected silence after live NoteOff, got {peak_off}");
+    }
+
+    #[test]
+    fn routing_sends_only_bypasses_master_and_feeds_return() {
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
+        let audio_buf = Arc::new(AudioBuffer::from_stereo(sr, vec![0.4; 512], vec![0.4; 512]));
+        let clip = Clip {
+            id: ClipId(1),
+            name: "DC".into(),
+            start_beat: 0.0,
+            length_beats: 4.0,
+            loop_length_beats: 4.0,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Audio(AudioClip {
+                buffer: audio_buf,
+                file_name: "dc.wav".into(),
+                source_path: None,
+                offset_secs: 0.0,
+            }),
+        };
+
+        let ret_id = TrackId(20);
+        let mut t = simple_track(TrackId(10), TrackKind::Audio);
+        t.routing.audio_out = AudioOutputDest::SendsOnly;
+        t.clips = vec![clip];
+        t.sends = vec![SendLevel {
+            return_id: ret_id,
+            amount: 0.5, // sends 0.2 to return
+        }];
+
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![t],
+                returns: vec![simple_track(ret_id, TrackKind::Return)],
+                master: simple_master(),
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let mut out = vec![0.0f32; 128 * 2];
+        graph.process_block(&mut out, 2);
+        // Only the return bus (0.2) reaches master, not the dry 0.4 track signal.
+        assert!((out[0] - 0.2).abs() < 1e-4, "expected 0.2 from return only, got {}", out[0]);
+    }
+
+    #[test]
+    fn routing_ext_audio_input_respects_monitor_modes() {
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(sr, 64);
+        let (mut ext_tx, ext_rx) = rtrb::RingBuffer::new(1024);
+        graph.set_audio_input(ext_rx, 2);
+
+        let mut t = simple_track(TrackId(10), TrackKind::Audio);
+        t.routing.audio_in = AudioInputSource::ExtIn;
+        t.routing.audio_in_channel = AudioChannel::Stereo(1);
+        t.routing.monitor = MonitorMode::Auto;
+        t.armed = false;
+
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![t],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+
+        // Push 64 stereo frames of 0.3 / 0.6.
+        for _ in 0..64 {
+            ext_tx.push(0.3).unwrap();
+            ext_tx.push(0.6).unwrap();
+        }
+
+        // Monitor Auto + unarmed -> silent.
+        let mut out = vec![0.0f32; 64 * 2];
+        graph.process_block(&mut out, 2);
+        assert!(out[0].abs() < 1e-5);
+
+        // Arm the track -> Monitor Auto passes external input through!
+        cmd_tx
+            .push(EngineCommand::SetArmed {
+                track_id: TrackId(10),
+                armed: true,
+            })
+            .unwrap();
+        for _ in 0..64 {
+            ext_tx.push(0.3).unwrap();
+            ext_tx.push(0.6).unwrap();
+        }
+        graph.process_block(&mut out, 2);
+        assert!((out[0] - 0.3).abs() < 1e-4, "expected L=0.3, got {}", out[0]);
+        assert!((out[1] - 0.6).abs() < 1e-4, "expected R=0.6, got {}", out[1]);
+    }
+
+    #[test]
+    fn routing_external_midi_in_and_out_with_channel_filter() {
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
+        let (mut midi_in_tx, midi_in_rx) = rtrb::RingBuffer::new(64);
+        let (midi_out_tx, mut midi_out_rx) = rtrb::RingBuffer::new(64);
+        graph.set_midi_io(midi_in_rx, midi_out_tx);
+
+        let mut t = simple_track(TrackId(10), TrackKind::Midi);
+        t.routing.monitor = MonitorMode::In;
+        t.routing.midi_in = MidiInputSource::AllIns;
+        t.routing.midi_in_channel = daw_core::MidiChannelFilter::Channel(2); // 0-based ch 1
+        t.routing.midi_out = MidiOutputDest::Device("Synth Out".into());
+        t.routing.midi_out_channel = 5; // 0-based ch 4
+        t.midi_out_port = Some(0);
+
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![t],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+
+        // Send a note on ch 0 (filtered out) and a note on ch 1 (accepted, rewritten to ch 4).
+        midi_in_tx
+            .push(IncomingMidiEvent {
+                port_idx: 0,
+                event: MidiEventKind::NoteOn {
+                    channel: 0,
+                    note: 60,
+                    velocity: 100,
+                },
+            })
+            .unwrap();
+        midi_in_tx
+            .push(IncomingMidiEvent {
+                port_idx: 0,
+                event: MidiEventKind::NoteOn {
+                    channel: 1,
+                    note: 64,
+                    velocity: 110,
+                },
+            })
+            .unwrap();
+
+        let mut out = vec![0.0f32; 128 * 2];
+        graph.process_block(&mut out, 2);
+
+        let sent = midi_out_rx.pop().expect("expected forwarded MIDI event");
+        assert_eq!(sent.port_idx, 0);
+        assert_eq!(
+            sent.event,
+            MidiEventKind::NoteOn {
+                channel: 4,
+                note: 64,
+                velocity: 110
+            }
+        );
+        assert!(midi_out_rx.pop().is_err());
     }
 }

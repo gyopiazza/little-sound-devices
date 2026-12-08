@@ -14,14 +14,15 @@ pub mod settings;
 pub mod time;
 
 pub use audio::{
-    AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MidiEvent,
+    AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MidiConfig, MidiEvent,
     MidiEventKind,
 };
 pub use engine::{EngineCommand, MeterLevel, MeterSnapshot, TrackRuntimeState, TransportSnapshot};
 pub use history::{FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
 pub use model::{
-    AudioClip, Clip, ClipId, ClipKind, DeviceId, DeviceSlot, MidiClip, MidiNote, Project,
-    SendLevel, Track, TrackColor, TrackId, TrackKind,
+    AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
+    DeviceSlot, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiOutputDest,
+    MonitorMode, Project, SendLevel, Track, TrackColor, TrackId, TrackKind, TrackRouting,
 };
 pub use plugin::{
     PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginScanConfig,

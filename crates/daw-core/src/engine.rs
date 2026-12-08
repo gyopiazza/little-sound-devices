@@ -1,7 +1,7 @@
 //! Lock-free UI <-> Audio Engine communication types.
 
 use crate::audio::{AudioProcessor, MidiEventKind};
-use crate::model::{Clip, DeviceId, SendLevel, TrackId, TrackKind};
+use crate::model::{Clip, DeviceId, MonitorMode, SendLevel, TrackId, TrackKind, TrackRouting};
 
 /// Stereo peak meter level (linear amplitude `0.0..=2.0+`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -19,6 +19,12 @@ pub struct TrackRuntimeState {
     pub pan: f32,
     pub muted: bool,
     pub soloed: bool,
+    pub armed: bool,
+    pub routing: TrackRouting,
+    /// Resolved 0-based external MIDI input port index (for `MidiInputSource::Device`).
+    pub midi_in_port: Option<usize>,
+    /// Resolved 0-based external MIDI output port index (for `MidiOutputDest::Device`).
+    pub midi_out_port: Option<usize>,
     pub clips: Vec<Clip>,
     pub sends: Vec<SendLevel>,
 }
@@ -51,6 +57,20 @@ pub enum EngineCommand {
     SetSolo {
         track_id: TrackId,
         soloed: bool,
+    },
+    SetArmed {
+        track_id: TrackId,
+        armed: bool,
+    },
+    SetMonitorMode {
+        track_id: TrackId,
+        monitor: MonitorMode,
+    },
+    SetTrackRouting {
+        track_id: TrackId,
+        routing: TrackRouting,
+        midi_in_port: Option<usize>,
+        midi_out_port: Option<usize>,
     },
     SetSend {
         track_id: TrackId,

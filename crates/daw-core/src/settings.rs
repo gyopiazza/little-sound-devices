@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::AudioConfig;
+use crate::audio::{AudioConfig, MidiConfig};
 use crate::plugin::PluginScanConfig;
 
 /// Standard buffer sizes offered in the Audio Settings UI (in frames).
@@ -19,6 +19,8 @@ pub const STANDARD_SAMPLE_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000];
 pub struct DawSettings {
     #[serde(default)]
     pub audio: AudioConfig,
+    #[serde(default)]
+    pub midi: MidiConfig,
     #[serde(default = "default_plugin_scan_config")]
     pub plugins: PluginScanConfig,
 }
@@ -27,6 +29,7 @@ impl Default for DawSettings {
     fn default() -> Self {
         Self {
             audio: AudioConfig::default(),
+            midi: MidiConfig::default(),
             plugins: default_plugin_scan_config(),
         }
     }

@@ -1,9 +1,13 @@
 //! Middle resizable Mixer Panel: horizontally scrollable vertical channel strips
-//! for Audio & MIDI tracks on the left, plus right-anchored Return & Master strips.
+//! for Audio & MIDI tracks on the left, plus right-anchored Return, Master, and I-O toggle strips.
 
 use std::sync::Arc;
 
-use daw_core::{MeterLevel, PluginDescriptor, PluginHost, Track, TrackId, TrackKind};
+use daw_core::{
+    AudioChannel, AudioInputSource, AudioOutputDest, MeterLevel, MidiChannelFilter,
+    MidiInputSource, MidiOutputDest, MonitorMode, PluginDescriptor, PluginHost, Track, TrackId,
+    TrackKind,
+};
 use daw_ui::{PeakMeter, TogglePill, format_db, track_rgb};
 use gpui_kit::{
     component::menu::{ContextMenuExt as _, PopupMenuItem},
@@ -11,7 +15,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::DawApp;
+use crate::app::{DawApp, RoutingMenuKind, RoutingMenuState};
 use crate::ui::widgets::{
     PALETTE, append_track_plugin_submenus, pan_h_slider, send_h_slider, volume_v_fader,
 };
@@ -22,6 +26,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
 ) -> impl IntoElement {
     let p = PALETTE;
     let selected_id = app.project.selected_track;
+    let show_io = app.show_mixer_io;
     let plugins = &app.scanned_plugins;
     let return_labels: Vec<(TrackId, String)> = app
         .project
@@ -38,9 +43,11 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
     for (idx, track) in app.project.tracks.iter().enumerate() {
         let meter = app.meter_for(track.id);
         track_strips.push(render_channel_strip(
+            app,
             track,
             Some(idx + 1),
             selected_id,
+            show_io,
             meter,
             &return_labels,
             plugins,
@@ -52,9 +59,11 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
     for ret in &app.project.returns {
         let meter = app.meter_for(ret.id);
         return_strips.push(render_channel_strip(
+            app,
             ret,
             None,
             selected_id,
+            show_io,
             meter,
             &[],
             plugins,
@@ -64,9 +73,11 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
 
     let master_meter = app.meter_for(app.project.master.id);
     let master_strip = render_channel_strip(
+        app,
         &app.project.master,
         None,
         selected_id,
+        show_io,
         master_meter,
         &[],
         plugins,
@@ -95,7 +106,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
                 .bg(rgb(p.bg_dark))
                 .children(track_strips),
         )
-        // Right-anchored Returns + Master pinned section
+        // Right-anchored Returns + Master + I-O toggle pinned section
         .child(
             div()
                 .flex_none()
@@ -108,14 +119,42 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
                 .items_stretch()
                 .gap(px(1.0))
                 .children(return_strips)
-                .child(master_strip),
+                .child(master_strip)
+                // Ableton-style slim right rail with I-O section toggle
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(26.0))
+                        .h_full()
+                        .bg(rgb(p.bg_panel))
+                        .border_l_1()
+                        .border_color(rgb(p.border))
+                        .py(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            TogglePill::new("mixer-toggle-io", "I-O", show_io)
+                                .active_bg(p.accent)
+                                .inactive_bg(p.bg_surface)
+                                .width(20.0)
+                                .height(20.0)
+                                .on_click(cx.listener(|this, _, _w, cx| {
+                                    this.toggle_mixer_io(cx);
+                                })),
+                        ),
+                ),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
     track: &Track,
     track_index: Option<usize>,
     selected_id: TrackId,
+    show_io: bool,
     meter: MeterLevel,
     return_labels: &[(TrackId, String)],
     plugins: &Arc<[PluginDescriptor]>,
@@ -126,7 +165,13 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
     let is_selected = track_id == selected_id;
     let is_master = track.kind == TrackKind::Master;
     let is_return = track.kind == TrackKind::Return;
-    let strip_w = if is_master { 88.0 } else { 82.0 };
+    let strip_w = if show_io {
+        if is_master { 98.0 } else { 96.0 }
+    } else if is_master {
+        88.0
+    } else {
+        82.0
+    };
     let plugins_clone = Arc::clone(plugins);
     let app_weak = cx.entity().downgrade();
 
@@ -202,7 +247,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                 .child(div().h(px(4.0)).w_full().bg(track_rgb(track.color)))
                 .child(
                     div()
-                        .h(px(22.0))
+                        .h(px(20.0))
                         .px(px(4.0))
                         .bg(if is_selected {
                             rgb(p.bg_elevated)
@@ -217,13 +262,17 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(10.5))
+                                .text_size(px(10.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.text_primary))
                                 .child(track.name.clone()),
                         ),
                 ),
         )
+        // Routing & I/O section (Audio From / MIDI From, Monitor, Audio To / MIDI To)
+        .when(show_io, |el| {
+            el.child(render_io_section(app, track, cx))
+        })
         // Sends section (only for Audio/MIDI tracks when returns exist)
         .when(!is_master && !is_return && !return_labels.is_empty(), |el| {
             let mut send_els = Vec::new();
@@ -246,14 +295,14 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
             el.child(
                 div()
                     .flex_none()
-                    .px(px(6.0))
-                    .py(px(4.0))
+                    .w_full()
+                    .px(px(4.0))
+                    .py(px(3.0))
                     .border_b_1()
                     .border_color(rgb(p.border))
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .gap(px(3.0))
+                    .gap(px(2.0))
                     .children(send_els),
             )
         })
@@ -262,60 +311,64 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
             el.child(
                 div()
                     .flex_none()
-                    .px(px(6.0))
-                    .py(px(4.0))
+                    .w_full()
+                    .px(px(4.0))
+                    .py(px(3.0))
                     .flex()
                     .items_center()
-                    .justify_center()
                     .child(pan_h_slider(("mixer-pan", track_id.0), track_id, track.pan, cx)),
             )
         })
-        // Middle: Vertical Volume Fader + Stereo Peak Meter + dB readout
+        // Middle: Vertical Volume Fader + Stereo Peak Meter (takes all available height) + dB readout
         .child(
             div()
                 .flex_1()
-                .px(px(6.0))
+                .min_h(px(48.0))
+                .w_full()
+                .px(px(4.0))
                 .py(px(4.0))
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
                 .gap(px(4.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_h(px(28.0))
+                        .w_full()
                         .flex()
                         .flex_row()
-                        .items_center()
+                        .items_stretch()
                         .justify_center()
                         .gap(px(6.0))
                         .child(volume_v_fader(
                             ("mixer-fader", track_id.0),
                             track_id,
                             track.volume,
-                            78.0,
                             cx,
                         ))
-                        .child(PeakMeter::new(meter).height(78.0).channel_width(5.0)),
+                        .child(PeakMeter::new(meter).fill_height().channel_width(5.0)),
                 )
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .flex_none()
+                        .text_size(px(9.0))
                         .text_color(rgb(p.text_muted))
                         .child(format!("{} dB", format_db(track.volume))),
                 ),
         )
-        // Bottom row: Track index / Mute + Solo buttons
+        // Bottom row: Track index / Mute + Solo + Record Arm buttons
         .child(
             div()
                 .flex_none()
-                .h(px(26.0))
-                .px(px(6.0))
-                .pb(px(4.0))
+                .h(px(24.0))
+                .px(px(4.0))
+                .pb(px(3.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(4.0))
+                .gap(px(3.0))
                 .when(!is_master, |el| {
                     let mute_label = track_index
                         .map(|n| n.to_string())
@@ -324,8 +377,8 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                         TogglePill::new(("mixer-mute", track_id.0), mute_label, !track.muted)
                             .active_bg(p.mute_active)
                             .inactive_bg(p.mute_off)
-                            .width(26.0)
-                            .height(18.0)
+                            .width(24.0)
+                            .height(17.0)
                             .on_click(cx.listener(move |this, _, _w, cx| {
                                 cx.stop_propagation();
                                 this.toggle_mute(track_id, cx);
@@ -335,13 +388,26 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                         TogglePill::new(("mixer-solo", track_id.0), "S", track.soloed)
                             .active_bg(p.solo_active)
                             .inactive_bg(p.mute_off)
-                            .width(22.0)
-                            .height(18.0)
+                            .width(20.0)
+                            .height(17.0)
                             .on_click(cx.listener(move |this, _, _w, cx| {
                                 cx.stop_propagation();
                                 this.toggle_solo(track_id, cx);
                             })),
                     )
+                    .when(!is_return, |el| {
+                        el.child(
+                            TogglePill::new(("mixer-arm", track_id.0), "●", track.armed)
+                                .active_bg(p.meter_red)
+                                .inactive_bg(p.mute_off)
+                                .width(20.0)
+                                .height(17.0)
+                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_armed(track_id, cx);
+                                })),
+                        )
+                    })
                 })
                 .when(is_master, |el| {
                     el.child(
@@ -353,4 +419,969 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                     )
                 }),
         )
+}
+
+/// Compact Ableton-inspired I/O routing block inside a mixer channel strip.
+fn render_io_section<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    track: &Track,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let track_id = track.id;
+    let routing = &track.routing;
+    let has_input = routing.has_input(track.kind);
+
+    let container = div()
+        .flex_none()
+        .w_full()
+        .px(px(4.0))
+        .py(px(3.0))
+        .bg(rgb(p.bg_panel))
+        .border_b_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .flex_col()
+        .gap(px(2.0));
+
+    match track.kind {
+        TrackKind::Audio => {
+            let in_type_label = audio_in_source_label(app, &routing.audio_in);
+            let in_ch_enabled = routing.audio_in == AudioInputSource::ExtIn;
+            let in_ch_label = if in_ch_enabled {
+                format!(
+                    "{} {}",
+                    if routing.audio_in_channel.is_stereo() {
+                        "‖"
+                    } else {
+                        "|"
+                    },
+                    routing.audio_in_channel.label()
+                )
+            } else if matches!(routing.audio_in, AudioInputSource::Track(_)) {
+                "Post Mixer".to_string()
+            } else {
+                String::new()
+            };
+
+            let out_type_label = audio_out_dest_label(app, &routing.audio_out);
+            let out_ch_enabled = routing.audio_out == AudioOutputDest::ExtOut;
+            let out_ch_label = if out_ch_enabled {
+                routing.audio_out_channel.label()
+            } else {
+                String::new()
+            };
+
+            container
+                .child(io_label("Audio From"))
+                .child(io_chooser(
+                    ("io-ain-type", track_id.0),
+                    in_type_label,
+                    true,
+                    track_id,
+                    RoutingMenuKind::AudioInType,
+                    cx,
+                ))
+                .child(io_chooser(
+                    ("io-ain-ch", track_id.0),
+                    in_ch_label,
+                    in_ch_enabled,
+                    track_id,
+                    RoutingMenuKind::AudioInChannel,
+                    cx,
+                ))
+                .child(render_monitor_row(track_id, routing.monitor, has_input, cx))
+                .child(io_label("Audio To"))
+                .child(io_chooser(
+                    ("io-aout-type", track_id.0),
+                    out_type_label,
+                    true,
+                    track_id,
+                    RoutingMenuKind::AudioOutType,
+                    cx,
+                ))
+                .child(io_chooser(
+                    ("io-aout-ch", track_id.0),
+                    out_ch_label,
+                    out_ch_enabled,
+                    track_id,
+                    RoutingMenuKind::AudioOutChannel,
+                    cx,
+                ))
+        }
+        TrackKind::Midi => {
+            let in_type_label = midi_in_source_label(app, &routing.midi_in);
+            let in_ch_enabled = has_input;
+            let in_ch_label = if in_ch_enabled {
+                routing.midi_in_channel.label()
+            } else {
+                String::new()
+            };
+
+            // Matches Ableton Live: MIDI tracks with an instrument/device route Audio To;
+            // MIDI tracks without devices route MIDI To.
+            let routes_audio = !track.devices.is_empty();
+            let (out_heading, out_type_label, out_type_kind, out_ch_label, out_ch_enabled, out_ch_kind) =
+                if routes_audio {
+                    let ch_en = routing.audio_out == AudioOutputDest::ExtOut;
+                    (
+                        "Audio To",
+                        audio_out_dest_label(app, &routing.audio_out),
+                        RoutingMenuKind::AudioOutType,
+                        if ch_en {
+                            routing.audio_out_channel.label()
+                        } else {
+                            String::new()
+                        },
+                        ch_en,
+                        RoutingMenuKind::AudioOutChannel,
+                    )
+                } else {
+                    let ch_en = routing.midi_out != MidiOutputDest::NoOutput;
+                    (
+                        "MIDI To",
+                        midi_out_dest_label(app, &routing.midi_out),
+                        RoutingMenuKind::MidiOutType,
+                        if ch_en {
+                            format!("Ch. {}", routing.midi_out_channel.clamp(1, 16))
+                        } else {
+                            String::new()
+                        },
+                        ch_en,
+                        RoutingMenuKind::MidiOutChannel,
+                    )
+                };
+
+            container
+                .child(io_label("MIDI From"))
+                .child(io_chooser(
+                    ("io-min-type", track_id.0),
+                    in_type_label,
+                    true,
+                    track_id,
+                    RoutingMenuKind::MidiInType,
+                    cx,
+                ))
+                .child(io_chooser(
+                    ("io-min-ch", track_id.0),
+                    in_ch_label,
+                    in_ch_enabled,
+                    track_id,
+                    RoutingMenuKind::MidiInChannel,
+                    cx,
+                ))
+                .child(render_monitor_row(track_id, routing.monitor, has_input, cx))
+                .child(io_label(out_heading))
+                .child(io_chooser(
+                    ("io-mout-type", track_id.0),
+                    out_type_label,
+                    true,
+                    track_id,
+                    out_type_kind,
+                    cx,
+                ))
+                .child(io_chooser(
+                    ("io-mout-ch", track_id.0),
+                    out_ch_label,
+                    out_ch_enabled,
+                    track_id,
+                    out_ch_kind,
+                    cx,
+                ))
+        }
+        TrackKind::Return => {
+            let out_type_label = audio_out_dest_label(app, &routing.audio_out);
+            let out_ch_enabled = routing.audio_out == AudioOutputDest::ExtOut;
+            let out_ch_label = if out_ch_enabled {
+                routing.audio_out_channel.label()
+            } else {
+                String::new()
+            };
+
+            container
+                // Spacer matching From + Monitor height so Audio To aligns across strips
+                .child(div().h(px(74.0)))
+                .child(io_label("Audio To"))
+                .child(io_chooser(
+                    ("io-ret-out-type", track_id.0),
+                    out_type_label,
+                    true,
+                    track_id,
+                    RoutingMenuKind::AudioOutType,
+                    cx,
+                ))
+                .child(io_chooser(
+                    ("io-ret-out-ch", track_id.0),
+                    out_ch_label,
+                    out_ch_enabled,
+                    track_id,
+                    RoutingMenuKind::AudioOutChannel,
+                    cx,
+                ))
+        }
+        TrackKind::Master => {
+            let out_ch_label = routing.audio_out_channel.label();
+            container
+                .child(div().h(px(74.0)))
+                .child(io_label("Main Out"))
+                .child(io_chooser(
+                    ("io-master-out-ch", track_id.0),
+                    out_ch_label,
+                    true,
+                    track_id,
+                    RoutingMenuKind::AudioOutChannel,
+                    cx,
+                ))
+                .child(div().h(px(16.0)))
+        }
+    }
+}
+
+fn io_label(text: &'static str) -> impl IntoElement {
+    div()
+        .h(px(11.0))
+        .text_size(px(8.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(PALETTE.text_muted))
+        .child(text)
+}
+
+fn io_chooser<H: PluginHost + Send + Sync + 'static>(
+    id: (&'static str, u64),
+    label: String,
+    enabled: bool,
+    track_id: TrackId,
+    kind: RoutingMenuKind,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement {
+    let p = PALETTE;
+    if !enabled {
+        return div()
+            .id(id)
+            .w_full()
+            .h(px(16.0))
+            .px(px(4.0))
+            .rounded(px(2.0))
+            .bg(rgb(p.bg_dark))
+            .border_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(8.5))
+                    .text_color(rgb(p.text_muted))
+                    .child(label),
+            );
+    }
+
+    div()
+        .id(id)
+        .w_full()
+        .h(px(16.0))
+        .px(px(4.0))
+        .rounded(px(2.0))
+        .bg(rgb(p.bg_elevated))
+        .hover(|s| s.bg(rgb(p.bg_selected)))
+        .border_1()
+        .border_color(rgb(p.border_strong))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(2.0))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                cx.stop_propagation();
+                this.select_track(track_id, cx);
+                this.open_routing_dropdown(track_id, kind, ev.position, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_size(px(9.0))
+                .text_color(rgb(p.text_primary))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(8.0))
+                .text_color(rgb(p.text_muted))
+                .child("▾"),
+        )
+}
+
+fn render_monitor_row<H: PluginHost + Send + Sync + 'static>(
+    track_id: TrackId,
+    current: MonitorMode,
+    visible: bool,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement {
+    if !visible {
+        // Reserve identical height so "Audio To" stays horizontally aligned across strips
+        // (matching the 4th track in Ableton Live's I/O view).
+        return div().h(px(28.0)).w_full();
+    }
+    let p = PALETTE;
+    let modes = [
+        ("In", MonitorMode::In, 0u64),
+        ("Auto", MonitorMode::Auto, 1u64),
+        ("Off", MonitorMode::Off, 2u64),
+    ];
+
+    div()
+        .h(px(28.0))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .child(io_label("Monitor"))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(px(2.0))
+                .children(modes.into_iter().map(move |(label, mode, idx)| {
+                    let active = current == mode;
+                    div()
+                        .id(("io-mon", track_id.0 * 10 + idx))
+                        .flex_1()
+                        .h(px(15.0))
+                        .rounded(px(2.0))
+                        .bg(if active {
+                            rgb(p.accent)
+                        } else {
+                            rgb(p.bg_surface)
+                        })
+                        .hover(|s| {
+                            if active {
+                                s
+                            } else {
+                                s.bg(rgb(p.bg_elevated))
+                            }
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            rgb(p.accent)
+                        } else {
+                            rgb(p.border)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(8.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            rgb(p.bg_dark)
+                        } else {
+                            rgb(p.text_primary)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _w, cx| {
+                                cx.stop_propagation();
+                                this.set_monitor_mode(track_id, mode, cx);
+                            }),
+                        )
+                        .child(label)
+                })),
+        )
+}
+
+fn audio_in_source_label<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    src: &AudioInputSource,
+) -> String {
+    match src {
+        AudioInputSource::NoInput => "No Input".to_string(),
+        AudioInputSource::ExtIn => "Ext. In".to_string(),
+        AudioInputSource::Track(id) => app
+            .project
+            .track(*id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "No Input".to_string()),
+    }
+}
+
+fn audio_out_dest_label<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    dest: &AudioOutputDest,
+) -> String {
+    match dest {
+        AudioOutputDest::Master => "Main".to_string(),
+        AudioOutputDest::SendsOnly => "Sends Only".to_string(),
+        AudioOutputDest::ExtOut => "Ext. Out".to_string(),
+        AudioOutputDest::Track(id) => app
+            .project
+            .track(*id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "Main".to_string()),
+    }
+}
+
+fn midi_in_source_label<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    src: &MidiInputSource,
+) -> String {
+    match src {
+        MidiInputSource::NoInput => "No Input".to_string(),
+        MidiInputSource::AllIns => "All Ins".to_string(),
+        MidiInputSource::Device(name) => name.clone(),
+        MidiInputSource::Track(id) => app
+            .project
+            .track(*id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "No Input".to_string()),
+    }
+}
+
+fn midi_out_dest_label<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    dest: &MidiOutputDest,
+) -> String {
+    match dest {
+        MidiOutputDest::NoOutput => "No Output".to_string(),
+        MidiOutputDest::Device(name) => name.clone(),
+        MidiOutputDest::Track(id) => app
+            .project
+            .track(*id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "No Output".to_string()),
+    }
+}
+
+/// Root-level anchored dropdown menu overlay for any mixer routing chooser.
+pub fn render_routing_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    menu: RoutingMenuState,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement {
+    let p = PALETTE;
+    let Some(track) = app.project.track(menu.track_id) else {
+        return div().id("routing-menu-empty").into_any_element();
+    };
+    let track_id = menu.track_id;
+    let routing = track.routing.clone();
+    let is_return = track.kind == TrackKind::Return;
+
+    let mut items: Vec<AnyElement> = Vec::new();
+    let mut item_idx = 0usize;
+
+    let mut push_item = |items: &mut Vec<AnyElement>,
+                         label: String,
+                         selected: bool,
+                         on_pick: Box<dyn Fn(&mut DawApp<H>, &mut Context<DawApp<H>>) + 'static>| {
+        let idx = item_idx;
+        item_idx += 1;
+        items.push(
+            div()
+                .id(("routing-menu-item", idx))
+                .w_full()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(3.0))
+                .bg(if selected {
+                    rgb(p.bg_selected)
+                } else {
+                    rgb(p.bg_elevated)
+                })
+                .hover(|s| s.bg(rgb(p.bg_selected)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _w, cx| {
+                        cx.stop_propagation();
+                        on_pick(this, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(if selected {
+                            rgb(p.accent)
+                        } else {
+                            rgb(p.text_primary)
+                        })
+                        .child(label),
+                )
+                .when(selected, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(rgb(p.accent))
+                            .child("✓"),
+                    )
+                })
+                .into_any_element(),
+        );
+    };
+
+    let push_sep = |items: &mut Vec<AnyElement>| {
+        items.push(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(2.0))
+                .bg(rgb(p.border))
+                .into_any_element(),
+        );
+    };
+
+    match menu.kind {
+        RoutingMenuKind::AudioInType => {
+            push_item(
+                &mut items,
+                "Ext. In".to_string(),
+                routing.audio_in == AudioInputSource::ExtIn,
+                Box::new(move |app, cx| {
+                    app.update_track_routing(
+                        track_id,
+                        "Set Audio Input",
+                        |r| r.audio_in = AudioInputSource::ExtIn,
+                        cx,
+                    );
+                }),
+            );
+            push_item(
+                &mut items,
+                "No Input".to_string(),
+                routing.audio_in == AudioInputSource::NoInput,
+                Box::new(move |app, cx| {
+                    app.update_track_routing(
+                        track_id,
+                        "Set Audio Input",
+                        |r| r.audio_in = AudioInputSource::NoInput,
+                        cx,
+                    );
+                }),
+            );
+            let other_tracks: Vec<(TrackId, String)> = app
+                .project
+                .tracks
+                .iter()
+                .filter(|t| t.id != track_id)
+                .map(|t| (t.id, t.name.clone()))
+                .collect();
+            if !other_tracks.is_empty() {
+                push_sep(&mut items);
+                for (other_id, other_name) in other_tracks {
+                    push_item(
+                        &mut items,
+                        other_name,
+                        routing.audio_in == AudioInputSource::Track(other_id),
+                        Box::new(move |app, cx| {
+                            app.update_track_routing(
+                                track_id,
+                                "Set Audio Input",
+                                |r| r.audio_in = AudioInputSource::Track(other_id),
+                                cx,
+                            );
+                        }),
+                    );
+                }
+            }
+        }
+        RoutingMenuKind::AudioInChannel => {
+            let max_ch = app
+                .engine
+                .as_ref()
+                .map(|e| e.input_channels())
+                .unwrap_or(2)
+                .max(2)
+                .min(16) as u16;
+            // Stereo pairs (1/2, 3/4, ...)
+            let mut ch = 1u16;
+            while ch + 1 <= max_ch {
+                let chan = AudioChannel::Stereo(ch);
+                push_item(
+                    &mut items,
+                    format!("‖ {}", chan.label()),
+                    routing.audio_in_channel == chan,
+                    Box::new(move |app, cx| {
+                        app.update_track_routing(
+                            track_id,
+                            "Set Audio Input Channel",
+                            |r| r.audio_in_channel = chan,
+                            cx,
+                        );
+                    }),
+                );
+                ch += 2;
+            }
+            push_sep(&mut items);
+            // Mono channels (1, 2, ...)
+            for m in 1..=max_ch {
+                let chan = AudioChannel::Mono(m);
+                push_item(
+                    &mut items,
+                    format!("| {}", chan.label()),
+                    routing.audio_in_channel == chan,
+                    Box::new(move |app, cx| {
+                        app.update_track_routing(
+                            track_id,
+                            "Set Audio Input Channel",
+                            |r| r.audio_in_channel = chan,
+                            cx,
+                        );
+                    }),
+                );
+            }
+        }
+        RoutingMenuKind::AudioOutType => {
+            push_item(
+                &mut items,
+                "Main".to_string(),
+                routing.audio_out == AudioOutputDest::Master,
+                Box::new(move |app, cx| {
+                    app.update_track_routing(
+                        track_id,
+                        "Set Audio Output",
+                        |r| r.audio_out = AudioOutputDest::Master,
+                        cx,
+                    );
+                }),
+            );
+            push_item(
+                &mut items,
+                "Ext. Out".to_string(),
+                routing.audio_out == AudioOutputDest::ExtOut,
+                Box::new(move |app, cx| {
+                    app.update_track_routing(
+                        track_id,
+                        "Set Audio Output",
+                        |r| r.audio_out = AudioOutputDest::ExtOut,
+                        cx,
+                    );
+                }),
+            );
+            push_item(
+                &mut items,
+                "Sends Only".to_string(),
+                routing.audio_out == AudioOutputDest::SendsOnly,
+                Box::new(move |app, cx| {
+                    app.update_track_routing(
+                        track_id,
+                        "Set Audio Output",
+                        |r| r.audio_out = AudioOutputDest::SendsOnly,
+                        cx,
+                    );
+                }),
+            );
+            if !is_return {
+                let audio_targets: Vec<(TrackId, String)> = app
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.id != track_id && t.kind == TrackKind::Audio)
+                    .map(|t| (t.id, t.name.clone()))
+                    .collect();
+                if !audio_targets.is_empty() {
+                    push_sep(&mut items);
+                    for (dst_id, dst_name) in audio_targets {
+                        push_item(
+                            &mut items,
+                            dst_name,
+                            routing.audio_out == AudioOutputDest::Track(dst_id),
+                            Box::new(move |app, cx| {
+                                app.update_track_routing(
+                                    track_id,
+                                    "Set Audio Output",
+                                    |r| r.audio_out = AudioOutputDest::Track(dst_id),
+                                    cx,
+                                );
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        RoutingMenuKind::AudioOutChannel => {
+            let max_ch = app
+                .engine
+                .as_ref()
+                .map(|e| e.output_channels())
+                .unwrap_or(2)
+                .max(2)
+                .min(16) as u16;
+            let mut ch = 1u16;
+            while ch + 1 <= max_ch {
+                let chan = AudioChannel::Stereo(ch);
+                push_item(
+                    &mut items,
+                    chan.label(),
+                    routing.audio_out_channel == chan,
+                    Box::new(move |app, cx| {
+                        app.update_track_routing(
+                            track_id,
+                            "Set Audio Output Channel",
+                            |r| r.audio_out_channel = chan,
+                            cx,
+                        );
+                    }),
+                );
+                ch += 2;
+            }
+        }
+        RoutingMenuKind::MidiInType => {
+            push_item(
+                &mut items,
+                "All Ins".to_string(),
+                routing.midi_in == MidiInputSource::AllIns,
+                Box::new(move |app, cx| {
+                    app.update_track_routing(
+                        track_id,
+                        "Set MIDI Input",
+                        |r| r.midi_in = MidiInputSource::AllIns,
+                        cx,
+                    );
+                }),
+            );
+            push_item(
+                &mut items,
+                "No Input".to_string(),
+                routing.midi_in == MidiInputSource::NoInput,
+                Box::new(move |app, cx| {
+                    app.update_track_routing(
+                        track_id,
+                        "Set MIDI Input",
+                        |r| r.midi_in = MidiInputSource::NoInput,
+                        cx,
+                    );
+                }),
+            );
+            let active_ports: Vec<String> = app
+                .midi_input_ports
+                .iter()
+                .filter(|name| app.settings.midi.is_input_enabled(name))
+                .cloned()
+                .collect();
+            if !active_ports.is_empty() {
+                push_sep(&mut items);
+                for port in active_ports {
+                    let selected = routing.midi_in == MidiInputSource::Device(port.clone());
+                    let port_clone = port.clone();
+                    push_item(
+                        &mut items,
+                        port,
+                        selected,
+                        Box::new(move |app, cx| {
+                            let name = port_clone.clone();
+                            app.update_track_routing(
+                                track_id,
+                                "Set MIDI Input",
+                                move |r| r.midi_in = MidiInputSource::Device(name),
+                                cx,
+                            );
+                        }),
+                    );
+                }
+            }
+            let midi_tracks: Vec<(TrackId, String)> = app
+                .project
+                .tracks
+                .iter()
+                .filter(|t| t.id != track_id && t.kind == TrackKind::Midi)
+                .map(|t| (t.id, t.name.clone()))
+                .collect();
+            if !midi_tracks.is_empty() {
+                push_sep(&mut items);
+                for (src_id, src_name) in midi_tracks {
+                    push_item(
+                        &mut items,
+                        src_name,
+                        routing.midi_in == MidiInputSource::Track(src_id),
+                        Box::new(move |app, cx| {
+                            app.update_track_routing(
+                                track_id,
+                                "Set MIDI Input",
+                                |r| r.midi_in = MidiInputSource::Track(src_id),
+                                cx,
+                            );
+                        }),
+                    );
+                }
+            }
+        }
+        RoutingMenuKind::MidiInChannel => {
+            push_item(
+                &mut items,
+                "All Ch.".to_string(),
+                routing.midi_in_channel == MidiChannelFilter::All,
+                Box::new(move |app, cx| {
+                    app.update_track_routing(
+                        track_id,
+                        "Set MIDI Input Channel",
+                        |r| r.midi_in_channel = MidiChannelFilter::All,
+                        cx,
+                    );
+                }),
+            );
+            push_sep(&mut items);
+            for ch in 1..=16u8 {
+                let filt = MidiChannelFilter::Channel(ch);
+                push_item(
+                    &mut items,
+                    filt.label(),
+                    routing.midi_in_channel == filt,
+                    Box::new(move |app, cx| {
+                        app.update_track_routing(
+                            track_id,
+                            "Set MIDI Input Channel",
+                            |r| r.midi_in_channel = filt,
+                            cx,
+                        );
+                    }),
+                );
+            }
+        }
+        RoutingMenuKind::MidiOutType => {
+            push_item(
+                &mut items,
+                "No Output".to_string(),
+                routing.midi_out == MidiOutputDest::NoOutput,
+                Box::new(move |app, cx| {
+                    app.update_track_routing(
+                        track_id,
+                        "Set MIDI Output",
+                        |r| r.midi_out = MidiOutputDest::NoOutput,
+                        cx,
+                    );
+                }),
+            );
+            let active_ports: Vec<String> = app
+                .midi_output_ports
+                .iter()
+                .filter(|name| app.settings.midi.is_output_enabled(name))
+                .cloned()
+                .collect();
+            if !active_ports.is_empty() {
+                push_sep(&mut items);
+                for port in active_ports {
+                    let selected = routing.midi_out == MidiOutputDest::Device(port.clone());
+                    let port_clone = port.clone();
+                    push_item(
+                        &mut items,
+                        port,
+                        selected,
+                        Box::new(move |app, cx| {
+                            let name = port_clone.clone();
+                            app.update_track_routing(
+                                track_id,
+                                "Set MIDI Output",
+                                move |r| r.midi_out = MidiOutputDest::Device(name),
+                                cx,
+                            );
+                        }),
+                    );
+                }
+            }
+            let midi_tracks: Vec<(TrackId, String)> = app
+                .project
+                .tracks
+                .iter()
+                .filter(|t| t.id != track_id && t.kind == TrackKind::Midi)
+                .map(|t| (t.id, t.name.clone()))
+                .collect();
+            if !midi_tracks.is_empty() {
+                push_sep(&mut items);
+                for (dst_id, dst_name) in midi_tracks {
+                    push_item(
+                        &mut items,
+                        dst_name,
+                        routing.midi_out == MidiOutputDest::Track(dst_id),
+                        Box::new(move |app, cx| {
+                            app.update_track_routing(
+                                track_id,
+                                "Set MIDI Output",
+                                |r| r.midi_out = MidiOutputDest::Track(dst_id),
+                                cx,
+                            );
+                        }),
+                    );
+                }
+            }
+        }
+        RoutingMenuKind::MidiOutChannel => {
+            for ch in 1..=16u8 {
+                push_item(
+                    &mut items,
+                    format!("Ch. {ch}"),
+                    routing.midi_out_channel == ch,
+                    Box::new(move |app, cx| {
+                        app.update_track_routing(
+                            track_id,
+                            "Set MIDI Output Channel",
+                            |r| r.midi_out_channel = ch,
+                            cx,
+                        );
+                    }),
+                );
+            }
+        }
+    }
+
+    let menu_x = menu.anchor.x;
+    let menu_y = menu.anchor.y + px(8.0);
+
+    div()
+        .id("routing-dropdown-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _w, cx| {
+                cx.stop_propagation();
+                this.close_routing_dropdown(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _w, cx| {
+                cx.stop_propagation();
+                this.close_routing_dropdown(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("routing-dropdown-card")
+                .absolute()
+                .left(menu_x)
+                .top(menu_y)
+                .w(px(164.0))
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .p(px(4.0))
+                .rounded(px(5.0))
+                .bg(rgb(p.bg_elevated))
+                .border_1()
+                .border_color(rgb(p.border_strong))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .children(items),
+        )
+        .into_any_element()
 }

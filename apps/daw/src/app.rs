@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use daw_core::{
     AudioClip, AudioDeviceInfo, Clip, ClipId, ClipKind, DawSettings, DeviceId, EngineCommand,
-    FocusTarget, MeterLevel, MeterSnapshot, MidiClip, MidiEventKind, MidiNote,
+    FocusTarget, MeterLevel, MeterSnapshot, MidiClip, MidiEventKind, MidiNote, MonitorMode,
     PROJECT_FILE_EXTENSION, PluginDescriptor, PluginHost, PluginInstance as _, Project,
-    ProjectFile, TrackId, TrackKind, TransportSnapshot, UndoHistory, beats_to_samples,
-    default_plugin_scan_config, is_plugin_path, samples_to_beats,
+    ProjectFile, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
+    beats_to_samples, default_plugin_scan_config, is_plugin_path, samples_to_beats,
 };
 use daw_engine::{AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file};
 use daw_host::SpacebarMonitor;
@@ -31,7 +31,7 @@ use crate::ui::{
     clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H, render_clip_detail_panel},
     devices::render_devices_panel,
     dialogs::render_unsaved_changes_dialog,
-    mixer::render_mixer_panel,
+    mixer::{render_mixer_panel, render_routing_dropdown_overlay},
     settings::render_settings_panel,
     transport::render_transport_bar,
     widgets::MAX_VOLUME,
@@ -48,7 +48,29 @@ pub enum ActivePanel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Audio,
+    Midi,
     Plugins,
+}
+
+/// Which routing dropdown on a mixer channel strip is currently open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingMenuKind {
+    AudioInType,
+    AudioInChannel,
+    AudioOutType,
+    AudioOutChannel,
+    MidiInType,
+    MidiInChannel,
+    MidiOutType,
+    MidiOutChannel,
+}
+
+/// Open mixer routing dropdown anchor state (rendered at root so it never clips).
+#[derive(Debug, Clone, Copy)]
+pub struct RoutingMenuState {
+    pub track_id: TrackId,
+    pub kind: RoutingMenuKind,
+    pub anchor: Point<Pixels>,
 }
 
 /// Plugin format folder list identifier for Settings mutations.
@@ -231,8 +253,13 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pending_drag_undo: Option<(String, Project, FocusTarget)>,
     pub settings: DawSettings,
     pub audio_devices: Vec<AudioDeviceInfo>,
+    pub audio_input_devices: Vec<AudioDeviceInfo>,
+    pub midi_input_ports: Vec<String>,
+    pub midi_output_ports: Vec<String>,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
+    pub show_mixer_io: bool,
+    pub open_routing_menu: Option<RoutingMenuState>,
     pub pending_unsaved_action: Option<PendingUnsavedAction>,
     force_quit: bool,
     pub engine: Option<AudioEngine>,
@@ -278,9 +305,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
         let settings = DawSettings::load_default();
         let audio_devices = AudioEngine::list_output_devices();
+        let audio_input_devices = AudioEngine::list_input_devices();
+        let midi_input_ports = AudioEngine::list_midi_input_ports();
+        let midi_output_ports = AudioEngine::list_midi_output_ports();
 
         let (mut engine, sample_rate, device_name, status_message) =
-            match AudioEngine::start_with_config(&settings.audio)
+            match AudioEngine::start_with_configs(&settings.audio, &settings.midi)
                 .or_else(|_| AudioEngine::start(settings.audio.sample_rate))
             {
                 Ok(eng) => {
@@ -330,8 +360,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             pending_drag_undo: None,
             settings,
             audio_devices,
+            audio_input_devices,
+            midi_input_ports,
+            midi_output_ports,
             settings_open: false,
             settings_tab: SettingsTab::Audio,
+            show_mixer_io: true,
+            open_routing_menu: None,
             pending_unsaved_action: None,
             force_quit: false,
             engine,
@@ -968,6 +1003,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.audio_devices = AudioEngine::list_output_devices();
+        self.audio_input_devices = AudioEngine::list_input_devices();
+        self.midi_input_ports = AudioEngine::list_midi_input_ports();
+        self.midi_output_ports = AudioEngine::list_midi_output_ports();
+        self.open_routing_menu = None;
         self.settings_open = true;
         cx.notify();
     }
@@ -979,11 +1018,54 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     pub fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
         self.audio_devices = AudioEngine::list_output_devices();
+        self.audio_input_devices = AudioEngine::list_input_devices();
+        cx.notify();
+    }
+
+    pub fn refresh_midi_ports(&mut self, cx: &mut Context<Self>) {
+        self.midi_input_ports = AudioEngine::list_midi_input_ports();
+        self.midi_output_ports = AudioEngine::list_midi_output_ports();
+        if let Some(ref mut eng) = self.engine {
+            eng.reconfigure_midi(&self.settings.midi, &self.project);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_midi_input_port(&mut self, port_name: String, cx: &mut Context<Self>) {
+        let currently_enabled = self.settings.midi.is_input_enabled(&port_name);
+        self.settings
+            .midi
+            .set_input_enabled(&port_name, !currently_enabled);
+        let _ = self.settings.save_default();
+        if let Some(ref mut eng) = self.engine {
+            eng.reconfigure_midi(&self.settings.midi, &self.project);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_midi_output_port(&mut self, port_name: String, cx: &mut Context<Self>) {
+        let currently_enabled = self.settings.midi.is_output_enabled(&port_name);
+        self.settings
+            .midi
+            .set_output_enabled(&port_name, !currently_enabled);
+        let _ = self.settings.save_default();
+        if let Some(ref mut eng) = self.engine {
+            eng.reconfigure_midi(&self.settings.midi, &self.project);
+        }
         cx.notify();
     }
 
     pub fn set_audio_device(&mut self, device_name: Option<String>, cx: &mut Context<Self>) {
         self.settings.audio.device_name = device_name;
+        self.apply_audio_settings(cx);
+    }
+
+    pub fn set_audio_input_device(
+        &mut self,
+        input_device_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.audio.input_device_name = input_device_name;
         self.apply_audio_settings(cx);
     }
 
@@ -1008,7 +1090,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         self.engine = None;
 
-        match AudioEngine::start_with_config(&self.settings.audio) {
+        match AudioEngine::start_with_configs(&self.settings.audio, &self.settings.midi) {
             Ok(mut eng) => {
                 let sr = eng.sample_rate();
                 let name = eng.device_name().to_string();
@@ -2580,6 +2662,133 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    pub fn toggle_armed(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        let before = self.project.clone();
+        if let Some(track) = self.project.track_mut(track_id) {
+            track.armed = !track.armed;
+            let armed = track.armed;
+            if let Some(ref mut eng) = self.engine {
+                eng.send(EngineCommand::SetArmed { track_id, armed });
+            }
+            let focus = FocusTarget::Track { track_id };
+            self.record_undo(
+                "Toggle Record Arm",
+                before,
+                focus.clone(),
+                focus,
+                HashMap::new(),
+                HashMap::new(),
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn set_monitor_mode(
+        &mut self,
+        track_id: TrackId,
+        monitor: MonitorMode,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.project.clone();
+        if let Some(track) = self.project.track_mut(track_id) {
+            if track.routing.monitor == monitor {
+                return;
+            }
+            track.routing.monitor = monitor;
+            if let Some(ref mut eng) = self.engine {
+                eng.send(EngineCommand::SetMonitorMode { track_id, monitor });
+            }
+            let focus = FocusTarget::Track { track_id };
+            self.record_undo(
+                "Change Monitor Mode",
+                before,
+                focus.clone(),
+                focus,
+                HashMap::new(),
+                HashMap::new(),
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn update_track_routing(
+        &mut self,
+        track_id: TrackId,
+        label: &'static str,
+        mutate: impl FnOnce(&mut TrackRouting),
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.project.clone();
+        let updated = if let Some(track) = self.project.track_mut(track_id) {
+            let prev = track.routing.clone();
+            mutate(&mut track.routing);
+            if track.routing == prev {
+                None
+            } else {
+                Some(track.routing.clone())
+            }
+        } else {
+            None
+        };
+        self.open_routing_menu = None;
+        if let Some(routing) = updated {
+            if let Some(ref mut eng) = self.engine {
+                let midi_in_port = eng.resolve_midi_in_port(&routing.midi_in);
+                let midi_out_port = eng.resolve_midi_out_port(&routing.midi_out);
+                eng.send(EngineCommand::SetTrackRouting {
+                    track_id,
+                    routing,
+                    midi_in_port,
+                    midi_out_port,
+                });
+            }
+            let focus = FocusTarget::Track { track_id };
+            self.record_undo(
+                label,
+                before,
+                focus.clone(),
+                focus,
+                HashMap::new(),
+                HashMap::new(),
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn open_routing_dropdown(
+        &mut self,
+        track_id: TrackId,
+        kind: RoutingMenuKind,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self.open_routing_menu {
+            if existing.track_id == track_id && existing.kind == kind {
+                self.open_routing_menu = None;
+                cx.notify();
+                return;
+            }
+        }
+        self.open_routing_menu = Some(RoutingMenuState {
+            track_id,
+            kind,
+            anchor,
+        });
+        cx.notify();
+    }
+
+    pub fn close_routing_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.open_routing_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_mixer_io(&mut self, cx: &mut Context<Self>) {
+        self.show_mixer_io = !self.show_mixer_io;
+        self.open_routing_menu = None;
+        cx.notify();
+    }
+
     pub fn set_send(
         &mut self,
         track_id: TrackId,
@@ -3902,6 +4111,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                 snap.is_playing = true;
                 self.transport = snap;
                 self.meters = eng.meters().clone();
+                eng.flush_midi_out();
             }
             self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
             self.follow_clip_detail_playhead();
@@ -3966,7 +4176,9 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        if this.pending_unsaved_action.is_some() {
+                        if this.open_routing_menu.is_some() {
+                            this.close_routing_dropdown(cx);
+                        } else if this.pending_unsaved_action.is_some() {
                             this.cancel_pending_unsaved_action(cx);
                         } else if this.settings_open {
                             this.close_settings(cx);
@@ -4000,7 +4212,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                         )
                         .child(
                             resizable_panel()
-                                .size(px(195.0))
+                                .size(px(310.0))
                                 .size_range(px(120.0)..Pixels::MAX)
                                 .child(render_mixer_panel(self, cx)),
                         )
@@ -4012,6 +4224,10 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                         ),
                 ),
             )
+            // Routing Dropdown Overlay (anchored at root so it never clips)
+            .when_some(self.open_routing_menu, |el, menu| {
+                el.child(render_routing_dropdown_overlay(self, menu, cx))
+            })
             // Settings Modal Overlay
             .when(settings_open, |el| el.child(render_settings_panel(self, cx)))
             // Unsaved Changes Confirmation Modal Overlay

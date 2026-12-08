@@ -1741,6 +1741,7 @@ dependencies = [
  "atomic_float",
  "cpal",
  "daw-core",
+ "midir",
  "parking_lot",
  "rtrb 0.4.1",
  "symphonia",
