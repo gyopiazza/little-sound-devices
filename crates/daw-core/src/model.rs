@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioBuffer;
 use crate::plugin::{PluginDescriptor, PluginFormat};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TrackId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClipId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -513,6 +513,496 @@ impl Project {
         }
         false
     }
+
+    /// Split a single clip at an absolute arrangement beat `split_beat`.
+    /// Returns `Some((left_clip_id, right_clip_id))` when the split point lies strictly inside the clip.
+    pub fn split_clip(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        split_beat: f64,
+    ) -> Option<(ClipId, ClipId)> {
+        let bpm = self.bpm.max(1.0);
+        let orig = self.clip(track_id, clip_id)?.clone();
+        let rel_split = split_beat - orig.start_beat;
+        if rel_split <= 1e-4 || rel_split >= orig.length_beats - 1e-4 {
+            return None;
+        }
+        let right_id = ClipId(self.alloc_id());
+        let left_clip = slice_clip_segment(&orig, orig.id, 0.0, rel_split, bpm);
+        let right_clip = slice_clip_segment(&orig, right_id, rel_split, orig.length_beats, bpm);
+
+        let track = self.tracks.iter_mut().find(|t| t.id == track_id)?;
+        let pos = track.clips.iter().position(|c| c.id == clip_id)?;
+        track.clips[pos] = left_clip;
+        track.clips.insert(pos + 1, right_clip);
+        Some((clip_id, right_id))
+    }
+
+    /// Split every clip on `track_id` that strictly contains `split_beat`.
+    pub fn split_track_at_beat(&mut self, track_id: TrackId, split_beat: f64) -> Vec<(ClipId, ClipId)> {
+        let clip_ids: Vec<ClipId> = self
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .map(|t| {
+                t.clips
+                    .iter()
+                    .filter(|c| {
+                        split_beat > c.start_beat + 1e-4
+                            && split_beat < c.start_beat + c.length_beats - 1e-4
+                    })
+                    .map(|c| c.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut results = Vec::new();
+        for cid in clip_ids {
+            if let Some(pair) = self.split_clip(track_id, cid, split_beat) {
+                results.push(pair);
+            }
+        }
+        results
+    }
+
+    /// Extract sliced copies of all clips on `track_id` overlapping `(range_start, range_end)`,
+    /// with each returned clip's `start_beat` shifted relative to `range_start` (`>= 0.0`).
+    pub fn extract_track_range(
+        &self,
+        track_id: TrackId,
+        range_start: f64,
+        range_end: f64,
+    ) -> Vec<Clip> {
+        let (r0, r1) = if range_start <= range_end {
+            (range_start, range_end)
+        } else {
+            (range_end, range_start)
+        };
+        if r1 - r0 <= 1e-4 {
+            return Vec::new();
+        }
+        let bpm = self.bpm.max(1.0);
+        let Some(track) = self.tracks.iter().find(|t| t.id == track_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for clip in &track.clips {
+            let c0 = clip.start_beat;
+            let c1 = clip.start_beat + clip.length_beats;
+            let o0 = c0.max(r0);
+            let o1 = c1.min(r1);
+            if o1 - o0 > 1e-4 {
+                let mut sliced = slice_clip_segment(clip, clip.id, o0 - c0, o1 - c0, bpm);
+                sliced.start_beat = (o0 - r0).max(0.0);
+                out.push(sliced);
+            }
+        }
+        out.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+        out
+    }
+
+    /// Delete/cut out the beat range `[range_start, range_end]` on `track_id`, trimming or splitting
+    /// any overlapping clips so portions outside the range are preserved.
+    pub fn delete_track_range(
+        &mut self,
+        track_id: TrackId,
+        range_start: f64,
+        range_end: f64,
+    ) -> bool {
+        let (r0, r1) = if range_start <= range_end {
+            (range_start, range_end)
+        } else {
+            (range_end, range_start)
+        };
+        if r1 - r0 <= 1e-4 {
+            return false;
+        }
+        let bpm = self.bpm.max(1.0);
+        let Some(track_idx) = self.tracks.iter().position(|t| t.id == track_id) else {
+            return false;
+        };
+        let orig_clips = std::mem::take(&mut self.tracks[track_idx].clips);
+        let mut new_clips = Vec::with_capacity(orig_clips.len() + 1);
+        let mut changed = false;
+
+        for clip in orig_clips {
+            let c0 = clip.start_beat;
+            let c1 = clip.start_beat + clip.length_beats;
+            if c1 <= r0 + 1e-4 || c0 >= r1 - 1e-4 {
+                new_clips.push(clip);
+                continue;
+            }
+            changed = true;
+            // Left overhang before r0
+            if c0 < r0 - 1e-4 {
+                let left = slice_clip_segment(&clip, clip.id, 0.0, r0 - c0, bpm);
+                new_clips.push(left);
+            }
+            // Right overhang after r1
+            if c1 > r1 + 1e-4 {
+                let right_id = if c0 < r0 - 1e-4 {
+                    ClipId(self.alloc_id())
+                } else {
+                    clip.id
+                };
+                let right = slice_clip_segment(&clip, right_id, r1 - c0, clip.length_beats, bpm);
+                new_clips.push(right);
+            }
+        }
+
+        self.tracks[track_idx].clips = new_clips;
+        if let Some((sel_tid, sel_cid)) = self.selected_clip {
+            if sel_tid == track_id
+                && !self.tracks[track_idx].clips.iter().any(|c| c.id == sel_cid)
+            {
+                self.selected_clip = None;
+            }
+        }
+        changed
+    }
+
+    /// Join/consolidate all clips on `track_id` overlapping `[range_start, range_end]`
+    /// into a single clip spanning `[range_start, range_end]`, preserving any portions outside the range.
+    pub fn join_clips_in_range(
+        &mut self,
+        track_id: TrackId,
+        range_start: f64,
+        range_end: f64,
+    ) -> Option<ClipId> {
+        let (r0, r1) = if range_start <= range_end {
+            (range_start, range_end)
+        } else {
+            (range_end, range_start)
+        };
+        let total_len = r1 - r0;
+        if total_len <= 1e-4 {
+            return None;
+        }
+        let bpm = self.bpm.max(1.0);
+        let sample_rate = self.sample_rate.max(1);
+        let track_idx = self.tracks.iter().position(|t| t.id == track_id)?;
+        let track_kind = self.tracks[track_idx].kind;
+        let track_color = self.tracks[track_idx].color;
+
+        let overlapping = self.extract_track_range(track_id, r0, r1);
+        if overlapping.is_empty() {
+            return None;
+        }
+
+        let joined_name = overlapping[0].name.clone();
+        let joined_color = overlapping[0].color;
+        let joined_kind = match track_kind {
+            TrackKind::Midi => {
+                let mut notes = Vec::new();
+                for seg in &overlapping {
+                    if let ClipKind::Midi(midi) = &seg.kind {
+                        for n in &midi.notes {
+                            let s = (seg.start_beat + n.start_beat).clamp(0.0, total_len);
+                            let e = (seg.start_beat + n.start_beat + n.duration_beats)
+                                .clamp(s, total_len);
+                            if e - s > 1e-5 {
+                                notes.push(MidiNote {
+                                    pitch: n.pitch,
+                                    velocity: n.velocity,
+                                    start_beat: s,
+                                    duration_beats: e - s,
+                                });
+                            }
+                        }
+                    }
+                }
+                notes.sort_by(|a, b| {
+                    a.pitch
+                        .cmp(&b.pitch)
+                        .then_with(|| a.start_beat.total_cmp(&b.start_beat))
+                });
+                // Merge seamlessly touching same-pitch notes (e.g. from splitting and rejoining).
+                let mut merged: Vec<MidiNote> = Vec::with_capacity(notes.len());
+                for note in notes {
+                    if let Some(prev) = merged.last_mut() {
+                        if prev.pitch == note.pitch
+                            && ((prev.start_beat + prev.duration_beats) - note.start_beat).abs()
+                                < 1e-3
+                        {
+                            let new_end = (note.start_beat + note.duration_beats)
+                                .max(prev.start_beat + prev.duration_beats);
+                            prev.duration_beats = new_end - prev.start_beat;
+                            continue;
+                        }
+                    }
+                    merged.push(note);
+                }
+                merged.sort_by(|a, b| {
+                    a.start_beat
+                        .total_cmp(&b.start_beat)
+                        .then_with(|| a.pitch.cmp(&b.pitch))
+                });
+                ClipKind::Midi(MidiClip { notes: merged })
+            }
+            TrackKind::Audio => {
+                let audio_clip = join_audio_segments(&overlapping, total_len, bpm, sample_rate)?;
+                ClipKind::Audio(audio_clip)
+            }
+            TrackKind::Return | TrackKind::Master => return None,
+        };
+
+        // Remove the joined range from existing clips (preserving outside portions), then insert consolidated clip.
+        self.delete_track_range(track_id, r0, r1);
+        let new_id = ClipId(self.alloc_id());
+        let track = &mut self.tracks[track_idx];
+        track.clips.push(Clip {
+            id: new_id,
+            name: joined_name,
+            start_beat: r0.max(0.0),
+            length_beats: total_len,
+            loop_length_beats: total_len,
+            color: if track_kind == TrackKind::Audio || track_kind == TrackKind::Midi {
+                joined_color
+            } else {
+                track_color
+            },
+            kind: joined_kind,
+        });
+        track
+            .clips
+            .sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+        self.selected_track = track_id;
+        self.selected_clip = Some((track_id, new_id));
+        Some(new_id)
+    }
+
+    /// Join multiple selected clips on `track_id` into a single consolidated clip.
+    pub fn join_selected_clips(
+        &mut self,
+        track_id: TrackId,
+        clip_ids: &[ClipId],
+    ) -> Option<ClipId> {
+        let track = self.tracks.iter().find(|t| t.id == track_id)?;
+        let mut min_start = f64::INFINITY;
+        let mut max_end = 0.0f64;
+        let mut count = 0usize;
+        for c in &track.clips {
+            if clip_ids.contains(&c.id) {
+                min_start = min_start.min(c.start_beat);
+                max_end = max_end.max(c.start_beat + c.length_beats);
+                count += 1;
+            }
+        }
+        if count < 2 || !min_start.is_finite() || max_end <= min_start + 1e-4 {
+            return None;
+        }
+        self.join_clips_in_range(track_id, min_start, max_end)
+    }
+}
+
+/// Slice a clip to the clip-relative beat range `[rel_start, rel_end]`.
+fn slice_clip_segment(
+    clip: &Clip,
+    new_id: ClipId,
+    rel_start: f64,
+    rel_end: f64,
+    bpm: f64,
+) -> Clip {
+    let r0 = rel_start.clamp(0.0, clip.length_beats);
+    let r1 = rel_end.clamp(r0, clip.length_beats);
+    let seg_len = (r1 - r0).max(0.0625);
+    let loop_len = clip.loop_length_beats.max(0.25);
+
+    let kind = match &clip.kind {
+        ClipKind::Midi(midi) => {
+            let mut notes = Vec::new();
+            let first_iter = (r0 / loop_len).floor().max(0.0) as u64;
+            let last_iter = (r1 / loop_len).floor().max(0.0) as u64;
+            for iter in first_iter..=last_iter {
+                let iter_start = (iter as f64) * loop_len;
+                let iter_end = (iter_start + loop_len).min(clip.length_beats);
+                for n in &midi.notes {
+                    if n.start_beat >= loop_len {
+                        continue;
+                    }
+                    let ns = iter_start + n.start_beat;
+                    let ne = (ns + n.duration_beats).min(iter_end);
+                    let s = ns.max(r0);
+                    let e = ne.min(r1);
+                    if e - s > 1e-5 {
+                        notes.push(MidiNote {
+                            pitch: n.pitch,
+                            velocity: n.velocity,
+                            start_beat: s - r0,
+                            duration_beats: e - s,
+                        });
+                    }
+                }
+            }
+            notes.sort_by(|a, b| {
+                a.start_beat
+                    .total_cmp(&b.start_beat)
+                    .then_with(|| a.pitch.cmp(&b.pitch))
+            });
+            ClipKind::Midi(MidiClip { notes })
+        }
+        ClipKind::Audio(audio) => {
+            let secs_per_beat = 60.0 / bpm.max(1.0);
+            let crosses_loop = r1 > loop_len + 1e-4 && clip.length_beats > loop_len + 1e-4;
+            if !crosses_loop {
+                let offset_beats = if clip.length_beats > loop_len + 1e-4 {
+                    r0 % loop_len
+                } else {
+                    r0
+                };
+                ClipKind::Audio(AudioClip {
+                    buffer: Arc::clone(&audio.buffer),
+                    file_name: audio.file_name.clone(),
+                    source_path: audio.source_path.clone(),
+                    offset_secs: audio.offset_secs + offset_beats * secs_per_beat,
+                })
+            } else {
+                // Materialize looped audio slice into a fresh buffer.
+                let sr = audio.buffer.sample_rate.max(1);
+                let sr_f = sr as f64;
+                let out_frames = ((seg_len * secs_per_beat * sr_f).round() as usize).max(1);
+                let mut left = vec![0.0f32; out_frames];
+                let mut right = vec![0.0f32; out_frames];
+                let buf = &audio.buffer;
+                let buf_frames = buf.frame_count();
+                if buf_frames > 0 {
+                    let loop_secs = loop_len * secs_per_beat;
+                    for i in 0..out_frames {
+                        let t_secs = r0 * secs_per_beat + (i as f64) / sr_f;
+                        let in_loop = if loop_secs > 1e-6 {
+                            t_secs % loop_secs
+                        } else {
+                            t_secs
+                        };
+                        let src_pos = (audio.offset_secs + in_loop) * sr_f;
+                        let idx = src_pos as usize;
+                        if idx < buf_frames {
+                            left[i] = buf.left[idx];
+                            right[i] = buf.right[idx];
+                        }
+                    }
+                }
+                ClipKind::Audio(AudioClip {
+                    buffer: Arc::new(AudioBuffer::from_stereo(sr, left, right)),
+                    file_name: audio.file_name.clone(),
+                    source_path: None,
+                    offset_secs: 0.0,
+                })
+            }
+        }
+    };
+
+    Clip {
+        id: new_id,
+        name: clip.name.clone(),
+        start_beat: clip.start_beat + r0,
+        length_beats: seg_len,
+        loop_length_beats: seg_len,
+        color: clip.color,
+        kind,
+    }
+}
+
+/// Join one or more audio clip segments (positioned relative to `0.0..total_len`) into one `AudioClip`.
+fn join_audio_segments(
+    segments: &[Clip],
+    total_len: f64,
+    bpm: f64,
+    sample_rate: u32,
+) -> Option<AudioClip> {
+    let first = segments.first()?;
+    let ClipKind::Audio(first_audio) = &first.kind else {
+        return None;
+    };
+    let secs_per_beat = 60.0 / bpm.max(1.0);
+
+    // Fast lossless path: all segments reference the exact same underlying AudioBuffer
+    // and line up contiguously in offset_secs (e.g. re-joining a split clip).
+    let starts_at_zero = first.start_beat.abs() < 1e-3;
+    let ends_at_total = segments
+        .last()
+        .is_some_and(|last| ((last.start_beat + last.length_beats) - total_len).abs() < 1e-3);
+    let mut contiguous_same_buf = starts_at_zero && ends_at_total;
+    if contiguous_same_buf {
+        let mut prev_end = first.start_beat;
+        for seg in segments {
+            let ClipKind::Audio(a) = &seg.kind else {
+                contiguous_same_buf = false;
+                break;
+            };
+            if !Arc::ptr_eq(&a.buffer, &first_audio.buffer) {
+                contiguous_same_buf = false;
+                break;
+            }
+            if (seg.start_beat - prev_end).abs() > 1e-3 {
+                contiguous_same_buf = false;
+                break;
+            }
+            let expected_offset = first_audio.offset_secs + seg.start_beat * secs_per_beat;
+            if (a.offset_secs - expected_offset).abs() > 0.002 {
+                contiguous_same_buf = false;
+                break;
+            }
+            prev_end = seg.start_beat + seg.length_beats;
+        }
+    }
+
+    if contiguous_same_buf {
+        return Some(AudioClip {
+            buffer: Arc::clone(&first_audio.buffer),
+            file_name: first_audio.file_name.clone(),
+            source_path: first_audio.source_path.clone(),
+            offset_secs: first_audio.offset_secs,
+        });
+    }
+
+    // General consolidation path: render all segments into a fresh stereo AudioBuffer.
+    let out_sr = sample_rate.max(1);
+    let out_sr_f = out_sr as f64;
+    let out_frames = ((total_len * secs_per_beat * out_sr_f).round() as usize).max(1);
+    let mut left = vec![0.0f32; out_frames];
+    let mut right = vec![0.0f32; out_frames];
+
+    for seg in segments {
+        let ClipKind::Audio(audio) = &seg.kind else {
+            continue;
+        };
+        let buf = &audio.buffer;
+        let buf_frames = buf.frame_count();
+        if buf_frames == 0 || buf.sample_rate == 0 {
+            continue;
+        }
+        let seg_start_frame = ((seg.start_beat * secs_per_beat * out_sr_f).round() as usize)
+            .min(out_frames);
+        let seg_end_frame = (((seg.start_beat + seg.length_beats) * secs_per_beat * out_sr_f)
+            .round() as usize)
+            .min(out_frames);
+        let buf_sr_f = buf.sample_rate as f64;
+        let ratio = buf_sr_f / out_sr_f;
+        let offset_src = audio.offset_secs.max(0.0) * buf_sr_f;
+        let last_idx = buf_frames - 1;
+
+        for f in seg_start_frame..seg_end_frame {
+            let rel = (f - seg_start_frame) as f64;
+            let src_pos = offset_src + rel * ratio;
+            let idx0 = src_pos as usize;
+            if idx0 >= buf_frames {
+                break;
+            }
+            let frac = (src_pos - idx0 as f64) as f32;
+            let idx1 = (idx0 + 1).min(last_idx);
+            left[f] += buf.left[idx0] + (buf.left[idx1] - buf.left[idx0]) * frac;
+            right[f] += buf.right[idx0] + (buf.right[idx1] - buf.right[idx0]) * frac;
+        }
+    }
+
+    Some(AudioClip {
+        buffer: Arc::new(AudioBuffer::from_stereo(out_sr, left, right)),
+        file_name: first_audio.file_name.clone(),
+        source_path: None,
+        offset_secs: 0.0,
+    })
 }
 
 #[cfg(test)]
@@ -592,5 +1082,116 @@ mod tests {
         // Removing clip clears selected_clip.
         assert!(p.remove_clip(midi_tid, cid));
         assert_eq!(p.selected_clip, None);
+    }
+
+    #[test]
+    fn split_and_join_midi_clip_preserves_and_merges_notes() {
+        let mut p = Project::new_default(48_000);
+        let midi_tid = p.tracks[0].id;
+        let cid = p
+            .add_clip(
+                midi_tid,
+                "Chord",
+                0.0,
+                4.0,
+                ClipKind::Midi(MidiClip {
+                    notes: vec![MidiNote {
+                        pitch: 60,
+                        velocity: 100,
+                        start_beat: 0.0,
+                        duration_beats: 4.0,
+                    }],
+                }),
+            )
+            .unwrap();
+
+        let (left_id, right_id) = p.split_clip(midi_tid, cid, 2.0).unwrap();
+        let left = p.clip(midi_tid, left_id).unwrap();
+        let right = p.clip(midi_tid, right_id).unwrap();
+        assert!((left.start_beat - 0.0).abs() < 1e-6);
+        assert!((left.length_beats - 2.0).abs() < 1e-6);
+        assert!((right.start_beat - 2.0).abs() < 1e-6);
+        assert!((right.length_beats - 2.0).abs() < 1e-6);
+
+        if let ClipKind::Midi(m) = &left.kind {
+            assert_eq!(m.notes.len(), 1);
+            assert!((m.notes[0].duration_beats - 2.0).abs() < 1e-6);
+        } else {
+            panic!("expected midi");
+        }
+        if let ClipKind::Midi(m) = &right.kind {
+            assert_eq!(m.notes.len(), 1);
+            assert!((m.notes[0].start_beat - 0.0).abs() < 1e-6);
+            assert!((m.notes[0].duration_beats - 2.0).abs() < 1e-6);
+        } else {
+            panic!("expected midi");
+        }
+
+        // Joining the split clips back restores a single 4-beat clip and merges the split note!
+        let joined_id = p.join_clips_in_range(midi_tid, 0.0, 4.0).unwrap();
+        assert_eq!(p.tracks[0].clips.len(), 1);
+        let joined = p.clip(midi_tid, joined_id).unwrap();
+        assert!((joined.length_beats - 4.0).abs() < 1e-6);
+        if let ClipKind::Midi(m) = &joined.kind {
+            assert_eq!(m.notes.len(), 1);
+            assert!((m.notes[0].start_beat - 0.0).abs() < 1e-6);
+            assert!((m.notes[0].duration_beats - 4.0).abs() < 1e-6);
+        } else {
+            panic!("expected midi");
+        }
+    }
+
+    #[test]
+    fn split_delete_range_and_lossless_join_audio_clip() {
+        let mut p = Project::new_default(48_000);
+        p.bpm = 120.0; // 0.5 secs per beat
+        let audio_tid = p.tracks[1].id;
+        let buf = Arc::new(AudioBuffer::from_stereo(
+            48_000,
+            vec![0.5; 96_000],
+            vec![0.5; 96_000],
+        )); // 2.0 secs = 4.0 beats
+        let cid = p
+            .add_clip(
+                audio_tid,
+                "Loop.wav",
+                0.0,
+                4.0,
+                ClipKind::Audio(AudioClip {
+                    buffer: Arc::clone(&buf),
+                    file_name: "Loop.wav".into(),
+                    source_path: None,
+                    offset_secs: 0.0,
+                }),
+            )
+            .unwrap();
+
+        let (left_id, right_id) = p.split_clip(audio_tid, cid, 2.0).unwrap();
+        let right = p.clip(audio_tid, right_id).unwrap();
+        if let ClipKind::Audio(a) = &right.kind {
+            assert!((a.offset_secs - 1.0).abs() < 1e-6);
+            assert!(Arc::ptr_eq(&a.buffer, &buf));
+        } else {
+            panic!("expected audio");
+        }
+
+        // Lossless re-join shares the original Arc<AudioBuffer>.
+        let joined_id = p.join_selected_clips(audio_tid, &[left_id, right_id]).unwrap();
+        let joined = p.clip(audio_tid, joined_id).unwrap();
+        assert!((joined.length_beats - 4.0).abs() < 1e-6);
+        if let ClipKind::Audio(a) = &joined.kind {
+            assert!(Arc::ptr_eq(&a.buffer, &buf));
+            assert!((a.offset_secs - 0.0).abs() < 1e-6);
+        } else {
+            panic!("expected audio");
+        }
+
+        // Delete middle range [1.0, 3.0] -> leaves two 1-beat clips at 0.0 and 3.0.
+        assert!(p.delete_track_range(audio_tid, 1.0, 3.0));
+        assert_eq!(p.tracks[1].clips.len(), 2);
+        assert!((p.tracks[1].clips[0].start_beat - 0.0).abs() < 1e-6);
+        assert!((p.tracks[1].clips[0].length_beats - 1.0).abs() < 1e-6);
+        assert!((p.tracks[1].clips[1].start_beat - 3.0).abs() < 1e-6);
+        assert!((p.tracks[1].clips[1].length_beats - 1.0).abs() < 1e-6);
     }
 }

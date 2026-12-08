@@ -13,6 +13,11 @@ actions!(
         RequestQuit,
         Undo,
         Redo,
+        CopySelection,
+        PasteSelection,
+        DeleteSelection,
+        SplitClip,
+        JoinClips,
         TogglePlay,
         StopAndRewind,
     ]
@@ -30,6 +35,12 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-q", RequestQuit, None),
         KeyBinding::new("cmd-z", Undo, None),
         KeyBinding::new("cmd-shift-z", Redo, None),
+        KeyBinding::new("cmd-c", CopySelection, None),
+        KeyBinding::new("cmd-v", PasteSelection, None),
+        KeyBinding::new("cmd-e", SplitClip, None),
+        KeyBinding::new("cmd-j", JoinClips, None),
+        KeyBinding::new("backspace", DeleteSelection, None),
+        KeyBinding::new("delete", DeleteSelection, None),
         KeyBinding::new("space", TogglePlay, None),
     ];
 
@@ -44,6 +55,12 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, None),
         KeyBinding::new("ctrl-y", Redo, None),
         KeyBinding::new("ctrl-shift-z", Redo, None),
+        KeyBinding::new("ctrl-c", CopySelection, None),
+        KeyBinding::new("ctrl-v", PasteSelection, None),
+        KeyBinding::new("ctrl-e", SplitClip, None),
+        KeyBinding::new("ctrl-j", JoinClips, None),
+        KeyBinding::new("backspace", DeleteSelection, None),
+        KeyBinding::new("delete", DeleteSelection, None),
         KeyBinding::new("space", TogglePlay, None),
     ];
 
@@ -87,6 +104,13 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
             items: vec![
                 MenuItem::action("Undo", Undo),
                 MenuItem::action("Redo", Redo),
+                MenuItem::separator(),
+                MenuItem::action("Copy", CopySelection),
+                MenuItem::action("Paste", PasteSelection),
+                MenuItem::action("Delete", DeleteSelection),
+                MenuItem::separator(),
+                MenuItem::action("Split Clip", SplitClip),
+                MenuItem::action("Join Clips", JoinClips),
             ],
         },
         Menu {

@@ -5,8 +5,9 @@ mod ui;
 use std::sync::Arc;
 
 use actions::{
-    NewSong, OpenSettings, OpenSong, Redo, RequestQuit, SaveSong, SaveSongAs, StopAndRewind,
-    TogglePlay, Undo, setup_menus_and_keybindings,
+    CopySelection, DeleteSelection, JoinClips, NewSong, OpenSettings, OpenSong, PasteSelection,
+    Redo, RequestQuit, SaveSong, SaveSongAs, SplitClip, StopAndRewind, TogglePlay, Undo,
+    setup_menus_and_keybindings,
 };
 use app::DawApp;
 use daw_host::{RackPluginHost, install_ctrl_c_handler, run_scanner_cli};
@@ -80,6 +81,11 @@ fn main() {
             bind_app_action!(RequestQuit, |app, cx| app.request_quit(cx));
             bind_app_action!(Undo, |app, cx| app.undo(cx));
             bind_app_action!(Redo, |app, cx| app.redo(cx));
+            bind_app_action!(CopySelection, |app, cx| app.copy_selection(cx));
+            bind_app_action!(PasteSelection, |app, cx| app.paste_selection(cx));
+            bind_app_action!(DeleteSelection, |app, cx| app.delete_selection(cx));
+            bind_app_action!(SplitClip, |app, cx| app.split_at_selection(cx));
+            bind_app_action!(JoinClips, |app, cx| app.join_selection(cx));
             bind_app_action!(TogglePlay, |app, cx| app.toggle_play(cx));
             bind_app_action!(StopAndRewind, |app, cx| app.stop_and_rewind(cx));
 

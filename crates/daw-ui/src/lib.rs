@@ -10,7 +10,7 @@ pub mod slider;
 pub mod theme;
 pub mod viewport;
 
-pub use badge::{FormatBadge, TogglePill};
+pub use badge::{FormatBadge, SNAP_GRID_OPTIONS, SnapGridSelector, TogglePill};
 pub use menu::append_plugin_submenus;
 pub use meter::PeakMeter;
 pub use slider::{HorizontalSlider, VerticalFader};

@@ -1,6 +1,6 @@
 //! Lock-free UI <-> Audio Engine communication types.
 
-use crate::audio::AudioProcessor;
+use crate::audio::{AudioProcessor, MidiEventKind};
 use crate::model::{Clip, DeviceId, SendLevel, TrackId, TrackKind};
 
 /// Stereo peak meter level (linear amplitude `0.0..=2.0+`).
@@ -70,6 +70,11 @@ pub enum EngineCommand {
         track_id: TrackId,
         device_id: DeviceId,
         bypassed: bool,
+    },
+    /// Immediate live MIDI event (e.g. piano roll key auditioning) delivered on the next audio block.
+    LiveMidiEvent {
+        track_id: TrackId,
+        event: MidiEventKind,
     },
 }
 

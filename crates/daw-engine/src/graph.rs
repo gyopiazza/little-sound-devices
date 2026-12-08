@@ -182,12 +182,17 @@ impl DeviceChain {
     }
 }
 
+/// Maximum number of queued live MIDI audition events per track per block (inline, zero alloc).
+const MAX_LIVE_MIDI_EVENTS: usize = 32;
+
 struct TrackNode {
     state: TrackRuntimeState,
     devices: DeviceChain,
     /// 128-bit bitset tracking currently sounding MIDI notes (0..=127) for clean NoteOff on Stop/Seek.
     active_notes: [u64; 2],
     pending_all_notes_off: bool,
+    live_midi: [Option<MidiEventKind>; MAX_LIVE_MIDI_EVENTS],
+    live_midi_len: usize,
 }
 
 impl TrackNode {
@@ -197,7 +202,32 @@ impl TrackNode {
             devices: DeviceChain::new(),
             active_notes: [0, 0],
             pending_all_notes_off: false,
+            live_midi: [None; MAX_LIVE_MIDI_EVENTS],
+            live_midi_len: 0,
         }
+    }
+
+    #[inline]
+    fn push_live_midi(&mut self, event: MidiEventKind) {
+        if self.live_midi_len < MAX_LIVE_MIDI_EVENTS {
+            self.live_midi[self.live_midi_len] = Some(event);
+            self.live_midi_len += 1;
+        }
+    }
+
+    fn drain_live_midi_to(&mut self, midi_buf: &mut Vec<MidiEvent>) {
+        for slot in &mut self.live_midi[..self.live_midi_len] {
+            if let Some(kind) = slot.take() {
+                push_midi(
+                    midi_buf,
+                    MidiEvent {
+                        sample_offset: 0,
+                        kind,
+                    },
+                );
+            }
+        }
+        self.live_midi_len = 0;
     }
 
     #[inline]
@@ -422,6 +452,8 @@ impl AudioGraph {
                     devices,
                     active_notes,
                     pending_all_notes_off: false,
+                    live_midi: [None; MAX_LIVE_MIDI_EVENTS],
+                    live_midi_len: 0,
                 });
             } else {
                 let mut devs = devices;
@@ -557,6 +589,11 @@ impl AudioGraph {
                         t.devices.set_bypass(device_id, bypassed);
                     }
                 }
+                EngineCommand::LiveMidiEvent { track_id, event } => {
+                    if let Some(t) = self.find_track_mut(track_id) {
+                        t.push_live_midi(event);
+                    }
+                }
             }
         }
     }
@@ -646,6 +683,14 @@ impl AudioGraph {
 
             if track.pending_all_notes_off {
                 track.flush_active_notes_to_midi(&mut self.midi_buf);
+            }
+
+            if track.live_midi_len > 0 {
+                if audible {
+                    track.drain_live_midi_to(&mut self.midi_buf);
+                } else {
+                    track.live_midi_len = 0;
+                }
             }
 
             if is_playing && audible {
@@ -1487,5 +1532,66 @@ mod tests {
         // Both the looped audio clip (0.4 DC) AND the retriggered MIDI note (sine wave) should sound!
         let peak = out.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
         assert!(peak > 0.65, "expected looped audio + retriggered synth, got {peak}");
+    }
+
+    #[test]
+    fn live_midi_audition_sounds_while_stopped() {
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(48_000, 256);
+
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![TrackRuntimeState {
+                    id: TrackId(2),
+                    kind: TrackKind::Midi,
+                    volume: 1.0,
+                    pan: 0.0,
+                    muted: false,
+                    soloed: false,
+                    clips: Vec::new(),
+                    sends: Vec::new(),
+                }],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(2),
+                device_id: DeviceId(60),
+                processor: Box::new(TestToneSynth::new()),
+            })
+            .unwrap();
+
+        // While transport is stopped, send a live NoteOn and verify audio output.
+        cmd_tx
+            .push(EngineCommand::LiveMidiEvent {
+                track_id: TrackId(2),
+                event: MidiEventKind::NoteOn {
+                    channel: 0,
+                    note: 60,
+                    velocity: 100,
+                },
+            })
+            .unwrap();
+        let mut out = vec![0.0f32; 256 * 2];
+        graph.process_block(&mut out, 2);
+        let peak_on = out.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
+        assert!(peak_on > 0.2, "expected live MIDI synth output while stopped, got {peak_on}");
+
+        // Send live NoteOff and verify silence.
+        cmd_tx
+            .push(EngineCommand::LiveMidiEvent {
+                track_id: TrackId(2),
+                event: MidiEventKind::NoteOff {
+                    channel: 0,
+                    note: 60,
+                    velocity: 0,
+                },
+            })
+            .unwrap();
+        out.fill(0.0);
+        graph.process_block(&mut out, 2);
+        let peak_off = out.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
+        assert!(peak_off < 1e-5, "expected silence after live NoteOff, got {peak_off}");
     }
 }

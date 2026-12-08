@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use daw_core::{
-    AudioClip, AudioDeviceInfo, ClipId, ClipKind, DawSettings, DeviceId, EngineCommand,
-    FocusTarget, MeterLevel, MeterSnapshot, MidiClip, MidiNote, PROJECT_FILE_EXTENSION,
-    PluginDescriptor, PluginHost, PluginInstance as _, Project, ProjectFile, TrackId, TrackKind,
-    TransportSnapshot, UndoHistory, beats_to_samples, default_plugin_scan_config, is_plugin_path,
-    samples_to_beats,
+    AudioClip, AudioDeviceInfo, Clip, ClipId, ClipKind, DawSettings, DeviceId, EngineCommand,
+    FocusTarget, MeterLevel, MeterSnapshot, MidiClip, MidiEventKind, MidiNote,
+    PROJECT_FILE_EXTENSION, PluginDescriptor, PluginHost, PluginInstance as _, Project,
+    ProjectFile, TrackId, TrackKind, TransportSnapshot, UndoHistory, beats_to_samples,
+    default_plugin_scan_config, is_plugin_path, samples_to_beats,
 };
 use daw_engine::{AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file};
 use daw_host::SpacebarMonitor;
@@ -57,6 +57,55 @@ pub enum PluginPathKind {
     Vst3 = 1,
     Clap = 2,
     Au = 3,
+}
+
+/// Snapped vertical highlight line (`anchor_beat == head_beat`) or dragged time-range
+/// selection (`start() < end()`) on a track in Arrangement beats.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimeSelection {
+    pub track_id: TrackId,
+    pub anchor_beat: f64,
+    pub head_beat: f64,
+}
+
+impl TimeSelection {
+    #[inline]
+    pub fn point(track_id: TrackId, beat: f64) -> Self {
+        let b = beat.max(0.0);
+        Self {
+            track_id,
+            anchor_beat: b,
+            head_beat: b,
+        }
+    }
+
+    #[inline]
+    pub fn start(&self) -> f64 {
+        self.anchor_beat.min(self.head_beat)
+    }
+
+    #[inline]
+    pub fn end(&self) -> f64 {
+        self.anchor_beat.max(self.head_beat)
+    }
+
+    #[inline]
+    pub fn is_range(&self) -> bool {
+        self.end() - self.start() > 1e-4
+    }
+}
+
+/// Internal DAW clipboard for Copy / Paste of clip selections, full clips, or MIDI notes.
+#[derive(Debug, Clone)]
+pub enum DawClipboard {
+    Clips {
+        kind: TrackKind,
+        length_beats: f64,
+        clips: Vec<Clip>,
+    },
+    MidiNotes {
+        notes: Vec<MidiNote>,
+    },
 }
 
 /// Action deferred while waiting for the user to respond to the Unsaved Changes dialog.
@@ -142,6 +191,35 @@ pub enum DragState {
     ScrubPlayhead {
         panel: ActivePanel,
         clip_start_beat: f64,
+        last_window_x: Pixels,
+    },
+    SelectTimeRange {
+        panel: ActivePanel,
+        track_id: TrackId,
+        clip_start_beat: f64,
+        anchor_beat: f64,
+    },
+    DrawMidiNote {
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_idx: usize,
+        pitch: u8,
+        start_beat: f64,
+        start_x: Pixels,
+    },
+    MarqueeSelectNotes {
+        track_id: TrackId,
+        clip_id: ClipId,
+        start_x: Pixels,
+        start_y: Pixels,
+        current_x: Pixels,
+        current_y: Pixels,
+        additive: bool,
+        has_dragged: bool,
+    },
+    AuditionPianoKey {
+        track_id: TrackId,
+        active_pitch: u8,
     },
 }
 
@@ -170,15 +248,24 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub active_panel: ActivePanel,
     pub arrangement_view: TimelineViewport,
     pub arrangement_tracks_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub arrangement_snap_beats: f64,
     pub detail_view: TimelineViewport,
     pub detail_vscroll_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub detail_grid_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub mixer_hscroll: ScrollHandle,
     pub detail_snap_beats: f64,
+    pub piano_roll_draw_mode: bool,
+    pub selected_clips: BTreeSet<(TrackId, ClipId)>,
+    pub drag_orig_clips: Vec<(TrackId, ClipId, f64)>,
+    pub time_selection: Option<TimeSelection>,
+    pub clipboard: Option<DawClipboard>,
     pub selected_note_indices: BTreeSet<usize>,
     pub drag_orig_notes: Vec<(usize, MidiNote)>,
+    pub drag_marquee_orig_notes: BTreeSet<usize>,
     pub status_message: Option<String>,
     pub drag_state: Option<DragState>,
     next_frame_scheduled: bool,
+    scrub_autoscroll_scheduled: bool,
     last_playback_frame: Instant,
     last_window_title: String,
     _spacebar_monitor: Option<SpacebarMonitor>,
@@ -260,15 +347,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             active_panel: ActivePanel::Arrangement,
             arrangement_view: TimelineViewport::new(36.0, 8.0, 320.0),
             arrangement_tracks_bounds: Rc::new(Cell::new(Bounds::default())),
+            arrangement_snap_beats: 0.25,
             detail_view: TimelineViewport::new(64.0, 16.0, 480.0),
             detail_vscroll_bounds: Rc::new(Cell::new(Bounds::default())),
+            detail_grid_bounds: Rc::new(Cell::new(Bounds::default())),
             mixer_hscroll: ScrollHandle::new(),
             detail_snap_beats: 0.25,
+            piano_roll_draw_mode: false,
+            selected_clips: BTreeSet::new(),
+            drag_orig_clips: Vec::new(),
+            time_selection: None,
+            clipboard: None,
             selected_note_indices: BTreeSet::new(),
             drag_orig_notes: Vec::new(),
+            drag_marquee_orig_notes: BTreeSet::new(),
             status_message,
             drag_state: None,
             next_frame_scheduled: false,
+            scrub_autoscroll_scheduled: false,
             last_playback_frame: Instant::now(),
             last_window_title: String::new(),
             _spacebar_monitor: spacebar_monitor,
@@ -405,6 +501,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.project = new_project;
         self.transport.bpm = self.project.bpm;
         self.selected_note_indices.clear();
+        self.selected_clips.clear();
+        if let Some(sel) = self.project.selected_clip {
+            self.selected_clips.insert(sel);
+        }
+        self.time_selection = None;
         self.sync_engine();
 
         // Instantiate any devices present in the restored project that aren't live yet,
@@ -803,6 +904,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.project_path = None;
         self.history.clear();
         self.selected_note_indices.clear();
+        self.selected_clips.clear();
+        self.time_selection = None;
         self.arrangement_view.scroll_x = 0.0;
         self.detail_view.scroll_x = 0.0;
         self.transport.bpm = self.project.bpm;
@@ -1111,6 +1214,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.drag_state = Some(DragState::ScrubPlayhead {
             panel,
             clip_start_beat,
+            last_window_x: window_x,
         });
         self.scrub_to_window_x(panel, clip_start_beat, window_x, cx);
     }
@@ -1125,14 +1229,82 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let beat = match panel {
             ActivePanel::Arrangement => {
                 let lx = self.arrangement_view.local_x(window_x);
+                if lx < 0.0 && self.arrangement_view.scroll_x > 0.0 {
+                    let step = (-lx).clamp(6.0, 96.0);
+                    self.arrangement_view.scroll_x =
+                        (self.arrangement_view.scroll_x - step).max(0.0);
+                } else {
+                    let vw = self.arrangement_view.width();
+                    if lx > vw {
+                        let step = (lx - vw).clamp(6.0, 96.0);
+                        self.arrangement_view.scroll_x += step;
+                    }
+                }
                 self.arrangement_view.beat_at_local_x(lx)
             }
             ActivePanel::ClipDetail => {
                 let lx = self.detail_view.local_x(window_x);
+                if lx < 0.0 && self.detail_view.scroll_x > 0.0 {
+                    let step = (-lx).clamp(6.0, 96.0);
+                    self.detail_view.scroll_x = (self.detail_view.scroll_x - step).max(0.0);
+                } else {
+                    let vw = self.detail_view.width();
+                    if lx > vw {
+                        let step = (lx - vw).clamp(6.0, 96.0);
+                        self.detail_view.scroll_x += step;
+                    }
+                }
                 clip_start_beat + self.detail_view.beat_at_local_x(lx)
             }
         };
         self.seek_to_beat(beat, cx);
+    }
+
+    /// Keep auto-scrolling the viewport while the user holds the playhead scrub cursor
+    /// outside the left or right edge of the timeline/window so scrubbing always reaches beat 0.
+    fn schedule_scrub_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scrub_autoscroll_scheduled {
+            return;
+        }
+        let Some(DragState::ScrubPlayhead {
+            panel,
+            last_window_x,
+            ..
+        }) = self.drag_state
+        else {
+            return;
+        };
+        let (lx, scroll_x, vw) = match panel {
+            ActivePanel::Arrangement => (
+                self.arrangement_view.local_x(last_window_x),
+                self.arrangement_view.scroll_x,
+                self.arrangement_view.width(),
+            ),
+            ActivePanel::ClipDetail => (
+                self.detail_view.local_x(last_window_x),
+                self.detail_view.scroll_x,
+                self.detail_view.width(),
+            ),
+        };
+        let needs_scroll = (lx < 0.0 && scroll_x > 0.0) || lx > vw;
+        if !needs_scroll {
+            return;
+        }
+        self.scrub_autoscroll_scheduled = true;
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |_window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                this.scrub_autoscroll_scheduled = false;
+                if let Some(DragState::ScrubPlayhead {
+                    panel: p,
+                    clip_start_beat: csb,
+                    last_window_x: lwx,
+                }) = this.drag_state
+                {
+                    this.scrub_to_window_x(p, csb, lwx, cx);
+                }
+            });
+        });
     }
 
     /// Auto-scroll the Clip Detail panel horizontally to follow the playhead
@@ -1305,21 +1477,736 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx.notify();
     }
 
+    pub fn set_arrangement_snap(&mut self, snap_beats: f64, cx: &mut Context<Self>) {
+        self.arrangement_snap_beats = snap_beats.clamp(0.125, 4.0);
+        cx.notify();
+    }
+
     pub fn set_detail_snap(&mut self, snap_beats: f64, cx: &mut Context<Self>) {
         self.detail_snap_beats = snap_beats.clamp(0.125, 4.0);
         cx.notify();
     }
 
+    pub fn toggle_piano_roll_draw_mode(&mut self, cx: &mut Context<Self>) {
+        self.piano_roll_draw_mode = !self.piano_roll_draw_mode;
+        cx.notify();
+    }
+
     pub fn select_clip(&mut self, track_id: TrackId, clip_id: ClipId, cx: &mut Context<Self>) {
+        self.select_clip_with_shift(track_id, clip_id, false, cx);
+    }
+
+    pub fn select_clip_with_shift(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.project.selected_track = track_id;
-        let changed = self.project.selected_clip != Some((track_id, clip_id));
+        let key = (track_id, clip_id);
+        if shift {
+            if self.selected_clips.contains(&key) {
+                self.selected_clips.remove(&key);
+                if self.project.selected_clip == Some(key) {
+                    self.project.selected_clip = self.selected_clips.iter().next_back().copied();
+                }
+            } else {
+                self.selected_clips.insert(key);
+                let changed = self.project.selected_clip != Some(key);
+                self.project.selected_clip = Some(key);
+                if changed {
+                    self.selected_note_indices.clear();
+                    self.detail_view.scroll_x = 0.0;
+                    self.center_piano_roll_on_clip(track_id, clip_id);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        self.selected_clips.clear();
+        self.selected_clips.insert(key);
+        let changed = self.project.selected_clip != Some(key);
         if changed {
-            self.project.selected_clip = Some((track_id, clip_id));
+            self.project.selected_clip = Some(key);
             self.selected_note_indices.clear();
             self.detail_view.scroll_x = 0.0;
             self.center_piano_roll_on_clip(track_id, clip_id);
         }
         cx.notify();
+    }
+
+    pub fn snapshot_selected_clips_for_drag(&mut self) {
+        self.drag_orig_clips.clear();
+        for &(tid, cid) in &self.selected_clips {
+            if let Some(clip) = self.project.clip(tid, cid) {
+                self.drag_orig_clips.push((tid, cid, clip.start_beat));
+            }
+        }
+    }
+
+    /// Snap a beat value to the given grid step.
+    #[inline]
+    pub fn snap_beat(beat: f64, grid: f64) -> f64 {
+        let g = grid.max(0.0625);
+        ((beat / g).round() * g).max(0.0)
+    }
+
+    /// Begin clicking or click-dragging a thin highlight line / time-range selection
+    /// in either the Arrangement panel or the Clip Detail panel.
+    pub fn start_time_range_select(
+        &mut self,
+        panel: ActivePanel,
+        track_id: TrackId,
+        clip_start_beat: f64,
+        window_x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_panel = panel;
+        self.project.selected_track = track_id;
+        let snapped_beat = match panel {
+            ActivePanel::Arrangement => {
+                let lx = self.arrangement_view.local_x(window_x);
+                let raw = self.arrangement_view.beat_at_local_x(lx);
+                Self::snap_beat(raw, self.arrangement_snap_beats)
+            }
+            ActivePanel::ClipDetail => {
+                let lx = self.detail_view.local_x(window_x);
+                let rel = Self::snap_beat(
+                    self.detail_view.beat_at_local_x(lx),
+                    self.detail_snap_beats,
+                );
+                (clip_start_beat + rel).max(0.0)
+            }
+        };
+        if panel == ActivePanel::Arrangement {
+            self.selected_clips.clear();
+            // Select the clip under the click (if any) in Clip Detail so its waveform/piano roll stays synced.
+            if let Some(clip_id) = self.project.track(track_id).and_then(|t| {
+                t.clips
+                    .iter()
+                    .find(|c| {
+                        snapped_beat >= c.start_beat - 1e-4
+                            && snapped_beat <= c.start_beat + c.length_beats + 1e-4
+                    })
+                    .map(|c| c.id)
+            }) {
+                let changed = self.project.selected_clip != Some((track_id, clip_id));
+                self.project.selected_clip = Some((track_id, clip_id));
+                if changed {
+                    self.selected_note_indices.clear();
+                    self.detail_view.scroll_x = 0.0;
+                    self.center_piano_roll_on_clip(track_id, clip_id);
+                }
+            }
+        }
+        self.time_selection = Some(TimeSelection::point(track_id, snapped_beat));
+        self.drag_state = Some(DragState::SelectTimeRange {
+            panel,
+            track_id,
+            clip_start_beat,
+            anchor_beat: snapped_beat,
+        });
+        cx.notify();
+    }
+
+    /// Split clip(s) at the active thin highlight line (or at both endpoints of an active range selection).
+    pub fn split_at_selection(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        let Some(sel) = self.time_selection else {
+            return;
+        };
+        let track_id = sel.track_id;
+        let before = self.project.clone();
+        let mut any_split = false;
+        let mut last_clip: Option<(ClipId, f64)> = None;
+
+        if sel.is_range() {
+            let s0 = sel.start();
+            let s1 = sel.end();
+            for (l, r) in self.project.split_track_at_beat(track_id, s0) {
+                any_split = true;
+                last_clip = Some((r, s0));
+                let _ = l;
+            }
+            for (l, r) in self.project.split_track_at_beat(track_id, s1) {
+                any_split = true;
+                last_clip = Some((l, s0));
+                let _ = r;
+            }
+        } else {
+            let beat = sel.start();
+            for (_l, r) in self.project.split_track_at_beat(track_id, beat) {
+                any_split = true;
+                last_clip = Some((r, beat));
+            }
+        }
+
+        if any_split {
+            if let Some((cid, beat)) = last_clip {
+                self.project.selected_clip = Some((track_id, cid));
+                self.selected_clips.clear();
+                self.selected_clips.insert((track_id, cid));
+                self.record_undo(
+                    "Split Clip",
+                    before,
+                    FocusTarget::Track { track_id },
+                    FocusTarget::Clip {
+                        track_id,
+                        clip_id: cid,
+                        start_beat: beat,
+                    },
+                    HashMap::new(),
+                    HashMap::new(),
+                );
+            }
+            self.selected_note_indices.clear();
+            self.sync_engine();
+            cx.notify();
+        }
+    }
+
+    /// Split a specific clip at `split_beat` (e.g. from context menu).
+    pub fn split_clip_at_beat(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        split_beat: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.project.clone();
+        if let Some((_l, r)) = self.project.split_clip(track_id, clip_id, split_beat) {
+            self.project.selected_clip = Some((track_id, r));
+            self.selected_clips.clear();
+            self.selected_clips.insert((track_id, r));
+            self.selected_note_indices.clear();
+            self.record_undo(
+                "Split Clip",
+                before,
+                FocusTarget::Clip {
+                    track_id,
+                    clip_id,
+                    start_beat: split_beat,
+                },
+                FocusTarget::Clip {
+                    track_id,
+                    clip_id: r,
+                    start_beat: split_beat,
+                },
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_engine();
+            cx.notify();
+        }
+    }
+
+    /// Join / consolidate clips covered by the active range selection or multi-clip selection (`Cmd/Ctrl+J`).
+    pub fn join_selection(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        let before = self.project.clone();
+        let joined: Option<(TrackId, ClipId, f64)> = if let Some(sel) =
+            self.time_selection.filter(|s| s.is_range())
+        {
+            self.project
+                .join_clips_in_range(sel.track_id, sel.start(), sel.end())
+                .map(|cid| (sel.track_id, cid, sel.start()))
+        } else if self.selected_clips.len() >= 2 {
+            // Group selected clips by track_id and join each track that has >= 2 selected clips.
+            let mut by_track: HashMap<TrackId, Vec<ClipId>> = HashMap::new();
+            for &(tid, cid) in &self.selected_clips {
+                by_track.entry(tid).or_default().push(cid);
+            }
+            let mut last = None;
+            for (tid, cids) in by_track {
+                if cids.len() >= 2 {
+                    if let Some(cid) = self.project.join_selected_clips(tid, &cids) {
+                        let start = self
+                            .project
+                            .clip(tid, cid)
+                            .map(|c| c.start_beat)
+                            .unwrap_or(0.0);
+                        last = Some((tid, cid, start));
+                    }
+                }
+            }
+            last
+        } else {
+            None
+        };
+
+        if let Some((track_id, new_cid, start_beat)) = joined {
+            self.selected_clips.clear();
+            self.selected_clips.insert((track_id, new_cid));
+            self.project.selected_clip = Some((track_id, new_cid));
+            self.time_selection = None;
+            self.selected_note_indices.clear();
+            self.record_undo(
+                "Join Clips",
+                before,
+                FocusTarget::Track { track_id },
+                FocusTarget::Clip {
+                    track_id,
+                    clip_id: new_cid,
+                    start_beat,
+                },
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_engine();
+            cx.notify();
+        }
+    }
+
+    /// Copy the active time-range selection, selected clips, or selected MIDI notes.
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        // 1. Piano roll selected MIDI notes when ClipDetail is active
+        if self.active_panel == ActivePanel::ClipDetail && !self.selected_note_indices.is_empty() {
+            if let Some((tid, cid)) = self.project.selected_clip {
+                if let Some(clip) = self.project.clip(tid, cid) {
+                    if let ClipKind::Midi(midi) = &clip.kind {
+                        let mut notes: Vec<MidiNote> = self
+                            .selected_note_indices
+                            .iter()
+                            .filter_map(|&i| midi.notes.get(i).copied())
+                            .collect();
+                        if !notes.is_empty() {
+                            let min_beat = notes
+                                .iter()
+                                .map(|n| n.start_beat)
+                                .fold(f64::INFINITY, f64::min);
+                            for n in &mut notes {
+                                n.start_beat = (n.start_beat - min_beat).max(0.0);
+                            }
+                            let count = notes.len();
+                            self.clipboard = Some(DawClipboard::MidiNotes { notes });
+                            self.status_message = Some(format!("Copied {count} note(s)"));
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Active time-range selection on a track
+        if let Some(sel) = self.time_selection.filter(|s| s.is_range()) {
+            let Some(kind) = self.project.track(sel.track_id).map(|t| t.kind) else {
+                return;
+            };
+            let clips = self
+                .project
+                .extract_track_range(sel.track_id, sel.start(), sel.end());
+            if !clips.is_empty() {
+                let len = sel.end() - sel.start();
+                self.clipboard = Some(DawClipboard::Clips {
+                    kind,
+                    length_beats: len,
+                    clips,
+                });
+                self.status_message = Some(format!("Copied {:.2} beat selection", len));
+                cx.notify();
+                return;
+            }
+        }
+
+        // 3. Selected clip(s) in Arrangement
+        let clip_keys: Vec<(TrackId, ClipId)> = if !self.selected_clips.is_empty() {
+            self.selected_clips.iter().copied().collect()
+        } else if let Some(sel) = self.project.selected_clip {
+            vec![sel]
+        } else {
+            Vec::new()
+        };
+        if !clip_keys.is_empty() {
+            let mut copied = Vec::new();
+            let mut kind = None;
+            let mut min_start = f64::INFINITY;
+            let mut max_end = 0.0f64;
+            for (tid, cid) in clip_keys {
+                if let (Some(track), Some(clip)) =
+                    (self.project.track(tid), self.project.clip(tid, cid))
+                {
+                    let k = *kind.get_or_insert(track.kind);
+                    if track.kind == k {
+                        min_start = min_start.min(clip.start_beat);
+                        max_end = max_end.max(clip.start_beat + clip.length_beats);
+                        copied.push(clip.clone());
+                    }
+                }
+            }
+            if let Some(track_kind) = kind {
+                if !copied.is_empty() && min_start.is_finite() {
+                    for c in &mut copied {
+                        c.start_beat = (c.start_beat - min_start).max(0.0);
+                    }
+                    let count = copied.len();
+                    self.clipboard = Some(DawClipboard::Clips {
+                        kind: track_kind,
+                        length_beats: (max_end - min_start).max(0.25),
+                        clips: copied,
+                    });
+                    self.status_message = Some(format!("Copied {count} clip(s)"));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Paste copied clips/range at the active thin highlight line (or playhead), or paste MIDI notes.
+    pub fn paste_selection(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        let Some(clipboard) = self.clipboard.clone() else {
+            return;
+        };
+
+        match clipboard {
+            DawClipboard::MidiNotes { notes } => {
+                let Some((track_id, clip_id)) = self.project.selected_clip else {
+                    return;
+                };
+                let clip_start = self
+                    .project
+                    .clip(track_id, clip_id)
+                    .map(|c| c.start_beat)
+                    .unwrap_or(0.0);
+                let target_rel_beat = self
+                    .time_selection
+                    .filter(|s| s.track_id == track_id)
+                    .map(|s| (s.start() - clip_start).max(0.0))
+                    .unwrap_or(0.0);
+
+                let before = self.project.clone();
+                let mut added_indices = Vec::new();
+                for mut n in notes {
+                    n.start_beat += target_rel_beat;
+                    if let Some(idx) = self.project.add_midi_note(track_id, clip_id, n) {
+                        added_indices.push(idx);
+                    }
+                }
+                if !added_indices.is_empty() {
+                    self.selected_note_indices = added_indices.iter().copied().collect();
+                    let first_pitch = self
+                        .project
+                        .clip(track_id, clip_id)
+                        .and_then(|c| {
+                            if let ClipKind::Midi(m) = &c.kind {
+                                added_indices.first().and_then(|&i| m.notes.get(i)).map(|n| n.pitch)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(60);
+                    self.record_undo(
+                        "Paste MIDI Notes",
+                        before,
+                        FocusTarget::Clip {
+                            track_id,
+                            clip_id,
+                            start_beat: clip_start,
+                        },
+                        FocusTarget::MidiNote {
+                            track_id,
+                            clip_id,
+                            pitch: first_pitch,
+                            start_beat: target_rel_beat,
+                            note_indices: added_indices,
+                        },
+                        HashMap::new(),
+                        HashMap::new(),
+                    );
+                    self.sync_engine();
+                    cx.notify();
+                }
+            }
+            DawClipboard::Clips {
+                kind,
+                length_beats,
+                clips,
+            } => {
+                let (target_track, target_beat) = if let Some(sel) = self.time_selection {
+                    (sel.track_id, sel.start())
+                } else {
+                    let beat = Self::snap_beat(
+                        self.current_playhead_beat(),
+                        self.arrangement_snap_beats,
+                    );
+                    (self.project.selected_track, beat)
+                };
+
+                let Some(target_kind) = self.project.track(target_track).map(|t| t.kind) else {
+                    return;
+                };
+                if target_kind != kind {
+                    self.status_message = Some(match kind {
+                        TrackKind::Audio => "Cannot paste Audio clip onto a non-Audio track".into(),
+                        TrackKind::Midi => "Cannot paste MIDI clip onto a non-MIDI track".into(),
+                        _ => "Cannot paste onto this track".into(),
+                    });
+                    cx.notify();
+                    return;
+                }
+
+                let before = self.project.clone();
+                // Clear/trim any existing clips in the pasted region so clips never overlap.
+                self.project
+                    .delete_track_range(target_track, target_beat, target_beat + length_beats);
+
+                let mut pasted_ids = Vec::new();
+                for src in clips {
+                    let start = target_beat + src.start_beat;
+                    if let Some(cid) = self.project.add_clip(
+                        target_track,
+                        src.name,
+                        start,
+                        src.length_beats,
+                        src.kind,
+                    ) {
+                        if let Some(c) = self.project.clip_mut(target_track, cid) {
+                            c.loop_length_beats = src.loop_length_beats;
+                        }
+                        pasted_ids.push((cid, start));
+                    }
+                }
+
+                if let Some(&(first_cid, first_start)) = pasted_ids.first() {
+                    self.selected_clips.clear();
+                    for &(cid, _) in &pasted_ids {
+                        self.selected_clips.insert((target_track, cid));
+                    }
+                    self.project.selected_clip = Some((target_track, first_cid));
+                    self.time_selection =
+                        Some(TimeSelection::point(target_track, target_beat + length_beats));
+                    self.selected_note_indices.clear();
+                    self.record_undo(
+                        "Paste Clip",
+                        before,
+                        FocusTarget::Track {
+                            track_id: target_track,
+                        },
+                        FocusTarget::Clip {
+                            track_id: target_track,
+                            clip_id: first_cid,
+                            start_beat: first_start,
+                        },
+                        HashMap::new(),
+                        HashMap::new(),
+                    );
+                    self.status_message = None;
+                    self.sync_engine();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Context-aware Delete (`Backspace` / `Delete` / Edit menu / Context menu):
+    /// deletes selected MIDI notes, active time-range selection, or selected clip(s).
+    pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        if self.active_panel == ActivePanel::ClipDetail && !self.selected_note_indices.is_empty() {
+            self.delete_selected_midi_note(cx);
+            return;
+        }
+        if let Some(sel) = self.time_selection.filter(|s| s.is_range()) {
+            let before = self.project.clone();
+            if self
+                .project
+                .delete_track_range(sel.track_id, sel.start(), sel.end())
+            {
+                self.time_selection = Some(TimeSelection::point(sel.track_id, sel.start()));
+                self.selected_clips
+                    .retain(|&(tid, cid)| self.project.clip(tid, cid).is_some());
+                self.selected_note_indices.clear();
+                self.record_undo(
+                    "Delete Selection",
+                    before,
+                    FocusTarget::Track {
+                        track_id: sel.track_id,
+                    },
+                    FocusTarget::Track {
+                        track_id: sel.track_id,
+                    },
+                    HashMap::new(),
+                    HashMap::new(),
+                );
+                self.sync_engine();
+                cx.notify();
+                return;
+            }
+        }
+        if !self.selected_clips.is_empty() || self.project.selected_clip.is_some() {
+            self.delete_selected_clips(cx);
+        } else if !self.selected_note_indices.is_empty() {
+            self.delete_selected_midi_note(cx);
+        }
+    }
+
+    /// Delete all currently selected clips in a single undoable action.
+    pub fn delete_selected_clips(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(TrackId, ClipId)> = if !self.selected_clips.is_empty() {
+            self.selected_clips.iter().copied().collect()
+        } else if let Some(sel) = self.project.selected_clip {
+            vec![sel]
+        } else {
+            return;
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let first_track = targets[0].0;
+        let before = self.project.clone();
+        let mut removed = 0usize;
+        for (tid, cid) in targets {
+            if self.project.remove_clip(tid, cid) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.selected_clips.clear();
+            self.selected_note_indices.clear();
+            let label = if removed == 1 {
+                "Delete Clip"
+            } else {
+                "Delete Clips"
+            };
+            self.record_undo(
+                label,
+                before,
+                FocusTarget::Track {
+                    track_id: first_track,
+                },
+                FocusTarget::Track {
+                    track_id: first_track,
+                },
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_engine();
+            cx.notify();
+        }
+    }
+
+    /// Begin drawing a new MIDI note at `(pitch, start_beat)` and stretching its duration as the user drags.
+    pub fn start_draw_midi_note(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        pitch: u8,
+        start_beat: f64,
+        start_x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let snap = self.detail_snap_beats.max(0.125);
+        self.begin_drag_undo(
+            "Add MIDI Note",
+            FocusTarget::MidiNote {
+                track_id,
+                clip_id,
+                pitch,
+                start_beat,
+                note_indices: Vec::new(),
+            },
+        );
+        if let Some(idx) = self.project.add_midi_note(
+            track_id,
+            clip_id,
+            MidiNote {
+                pitch,
+                velocity: 100,
+                start_beat,
+                duration_beats: snap,
+            },
+        ) {
+            self.selected_note_indices.clear();
+            self.selected_note_indices.insert(idx);
+            self.drag_state = Some(DragState::DrawMidiNote {
+                track_id,
+                clip_id,
+                note_idx: idx,
+                pitch,
+                start_beat,
+                start_x,
+            });
+            cx.notify();
+        } else {
+            self.pending_drag_undo = None;
+        }
+    }
+
+    /// Begin a marquee selection drag in the Piano Roll.
+    pub fn start_marquee_select_notes(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        pos: Point<Pixels>,
+        additive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_panel = ActivePanel::ClipDetail;
+        if additive {
+            self.drag_marquee_orig_notes = self.selected_note_indices.clone();
+        } else {
+            self.drag_marquee_orig_notes.clear();
+            self.selected_note_indices.clear();
+        }
+        self.drag_state = Some(DragState::MarqueeSelectNotes {
+            track_id,
+            clip_id,
+            start_x: pos.x,
+            start_y: pos.y,
+            current_x: pos.x,
+            current_y: pos.y,
+            additive,
+            has_dragged: false,
+        });
+        cx.notify();
+    }
+
+    /// Send an immediate live MIDI event (NoteOn / NoteOff) to `track_id`'s instrument chain.
+    pub fn send_live_midi(&mut self, track_id: TrackId, event: MidiEventKind) {
+        if let Some(ref mut eng) = self.engine {
+            eng.send(EngineCommand::LiveMidiEvent { track_id, event });
+        }
+    }
+
+    /// Press a piano key on the left piano keyboard to audition it via live MIDI (supports glissando drag).
+    pub fn start_piano_audition(&mut self, track_id: TrackId, pitch: u8, cx: &mut Context<Self>) {
+        self.active_panel = ActivePanel::ClipDetail;
+        self.send_live_midi(
+            track_id,
+            MidiEventKind::NoteOn {
+                channel: 0,
+                note: pitch,
+                velocity: 100,
+            },
+        );
+        self.drag_state = Some(DragState::AuditionPianoKey {
+            track_id,
+            active_pitch: pitch,
+        });
+        cx.notify();
+    }
+
+    /// Pitch currently being auditioned on the piano roll keyboard, if any.
+    #[inline]
+    pub fn active_audition_pitch(&self) -> Option<u8> {
+        match self.drag_state {
+            Some(DragState::AuditionPianoKey { active_pitch, .. }) => Some(active_pitch),
+            _ => None,
+        }
     }
 
     fn center_piano_roll_on_clip(&self, track_id: TrackId, clip_id: ClipId) {
@@ -1347,6 +2234,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .set_offset(point(px(0.0), px(-target_y)));
     }
 
+    #[allow(dead_code)]
     pub fn add_midi_note(
         &mut self,
         track_id: TrackId,
@@ -2382,9 +3270,33 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
+                let snap = self.arrangement_snap_beats.max(0.125);
                 let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
-                let snapped = ((start_beat + delta_beats) * 4.0).round() / 4.0;
-                if self.project.move_clip(track_id, clip_id, snapped.max(0.0)) {
+                let snapped_anchor = (((start_beat + delta_beats) / snap).round() * snap).max(0.0);
+                let beat_shift = snapped_anchor - start_beat;
+
+                let mut updated = false;
+                if self.drag_orig_clips.len() > 1 {
+                    // Clamp shift so the earliest selected clip never moves below beat 0.
+                    let min_orig = self
+                        .drag_orig_clips
+                        .iter()
+                        .map(|&(_, _, s)| s)
+                        .fold(f64::INFINITY, f64::min);
+                    let clamped_shift = if min_orig + beat_shift < 0.0 {
+                        -min_orig
+                    } else {
+                        beat_shift
+                    };
+                    for &(tid, cid, orig_s) in &self.drag_orig_clips {
+                        if self.project.move_clip(tid, cid, (orig_s + clamped_shift).max(0.0)) {
+                            updated = true;
+                        }
+                    }
+                } else if self.project.move_clip(track_id, clip_id, snapped_anchor) {
+                    updated = true;
+                }
+                if updated {
                     cx.notify();
                 }
             }
@@ -2396,9 +3308,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
+                let snap = self.arrangement_snap_beats.max(0.125);
                 let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
                 let snapped_len =
-                    (((orig_length_beats + delta_beats) * 4.0).round() / 4.0).max(0.25);
+                    (((orig_length_beats + delta_beats) / snap).round() * snap).max(snap);
                 if self
                     .project
                     .resize_clip(track_id, clip_id, orig_start_beat, snapped_len)
@@ -2414,12 +3327,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
+                let snap = self.arrangement_snap_beats.max(0.125);
                 let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
                 let orig_end = orig_start_beat + orig_length_beats;
-                let max_start = (orig_end - 0.25).max(0.0);
-                let new_start =
-                    (((orig_start_beat + delta_beats) * 4.0).round() / 4.0).clamp(0.0, max_start);
-                let new_len = (orig_end - new_start).max(0.25);
+                let max_start = (orig_end - snap).max(0.0);
+                let new_start = (((orig_start_beat + delta_beats) / snap).round() * snap)
+                    .clamp(0.0, max_start);
+                let new_len = (orig_end - new_start).max(snap);
                 if self
                     .project
                     .resize_clip(track_id, clip_id, new_start, new_len)
@@ -2566,8 +3480,166 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             DragState::ScrubPlayhead {
                 panel,
                 clip_start_beat,
+                ..
             } => {
+                self.drag_state = Some(DragState::ScrubPlayhead {
+                    panel,
+                    clip_start_beat,
+                    last_window_x: ev.position.x,
+                });
                 self.scrub_to_window_x(panel, clip_start_beat, ev.position.x, cx);
+            }
+            DragState::SelectTimeRange {
+                panel,
+                track_id,
+                clip_start_beat,
+                anchor_beat,
+            } => {
+                let head_beat = match panel {
+                    ActivePanel::Arrangement => {
+                        let lx = self.arrangement_view.local_x(ev.position.x);
+                        let raw = self.arrangement_view.beat_at_local_x(lx);
+                        Self::snap_beat(raw, self.arrangement_snap_beats)
+                    }
+                    ActivePanel::ClipDetail => {
+                        let lx = self.detail_view.local_x(ev.position.x);
+                        let rel = Self::snap_beat(
+                            self.detail_view.beat_at_local_x(lx),
+                            self.detail_snap_beats,
+                        );
+                        (clip_start_beat + rel).max(0.0)
+                    }
+                };
+                self.time_selection = Some(TimeSelection {
+                    track_id,
+                    anchor_beat,
+                    head_beat,
+                });
+                cx.notify();
+            }
+            DragState::DrawMidiNote {
+                track_id,
+                clip_id,
+                note_idx,
+                pitch,
+                start_beat,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let snap = self.detail_snap_beats.max(0.125);
+                let new_dur = if dx <= 3.0 {
+                    snap
+                } else {
+                    let raw_dur = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
+                    ((raw_dur / snap).ceil() * snap).max(snap)
+                };
+                if self.project.update_midi_note(
+                    track_id,
+                    clip_id,
+                    note_idx,
+                    pitch,
+                    start_beat,
+                    new_dur,
+                ) {
+                    cx.notify();
+                }
+            }
+            DragState::MarqueeSelectNotes {
+                track_id,
+                clip_id,
+                start_x,
+                start_y,
+                additive,
+                has_dragged,
+                ..
+            } => {
+                const DRAG_THRESHOLD_PX: f32 = 3.0;
+                let dx = f32::from(ev.position.x - start_x).abs();
+                let dy = f32::from(ev.position.y - start_y).abs();
+                let dragged = has_dragged || dx >= DRAG_THRESHOLD_PX || dy >= DRAG_THRESHOLD_PX;
+                self.drag_state = Some(DragState::MarqueeSelectNotes {
+                    track_id,
+                    clip_id,
+                    start_x,
+                    start_y,
+                    current_x: ev.position.x,
+                    current_y: ev.position.y,
+                    additive,
+                    has_dragged: dragged,
+                });
+                if dragged {
+                    let b = self.detail_grid_bounds.get();
+                    let ppb = self.detail_view.px_per_beat.max(1.0);
+                    let scroll_x = self.detail_view.scroll_x;
+                    let lx0 = f32::from(start_x - b.origin.x) + scroll_x;
+                    let lx1 = f32::from(ev.position.x - b.origin.x) + scroll_x;
+                    let ly0 = f32::from(start_y - b.origin.y);
+                    let ly1 = f32::from(ev.position.y - b.origin.y);
+
+                    let beat_min = (lx0.min(lx1) / ppb).max(0.0) as f64;
+                    let beat_max = (lx0.max(lx1) / ppb).max(0.0) as f64;
+                    let row_min = (ly0.min(ly1) / PIANO_ROW_H).floor() as i32;
+                    let row_max = (ly0.max(ly1) / PIANO_ROW_H).floor() as i32;
+                    let pitch_hi = (MAX_PITCH as i32 - row_min)
+                        .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
+                        as u8;
+                    let pitch_lo = (MAX_PITCH as i32 - row_max)
+                        .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
+                        as u8;
+
+                    self.selected_note_indices = if additive {
+                        self.drag_marquee_orig_notes.clone()
+                    } else {
+                        BTreeSet::new()
+                    };
+                    if let Some(clip) = self.project.clip(track_id, clip_id) {
+                        if let ClipKind::Midi(midi) = &clip.kind {
+                            for (idx, note) in midi.notes.iter().enumerate() {
+                                let n_end = note.start_beat + note.duration_beats;
+                                let time_hit = n_end > beat_min && note.start_beat < beat_max;
+                                let pitch_hit = note.pitch >= pitch_lo && note.pitch <= pitch_hi;
+                                if time_hit && pitch_hit {
+                                    self.selected_note_indices.insert(idx);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            DragState::AuditionPianoKey {
+                track_id,
+                active_pitch,
+            } => {
+                let b = self.detail_grid_bounds.get();
+                let ly = f32::from(ev.position.y - b.origin.y).max(0.0);
+                let row_idx = (ly / PIANO_ROW_H).floor() as i32;
+                let new_pitch = (MAX_PITCH as i32 - row_idx)
+                    .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
+                    as u8;
+                if new_pitch != active_pitch {
+                    self.send_live_midi(
+                        track_id,
+                        MidiEventKind::NoteOff {
+                            channel: 0,
+                            note: active_pitch,
+                            velocity: 0,
+                        },
+                    );
+                    self.send_live_midi(
+                        track_id,
+                        MidiEventKind::NoteOn {
+                            channel: 0,
+                            note: new_pitch,
+                            velocity: 100,
+                        },
+                    );
+                    self.drag_state = Some(DragState::AuditionPianoKey {
+                        track_id,
+                        active_pitch: new_pitch,
+                    });
+                    cx.notify();
+                }
             }
         }
     }
@@ -2575,6 +3647,45 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     fn handle_mouse_up(&mut self, cx: &mut Context<Self>) {
         let pending_undo = self.pending_drag_undo.take();
         if let Some(drag) = self.drag_state.take() {
+            // Release any held audition piano key note.
+            if let DragState::AuditionPianoKey {
+                track_id,
+                active_pitch,
+            } = drag
+            {
+                self.send_live_midi(
+                    track_id,
+                    MidiEventKind::NoteOff {
+                        channel: 0,
+                        note: active_pitch,
+                        velocity: 0,
+                    },
+                );
+            }
+
+            // Plain click without drag in Piano Roll select mode places the thin snapped highlight line.
+            if let DragState::MarqueeSelectNotes {
+                track_id,
+                clip_id,
+                start_x,
+                has_dragged: false,
+                ..
+            } = drag
+            {
+                let b = self.detail_grid_bounds.get();
+                let lx = f32::from(start_x - b.origin.x).max(0.0) + self.detail_view.scroll_x;
+                let rel_beat = Self::snap_beat(
+                    (lx / self.detail_view.px_per_beat.max(1.0)) as f64,
+                    self.detail_snap_beats,
+                );
+                let clip_start = self
+                    .project
+                    .clip(track_id, clip_id)
+                    .map(|c| c.start_beat)
+                    .unwrap_or(0.0);
+                self.time_selection = Some(TimeSelection::point(track_id, clip_start + rel_beat));
+            }
+
             if let Some((label, before, focus_before)) = pending_undo {
                 let (changed, focus_after) = self.evaluate_drag_change(drag, &before);
                 if changed {
@@ -2589,11 +3700,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
             }
             self.drag_orig_notes.clear();
+            self.drag_orig_clips.clear();
+            self.drag_marquee_orig_notes.clear();
 
             let needs_sync = match drag {
                 DragState::MoveClip { .. }
                 | DragState::ResizeClipRight { .. }
-                | DragState::ResizeClipLeft { .. } => true,
+                | DragState::ResizeClipLeft { .. }
+                | DragState::DrawMidiNote { .. } => true,
                 DragState::MoveMidiNote { has_dragged, .. }
                 | DragState::ResizeMidiNote { has_dragged, .. } => has_dragged,
                 _ => false,
@@ -2604,12 +3718,18 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 cx.notify();
             } else if matches!(
                 drag,
-                DragState::PanViewport { .. } | DragState::ScrubPlayhead { .. }
+                DragState::PanViewport { .. }
+                    | DragState::ScrubPlayhead { .. }
+                    | DragState::SelectTimeRange { .. }
+                    | DragState::MarqueeSelectNotes { .. }
+                    | DragState::AuditionPianoKey { .. }
             ) {
                 cx.notify();
             }
         } else {
             self.drag_orig_notes.clear();
+            self.drag_orig_clips.clear();
+            self.drag_marquee_orig_notes.clear();
         }
     }
 
@@ -2738,9 +3858,28 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     ),
                 }
             }
-            DragState::PanViewport { .. } | DragState::ScrubPlayhead { .. } => {
-                (false, FocusTarget::Global)
-            }
+            DragState::DrawMidiNote {
+                track_id,
+                clip_id,
+                note_idx,
+                pitch,
+                start_beat,
+                ..
+            } => (
+                true,
+                FocusTarget::MidiNote {
+                    track_id,
+                    clip_id,
+                    pitch,
+                    start_beat,
+                    note_indices: vec![note_idx],
+                },
+            ),
+            DragState::PanViewport { .. }
+            | DragState::ScrubPlayhead { .. }
+            | DragState::SelectTimeRange { .. }
+            | DragState::MarqueeSelectNotes { .. }
+            | DragState::AuditionPianoKey { .. } => (false, FocusTarget::Global),
         }
     }
 }
@@ -2769,8 +3908,14 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             self.schedule_next_playback_frame(window, cx);
         }
 
+        if matches!(self.drag_state, Some(DragState::ScrubPlayhead { .. })) {
+            self.schedule_scrub_autoscroll(window, cx);
+        }
+
         let settings_open = self.settings_open;
         let pending_unsaved = self.pending_unsaved_action;
+        let has_active_drag = self.drag_state.is_some();
+        let drag_entity = cx.entity().downgrade();
 
         div()
             .id("daw-root")
@@ -2781,8 +3926,43 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Escape closes modals; +/= and -: zoom active panel; Delete/Backspace: delete note
-            // (Space, Cmd/Ctrl+Z/Y/Q/N/O/S/, are handled globally via GPUI actions in actions.rs)
+            // Window-level pointer capture while any drag is active (keeps playhead scrubbing,
+            // faders, marquee, and piano licks working even when cursor leaves the app window).
+            .when(has_active_drag, |el| {
+                el.child(
+                    canvas(
+                        |_bounds, _w, _cx| {},
+                        move |_bounds, _, window, _cx| {
+                            let move_entity = drag_entity.clone();
+                            window.on_mouse_event(
+                                move |ev: &MouseMoveEvent, phase, _window, cx| {
+                                    if phase == DispatchPhase::Bubble {
+                                        let _ = move_entity.update(cx, |this, cx| {
+                                            this.handle_mouse_move(ev, cx);
+                                        });
+                                    }
+                                },
+                            );
+                            let up_entity = drag_entity.clone();
+                            window.on_mouse_event(
+                                move |ev: &MouseUpEvent, phase, _window, cx| {
+                                    if phase == DispatchPhase::Bubble
+                                        && ev.button == MouseButton::Left
+                                    {
+                                        let _ = up_entity.update(cx, |this, cx| {
+                                            this.handle_mouse_up(cx);
+                                        });
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            // Escape closes modals; +/= and -: zoom active panel
+            // (Space, Backspace/Delete, Cmd/Ctrl+C/V/E/J/Z/Y/Q/N/O/S/, are handled via actions.rs)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
@@ -2791,9 +3971,6 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                         } else if this.settings_open {
                             this.close_settings(cx);
                         }
-                    }
-                    "backspace" | "delete" if !this.settings_open && this.pending_unsaved_action.is_none() => {
-                        this.delete_selected_midi_note(cx);
                     }
                     "+" | "=" if !this.settings_open && this.pending_unsaved_action.is_none() => {
                         this.zoom_panel_selection(this.active_panel, 1.25, cx);
@@ -2804,15 +3981,6 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     _ => {}
                 }
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
-                this.handle_mouse_move(ev, cx);
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
-                    this.handle_mouse_up(cx);
-                }),
-            )
             // Fixed 38px Top Transport Bar
             .child(render_transport_bar(self, cx))
             // 4 Vertically Resizable Panels: Arrangement, Clip Detail, Mixer, Devices

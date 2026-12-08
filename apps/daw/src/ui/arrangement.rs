@@ -5,20 +5,21 @@
 //!   and 220px Right-Anchored Track Headers (drag-and-drop reorder, M/S, volume slider)
 //! - Bottom-anchored Return tracks + Master track pinned at the bottom.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use daw_core::{
-    Clip, ClipKind, PluginDescriptor, PluginHost, Track, TrackColor, TrackId, TrackKind,
+    Clip, ClipId, ClipKind, PluginDescriptor, PluginHost, Track, TrackColor, TrackId, TrackKind,
     format_mm_ss_mmm,
 };
-use daw_ui::{TogglePill, is_pan_mod, track_rgb};
+use daw_ui::{SnapGridSelector, TogglePill, is_pan_mod, track_rgb};
 use gpui_kit::{
     component::menu::{ContextMenuExt as _, PopupMenuItem},
     prelude::FluentBuilder,
     *,
 };
 
-use crate::app::{ActivePanel, DawApp, DragState};
+use crate::app::{ActivePanel, DawApp, DragState, TimeSelection};
 use crate::ui::widgets::{HEADER_WIDTH, PALETTE, append_track_plugin_submenus, volume_h_slider};
 
 pub const TRACK_ROW_H: f32 = 58.0;
@@ -87,6 +88,9 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
 
     let selected_id = app.project.selected_track;
     let selected_clip = app.project.selected_clip;
+    let selected_clips = &app.selected_clips;
+    let time_selection = app.time_selection;
+    let snap_beats = app.arrangement_snap_beats;
     let plugins = &app.scanned_plugins;
 
     let mut track_rows = Vec::with_capacity(app.project.tracks.len());
@@ -96,7 +100,11 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             idx + 1,
             selected_id,
             selected_clip,
+            selected_clips,
+            time_selection,
+            bpm,
             bpb,
+            snap_beats,
             px_per_beat,
             scroll_x,
             view_w,
@@ -166,6 +174,8 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
             this.handle_viewport_scroll(ActivePanel::Arrangement, ev, cx);
         }))
+        // 0. Arrangement Toolbar (reusable Snap Grid selector)
+        .child(render_arrangement_toolbar(snap_beats, cx))
         // 1. Time Ruler Row
         .child(render_time_ruler(
             bpm,
@@ -222,6 +232,40 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                 .flex_col()
                 .children(return_rows)
                 .child(master_row),
+        )
+}
+
+fn render_arrangement_toolbar<H: PluginHost + Send + Sync + 'static>(
+    snap_beats: f64,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let app_snap = cx.entity().downgrade();
+    div()
+        .flex_none()
+        .h(px(24.0))
+        .w_full()
+        .px(px(10.0))
+        .bg(rgb(p.bg_panel))
+        .border_b_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.text_muted))
+                .child("Arrangement"),
+        )
+        .child(
+            SnapGridSelector::new("arr-snap", snap_beats).on_select(move |beats, _w, cx| {
+                let _ = app_snap.update(cx, |this, cx| {
+                    this.set_arrangement_snap(beats, cx);
+                });
+            }),
         )
 }
 
@@ -393,8 +437,12 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     track: &Track,
     track_number: usize,
     selected_id: TrackId,
-    selected_clip: Option<(TrackId, daw_core::ClipId)>,
+    selected_clip: Option<(TrackId, ClipId)>,
+    selected_clips: &BTreeSet<(TrackId, ClipId)>,
+    time_selection: Option<TimeSelection>,
+    bpm: f64,
     beats_per_bar: u32,
+    snap_beats: f64,
     px_per_beat: f32,
     scroll_x: f32,
     view_w: f32,
@@ -410,26 +458,50 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     let app_lane = cx.entity().downgrade();
     let app_hdr = cx.entity().downgrade();
 
-    // Compute visible bar grid lines for the lane
-    let px_per_bar = px_per_beat * beats_per_bar as f32;
-    let first_bar = (scroll_x / px_per_bar).floor().max(0.0) as usize;
-    let visible_bars = ((view_w + 120.0) / px_per_bar).ceil() as usize + 1;
-    let grid_xs: Vec<f32> = (first_bar..=(first_bar + visible_bars))
-        .map(|b| (b as f32) * px_per_bar - scroll_x)
+    // Compute visible grid lines for the lane (bars + snap subdivisions when wide enough).
+    let bpb_f = beats_per_bar.max(1) as f64;
+    let mut step_beats = snap_beats.max(0.25);
+    while (step_beats as f32) * px_per_beat < 10.0 && step_beats < bpb_f {
+        step_beats *= 2.0;
+    }
+    let first_step = ((scroll_x / px_per_beat.max(1.0)) as f64 / step_beats)
+        .floor()
+        .max(0.0) as usize;
+    let last_step = (((scroll_x + view_w + 120.0) / px_per_beat.max(1.0)) as f64 / step_beats)
+        .ceil() as usize;
+    let grid_lines: Vec<(f32, u32)> = (first_step..=last_step)
+        .map(|s| {
+            let beat = (s as f64) * step_beats;
+            let gx = (beat as f32) * px_per_beat - scroll_x;
+            let is_bar = (beat % bpb_f).abs() < 1e-4;
+            let is_beat = beat.fract().abs() < 1e-4;
+            let color = if is_bar {
+                0x363A44
+            } else if is_beat {
+                0x2B2E36
+            } else {
+                0x24272E
+            };
+            (gx, color)
+        })
         .collect();
 
     let mut clip_els = Vec::with_capacity(track.clips.len());
     for clip in &track.clips {
-        let is_clip_selected = selected_clip == Some((track_id, clip.id));
+        let is_clip_selected = selected_clips.contains(&(track_id, clip.id))
+            || selected_clip == Some((track_id, clip.id));
         clip_els.push(render_clip(
             track_id,
             clip.clone(),
             is_clip_selected,
+            bpm,
             px_per_beat,
             scroll_x,
             cx,
         ));
     }
+
+    let track_time_sel = time_selection.filter(|s| s.track_id == track_id);
 
     div()
         .id(("arr-track-row", track_id.0))
@@ -462,7 +534,13 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        this.select_track(track_id, cx);
+                        this.start_time_range_select(
+                            ActivePanel::Arrangement,
+                            track_id,
+                            0.0,
+                            ev.position.x,
+                            cx,
+                        );
                     }),
                 )
                 // Cross-platform OS file drag-and-drop (macOS, Windows, Linux)
@@ -475,7 +553,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                     let lx = this.arrangement_view.local_x(window.mouse_position().x);
                     let raw_beat = this.arrangement_view.beat_at_local_x(lx);
-                    let snapped_beat = (raw_beat * 4.0).round() / 4.0;
+                    let snapped_beat =
+                        DawApp::<H>::snap_beat(raw_beat, this.arrangement_snap_beats);
                     this.import_dropped_files(
                         track_id,
                         paths.paths().to_vec(),
@@ -484,12 +563,36 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     );
                 }))
                 .context_menu(move |menu, _window, _cx| {
+                    let a_split = app_lane.clone();
+                    let a_join = app_lane.clone();
+                    let a_copy = app_lane.clone();
+                    let a_paste = app_lane.clone();
+                    let a_del_sel = app_lane.clone();
                     let a_clip = app_lane.clone();
                     let a_midi_file = app_lane.clone();
                     let a_audio = app_lane.clone();
                     let a_midi = app_lane.clone();
                     let a_ret = app_lane.clone();
                     let a_del = app_lane.clone();
+
+                    let menu = menu
+                        .item(PopupMenuItem::new("Split Clip").on_click(move |_, _w, cx| {
+                            let _ = a_split.update(cx, |this, cx| this.split_at_selection(cx));
+                        }))
+                        .item(PopupMenuItem::new("Join Clips").on_click(move |_, _w, cx| {
+                            let _ = a_join.update(cx, |this, cx| this.join_selection(cx));
+                        }))
+                        .separator()
+                        .item(PopupMenuItem::new("Copy").on_click(move |_, _w, cx| {
+                            let _ = a_copy.update(cx, |this, cx| this.copy_selection(cx));
+                        }))
+                        .item(PopupMenuItem::new("Paste").on_click(move |_, _w, cx| {
+                            let _ = a_paste.update(cx, |this, cx| this.paste_selection(cx));
+                        }))
+                        .item(PopupMenuItem::new("Delete").on_click(move |_, _w, cx| {
+                            let _ = a_del_sel.update(cx, |this, cx| this.delete_selection(cx));
+                        }))
+                        .separator();
 
                     let m = match track_kind {
                         TrackKind::Audio => menu.item(
@@ -547,18 +650,48 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                             }),
                         )
                 })
-                // Subtle bar grid lines
-                .children(grid_xs.into_iter().map(|gx| {
+                // Subtle bar & snap grid lines
+                .children(grid_lines.into_iter().map(|(gx, color)| {
                     div()
                         .absolute()
                         .top_0()
                         .bottom_0()
                         .left(px(gx))
                         .w(px(1.0))
-                        .bg(rgb(0x2E3138))
+                        .bg(rgb(color))
                 }))
                 // Clips on this lane
                 .children(clip_els)
+                // Active time-range selection or thin snapped highlight line
+                .when_some(track_time_sel, |el, sel| {
+                    if sel.is_range() {
+                        let x0 = (sel.start() as f32) * px_per_beat - scroll_x;
+                        let x1 = (sel.end() as f32) * px_per_beat - scroll_x;
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(x0))
+                                .w(px((x1 - x0).max(2.0)))
+                                .bg(rgba(0x7CB8FF40))
+                                .border_l_1()
+                                .border_r_1()
+                                .border_color(rgb(0xA8D4FF)),
+                        )
+                    } else {
+                        let hx = (sel.start() as f32) * px_per_beat - scroll_x;
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(hx))
+                                .w(px(1.5))
+                                .bg(rgb(0xFFFFFF)),
+                        )
+                    }
+                })
                 // Playhead vertical line
                 .when(playhead_x >= -2.0, |el| {
                     el.child(
@@ -974,11 +1107,13 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Render an Audio or MIDI clip on a track's arrangement lane with loop tiling,
-/// vertical repeat dividers, selection highlight, and edge-drag loop handles.
+/// vertical repeat dividers, selection highlight, header-only drag, content time-range
+/// selection, and edge-drag loop handles.
 fn render_clip<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
     clip: Clip,
     is_selected: bool,
+    bpm: f64,
     px_per_beat: f32,
     scroll_x: f32,
     cx: &mut Context<DawApp<H>>,
@@ -1007,15 +1142,24 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
     let content_el = match clip.kind {
         ClipKind::Audio(audio) => {
             let peaks = &audio.buffer.peaks;
+            let buf_dur = audio.buffer.duration_secs().max(1e-6);
+            let loop_secs = loop_beats * 60.0 / bpm.max(1.0);
+            let start_frac = (audio.offset_secs / buf_dur).clamp(0.0, 1.0);
+            let end_frac = ((audio.offset_secs + loop_secs) / buf_dur).clamp(start_frac, 1.0);
+            let p_start = ((start_frac * peaks.len() as f64) as usize).min(peaks.len());
+            let p_end = ((end_frac * peaks.len() as f64).ceil() as usize)
+                .clamp(p_start, peaks.len());
+            let peak_slice = &peaks[p_start..p_end];
+
             let max_bars_per_loop = ((loop_w / 3.0).floor() as usize).clamp(1, 64);
             let mut single_loop_bars = Vec::with_capacity(max_bars_per_loop);
-            if !peaks.is_empty() {
-                let step = peaks.len() as f32 / max_bars_per_loop as f32;
+            if !peak_slice.is_empty() {
+                let step = peak_slice.len() as f32 / max_bars_per_loop as f32;
                 for i in 0..max_bars_per_loop {
                     let start = (i as f32 * step) as usize;
-                    let end = (((i + 1) as f32 * step).ceil() as usize).min(peaks.len());
+                    let end = (((i + 1) as f32 * step).ceil() as usize).min(peak_slice.len());
                     let mut amp = 0.0f32;
-                    for &(mn, mx) in &peaks[start..end.max(start + 1).min(peaks.len())] {
+                    for &(mn, mx) in &peak_slice[start..end.max(start + 1).min(peak_slice.len())] {
                         amp = amp.max(mn.abs()).max(mx.abs());
                     }
                     single_loop_bars.push(amp.clamp(0.05, 1.0));
@@ -1128,55 +1272,105 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
             track_rgb(clip.color)
         })
         .overflow_hidden()
-        .cursor_grab()
         .flex()
         .flex_col()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                cx.stop_propagation();
-                this.active_panel = ActivePanel::Arrangement;
-                if is_pan_mod(&ev.modifiers) {
-                    this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
-                    return;
-                }
-                this.select_clip(track_id, clip_id, cx);
-                this.begin_drag_undo(
-                    "Move Clip",
-                    daw_core::FocusTarget::Clip {
-                        track_id,
-                        clip_id,
-                        start_beat,
-                    },
-                );
-                this.drag_state = Some(DragState::MoveClip {
-                    track_id,
-                    clip_id,
-                    start_beat,
-                    start_x: ev.position.x,
-                });
-            }),
-        )
         .context_menu(move |menu, _w, _cx| {
+            let app_split = app_weak.clone();
+            let app_join = app_weak.clone();
+            let app_copy = app_weak.clone();
+            let app_paste = app_weak.clone();
             let app_del = app_weak.clone();
-            menu.item(
-                PopupMenuItem::new("Delete Clip").on_click(move |_, _w, cx| {
-                    let _ = app_del.update(cx, |this, cx| {
+            menu.item(PopupMenuItem::new("Split Clip").on_click(move |_, _w, cx| {
+                let _ = app_split.update(cx, |this, cx| {
+                    if this.time_selection.is_some() {
+                        this.split_at_selection(cx);
+                    } else {
+                        let mid = start_beat + length_beats * 0.5;
+                        let snapped = DawApp::<H>::snap_beat(mid, this.arrangement_snap_beats);
+                        this.split_clip_at_beat(track_id, clip_id, snapped, cx);
+                    }
+                });
+            }))
+            .item(PopupMenuItem::new("Join Clips").on_click(move |_, _w, cx| {
+                let _ = app_join.update(cx, |this, cx| {
+                    this.join_selection(cx);
+                });
+            }))
+            .separator()
+            .item(PopupMenuItem::new("Copy").on_click(move |_, _w, cx| {
+                let _ = app_copy.update(cx, |this, cx| {
+                    this.copy_selection(cx);
+                });
+            }))
+            .item(PopupMenuItem::new("Paste").on_click(move |_, _w, cx| {
+                let _ = app_paste.update(cx, |this, cx| {
+                    this.paste_selection(cx);
+                });
+            }))
+            .separator()
+            .item(PopupMenuItem::new("Delete").on_click(move |_, _w, cx| {
+                let _ = app_del.update(cx, |this, cx| {
+                    if this.time_selection.is_some_and(|s| s.is_range())
+                        || this.selected_clips.len() > 1
+                    {
+                        this.delete_selection(cx);
+                    } else {
                         this.remove_clip(track_id, clip_id, cx);
-                    });
-                }),
-            )
+                    }
+                });
+            }))
         })
-        // Clip title bar
+        // Clip title bar (ONLY draggable part for moving clips; Shift+Click multi-selects)
         .child(
             div()
+                .id(("clip-hdr", clip_id.0))
                 .flex_none()
                 .h(px(15.0))
                 .px(px(4.0))
                 .bg(track_rgb(clip.color))
+                .cursor_grab()
                 .flex()
                 .items_center()
                 .justify_between()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
+                        if ev.modifiers.shift {
+                            this.select_clip_with_shift(track_id, clip_id, true, cx);
+                            return;
+                        }
+                        if !this.selected_clips.contains(&(track_id, clip_id)) {
+                            this.select_clip(track_id, clip_id, cx);
+                        }
+                        this.time_selection = None;
+                        this.snapshot_selected_clips_for_drag();
+                        let label = if this.selected_clips.len() > 1 {
+                            "Move Clips"
+                        } else {
+                            "Move Clip"
+                        };
+                        this.begin_drag_undo(
+                            label,
+                            daw_core::FocusTarget::Clip {
+                                track_id,
+                                clip_id,
+                                start_beat,
+                            },
+                        );
+                        this.drag_state = Some(DragState::MoveClip {
+                            track_id,
+                            clip_id,
+                            start_beat,
+                            start_x: ev.position.x,
+                        });
+                    }),
+                )
                 .child(
                     div()
                         .truncate()
@@ -1186,8 +1380,40 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                         .child(clip.name.clone()),
                 ),
         )
-        // Clip content (tiled across loop repeats)
-        .child(content_el)
+        // Clip content (click places snapped highlight line; drag creates range selection; Shift+Click multi-selects)
+        .child(
+            div()
+                .id(("clip-body", clip_id.0))
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
+                        if ev.modifiers.shift {
+                            this.select_clip_with_shift(track_id, clip_id, true, cx);
+                            return;
+                        }
+                        this.start_time_range_select(
+                            ActivePanel::Arrangement,
+                            track_id,
+                            0.0,
+                            ev.position.x,
+                            cx,
+                        );
+                    }),
+                )
+                .child(content_el),
+        )
         // Vertical loop repeat divider lines spanning the full clip height
         .children(repeat_xs.into_iter().map(|rx| {
             div()
