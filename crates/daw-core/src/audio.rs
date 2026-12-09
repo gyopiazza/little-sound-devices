@@ -1,6 +1,9 @@
 //! Zero-cost audio and MIDI primitives + backend traits.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_AUDIO_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Frames per waveform overview peak bucket (legacy / default level).
 pub const PEAK_BLOCK_SIZE: usize = 256;
@@ -99,6 +102,8 @@ impl WaveformPyramid {
 /// multi-resolution waveform peak pyramid for zero-cost LOD UI rendering.
 #[derive(Debug, Clone)]
 pub struct AudioBuffer {
+    /// Process-unique monotonic ID for ABA-safe waveform tile caching.
+    pub id: u64,
     pub sample_rate: u32,
     pub left: Arc<[f32]>,
     pub right: Arc<[f32]>,
@@ -110,9 +115,11 @@ pub struct AudioBuffer {
 
 impl AudioBuffer {
     pub fn from_stereo(sample_rate: u32, left: Vec<f32>, right: Vec<f32>) -> Self {
+        let id = NEXT_AUDIO_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
         let pyramid = WaveformPyramid::build(&left, &right);
         let peaks = Arc::clone(&pyramid.levels[1]);
         Self {
+            id,
             sample_rate,
             left: left.into(),
             right: right.into(),

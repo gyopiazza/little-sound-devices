@@ -539,6 +539,12 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
 
     let mut clip_els = Vec::with_capacity(track.clips.len());
     for clip in &track.clips {
+        // Horizontal viewport culling: skip offscreen clips before constructing GPUI elements.
+        let clip_x = (clip.start_beat as f32) * px_per_beat - scroll_x;
+        let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(4.0);
+        if clip_x + clip_w < -24.0 || clip_x > view_w + 24.0 {
+            continue;
+        }
         let is_clip_selected = selected_clips.contains(&(track_id, clip.id))
             || selected_clip == Some((track_id, clip.id));
         clip_els.push(render_clip(
