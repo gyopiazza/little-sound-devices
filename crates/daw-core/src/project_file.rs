@@ -1,4 +1,4 @@
-//! Versioned `.sonomori` project file format (JSON) for saving and loading songs,
+//! Versioned `.daw` project file format (JSON) for saving and loading songs,
 //! including tracks, clips, MIDI notes, audio file references, mixer state, and
 //! base64-encoded third-party plugin state blobs.
 
@@ -17,11 +17,11 @@ use crate::model::{
 };
 use crate::plugin::{PluginDescriptor, PluginFormat};
 
-/// Current `.sonomori` project file schema version.
+/// Current `.daw` project file schema version.
 pub const PROJECT_FORMAT_VERSION: u32 = 1;
 
-/// File extension used for Sonomori DAW songs.
-pub const PROJECT_FILE_EXTENSION: &str = "sonomori";
+/// File extension used for DAW songs.
+pub const PROJECT_FILE_EXTENSION: &str = "daw";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectFile {
@@ -134,7 +134,7 @@ impl ProjectFile {
             .map_err(|e| format!("failed to write '{}': {e}", path.display()))
     }
 
-    /// Read and parse a `.sonomori` project file from disk.
+    /// Read and parse a `.daw` project file from disk.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
@@ -384,6 +384,11 @@ mod tests {
     use super::*;
     use crate::model::MidiNote;
     use crate::plugin::PluginKind;
+
+    #[test]
+    fn project_file_extension_is_daw() {
+        assert_eq!(PROJECT_FILE_EXTENSION, "daw");
+    }
 
     #[test]
     fn project_file_roundtrip_preserves_clips_notes_and_device_state() {

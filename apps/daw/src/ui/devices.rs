@@ -50,6 +50,12 @@ pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
         .flex()
         .flex_col()
         .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
+                this.clear_time_selection(cx);
+            }),
+        )
         // OS drag-and-drop for VST3 / CLAP / AU plugins directly onto the selected track
         .drag_over::<ExternalPaths>(move |style, _, _, _| {
             style

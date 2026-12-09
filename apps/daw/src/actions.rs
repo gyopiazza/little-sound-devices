@@ -18,6 +18,7 @@ actions!(
         DeleteSelection,
         SplitClip,
         JoinClips,
+        RenameTrack,
         TogglePlay,
         StopAndRewind,
     ]
@@ -33,15 +34,16 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-shift-s", SaveSongAs, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-q", RequestQuit, None),
-        KeyBinding::new("cmd-z", Undo, None),
-        KeyBinding::new("cmd-shift-z", Redo, None),
-        KeyBinding::new("cmd-c", CopySelection, None),
-        KeyBinding::new("cmd-v", PasteSelection, None),
-        KeyBinding::new("cmd-e", SplitClip, None),
-        KeyBinding::new("cmd-j", JoinClips, None),
-        KeyBinding::new("backspace", DeleteSelection, None),
-        KeyBinding::new("delete", DeleteSelection, None),
-        KeyBinding::new("space", TogglePlay, None),
+        KeyBinding::new("cmd-z", Undo, Some("!Input")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("!Input")),
+        KeyBinding::new("cmd-c", CopySelection, Some("!Input")),
+        KeyBinding::new("cmd-v", PasteSelection, Some("!Input")),
+        KeyBinding::new("cmd-e", SplitClip, Some("!Input")),
+        KeyBinding::new("cmd-j", JoinClips, Some("!Input")),
+        KeyBinding::new("cmd-r", RenameTrack, Some("!Input")),
+        KeyBinding::new("backspace", DeleteSelection, Some("!Input")),
+        KeyBinding::new("delete", DeleteSelection, Some("!Input")),
+        KeyBinding::new("space", TogglePlay, Some("!Input")),
     ];
 
     #[cfg(not(target_os = "macos"))]
@@ -52,16 +54,17 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-s", SaveSongAs, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-q", RequestQuit, None),
-        KeyBinding::new("ctrl-z", Undo, None),
-        KeyBinding::new("ctrl-y", Redo, None),
-        KeyBinding::new("ctrl-shift-z", Redo, None),
-        KeyBinding::new("ctrl-c", CopySelection, None),
-        KeyBinding::new("ctrl-v", PasteSelection, None),
-        KeyBinding::new("ctrl-e", SplitClip, None),
-        KeyBinding::new("ctrl-j", JoinClips, None),
-        KeyBinding::new("backspace", DeleteSelection, None),
-        KeyBinding::new("delete", DeleteSelection, None),
-        KeyBinding::new("space", TogglePlay, None),
+        KeyBinding::new("ctrl-z", Undo, Some("!Input")),
+        KeyBinding::new("ctrl-y", Redo, Some("!Input")),
+        KeyBinding::new("ctrl-shift-z", Redo, Some("!Input")),
+        KeyBinding::new("ctrl-c", CopySelection, Some("!Input")),
+        KeyBinding::new("ctrl-v", PasteSelection, Some("!Input")),
+        KeyBinding::new("ctrl-e", SplitClip, Some("!Input")),
+        KeyBinding::new("ctrl-j", JoinClips, Some("!Input")),
+        KeyBinding::new("ctrl-r", RenameTrack, Some("!Input")),
+        KeyBinding::new("backspace", DeleteSelection, Some("!Input")),
+        KeyBinding::new("delete", DeleteSelection, Some("!Input")),
+        KeyBinding::new("space", TogglePlay, Some("!Input")),
     ];
 
     cx.bind_keys(bindings);
@@ -85,12 +88,12 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
 
     let menus = vec![
         Menu {
-            name: "Sonomori DAW".into(),
+            name: "DAW".into(),
             disabled: false,
             items: vec![
                 MenuItem::action("Settings...", OpenSettings),
                 MenuItem::separator(),
-                MenuItem::action("Quit Sonomori DAW", RequestQuit),
+                MenuItem::action("Quit DAW", RequestQuit),
             ],
         },
         Menu {
@@ -111,6 +114,8 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action("Split Clip", SplitClip),
                 MenuItem::action("Join Clips", JoinClips),
+                MenuItem::separator(),
+                MenuItem::action("Rename Track", RenameTrack),
             ],
         },
         Menu {

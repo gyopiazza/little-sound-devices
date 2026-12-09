@@ -14,13 +14,18 @@ use daw_core::{
 };
 use daw_ui::{SnapGridSelector, TogglePill, is_pan_mod, track_rgb};
 use gpui_kit::{
-    component::menu::{ContextMenuExt as _, PopupMenuItem},
+    component::{
+        input::InputState,
+        menu::{ContextMenuExt as _, PopupMenuItem},
+    },
     prelude::FluentBuilder,
     *,
 };
 
-use crate::app::{ActivePanel, DawApp, DragState, TimeSelection};
-use crate::ui::widgets::{HEADER_WIDTH, PALETTE, append_track_plugin_submenus, volume_h_slider};
+use crate::app::{ActivePanel, DawApp, DragState, RenameLocation, TimeSelection};
+use crate::ui::widgets::{
+    HEADER_WIDTH, PALETTE, append_track_plugin_submenus, inline_rename_input, volume_h_slider,
+};
 
 pub const TRACK_ROW_H: f32 = 58.0;
 const RETURN_ROW_H: f32 = 40.0;
@@ -93,8 +98,18 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
     let snap_beats = app.arrangement_snap_beats;
     let plugins = &app.scanned_plugins;
 
+    let renaming_arr = app
+        .renaming_track
+        .as_ref()
+        .filter(|r| r.location == RenameLocation::Arrangement)
+        .map(|r| (r.track_id, r.input.clone()));
+
     let mut track_rows = Vec::with_capacity(app.project.tracks.len());
     for (idx, track) in app.project.tracks.iter().enumerate() {
+        let rename_input = renaming_arr
+            .as_ref()
+            .filter(|(id, _)| *id == track.id)
+            .map(|(_, input)| input);
         track_rows.push(render_user_track_row(
             track,
             idx + 1,
@@ -108,7 +123,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             px_per_beat,
             scroll_x,
             view_w,
-            playhead_x,
+            rename_input,
             plugins,
             cx,
         ));
@@ -116,11 +131,15 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
 
     let mut return_rows = Vec::with_capacity(app.project.returns.len());
     for ret in &app.project.returns {
+        let rename_input = renaming_arr
+            .as_ref()
+            .filter(|(id, _)| *id == ret.id)
+            .map(|(_, input)| input);
         return_rows.push(render_bus_track_row(
             ret,
             RETURN_ROW_H,
             selected_id,
-            playhead_x,
+            rename_input,
             plugins,
             cx,
         ));
@@ -130,7 +149,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         &app.project.master,
         MASTER_ROW_H,
         selected_id,
-        playhead_x,
+        None,
         plugins,
         cx,
     );
@@ -176,62 +195,104 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         }))
         // 0. Arrangement Toolbar (reusable Snap Grid selector)
         .child(render_arrangement_toolbar(snap_beats, cx))
-        // 1. Time Ruler Row
-        .child(render_time_ruler(
-            bpm,
-            bpb,
-            px_per_beat,
-            scroll_x,
-            view_w,
-            playhead_x,
-            is_scrubbing,
-            lane_bounds_cell,
-            cx,
-        ))
-        // 2. Scrollable User Tracks (Audio & MIDI)
+        // 1–3. Time Ruler + Scrollable Tracks + Returns & Master, overlaid with one continuous playhead line
         .child(
             div()
-                .id("arrangement-tracks-scroll")
                 .relative()
-                .track_scroll(&app.arrangement_view.vscroll)
                 .flex_1()
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .child(
-                    canvas(
-                        move |bounds, _w, _cx| {
-                            tracks_bounds_cell.set(bounds);
-                        },
-                        |_bounds, _, _w, _cx| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
+                // 1. Time Ruler Row
+                .child(render_time_ruler(
+                    bpm,
+                    bpb,
+                    px_per_beat,
+                    scroll_x,
+                    view_w,
+                    is_scrubbing,
+                    lane_bounds_cell,
+                    cx,
+                ))
+                // 2. Scrollable User Tracks (Audio & MIDI)
                 .child(
                     div()
+                        .id("arrangement-tracks-scroll")
+                        .relative()
+                        .track_scroll(&app.arrangement_view.vscroll)
+                        .flex_1()
                         .w_full()
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
-                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
-                            this.handle_viewport_scroll(ActivePanel::Arrangement, ev, cx);
-                        }))
-                        .children(track_rows),
-                ),
-        )
-        // 3. Bottom-Anchored Returns + Master Section (pinned, never scrolled out)
-        .child(
-            div()
-                .flex_none()
-                .w_full()
-                .border_t_2()
-                .border_color(rgb(p.border_strong))
-                .bg(rgb(p.bg_dark))
-                .flex()
-                .flex_col()
-                .children(return_rows)
-                .child(master_row),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                this.active_panel = ActivePanel::Arrangement;
+                                if is_pan_mod(&ev.modifiers) {
+                                    cx.stop_propagation();
+                                    this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                                    return;
+                                }
+                                this.clear_time_selection(cx);
+                            }),
+                        )
+                        .child(
+                            canvas(
+                                move |bounds, _w, _cx| {
+                                    tracks_bounds_cell.set(bounds);
+                                },
+                                |_bounds, _, _w, _cx| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                                    this.handle_viewport_scroll(ActivePanel::Arrangement, ev, cx);
+                                }))
+                                .children(track_rows),
+                        ),
+                )
+                // 3. Bottom-Anchored Returns + Master Section (pinned, never scrolled out)
+                .child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .border_t_2()
+                        .border_color(rgb(p.border_strong))
+                        .bg(rgb(p.bg_dark))
+                        .flex()
+                        .flex_col()
+                        .children(return_rows)
+                        .child(master_row),
+                )
+                // 4. Single continuous playhead line spanning Time Ruler -> Tracks -> Empty area -> Returns -> Master
+                .when(playhead_x >= -2.0, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .right(px(HEADER_WIDTH))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(playhead_x))
+                                    .w(px(1.5))
+                                    .bg(rgb(p.accent)),
+                            ),
+                    )
+                }),
         )
 }
 
@@ -276,7 +337,6 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
     px_per_beat: f32,
     scroll_x: f32,
     view_w: f32,
-    playhead_x: f32,
     is_scrubbing: bool,
     lane_bounds_cell: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     cx: &mut Context<DawApp<H>>,
@@ -333,6 +393,7 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
                             return;
                         }
                         cx.stop_propagation();
+                        this.clear_time_selection(cx);
                         this.start_scrub(ActivePanel::Arrangement, 0.0, ev.position.x, cx);
                     }),
                 )
@@ -372,19 +433,7 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
                                 .text_color(rgb(p.text_muted))
                                 .child(time_str),
                         )
-                }))
-                // Playhead marker on ruler
-                .when(playhead_x >= -4.0, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(playhead_x))
-                            .w(px(2.0))
-                            .bg(rgb(p.accent)),
-                    )
-                }),
+                })),
         )
         // Right 220px header column cap
         .child(
@@ -446,7 +495,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     px_per_beat: f32,
     scroll_x: f32,
     view_w: f32,
-    playhead_x: f32,
+    rename_input: Option<&Entity<InputState>>,
     plugins: &Arc<[PluginDescriptor]>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -528,9 +577,10 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
                         this.active_panel = ActivePanel::Arrangement;
+                        this.last_rename_location = RenameLocation::Arrangement;
                         if is_pan_mod(&ev.modifiers) {
-                            cx.stop_propagation();
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
@@ -573,6 +623,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     let a_audio = app_lane.clone();
                     let a_midi = app_lane.clone();
                     let a_ret = app_lane.clone();
+                    let a_rename = app_lane.clone();
                     let a_del = app_lane.clone();
 
                     let menu = menu
@@ -642,6 +693,17 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                             },
                         ))
                         .separator()
+                        .item(PopupMenuItem::new("Rename Track").on_click(
+                            move |_, _w, cx| {
+                                let _ = a_rename.update(cx, |this, cx| {
+                                    this.request_rename_track(
+                                        track_id,
+                                        RenameLocation::Arrangement,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
                         .item(
                             PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
                                 let _ = a_del.update(cx, |this, cx| {
@@ -691,18 +753,6 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                 .bg(rgb(0xFFFFFF)),
                         )
                     }
-                })
-                // Playhead vertical line
-                .when(playhead_x >= -2.0, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(playhead_x))
-                            .w(px(1.5))
-                            .bg(rgb(p.accent)),
-                    )
                 }),
         )
         // Right-Anchored Track Header (220px, draggable to reorder!)
@@ -731,7 +781,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        this.select_track(track_id, cx);
+                        this.clear_time_selection(cx);
+                        this.select_track_in(track_id, RenameLocation::Arrangement, cx);
                     }),
                 )
                 // Drag-and-drop vertical track reordering
@@ -764,8 +815,21 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     let a1 = app_hdr.clone();
                     let a2 = app_hdr.clone();
                     let a3 = app_hdr.clone();
+                    let a_rename = app_hdr.clone();
                     let a4 = app_hdr.clone();
                     let m = menu
+                        .item(PopupMenuItem::new("Rename Track").on_click(
+                            move |_, _w, cx| {
+                                let _ = a_rename.update(cx, |this, cx| {
+                                    this.request_rename_track(
+                                        track_id,
+                                        RenameLocation::Arrangement,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                        .separator()
                         .item(PopupMenuItem::new("Add Audio Track").on_click(
                             move |_, _w, cx| {
                                 let _ = a1
@@ -818,14 +882,48 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                 .items_center()
                                 .justify_between()
                                 .gap(px(4.0))
-                                .child(
+                                .child(if let Some(input) = rename_input {
+                                    inline_rename_input(
+                                        ("arr-rename-input", track_id.0),
+                                        input,
+                                        18.0,
+                                        11.5,
+                                        14.0,
+                                        false,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                } else {
                                     div()
-                                        .truncate()
+                                        .id(("arr-track-name", track_id.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(18.0))
+                                        .flex()
+                                        .items_center()
                                         .text_size(px(11.5))
+                                        .line_height(px(14.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.text_primary))
-                                        .child(track.name.clone()),
-                                )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, ev: &MouseDownEvent, window, cx| {
+                                                    if ev.click_count >= 2 {
+                                                        cx.stop_propagation();
+                                                        this.begin_rename_track(
+                                                            track_id,
+                                                            RenameLocation::Arrangement,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                        .child(div().w_full().truncate().child(track.name.clone()))
+                                        .into_any_element()
+                                })
                                 .child(
                                     div()
                                         .flex_none()
@@ -879,10 +977,16 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                             .inactive_bg(p.mute_off)
                                             .width(18.0)
                                             .height(16.0)
-                                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_solo(track_id, cx);
-                                            })),
+                                            .on_click(cx.listener(
+                                                move |this, ev: &ClickEvent, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_solo(
+                                                        track_id,
+                                                        ev.modifiers().shift,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
                                         ),
                                 )
                                 // Horizontal volume slider
@@ -903,7 +1007,7 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
     track: &Track,
     row_height: f32,
     selected_id: TrackId,
-    playhead_x: f32,
+    rename_input: Option<&Entity<InputState>>,
     plugins: &Arc<[PluginDescriptor]>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -912,6 +1016,7 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
     let is_selected = track_id == selected_id;
     let is_master = track.kind == TrackKind::Master;
     let plugins_hdr = Arc::clone(plugins);
+    let app_lane = cx.entity().downgrade();
     let app_hdr = cx.entity().downgrade();
 
     div()
@@ -923,9 +1028,10 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
         .border_color(rgb(p.border))
         .flex()
         .flex_row()
-        // Dimmed left lane with playhead line
-        .child(
-            div()
+        // Dimmed left lane (overlaid by the panel's single continuous playhead line)
+        .child({
+            let bus_lane = div()
+                .id(("arr-bus-lane", track_id.0))
                 .relative()
                 .flex_1()
                 .h_full()
@@ -944,21 +1050,49 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        this.select_track(track_id, cx);
+                        this.clear_time_selection(cx);
+                        this.select_track_in(track_id, RenameLocation::Arrangement, cx);
                     }),
-                )
-                .when(playhead_x >= -2.0, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(playhead_x))
-                            .w(px(1.5))
-                            .bg(rgb(p.accent_dim)),
-                    )
-                }),
-        )
+                );
+            if !is_master {
+                bus_lane
+                    .context_menu(move |menu, _w, _cx| {
+                        let a_rename = app_lane.clone();
+                        let a_ret = app_lane.clone();
+                        let a_del = app_lane.clone();
+                        menu.item(PopupMenuItem::new("Rename Return Track").on_click(
+                            move |_, _w, cx| {
+                                let _ = a_rename.update(cx, |this, cx| {
+                                    this.request_rename_track(
+                                        track_id,
+                                        RenameLocation::Arrangement,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                        .separator()
+                        .item(PopupMenuItem::new("Add Return Track").on_click(
+                            move |_, _w, cx| {
+                                let _ = a_ret.update(cx, |this, cx| {
+                                    this.add_track(TrackKind::Return, cx);
+                                });
+                            },
+                        ))
+                        .separator()
+                        .item(PopupMenuItem::new("Delete Return Track").on_click(
+                            move |_, _w, cx| {
+                                let _ = a_del.update(cx, |this, cx| {
+                                    this.delete_track(track_id, cx);
+                                });
+                            },
+                        ))
+                    })
+                    .into_any_element()
+            } else {
+                bus_lane.into_any_element()
+            }
+        })
         // Right-Anchored 220px Header
         .child(
             div()
@@ -987,13 +1121,31 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        this.select_track(track_id, cx);
+                        this.clear_time_selection(cx);
+                        this.select_track_in(track_id, RenameLocation::Arrangement, cx);
                     }),
                 )
                 .context_menu(move |menu, window, cx| {
+                    let a_rename = app_hdr.clone();
                     let a_ret = app_hdr.clone();
                     let a_del = app_hdr.clone();
-                    let m = menu
+                    let mut m = menu;
+                    if !is_master {
+                        m = m
+                            .item(PopupMenuItem::new("Rename Return Track").on_click(
+                                move |_, _w, cx| {
+                                    let _ = a_rename.update(cx, |this, cx| {
+                                        this.request_rename_track(
+                                            track_id,
+                                            RenameLocation::Arrangement,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ))
+                            .separator();
+                    }
+                    let m = m
                         .item(PopupMenuItem::new("Add Return Track").on_click(
                             move |_, _w, cx| {
                                 let _ = a_ret.update(cx, |this, cx| {
@@ -1040,18 +1192,55 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .child(
+                                .gap(px(4.0))
+                                .child(if let Some(input) = rename_input {
+                                    inline_rename_input(
+                                        ("arr-bus-rename-input", track_id.0),
+                                        input,
+                                        16.0,
+                                        11.0,
+                                        13.0,
+                                        false,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                } else {
                                     div()
-                                        .truncate()
+                                        .id(("arr-bus-name", track_id.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(16.0))
+                                        .flex()
+                                        .items_center()
                                         .text_size(px(11.0))
+                                        .line_height(px(13.0))
                                         .font_weight(if is_master {
                                             FontWeight::SEMIBOLD
                                         } else {
                                             FontWeight::MEDIUM
                                         })
                                         .text_color(rgb(p.text_primary))
-                                        .child(track.name.clone()),
-                                )
+                                        .when(!is_master, |el| {
+                                            el.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, window, cx| {
+                                                        if ev.click_count >= 2 {
+                                                            cx.stop_propagation();
+                                                            this.begin_rename_track(
+                                                                track_id,
+                                                                RenameLocation::Arrangement,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ),
+                                            )
+                                        })
+                                        .child(div().w_full().truncate().child(track.name.clone()))
+                                        .into_any_element()
+                                })
                                 .when(!is_master, |el| {
                                     el.child(
                                         div()
@@ -1086,9 +1275,13 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                                                 .width(18.0)
                                                 .height(14.0)
                                                 .on_click(cx.listener(
-                                                    move |this, _, _w, cx| {
+                                                    move |this, ev: &ClickEvent, _w, cx| {
                                                         cx.stop_propagation();
-                                                        this.toggle_solo(track_id, cx);
+                                                        this.toggle_solo(
+                                                            track_id,
+                                                            ev.modifiers().shift,
+                                                            cx,
+                                                        );
                                                     },
                                                 )),
                                             ),

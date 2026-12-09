@@ -123,7 +123,7 @@ pub(crate) fn instantiate(
     let entry = unsafe { PluginEntry::load(path) }
         .map_err(|e| format!("failed to load CLAP entry '{}': {e}", path.display()))?;
 
-    let host_info = HostInfo::new("Sonomori DAW", "Little Sound Devices", "", "0.1.0")
+    let host_info = HostInfo::new("DAW", "Little Sound Devices", "", "0.1.0")
         .map_err(|e| format!("failed to construct CLAP HostInfo: {e}"))?;
 
     let id_cstr = CString::new(plugin_id)

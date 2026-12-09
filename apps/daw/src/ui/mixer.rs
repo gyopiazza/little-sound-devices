@@ -10,14 +10,18 @@ use daw_core::{
 };
 use daw_ui::{PeakMeter, TogglePill, format_db, track_rgb};
 use gpui_kit::{
-    component::menu::{ContextMenuExt as _, PopupMenuItem},
+    component::{
+        input::InputState,
+        menu::{ContextMenuExt as _, PopupMenuItem},
+    },
     prelude::FluentBuilder,
     *,
 };
 
-use crate::app::{DawApp, RoutingMenuKind, RoutingMenuState};
+use crate::app::{DawApp, RenameLocation, RoutingMenuKind, RoutingMenuState};
 use crate::ui::widgets::{
-    PALETTE, append_track_plugin_submenus, pan_h_slider, send_h_slider, volume_v_fader,
+    PALETTE, append_track_plugin_submenus, inline_rename_input, pan_h_slider, send_h_slider,
+    volume_v_fader,
 };
 
 pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
@@ -39,9 +43,19 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         })
         .collect();
 
+    let renaming_mixer = app
+        .renaming_track
+        .as_ref()
+        .filter(|r| r.location == RenameLocation::Mixer)
+        .map(|r| (r.track_id, r.input.clone()));
+
     let mut track_strips = Vec::with_capacity(app.project.tracks.len());
     for (idx, track) in app.project.tracks.iter().enumerate() {
         let meter = app.meter_for(track.id);
+        let rename_input = renaming_mixer
+            .as_ref()
+            .filter(|(id, _)| *id == track.id)
+            .map(|(_, input)| input);
         track_strips.push(render_channel_strip(
             app,
             track,
@@ -50,6 +64,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
             show_io,
             meter,
             &return_labels,
+            rename_input,
             plugins,
             cx,
         ));
@@ -58,6 +73,10 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
     let mut return_strips = Vec::with_capacity(app.project.returns.len());
     for ret in &app.project.returns {
         let meter = app.meter_for(ret.id);
+        let rename_input = renaming_mixer
+            .as_ref()
+            .filter(|(id, _)| *id == ret.id)
+            .map(|(_, input)| input);
         return_strips.push(render_channel_strip(
             app,
             ret,
@@ -66,6 +85,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
             show_io,
             meter,
             &[],
+            rename_input,
             plugins,
             cx,
         ));
@@ -80,6 +100,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         show_io,
         master_meter,
         &[],
+        None,
         plugins,
         cx,
     );
@@ -91,6 +112,12 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         .flex()
         .flex_row()
         .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
+                this.clear_time_selection(cx);
+            }),
+        )
         // Left scrollable user track channel strips
         .child(
             div()
@@ -157,6 +184,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
     show_io: bool,
     meter: MeterLevel,
     return_labels: &[(TrackId, String)],
+    rename_input: Option<&Entity<InputState>>,
     plugins: &Arc<[PluginDescriptor]>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -194,15 +222,32 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _w, cx| {
-                this.select_track(track_id, cx);
+                this.clear_time_selection(cx);
+                this.select_track_in(track_id, RenameLocation::Mixer, cx);
             }),
         )
         .context_menu(move |menu, window, cx| {
+            let a_rename = app_weak.clone();
             let a1 = app_weak.clone();
             let a2 = app_weak.clone();
             let a3 = app_weak.clone();
             let a4 = app_weak.clone();
-            let mut m = menu
+            let mut m = menu;
+            if !is_master {
+                let rename_label = if is_return {
+                    "Rename Return Track"
+                } else {
+                    "Rename Track"
+                };
+                m = m
+                    .item(PopupMenuItem::new(rename_label).on_click(move |_, _w, cx| {
+                        let _ = a_rename.update(cx, |this, cx| {
+                            this.request_rename_track(track_id, RenameLocation::Mixer, cx);
+                        });
+                    }))
+                    .separator();
+            }
+            m = m
                 .item(PopupMenuItem::new("Add Audio Track").on_click(
                     move |_, _w, cx| {
                         let _ = a1.update(cx, |this, cx| this.add_track(TrackKind::Audio, cx));
@@ -247,6 +292,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                 .child(div().h(px(4.0)).w_full().bg(track_rgb(track.color)))
                 .child(
                     div()
+                        .id(("mixer-track-name", track_id.0))
                         .h(px(20.0))
                         .px(px(4.0))
                         .bg(if is_selected {
@@ -259,14 +305,43 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(
+                        .when(!is_master && rename_input.is_none(), |el| {
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    if ev.click_count >= 2 {
+                                        cx.stop_propagation();
+                                        this.begin_rename_track(
+                                            track_id,
+                                            RenameLocation::Mixer,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                        })
+                        .child(if let Some(input) = rename_input {
+                            inline_rename_input(
+                                ("mixer-rename-input", track_id.0),
+                                input,
+                                17.0,
+                                10.0,
+                                12.0,
+                                true,
+                                cx,
+                            )
+                            .into_any_element()
+                        } else {
                             div()
                                 .truncate()
                                 .text_size(px(10.0))
+                                .line_height(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.text_primary))
-                                .child(track.name.clone()),
-                        ),
+                                .child(track.name.clone())
+                                .into_any_element()
+                        }),
                 ),
         )
         // Routing & I/O section (Audio From / MIDI From, Monitor, Audio To / MIDI To)
@@ -390,9 +465,9 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                             .inactive_bg(p.mute_off)
                             .width(20.0)
                             .height(17.0)
-                            .on_click(cx.listener(move |this, _, _w, cx| {
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                                 cx.stop_propagation();
-                                this.toggle_solo(track_id, cx);
+                                this.toggle_solo(track_id, ev.modifiers().shift, cx);
                             })),
                     )
                     .when(!is_return, |el| {
@@ -402,9 +477,9 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                                 .inactive_bg(p.mute_off)
                                 .width(20.0)
                                 .height(17.0)
-                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                                     cx.stop_propagation();
-                                    this.toggle_armed(track_id, cx);
+                                    this.toggle_armed(track_id, ev.modifiers().shift, cx);
                                 })),
                         )
                     })
@@ -696,7 +771,8 @@ fn io_chooser<H: PluginHost + Send + Sync + 'static>(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                 cx.stop_propagation();
-                this.select_track(track_id, cx);
+                this.clear_time_selection(cx);
+                this.select_track_in(track_id, RenameLocation::Mixer, cx);
                 this.open_routing_dropdown(track_id, kind, ev.position, cx);
             }),
         )

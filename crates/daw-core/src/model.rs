@@ -576,6 +576,103 @@ impl Project {
         self.returns.iter_mut().find(|r| r.id == id)
     }
 
+    /// Rename an Audio, MIDI, or Return track. Returns `false` for Master, empty names,
+    /// unknown IDs, or when the trimmed name is unchanged.
+    pub fn rename_track(&mut self, id: TrackId, new_name: impl Into<String>) -> bool {
+        if id == Self::MASTER_ID {
+            return false;
+        }
+        let trimmed = new_name.into().trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(track) = self.track_mut(id) else {
+            return false;
+        };
+        if track.name == trimmed {
+            return false;
+        }
+        track.name = trimmed;
+        true
+    }
+
+    /// Toggle solo on a track or return track.
+    ///
+    /// - When `additive` is `false` (plain click), solo is exclusive: any other soloed tracks
+    ///   or returns are un-soloed so only `track_id` is soloed (clicking the sole soloed track
+    ///   again turns solo off).
+    /// - When `additive` is `true` (`Shift + Click`), toggles `track_id` without affecting others.
+    ///
+    /// Returns every `(TrackId, new_soloed)` whose state changed.
+    pub fn toggle_solo(&mut self, track_id: TrackId, additive: bool) -> Vec<(TrackId, bool)> {
+        if track_id == Self::MASTER_ID || self.track(track_id).is_none() {
+            return Vec::new();
+        }
+        if additive {
+            if let Some(t) = self.track_mut(track_id) {
+                t.soloed = !t.soloed;
+                return vec![(track_id, t.soloed)];
+            }
+            return Vec::new();
+        }
+
+        let target_was_soloed = self.track(track_id).is_some_and(|t| t.soloed);
+        let any_other_soloed = self
+            .tracks
+            .iter()
+            .chain(self.returns.iter())
+            .any(|t| t.id != track_id && t.soloed);
+        let new_target = !target_was_soloed || any_other_soloed;
+
+        let mut changes = Vec::new();
+        for t in self.tracks.iter_mut().chain(self.returns.iter_mut()) {
+            let desired = if t.id == track_id { new_target } else { false };
+            if t.soloed != desired {
+                t.soloed = desired;
+                changes.push((t.id, desired));
+            }
+        }
+        changes
+    }
+
+    /// Toggle record-arm on a user track (Audio or MIDI).
+    ///
+    /// - When `additive` is `false` (plain click), arm is exclusive: any other armed tracks
+    ///   are disarmed so only `track_id` is armed (clicking the sole armed track again disarms it).
+    /// - When `additive` is `true` (`Shift + Click`), toggles `track_id` without affecting others.
+    ///
+    /// Returns every `(TrackId, new_armed)` whose state changed.
+    pub fn toggle_armed(&mut self, track_id: TrackId, additive: bool) -> Vec<(TrackId, bool)> {
+        if !self.tracks.iter().any(|t| t.id == track_id) {
+            return Vec::new();
+        }
+        if additive {
+            if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
+                t.armed = !t.armed;
+                return vec![(track_id, t.armed)];
+            }
+            return Vec::new();
+        }
+
+        let target_was_armed = self
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .is_some_and(|t| t.armed);
+        let any_other_armed = self.tracks.iter().any(|t| t.id != track_id && t.armed);
+        let new_target = !target_was_armed || any_other_armed;
+
+        let mut changes = Vec::new();
+        for t in &mut self.tracks {
+            let desired = if t.id == track_id { new_target } else { false };
+            if t.armed != desired {
+                t.armed = desired;
+                changes.push((t.id, desired));
+            }
+        }
+        changes
+    }
+
     pub fn add_clip(
         &mut self,
         track_id: TrackId,
@@ -1424,5 +1521,71 @@ mod tests {
         assert!((p.tracks[1].clips[0].length_beats - 1.0).abs() < 1e-6);
         assert!((p.tracks[1].clips[1].start_beat - 3.0).abs() < 1e-6);
         assert!((p.tracks[1].clips[1].length_beats - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exclusive_and_shift_additive_solo_and_arm() {
+        let mut p = Project::new_default(48_000);
+        let t1 = p.tracks[0].id;
+        let t2 = p.tracks[1].id;
+        let r1 = p.returns[0].id;
+
+        // Exclusive solo toggles single track on and off.
+        let ch = p.toggle_solo(t1, false);
+        assert_eq!(ch, vec![(t1, true)]);
+        assert!(p.track(t1).unwrap().soloed);
+
+        // Clicking another track without Shift un-solos t1 and solos t2.
+        let ch = p.toggle_solo(t2, false);
+        assert_eq!(ch, vec![(t1, false), (t2, true)]);
+        assert!(!p.track(t1).unwrap().soloed);
+        assert!(p.track(t2).unwrap().soloed);
+
+        // Shift+Click adds t1 and r1 to solo group.
+        assert_eq!(p.toggle_solo(t1, true), vec![(t1, true)]);
+        assert_eq!(p.toggle_solo(r1, true), vec![(r1, true)]);
+        assert!(p.track(t1).unwrap().soloed);
+        assert!(p.track(t2).unwrap().soloed);
+        assert!(p.track(r1).unwrap().soloed);
+
+        // Plain click on t2 isolates t2 exclusively.
+        let ch = p.toggle_solo(t2, false);
+        assert_eq!(ch, vec![(t1, false), (r1, false)]);
+        assert!(p.track(t2).unwrap().soloed);
+        assert!(!p.track(t1).unwrap().soloed);
+        assert!(!p.track(r1).unwrap().soloed);
+
+        // Plain click on the sole soloed track turns solo off.
+        assert_eq!(p.toggle_solo(t2, false), vec![(t2, false)]);
+        assert!(!p.track(t2).unwrap().soloed);
+
+        // Exclusive arm + Shift+Click multi-arm on user tracks only.
+        assert_eq!(p.toggle_armed(t1, false), vec![(t1, true)]);
+        assert_eq!(p.toggle_armed(t2, false), vec![(t1, false), (t2, true)]);
+        assert_eq!(p.toggle_armed(t1, true), vec![(t1, true)]);
+        assert!(p.track(t1).unwrap().armed && p.track(t2).unwrap().armed);
+        assert_eq!(p.toggle_armed(t1, false), vec![(t2, false)]);
+        assert!(p.track(t1).unwrap().armed && !p.track(t2).unwrap().armed);
+        assert_eq!(p.toggle_armed(t1, false), vec![(t1, false)]);
+        assert!(p.toggle_armed(r1, false).is_empty());
+        assert!(p.toggle_armed(Project::MASTER_ID, false).is_empty());
+    }
+
+    #[test]
+    fn rename_track_works_for_tracks_and_returns_but_not_master_or_empty() {
+        let mut p = Project::new_default(48_000);
+        let t1 = p.tracks[0].id;
+        let r1 = p.returns[0].id;
+
+        assert!(p.rename_track(t1, "  Lead Synth  "));
+        assert_eq!(p.track(t1).unwrap().name, "Lead Synth");
+        assert!(!p.rename_track(t1, "Lead Synth")); // unchanged
+        assert!(!p.rename_track(t1, "   ")); // empty
+
+        assert!(p.rename_track(r1, "A Hall"));
+        assert_eq!(p.track(r1).unwrap().name, "A Hall");
+
+        assert!(!p.rename_track(Project::MASTER_ID, "Main Out"));
+        assert_eq!(p.master.name, "Master");
     }
 }

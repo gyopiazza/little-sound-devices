@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use actions::{
     CopySelection, DeleteSelection, JoinClips, NewSong, OpenSettings, OpenSong, PasteSelection,
-    Redo, RequestQuit, SaveSong, SaveSongAs, SplitClip, StopAndRewind, TogglePlay, Undo,
-    setup_menus_and_keybindings,
+    Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs, SplitClip, StopAndRewind, TogglePlay,
+    Undo, setup_menus_and_keybindings,
 };
 use app::DawApp;
 use daw_host::{RackPluginHost, install_ctrl_c_handler, run_scanner_cli};
@@ -43,7 +43,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.0), px(560.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Sonomori DAW — Untitled Set".into()),
+                    title: Some("DAW — Untitled Set".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -86,6 +86,7 @@ fn main() {
             bind_app_action!(DeleteSelection, |app, cx| app.delete_selection(cx));
             bind_app_action!(SplitClip, |app, cx| app.split_at_selection(cx));
             bind_app_action!(JoinClips, |app, cx| app.join_selection(cx));
+            bind_app_action!(RenameTrack, |app, cx| app.request_rename_selected_track(cx));
             bind_app_action!(TogglePlay, |app, cx| app.toggle_play(cx));
             bind_app_action!(StopAndRewind, |app, cx| app.stop_and_rewind(cx));
 

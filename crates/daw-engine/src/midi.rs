@@ -26,7 +26,7 @@ pub struct OutgoingMidiEvent {
 
 /// Enumerate available system MIDI input port names.
 pub fn list_midi_input_ports() -> Vec<String> {
-    let Ok(midi_in) = MidiInput::new("sonomori-daw-probe-in") else {
+    let Ok(midi_in) = MidiInput::new("daw-probe-in") else {
         return Vec::new();
     };
     midi_in
@@ -38,7 +38,7 @@ pub fn list_midi_input_ports() -> Vec<String> {
 
 /// Enumerate available system MIDI output port names.
 pub fn list_midi_output_ports() -> Vec<String> {
-    let Ok(midi_out) = MidiOutput::new("sonomori-daw-probe-out") else {
+    let Ok(midi_out) = MidiOutput::new("daw-probe-out") else {
         return Vec::new();
     };
     midi_out
@@ -148,7 +148,7 @@ impl MidiRuntime {
             if !cfg.is_input_enabled(name) {
                 continue;
             }
-            let Ok(mut midi_in) = MidiInput::new("sonomori-daw-in") else {
+            let Ok(mut midi_in) = MidiInput::new("daw-in") else {
                 break;
             };
             midi_in.ignore(Ignore::SysexAndTime);
@@ -159,7 +159,7 @@ impl MidiRuntime {
             let tx = Arc::clone(&self.midi_in_tx);
             if let Ok(conn) = midi_in.connect(
                 port,
-                &format!("sonomori-in-{port_idx}"),
+                &format!("daw-in-{port_idx}"),
                 move |_stamp, msg, _| {
                     if let Some(event) = parse_raw_midi(msg) {
                         let _ = tx.lock().push(IncomingMidiEvent { port_idx, event });
@@ -177,10 +177,10 @@ impl MidiRuntime {
                 self.output_conns.push(None);
                 continue;
             }
-            let conn = MidiOutput::new("sonomori-daw-out").ok().and_then(|midi_out| {
+            let conn = MidiOutput::new("daw-out").ok().and_then(|midi_out| {
                 let ports = midi_out.ports();
                 let port = ports.get(port_idx)?;
-                midi_out.connect(port, &format!("sonomori-out-{port_idx}")).ok()
+                midi_out.connect(port, &format!("daw-out-{port_idx}")).ok()
             });
             self.output_conns.push(conn);
         }

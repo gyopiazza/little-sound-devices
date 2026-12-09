@@ -57,8 +57,9 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev: &MouseDownEvent, _w, _cx| {
+                cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
                     this.active_panel = ActivePanel::ClipDetail;
+                    this.clear_time_selection(cx);
                 }),
             )
             .child(

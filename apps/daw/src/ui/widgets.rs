@@ -4,7 +4,13 @@ use daw_core::{PluginDescriptor, PluginHost, TrackId};
 use daw_ui::{
     HorizontalSlider, StudioPalette, VerticalFader, append_plugin_submenus, format_db, format_pan,
 };
-use gpui_kit::{component::menu::PopupMenu, *};
+use gpui_kit::{
+    component::{
+        input::{Escape as InputEscape, Input, InputState},
+        menu::PopupMenu,
+    },
+    *,
+};
 
 use crate::app::{DawApp, DragState};
 
@@ -115,6 +121,58 @@ pub fn pan_h_slider<H: PluginHost + Send + Sync + 'static>(
                 start_x: ev.position.x,
             });
         }))
+}
+
+/// Compact inline text input for in-place track/return renaming (used in Arrangement & Mixer).
+pub fn inline_rename_input<H: PluginHost + Send + Sync + 'static>(
+    id: impl Into<ElementId>,
+    input: &Entity<InputState>,
+    height: f32,
+    font_size: f32,
+    line_height: f32,
+    centered: bool,
+    cx: &mut Context<DawApp<H>>,
+) -> Stateful<Div> {
+    let p = PALETTE;
+    let pad_x = 2.0;
+    let mut field = Input::new(input)
+        .appearance(false)
+        .w_full()
+        .px(px(pad_x))
+        .py(px(0.0))
+        .text_size(px(font_size))
+        .line_height(px(line_height))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(p.text_primary))
+        .bg(rgb(p.bg_dark))
+        .border_1()
+        .border_color(rgb(p.accent))
+        .rounded(px(2.0));
+    if centered {
+        field = field.text_center();
+    }
+    // `Input::h` only applies to multi-line inputs and shadows `Styled::h`, so call
+    // `Styled::h` explicitly to override `Input`'s default single-line `.input_h(...)`.
+    field = Styled::h(field, px(height));
+
+    let mut container = div()
+        .id(id)
+        .flex_1()
+        .min_w(px(24.0))
+        .h(px(height))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+            this.cancel_rename_track(window, cx);
+        }))
+        .child(field);
+    // For left-aligned labels, pull the input left by border (1px) + horizontal
+    // padding so the text stays at the exact same X coordinate when editing begins.
+    if !centered {
+        container = container.ml(px(-(pad_x + 1.0)));
+    }
+    container
 }
 
 /// Append plugin submenus from `daw_ui` wired to `DawApp::insert_plugin`.

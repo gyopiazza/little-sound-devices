@@ -1,5 +1,5 @@
 //! Root `DawApp<H>` entity: coordinates `Project` state, global `UndoHistory`,
-//! persistent `DawSettings`, `.sonomori` save/load, lock-free `AudioEngine`,
+//! persistent `DawSettings`, `.daw` save/load, lock-free `AudioEngine`,
 //! generic `PluginHost` scanning/hosting, vsync-locked smooth playback animation
 //! (0% idle CPU when stopped), keyboard shortcuts, and smooth drag interactions.
 
@@ -21,7 +21,10 @@ use daw_engine::{AudioEngine, is_audio_file, is_midi_file, load_audio_file, load
 use daw_host::SpacebarMonitor;
 use daw_ui::{PanSession, PlayheadClock, ScrollResult, StudioPalette, TimelineViewport};
 use gpui_kit::{
-    component::resizable::{resizable_panel, v_resizable},
+    component::{
+        input::{Escape as InputEscape, InputEvent, InputState},
+        resizable::{resizable_panel, v_resizable},
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -42,6 +45,21 @@ use crate::ui::{
 pub enum ActivePanel {
     Arrangement,
     ClipDetail,
+}
+
+/// Which panel hosts an active in-place track/return rename editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameLocation {
+    Arrangement,
+    Mixer,
+}
+
+/// Active in-place rename editor state for an Audio, MIDI, or Return track.
+pub struct TrackRenameState {
+    pub track_id: TrackId,
+    pub location: RenameLocation,
+    pub input: Entity<InputState>,
+    _subscription: Subscription,
 }
 
 /// Active tab inside the Settings modal.
@@ -291,6 +309,9 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub drag_marquee_orig_notes: BTreeSet<usize>,
     pub status_message: Option<String>,
     pub drag_state: Option<DragState>,
+    pub last_rename_location: RenameLocation,
+    pending_rename: Option<(TrackId, RenameLocation)>,
+    pub renaming_track: Option<TrackRenameState>,
     next_frame_scheduled: bool,
     scrub_autoscroll_scheduled: bool,
     last_playback_frame: Instant,
@@ -398,6 +419,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             drag_marquee_orig_notes: BTreeSet::new(),
             status_message,
             drag_state: None,
+            last_rename_location: RenameLocation::Arrangement,
+            pending_rename: None,
+            renaming_track: None,
             next_frame_scheduled: false,
             scrub_autoscroll_scheduled: false,
             last_playback_frame: Instant::now(),
@@ -412,7 +436,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     fn compute_window_title(&self) -> String {
         let dirty = if self.history.is_dirty() { " •" } else { "" };
-        format!("Sonomori DAW — {}{}", self.project.name, dirty)
+        format!("DAW — {}{}", self.project.name, dirty)
     }
 
     fn sync_window_title(&mut self, window: &mut Window) {
@@ -541,6 +565,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.selected_clips.insert(sel);
         }
         self.time_selection = None;
+        self.renaming_track = None;
+        self.pending_rename = None;
         self.sync_engine();
 
         // Instantiate any devices present in the restored project that aren't live yet,
@@ -783,6 +809,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         } else {
             self.pending_unsaved_action = Some(PendingUnsavedAction::Quit);
             self.sync_window_title(window);
+
+        if let Some((track_id, location)) = self.pending_rename.take() {
+            self.begin_rename_track(track_id, location, window, cx);
+        }
             cx.notify();
             false
         }
@@ -840,6 +870,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn save_project(&mut self, cx: &mut Context<Self>) {
+        self.commit_rename_track_without_window(cx);
         if let Some(path) = self.project_path.clone() {
             self.write_project_to_path(path, cx);
         } else {
@@ -848,6 +879,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn save_project_as(&mut self, cx: &mut Context<Self>) {
+        self.commit_rename_track_without_window(cx);
         self.save_project_as_then(None, cx);
     }
 
@@ -862,7 +894,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .background_executor()
                 .spawn(async move {
                     rfd::FileDialog::new()
-                        .add_filter("Sonomori Song", &[PROJECT_FILE_EXTENSION])
+                        .add_filter("DAW Song", &[PROJECT_FILE_EXTENSION])
                         .set_file_name(&suggested)
                         .save_file()
                 })
@@ -941,6 +973,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.selected_note_indices.clear();
         self.selected_clips.clear();
         self.time_selection = None;
+        self.renaming_track = None;
+        self.pending_rename = None;
         self.arrangement_view.scroll_x = 0.0;
         self.detail_view.scroll_x = 0.0;
         self.transport.bpm = self.project.bpm;
@@ -955,7 +989,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .background_executor()
                 .spawn(async move {
                     let path = rfd::FileDialog::new()
-                        .add_filter("Sonomori Song", &[PROJECT_FILE_EXTENSION])
+                        .add_filter("DAW Song", &[PROJECT_FILE_EXTENSION])
                         .pick_file()?;
                     let res = ProjectFile::load_from_path(&path)
                         .map(|pf| pf.into_project(load_audio_file));
@@ -1002,6 +1036,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     // -------------------------------------------------------------------------
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.commit_rename_track_without_window(cx);
         self.audio_devices = AudioEngine::list_output_devices();
         self.audio_input_devices = AudioEngine::list_input_devices();
         self.midi_input_ports = AudioEngine::list_midi_input_ports();
@@ -1663,6 +1698,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         };
         if panel == ActivePanel::Arrangement {
+            self.last_rename_location = RenameLocation::Arrangement;
             self.selected_clips.clear();
             // Select the clip under the click (if any) in Clip Detail so its waveform/piano roll stays synced.
             if let Some(clip_id) = self.project.track(track_id).and_then(|t| {
@@ -2504,6 +2540,161 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    pub fn select_track_in(
+        &mut self,
+        track_id: TrackId,
+        location: RenameLocation,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_rename_location = location;
+        self.select_track(track_id, cx);
+    }
+
+    /// Hide any active thin highlight line / time-range selection.
+    pub fn clear_time_selection(&mut self, cx: &mut Context<Self>) {
+        if self.time_selection.is_some() {
+            self.time_selection = None;
+            cx.notify();
+        }
+    }
+
+    /// Request in-place rename for the currently selected track (or return track).
+    /// Safe to invoke from global keybindings / native menu bar without re-borrowing `Window`.
+    pub fn request_rename_selected_track(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        let track_id = self.project.selected_track;
+        let location = self.last_rename_location;
+        self.request_rename_track(track_id, location, cx);
+    }
+
+    /// Queue an in-place rename for `track_id` at `location`, materialized on the next render frame.
+    pub fn request_rename_track(
+        &mut self,
+        track_id: TrackId,
+        location: RenameLocation,
+        cx: &mut Context<Self>,
+    ) {
+        if track_id == Project::MASTER_ID || self.project.track(track_id).is_none() {
+            return;
+        }
+        self.last_rename_location = location;
+        self.project.selected_track = track_id;
+        self.pending_rename = Some((track_id, location));
+        cx.notify();
+    }
+
+    /// Start in-place renaming of an Audio, MIDI, or Return track immediately using `window`.
+    pub fn begin_rename_track(
+        &mut self,
+        track_id: TrackId,
+        location: RenameLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if track_id == Project::MASTER_ID {
+            return;
+        }
+        let Some(current_name) = self.project.track(track_id).map(|t| t.name.clone()) else {
+            return;
+        };
+
+        if let Some(existing) = &self.renaming_track {
+            if existing.track_id == track_id && existing.location == location {
+                existing.input.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                });
+                return;
+            }
+        }
+        if self.renaming_track.is_some() {
+            self.commit_rename_track_without_window(cx);
+        }
+
+        self.open_routing_menu = None;
+        self.last_rename_location = location;
+        self.project.selected_track = track_id;
+        match location {
+            RenameLocation::Arrangement => self.scroll_arrangement_to_track(track_id),
+            RenameLocation::Mixer => self.scroll_mixer_to_track(track_id),
+        }
+
+        let input = cx.new(|cx| InputState::new(window, cx));
+        input.update(cx, |state, cx| {
+            state.set_value(current_name, window, cx);
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.commit_rename_track(window, cx);
+                }
+                InputEvent::Change | InputEvent::Focus => {}
+            },
+        );
+
+        self.renaming_track = Some(TrackRenameState {
+            track_id,
+            location,
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Commit the active in-place rename (if any) and restore focus to the DAW workspace.
+    pub fn commit_rename_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.renaming_track.take() else {
+            return;
+        };
+        let raw = state.input.read(cx).value().to_string();
+        self.apply_track_rename(state.track_id, raw, cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn commit_rename_track_without_window(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.renaming_track.take() else {
+            return;
+        };
+        let raw = state.input.read(cx).value().to_string();
+        self.apply_track_rename(state.track_id, raw, cx);
+    }
+
+    /// Cancel the active in-place rename without modifying the track name.
+    pub fn cancel_rename_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_track.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn apply_track_rename(
+        &mut self,
+        track_id: TrackId,
+        new_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.project.clone();
+        if self.project.rename_track(track_id, new_name) {
+            let focus = FocusTarget::Track { track_id };
+            self.record_undo(
+                "Rename Track",
+                before,
+                focus.clone(),
+                focus,
+                HashMap::new(),
+                HashMap::new(),
+            );
+            cx.notify();
+        }
+    }
+
     pub fn add_track(&mut self, kind: TrackKind, cx: &mut Context<Self>) {
         let before = self.project.clone();
         let prev_track = self.project.selected_track;
@@ -2525,6 +2716,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     pub fn delete_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
         if track_id == Project::MASTER_ID {
             return;
+        }
+        if self
+            .renaming_track
+            .as_ref()
+            .is_some_and(|r| r.track_id == track_id)
+        {
+            self.renaming_track = None;
+        }
+        if self.pending_rename.is_some_and(|(id, _)| id == track_id) {
+            self.pending_rename = None;
         }
         let before = self.project.clone();
         let device_ids: Vec<DeviceId> = self
@@ -2641,46 +2842,56 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    pub fn toggle_solo(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+    pub fn toggle_solo(&mut self, track_id: TrackId, additive: bool, cx: &mut Context<Self>) {
         let before = self.project.clone();
-        if let Some(track) = self.project.track_mut(track_id) {
-            track.soloed = !track.soloed;
-            let soloed = track.soloed;
-            if let Some(ref mut eng) = self.engine {
-                eng.send(EngineCommand::SetSolo { track_id, soloed });
-            }
-            let focus = FocusTarget::Track { track_id };
-            self.record_undo(
-                "Toggle Solo",
-                before,
-                focus.clone(),
-                focus,
-                HashMap::new(),
-                HashMap::new(),
-            );
-            cx.notify();
+        let changes = self.project.toggle_solo(track_id, additive);
+        if changes.is_empty() {
+            return;
         }
+        if let Some(ref mut eng) = self.engine {
+            for (tid, soloed) in changes {
+                eng.send(EngineCommand::SetSolo {
+                    track_id: tid,
+                    soloed,
+                });
+            }
+        }
+        let focus = FocusTarget::Track { track_id };
+        self.record_undo(
+            "Toggle Solo",
+            before,
+            focus.clone(),
+            focus,
+            HashMap::new(),
+            HashMap::new(),
+        );
+        cx.notify();
     }
 
-    pub fn toggle_armed(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+    pub fn toggle_armed(&mut self, track_id: TrackId, additive: bool, cx: &mut Context<Self>) {
         let before = self.project.clone();
-        if let Some(track) = self.project.track_mut(track_id) {
-            track.armed = !track.armed;
-            let armed = track.armed;
-            if let Some(ref mut eng) = self.engine {
-                eng.send(EngineCommand::SetArmed { track_id, armed });
-            }
-            let focus = FocusTarget::Track { track_id };
-            self.record_undo(
-                "Toggle Record Arm",
-                before,
-                focus.clone(),
-                focus,
-                HashMap::new(),
-                HashMap::new(),
-            );
-            cx.notify();
+        let changes = self.project.toggle_armed(track_id, additive);
+        if changes.is_empty() {
+            return;
         }
+        if let Some(ref mut eng) = self.engine {
+            for (tid, armed) in changes {
+                eng.send(EngineCommand::SetArmed {
+                    track_id: tid,
+                    armed,
+                });
+            }
+        }
+        let focus = FocusTarget::Track { track_id };
+        self.record_undo(
+            "Toggle Record Arm",
+            before,
+            focus.clone(),
+            focus,
+            HashMap::new(),
+            HashMap::new(),
+        );
+        cx.notify();
     }
 
     pub fn set_monitor_mode(
@@ -4103,6 +4314,10 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_window_title(window);
 
+        if let Some((track_id, location)) = self.pending_rename.take() {
+            self.begin_rename_track(track_id, location, window, cx);
+        }
+
         if self.transport.is_playing {
             if let Some(ref mut eng) = self.engine {
                 eng.drain_retired();
@@ -4129,6 +4344,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
 
         div()
             .id("daw-root")
+            .key_context("Daw")
             .relative()
             .track_focus(&self.focus_handle)
             .size_full()
@@ -4136,6 +4352,9 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                this.cancel_rename_track(window, cx);
+            }))
             // Window-level pointer capture while any drag is active (keeps playhead scrubbing,
             // faders, marquee, and piano licks working even when cursor leaves the app window).
             .when(has_active_drag, |el| {
@@ -4171,23 +4390,35 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     .inset_0(),
                 )
             })
-            // Escape closes modals; +/= and -: zoom active panel
-            // (Space, Backspace/Delete, Cmd/Ctrl+C/V/E/J/Z/Y/Q/N/O/S/, are handled via actions.rs)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+            // Escape cancels rename / closes modals / hides time selection; +/= and -: zoom active panel
+            // (Space, Backspace/Delete, Cmd/Ctrl+C/V/E/J/R/Z/Y/Q/N/O/S/, are handled via actions.rs)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        if this.open_routing_menu.is_some() {
+                        if this.renaming_track.is_some() {
+                            this.cancel_rename_track(window, cx);
+                        } else if this.open_routing_menu.is_some() {
                             this.close_routing_dropdown(cx);
                         } else if this.pending_unsaved_action.is_some() {
                             this.cancel_pending_unsaved_action(cx);
                         } else if this.settings_open {
                             this.close_settings(cx);
+                        } else if this.time_selection.is_some() {
+                            this.clear_time_selection(cx);
                         }
                     }
-                    "+" | "=" if !this.settings_open && this.pending_unsaved_action.is_none() => {
+                    "+" | "="
+                        if this.renaming_track.is_none()
+                            && !this.settings_open
+                            && this.pending_unsaved_action.is_none() =>
+                    {
                         this.zoom_panel_selection(this.active_panel, 1.25, cx);
                     }
-                    "-" | "_" if !this.settings_open && this.pending_unsaved_action.is_none() => {
+                    "-" | "_"
+                        if this.renaming_track.is_none()
+                            && !this.settings_open
+                            && this.pending_unsaved_action.is_none() =>
+                    {
                         this.zoom_panel_selection(this.active_panel, 1.0 / 1.25, cx);
                     }
                     _ => {}

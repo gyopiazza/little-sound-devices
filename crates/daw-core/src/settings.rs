@@ -14,7 +14,7 @@ pub const STANDARD_BUFFER_SIZES: &[u32] = &[64, 128, 256, 512, 1024, 2048];
 /// Standard sample rates offered in the Audio Settings UI (in Hz).
 pub const STANDARD_SAMPLE_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000];
 
-/// Root persistent settings for Sonomori DAW.
+/// Root persistent settings for DAW.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DawSettings {
     #[serde(default)]
@@ -36,15 +36,21 @@ impl Default for DawSettings {
 }
 
 impl DawSettings {
-    /// OS-standard config file path (`<config_dir>/sonomori-daw/settings.json`).
+    /// OS-standard config file path (`<config_dir>/daw/settings.json`).
     pub fn default_config_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("daw").join("settings.json"))
+    }
+
+    /// Legacy config path (`<config_dir>/sonomori-daw/settings.json`) used as a read fallback.
+    fn legacy_config_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("sonomori-daw").join("settings.json"))
     }
 
-    /// Load settings from disk, falling back cleanly to OS defaults if absent or unreadable.
+    /// Load settings from disk, falling back cleanly to legacy path or OS defaults if absent.
     pub fn load_default() -> Self {
         Self::default_config_path()
             .and_then(|p| Self::load_from(&p).ok())
+            .or_else(|| Self::legacy_config_path().and_then(|p| Self::load_from(&p).ok()))
             .unwrap_or_default()
     }
 
