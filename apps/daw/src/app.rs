@@ -15,11 +15,15 @@ use daw_core::{
     FocusTarget, MeterLevel, MeterSnapshot, MidiClip, MidiEventKind, MidiNote, MonitorMode,
     PROJECT_FILE_EXTENSION, PluginDescriptor, PluginHost, PluginInstance as _, Project,
     ProjectFile, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
-    beats_to_samples, default_plugin_scan_config, is_plugin_path, samples_to_beats,
+    beats_to_samples, default_plugin_scan_config, is_plugin_path, nudge_beat_snapped,
+    samples_to_beats,
 };
 use daw_engine::{AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file};
 use daw_host::SpacebarMonitor;
-use daw_ui::{PanSession, PlayheadClock, ScrollResult, StudioPalette, TimelineViewport};
+use daw_ui::{
+    PanSession, PlayheadClock, ScrollResult, StudioPalette, TimelineViewport,
+    edge_autoscroll_velocity,
+};
 use gpui_kit::{
     component::{
         input::{Escape as InputEscape, InputEvent, InputState},
@@ -191,6 +195,20 @@ pub enum DragState {
         clip_id: ClipId,
         start_beat: f64,
         start_x: Pixels,
+        start_scroll_x: f32,
+        current_x: Pixels,
+        has_dragged: bool,
+    },
+    MarqueeSelectClips {
+        start_content_x: f32,
+        start_content_y: f32,
+        start_window_x: Pixels,
+        start_window_y: Pixels,
+        current_window_x: Pixels,
+        current_window_y: Pixels,
+        anchor_track_id: Option<TrackId>,
+        additive: bool,
+        has_dragged: bool,
     },
     ResizeClipRight {
         track_id: TrackId,
@@ -331,6 +349,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub piano_roll_draw_mode: bool,
     pub selected_clips: BTreeSet<(TrackId, ClipId)>,
     pub drag_orig_clips: Vec<(TrackId, ClipId, f64)>,
+    pub drag_marquee_orig_clips: BTreeSet<(TrackId, ClipId)>,
     pub time_selection: Option<TimeSelection>,
     pub clipboard: Option<DawClipboard>,
     pub selected_note_indices: BTreeSet<usize>,
@@ -343,6 +362,8 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub renaming_track: Option<TrackRenameState>,
     next_frame_scheduled: bool,
     scrub_autoscroll_scheduled: bool,
+    drag_autoscroll_scheduled: bool,
+    pub last_drag_autoscroll: Instant,
     last_playback_frame: Instant,
     last_window_title: String,
     _spacebar_monitor: Option<SpacebarMonitor>,
@@ -441,6 +462,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             piano_roll_draw_mode: false,
             selected_clips: BTreeSet::new(),
             drag_orig_clips: Vec::new(),
+            drag_marquee_orig_clips: BTreeSet::new(),
             time_selection: None,
             clipboard: None,
             selected_note_indices: BTreeSet::new(),
@@ -453,6 +475,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             renaming_track: None,
             next_frame_scheduled: false,
             scrub_autoscroll_scheduled: false,
+            drag_autoscroll_scheduled: false,
+            last_drag_autoscroll: Instant::now(),
             last_playback_frame: Instant::now(),
             last_window_title: String::new(),
             _spacebar_monitor: spacebar_monitor,
@@ -1453,6 +1477,294 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         });
     }
 
+    /// Current vertical scroll distance (in positive pixels) of the Arrangement tracks viewport.
+    #[inline]
+    pub fn arrangement_scroll_y(&self) -> f32 {
+        (-f32::from(self.arrangement_view.vscroll.offset().y)).max(0.0)
+    }
+
+    /// Begin a marquee selection drag in the Arrangement tracks panel.
+    pub fn start_marquee_select_clips(
+        &mut self,
+        anchor_track_id: Option<TrackId>,
+        pos: Point<Pixels>,
+        additive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_panel = ActivePanel::Arrangement;
+        if additive {
+            self.drag_marquee_orig_clips = self.selected_clips.clone();
+        } else {
+            self.drag_marquee_orig_clips.clear();
+        }
+        let tracks_b = self.arrangement_tracks_bounds.get();
+        let start_content_x =
+            (self.arrangement_view.local_x(pos.x) + self.arrangement_view.scroll_x).max(0.0);
+        let start_content_y =
+            (f32::from(pos.y - tracks_b.origin.y) + self.arrangement_scroll_y()).max(0.0);
+        self.last_drag_autoscroll = Instant::now();
+        self.drag_state = Some(DragState::MarqueeSelectClips {
+            start_content_x,
+            start_content_y,
+            start_window_x: pos.x,
+            start_window_y: pos.y,
+            current_window_x: pos.x,
+            current_window_y: pos.y,
+            anchor_track_id,
+            additive,
+            has_dragged: false,
+        });
+        cx.notify();
+    }
+
+    /// Apply a horizontal clip drag update using content-space delta (including any auto-scroll).
+    fn apply_move_clip(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        start_beat: f64,
+        start_x: Pixels,
+        start_scroll_x: f32,
+        current_x: Pixels,
+    ) -> bool {
+        let dx = f32::from(current_x - start_x) + (self.arrangement_view.scroll_x - start_scroll_x);
+        let snap = self.arrangement_snap_beats.max(0.125);
+        let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
+        let snapped_anchor = (((start_beat + delta_beats) / snap).round() * snap).max(0.0);
+        let beat_shift = snapped_anchor - start_beat;
+
+        let mut updated = false;
+        if self.drag_orig_clips.len() > 1 {
+            // Clamp shift so the earliest selected clip never moves below beat 0.
+            let min_orig = self
+                .drag_orig_clips
+                .iter()
+                .map(|&(_, _, s)| s)
+                .fold(f64::INFINITY, f64::min);
+            let clamped_shift = if min_orig + beat_shift < 0.0 {
+                -min_orig
+            } else {
+                beat_shift
+            };
+            for &(tid, cid, orig_s) in &self.drag_orig_clips {
+                if self
+                    .project
+                    .move_clip(tid, cid, (orig_s + clamped_shift).max(0.0))
+                {
+                    updated = true;
+                }
+            }
+        } else if self.project.move_clip(track_id, clip_id, snapped_anchor) {
+            updated = true;
+        }
+        updated
+    }
+
+    /// Hit-test all arrangement clips against the active marquee rectangle in content space.
+    fn apply_marquee_select_clips(
+        &mut self,
+        start_content_x: f32,
+        start_content_y: f32,
+        current_window_x: Pixels,
+        current_window_y: Pixels,
+        additive: bool,
+    ) {
+        let tracks_b = self.arrangement_tracks_bounds.get();
+        let ppb = self.arrangement_view.px_per_beat.max(1.0);
+        let scroll_x = self.arrangement_view.scroll_x;
+        let scroll_y = self.arrangement_scroll_y();
+        let cur_cx = (self.arrangement_view.local_x(current_window_x) + scroll_x).max(0.0);
+        let cur_cy = (f32::from(current_window_y - tracks_b.origin.y) + scroll_y).max(0.0);
+
+        let beat_min = (start_content_x.min(cur_cx) / ppb).max(0.0) as f64;
+        let beat_max = (start_content_x.max(cur_cx) / ppb).max(0.0) as f64;
+        let y_min = start_content_y.min(cur_cy);
+        let y_max = start_content_y.max(cur_cy);
+
+        self.selected_clips = if additive {
+            self.drag_marquee_orig_clips.clone()
+        } else {
+            BTreeSet::new()
+        };
+
+        for (track_idx, track) in self.project.tracks.iter().enumerate() {
+            let row_top = (track_idx as f32) * TRACK_ROW_H;
+            let row_bot = row_top + TRACK_ROW_H;
+            if row_bot <= y_min || row_top >= y_max {
+                continue;
+            }
+            for clip in &track.clips {
+                let clip_end = clip.start_beat + clip.length_beats;
+                if clip_end > beat_min && clip.start_beat < beat_max {
+                    self.selected_clips.insert((track.id, clip.id));
+                }
+            }
+        }
+
+        if let Some(cur_sel) = self.project.selected_clip {
+            if !self.selected_clips.contains(&cur_sel) {
+                self.project.selected_clip = self.selected_clips.iter().next().copied();
+            }
+        } else {
+            self.project.selected_clip = self.selected_clips.iter().next().copied();
+        }
+        if let Some((tid, _)) = self.project.selected_clip {
+            self.project.selected_track = tid;
+        }
+        self.time_selection = None;
+        self.selected_note_indices.clear();
+    }
+
+    /// Auto-scroll the Arrangement viewport while dragging clips or making a marquee selection
+    /// near/past the edges of the tracks viewport, accelerating as the cursor crosses further past.
+    fn schedule_arrangement_drag_autoscroll(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag_autoscroll_scheduled {
+            return;
+        }
+        let (cur_x, cur_y, allow_vertical) = match self.drag_state {
+            Some(DragState::MoveClip {
+                current_x,
+                has_dragged: true,
+                ..
+            }) => (current_x, px(0.0), false),
+            Some(DragState::MarqueeSelectClips {
+                current_window_x,
+                current_window_y,
+                has_dragged: true,
+                ..
+            }) => (current_window_x, current_window_y, true),
+            _ => return,
+        };
+
+        let view_w = self.arrangement_view.width();
+        let lx = self.arrangement_view.local_x(cur_x);
+        let vx = edge_autoscroll_velocity(lx, 0.0, view_w, 32.0);
+        let needs_x = (vx < 0.0 && self.arrangement_view.scroll_x > 0.0) || vx > 0.0;
+
+        let tracks_b = self.arrangement_tracks_bounds.get();
+        let view_h = f32::from(tracks_b.size.height);
+        let content_h = (self.project.tracks.len() as f32) * TRACK_ROW_H;
+        let max_scroll_y = (content_h - view_h).max(0.0);
+        let cur_scroll_y = self.arrangement_scroll_y();
+        let vy = if allow_vertical && view_h > 1.0 && max_scroll_y > 0.0 {
+            let ly = f32::from(cur_y - tracks_b.origin.y);
+            edge_autoscroll_velocity(ly, 0.0, view_h, 28.0)
+        } else {
+            0.0
+        };
+        let needs_y =
+            (vy < 0.0 && cur_scroll_y > 0.0) || (vy > 0.0 && cur_scroll_y < max_scroll_y);
+
+        if !(needs_x || needs_y) {
+            self.last_drag_autoscroll = Instant::now();
+            return;
+        }
+
+        self.drag_autoscroll_scheduled = true;
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |_window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                this.drag_autoscroll_scheduled = false;
+                this.tick_arrangement_drag_autoscroll(cx);
+            });
+        });
+    }
+
+    fn tick_arrangement_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_drag_autoscroll)
+            .as_secs_f32()
+            .clamp(1.0 / 240.0, 0.05);
+        self.last_drag_autoscroll = now;
+
+        let Some(drag) = self.drag_state else {
+            return;
+        };
+
+        match drag {
+            DragState::MoveClip {
+                track_id,
+                clip_id,
+                start_beat,
+                start_x,
+                start_scroll_x,
+                current_x,
+                has_dragged: true,
+            } => {
+                let view_w = self.arrangement_view.width();
+                let lx = self.arrangement_view.local_x(current_x);
+                let vx = edge_autoscroll_velocity(lx, 0.0, view_w, 32.0);
+                let old_sx = self.arrangement_view.scroll_x;
+                let new_sx = (old_sx + vx * dt).max(0.0);
+                if (new_sx - old_sx).abs() > 1e-3 {
+                    self.arrangement_view.scroll_x = new_sx;
+                    self.apply_move_clip(
+                        track_id,
+                        clip_id,
+                        start_beat,
+                        start_x,
+                        start_scroll_x,
+                        current_x,
+                    );
+                    cx.notify();
+                }
+            }
+            DragState::MarqueeSelectClips {
+                start_content_x,
+                start_content_y,
+                current_window_x,
+                current_window_y,
+                additive,
+                has_dragged: true,
+                ..
+            } => {
+                let view_w = self.arrangement_view.width();
+                let lx = self.arrangement_view.local_x(current_window_x);
+                let vx = edge_autoscroll_velocity(lx, 0.0, view_w, 32.0);
+                let old_sx = self.arrangement_view.scroll_x;
+                let new_sx = (old_sx + vx * dt).max(0.0);
+
+                let tracks_b = self.arrangement_tracks_bounds.get();
+                let view_h = f32::from(tracks_b.size.height);
+                let content_h = (self.project.tracks.len() as f32) * TRACK_ROW_H;
+                let max_scroll_y = (content_h - view_h).max(0.0);
+                let old_sy = self.arrangement_scroll_y();
+                let vy = if view_h > 1.0 && max_scroll_y > 0.0 {
+                    let ly = f32::from(current_window_y - tracks_b.origin.y);
+                    edge_autoscroll_velocity(ly, 0.0, view_h, 28.0)
+                } else {
+                    0.0
+                };
+                let new_sy = (old_sy + vy * dt).clamp(0.0, max_scroll_y);
+
+                let sx_changed = (new_sx - old_sx).abs() > 1e-3;
+                let sy_changed = (new_sy - old_sy).abs() > 1e-3;
+                if sx_changed || sy_changed {
+                    self.arrangement_view.scroll_x = new_sx;
+                    if sy_changed {
+                        self.arrangement_view
+                            .vscroll
+                            .set_offset(point(px(0.0), px(-new_sy)));
+                    }
+                    self.apply_marquee_select_clips(
+                        start_content_x,
+                        start_content_y,
+                        current_window_x,
+                        current_window_y,
+                        additive,
+                    );
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Auto-scroll the Clip Detail panel horizontally to follow the playhead
     /// during playback whenever the selected clip is wider than the viewport.
     fn follow_clip_detail_playhead(&mut self) {
@@ -2311,6 +2623,302 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     cx.notify();
                 }
             }
+        }
+    }
+
+    /// Duplicate the currently selected clip(s) in the Arrangement panel (`Cmd/Ctrl+D`,
+    /// Edit menu, or context menu), placing each duplicate immediately after the
+    /// selection span (preserving relative offsets across multi-clip selections).
+    pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        let targets: Vec<(TrackId, ClipId)> = if !self.selected_clips.is_empty() {
+            self.selected_clips.iter().copied().collect()
+        } else if let Some(sel) = self.project.selected_clip {
+            vec![sel]
+        } else {
+            return;
+        };
+        self.duplicate_clips(&targets, cx);
+    }
+
+    /// Duplicate a specific list of `(TrackId, ClipId)` clips immediately after their
+    /// combined bounding span, trimming any overlapping clips on each target track and
+    /// selecting the newly created duplicates.
+    pub fn duplicate_clips(&mut self, targets: &[(TrackId, ClipId)], cx: &mut Context<Self>) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut sources: Vec<(TrackId, Clip)> = Vec::with_capacity(targets.len());
+        for &(tid, cid) in targets {
+            if let Some(clip) = self.project.clip(tid, cid) {
+                sources.push((tid, clip.clone()));
+            }
+        }
+        if sources.is_empty() {
+            return;
+        }
+
+        let min_start = sources
+            .iter()
+            .map(|(_, c)| c.start_beat)
+            .fold(f64::INFINITY, f64::min);
+        let max_end = sources
+            .iter()
+            .map(|(_, c)| c.start_beat + c.length_beats)
+            .fold(0.0_f64, f64::max);
+        let span = (max_end - min_start).max(0.25);
+
+        let before = self.project.clone();
+        let focus_before = FocusTarget::Clip {
+            track_id: sources[0].0,
+            clip_id: sources[0].1.id,
+            start_beat: sources[0].1.start_beat,
+        };
+
+        // Clear/trim destination ranges first so duplicated clips never overlap existing clips.
+        for (tid, src) in &sources {
+            let new_start = src.start_beat + span;
+            let new_end = new_start + src.length_beats;
+            self.project.delete_track_range(*tid, new_start, new_end);
+        }
+
+        let mut created: Vec<(TrackId, ClipId, f64)> = Vec::with_capacity(sources.len());
+        for (tid, src) in sources {
+            let new_start = src.start_beat + span;
+            if let Some(new_cid) = self.project.add_clip(
+                tid,
+                src.name,
+                new_start,
+                src.length_beats,
+                src.kind,
+            ) {
+                if let Some(c) = self.project.clip_mut(tid, new_cid) {
+                    c.loop_length_beats = src.loop_length_beats;
+                    c.color = src.color;
+                }
+                created.push((tid, new_cid, new_start));
+            }
+        }
+
+        if let Some(&(first_tid, first_cid, first_start)) = created.first() {
+            self.selected_clips.clear();
+            for &(tid, cid, _) in &created {
+                self.selected_clips.insert((tid, cid));
+            }
+            self.project.selected_clip = Some((first_tid, first_cid));
+            self.project.selected_track = first_tid;
+            self.time_selection = None;
+            self.selected_note_indices.clear();
+            let label = if created.len() == 1 {
+                "Duplicate Clip"
+            } else {
+                "Duplicate Clips"
+            };
+            self.record_undo(
+                label,
+                before,
+                focus_before,
+                FocusTarget::Clip {
+                    track_id: first_tid,
+                    clip_id: first_cid,
+                    start_beat: first_start,
+                },
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.status_message = None;
+            self.sync_engine();
+            cx.notify();
+        }
+    }
+
+    /// Nudge selected clip(s) horizontally by one arrangement snap-grid step in `direction`
+    /// (`> 0` right, `< 0` left), snapping off-grid selections to the nearest grid line in
+    /// that direction first while preserving relative offsets.
+    pub fn nudge_selected_clips(&mut self, direction: i32, cx: &mut Context<Self>) {
+        if direction == 0 {
+            return;
+        }
+        let targets: Vec<(TrackId, ClipId)> = if !self.selected_clips.is_empty() {
+            self.selected_clips.iter().copied().collect()
+        } else if let Some(sel) = self.project.selected_clip {
+            vec![sel]
+        } else {
+            return;
+        };
+        let mut origs: Vec<(TrackId, ClipId, f64)> = Vec::with_capacity(targets.len());
+        for (tid, cid) in targets {
+            if let Some(clip) = self.project.clip(tid, cid) {
+                origs.push((tid, cid, clip.start_beat));
+            }
+        }
+        if origs.is_empty() {
+            return;
+        }
+
+        let min_start = origs
+            .iter()
+            .map(|&(_, _, s)| s)
+            .fold(f64::INFINITY, f64::min);
+        let grid = self.arrangement_snap_beats.max(0.0625);
+        let target_start = nudge_beat_snapped(min_start, grid, direction);
+        let applied_shift = target_start - min_start;
+        if applied_shift.abs() < 1e-9 {
+            return;
+        }
+
+        let before = self.project.clone();
+        let (first_tid, first_cid, first_orig) = origs[0];
+        let mut updated = false;
+        for &(tid, cid, orig_start) in &origs {
+            if self
+                .project
+                .move_clip(tid, cid, (orig_start + applied_shift).max(0.0))
+            {
+                updated = true;
+            }
+        }
+        if updated {
+            let label = if origs.len() == 1 {
+                "Move Clip"
+            } else {
+                "Move Clips"
+            };
+            self.record_undo(
+                label,
+                before,
+                FocusTarget::Clip {
+                    track_id: first_tid,
+                    clip_id: first_cid,
+                    start_beat: first_orig,
+                },
+                FocusTarget::Clip {
+                    track_id: first_tid,
+                    clip_id: first_cid,
+                    start_beat: (first_orig + applied_shift).max(0.0),
+                },
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_engine();
+            cx.notify();
+        }
+    }
+
+    /// Nudge selected MIDI note(s) horizontally by one detail snap-grid step in `beat_direction`
+    /// (`> 0` right, `< 0` left, snapping off-grid selections to the grid first) and/or vertically
+    /// by `delta_pitch` semitones, preserving relative offsets and clamping to valid bounds.
+    pub fn nudge_selected_midi_notes(
+        &mut self,
+        beat_direction: i32,
+        delta_pitch: i32,
+        cx: &mut Context<Self>,
+    ) {
+        if beat_direction == 0 && delta_pitch == 0 {
+            return;
+        }
+        let Some((track_id, clip_id)) = self.project.selected_clip else {
+            return;
+        };
+        if self.selected_note_indices.is_empty() {
+            return;
+        }
+        let origs: Vec<(usize, MidiNote)> = {
+            let Some(clip) = self.project.clip(track_id, clip_id) else {
+                return;
+            };
+            let ClipKind::Midi(midi) = &clip.kind else {
+                return;
+            };
+            self.selected_note_indices
+                .iter()
+                .filter_map(|&idx| midi.notes.get(idx).copied().map(|n| (idx, n)))
+                .collect()
+        };
+        if origs.is_empty() {
+            return;
+        }
+
+        let applied_beats = if beat_direction != 0 {
+            let min_start = origs
+                .iter()
+                .map(|(_, n)| n.start_beat)
+                .fold(f64::INFINITY, f64::min);
+            let grid = self.detail_snap_beats.max(0.0625);
+            let target_start = nudge_beat_snapped(min_start, grid, beat_direction);
+            target_start - min_start
+        } else {
+            0.0
+        };
+
+        let applied_pitch = if delta_pitch != 0 {
+            let min_p = origs.iter().map(|(_, n)| n.pitch as i32).min().unwrap_or(60);
+            let max_p = origs.iter().map(|(_, n)| n.pitch as i32).max().unwrap_or(60);
+            if delta_pitch > 0 {
+                delta_pitch.min((MAX_PITCH as i32) - max_p).max(0)
+            } else {
+                delta_pitch.max((MIN_PITCH as i32) - min_p).min(0)
+            }
+        } else {
+            0
+        };
+
+        if applied_beats.abs() < 1e-9 && applied_pitch == 0 {
+            return;
+        }
+
+        let before = self.project.clone();
+        let (_, first_orig) = origs[0];
+        let affected_indices: Vec<usize> = origs.iter().map(|&(i, _)| i).collect();
+        let mut updated = false;
+        for &(idx, orig) in &origs {
+            let new_pitch = (orig.pitch as i32 + applied_pitch)
+                .clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
+            let new_start = (orig.start_beat + applied_beats).max(0.0);
+            if self.project.update_midi_note(
+                track_id,
+                clip_id,
+                idx,
+                new_pitch,
+                new_start,
+                orig.duration_beats,
+            ) {
+                updated = true;
+            }
+        }
+        if updated {
+            let label = if origs.len() == 1 {
+                "Move MIDI Note"
+            } else {
+                "Move MIDI Notes"
+            };
+            let new_first_pitch = (first_orig.pitch as i32 + applied_pitch)
+                .clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
+            let new_first_start = (first_orig.start_beat + applied_beats).max(0.0);
+            self.record_undo(
+                label,
+                before,
+                FocusTarget::MidiNote {
+                    track_id,
+                    clip_id,
+                    pitch: first_orig.pitch,
+                    start_beat: first_orig.start_beat,
+                    note_indices: affected_indices.clone(),
+                },
+                FocusTarget::MidiNote {
+                    track_id,
+                    clip_id,
+                    pitch: new_first_pitch,
+                    start_beat: new_first_start,
+                    note_indices: affected_indices,
+                },
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_engine();
+            cx.notify();
         }
     }
 
@@ -3879,35 +4487,74 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 start_beat,
                 start_x,
+                start_scroll_x,
+                has_dragged,
+                ..
             } => {
-                let dx: f32 = (ev.position.x - start_x).into();
-                let snap = self.arrangement_snap_beats.max(0.125);
-                let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
-                let snapped_anchor = (((start_beat + delta_beats) / snap).round() * snap).max(0.0);
-                let beat_shift = snapped_anchor - start_beat;
-
-                let mut updated = false;
-                if self.drag_orig_clips.len() > 1 {
-                    // Clamp shift so the earliest selected clip never moves below beat 0.
-                    let min_orig = self
-                        .drag_orig_clips
-                        .iter()
-                        .map(|&(_, _, s)| s)
-                        .fold(f64::INFINITY, f64::min);
-                    let clamped_shift = if min_orig + beat_shift < 0.0 {
-                        -min_orig
-                    } else {
-                        beat_shift
-                    };
-                    for &(tid, cid, orig_s) in &self.drag_orig_clips {
-                        if self.project.move_clip(tid, cid, (orig_s + clamped_shift).max(0.0)) {
-                            updated = true;
-                        }
+                const DRAG_THRESHOLD_PX: f32 = 3.0;
+                if !has_dragged {
+                    if f32::from(ev.position.x - start_x).abs() < DRAG_THRESHOLD_PX {
+                        return;
                     }
-                } else if self.project.move_clip(track_id, clip_id, snapped_anchor) {
-                    updated = true;
                 }
-                if updated {
+                self.drag_state = Some(DragState::MoveClip {
+                    track_id,
+                    clip_id,
+                    start_beat,
+                    start_x,
+                    start_scroll_x,
+                    current_x: ev.position.x,
+                    has_dragged: true,
+                });
+                let updated = self.apply_move_clip(
+                    track_id,
+                    clip_id,
+                    start_beat,
+                    start_x,
+                    start_scroll_x,
+                    ev.position.x,
+                );
+                let lx = self.arrangement_view.local_x(ev.position.x);
+                let near_edge =
+                    edge_autoscroll_velocity(lx, 0.0, self.arrangement_view.width(), 32.0).abs()
+                        > 0.0;
+                if updated || near_edge {
+                    cx.notify();
+                }
+            }
+            DragState::MarqueeSelectClips {
+                start_content_x,
+                start_content_y,
+                start_window_x,
+                start_window_y,
+                anchor_track_id,
+                additive,
+                has_dragged,
+                ..
+            } => {
+                const DRAG_THRESHOLD_PX: f32 = 3.0;
+                let dx = f32::from(ev.position.x - start_window_x).abs();
+                let dy = f32::from(ev.position.y - start_window_y).abs();
+                let dragged = has_dragged || dx >= DRAG_THRESHOLD_PX || dy >= DRAG_THRESHOLD_PX;
+                self.drag_state = Some(DragState::MarqueeSelectClips {
+                    start_content_x,
+                    start_content_y,
+                    start_window_x,
+                    start_window_y,
+                    current_window_x: ev.position.x,
+                    current_window_y: ev.position.y,
+                    anchor_track_id,
+                    additive,
+                    has_dragged: dragged,
+                });
+                if dragged {
+                    self.apply_marquee_select_clips(
+                        start_content_x,
+                        start_content_y,
+                        ev.position.x,
+                        ev.position.y,
+                        additive,
+                    );
                     cx.notify();
                 }
             }
@@ -4421,6 +5068,32 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 self.time_selection = Some(TimeSelection::point(track_id, clip_start + rel_beat));
             }
 
+            // Plain click without drag outside clips in Arrangement selects the track and
+            // places the thin snapped highlight line (or clears selection on empty background).
+            if let DragState::MarqueeSelectClips {
+                anchor_track_id,
+                start_window_x,
+                additive,
+                has_dragged: false,
+                ..
+            } = drag
+            {
+                if !additive {
+                    self.selected_clips.clear();
+                    self.project.selected_clip = None;
+                    self.selected_note_indices.clear();
+                    if let Some(tid) = anchor_track_id {
+                        self.project.selected_track = tid;
+                        let lx = self.arrangement_view.local_x(start_window_x);
+                        let raw_beat = self.arrangement_view.beat_at_local_x(lx);
+                        let snapped = Self::snap_beat(raw_beat, self.arrangement_snap_beats);
+                        self.time_selection = Some(TimeSelection::point(tid, snapped));
+                    } else {
+                        self.time_selection = None;
+                    }
+                }
+            }
+
             if let Some((label, before, focus_before)) = pending_undo {
                 let (changed, focus_after) = self.evaluate_drag_change(drag, &before);
                 if changed {
@@ -4437,16 +5110,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.drag_orig_notes.clear();
             self.drag_orig_clips.clear();
             self.drag_marquee_orig_notes.clear();
+            self.drag_marquee_orig_clips.clear();
 
             let needs_sync = match drag {
-                DragState::MoveClip { .. }
-                | DragState::ResizeClipRight { .. }
+                DragState::ResizeClipRight { .. }
                 | DragState::ResizeClipLeft { .. }
                 | DragState::DragAudioRegionStart { .. }
                 | DragState::DragAudioRegionEnd { .. }
                 | DragState::DragAudioRegionSlide { .. }
                 | DragState::DrawMidiNote { .. } => true,
-                DragState::MoveMidiNote { has_dragged, .. }
+                DragState::MoveClip { has_dragged, .. }
+                | DragState::MoveMidiNote { has_dragged, .. }
                 | DragState::ResizeMidiNote { has_dragged, .. } => has_dragged,
                 _ => false,
             };
@@ -4460,6 +5134,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     | DragState::ScrubPlayhead { .. }
                     | DragState::SelectTimeRange { .. }
                     | DragState::MarqueeSelectNotes { .. }
+                    | DragState::MarqueeSelectClips { .. }
                     | DragState::AuditionPianoKey { .. }
             ) {
                 cx.notify();
@@ -4468,6 +5143,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.drag_orig_notes.clear();
             self.drag_orig_clips.clear();
             self.drag_marquee_orig_notes.clear();
+            self.drag_marquee_orig_clips.clear();
         }
     }
 
@@ -4634,6 +5310,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             | DragState::ScrubPlayhead { .. }
             | DragState::SelectTimeRange { .. }
             | DragState::MarqueeSelectNotes { .. }
+            | DragState::MarqueeSelectClips { .. }
             | DragState::AuditionPianoKey { .. } => (false, FocusTarget::Global),
         }
     }
@@ -4670,6 +5347,20 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
 
         if matches!(self.drag_state, Some(DragState::ScrubPlayhead { .. })) {
             self.schedule_scrub_autoscroll(window, cx);
+        }
+        if matches!(
+            self.drag_state,
+            Some(
+                DragState::MoveClip {
+                    has_dragged: true,
+                    ..
+                } | DragState::MarqueeSelectClips {
+                    has_dragged: true,
+                    ..
+                }
+            )
+        ) {
+            self.schedule_arrangement_drag_autoscroll(window, cx);
         }
 
         let settings_open = self.settings_open;
@@ -4755,6 +5446,39 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                             && this.pending_unsaved_action.is_none() =>
                     {
                         this.zoom_panel_selection(this.active_panel, 1.0 / 1.25, cx);
+                    }
+                    "left" | "right"
+                        if this.renaming_track.is_none()
+                            && !this.settings_open
+                            && this.pending_unsaved_action.is_none()
+                            && this.open_routing_menu.is_none()
+                            && !ev.keystroke.modifiers.platform
+                            && !ev.keystroke.modifiers.control
+                            && !ev.keystroke.modifiers.alt =>
+                    {
+                        let dir = if ev.keystroke.key == "left" { -1 } else { 1 };
+                        match this.active_panel {
+                            ActivePanel::Arrangement => {
+                                this.nudge_selected_clips(dir, cx);
+                            }
+                            ActivePanel::ClipDetail => {
+                                this.nudge_selected_midi_notes(dir, 0, cx);
+                            }
+                        }
+                    }
+                    "up" | "down"
+                        if this.renaming_track.is_none()
+                            && !this.settings_open
+                            && this.pending_unsaved_action.is_none()
+                            && this.open_routing_menu.is_none()
+                            && !ev.keystroke.modifiers.platform
+                            && !ev.keystroke.modifiers.control
+                            && !ev.keystroke.modifiers.alt
+                            && this.active_panel == ActivePanel::ClipDetail =>
+                    {
+                        let mag = if ev.keystroke.modifiers.shift { 12 } else { 1 };
+                        let delta_pitch = if ev.keystroke.key == "up" { mag } else { -mag };
+                        this.nudge_selected_midi_notes(0, delta_pitch, cx);
                     }
                     _ => {}
                 }

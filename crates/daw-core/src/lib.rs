@@ -35,4 +35,6 @@ pub use settings::{
     default_clap_paths, default_plugin_scan_config, default_vst3_paths, is_plugin_path,
     latency_ms,
 };
-pub use time::{beats_to_samples, format_bars_beats, format_mm_ss_mmm, samples_to_beats};
+pub use time::{
+    beats_to_samples, format_bars_beats, format_mm_ss_mmm, nudge_beat_snapped, samples_to_beats,
+};

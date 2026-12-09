@@ -31,6 +31,29 @@ pub fn format_mm_ss_mmm(seconds: f64) -> String {
     format!("{mins:02}:{secs:02}.{ms:03}")
 }
 
+/// Nudge a beat position by one `grid` step in `direction` (`> 0` right, `< 0` left)
+/// while snapping to the grid.
+///
+/// - When `beat` is already on a grid line (within floating-point tolerance), moves
+///   by exactly one `grid` step in `direction`.
+/// - When `beat` is off-grid, snaps first to the nearest grid line in `direction`
+///   (clamped at `0.0`).
+#[inline]
+pub fn nudge_beat_snapped(beat: f64, grid: f64, direction: i32) -> f64 {
+    let g = grid.max(0.0625);
+    let b = beat.max(0.0);
+    const EPS: f64 = 1e-6;
+    if direction > 0 {
+        let next_idx = ((b / g) + EPS).floor() + 1.0;
+        (next_idx * g).max(0.0)
+    } else if direction < 0 {
+        let prev_idx = ((b / g) - EPS).ceil() - 1.0;
+        (prev_idx * g).max(0.0)
+    } else {
+        b
+    }
+}
+
 /// Format musical beats as `Bar.Beat.Sixteenth` (1-indexed, 4/4 default).
 #[inline]
 pub fn format_bars_beats(beats: f64, beats_per_bar: u32) -> String {
@@ -61,5 +84,24 @@ mod tests {
         assert_eq!(format_mm_ss_mmm(65.432), "01:05.432");
         assert_eq!(format_bars_beats(0.0, 4), "1.1.1");
         assert_eq!(format_bars_beats(4.5, 4), "2.1.3");
+    }
+
+    #[test]
+    fn nudge_beat_snapped_snaps_off_grid_first_then_steps_by_grid() {
+        // On-grid steps cleanly by grid
+        assert!((nudge_beat_snapped(1.0, 0.5, 1) - 1.5).abs() < 1e-9);
+        assert!((nudge_beat_snapped(1.0, 0.5, -1) - 0.5).abs() < 1e-9);
+        assert!((nudge_beat_snapped(0.0, 0.25, 1) - 0.25).abs() < 1e-9);
+        assert!((nudge_beat_snapped(0.0, 0.25, -1) - 0.0).abs() < 1e-9);
+
+        // Off-grid snaps to the next/previous grid line in the nudge direction first
+        assert!((nudge_beat_snapped(1.1, 1.0, -1) - 1.0).abs() < 1e-9);
+        assert!((nudge_beat_snapped(1.1, 1.0, 1) - 2.0).abs() < 1e-9);
+        assert!((nudge_beat_snapped(0.9, 1.0, 1) - 1.0).abs() < 1e-9);
+        assert!((nudge_beat_snapped(0.9, 1.0, -1) - 0.0).abs() < 1e-9);
+
+        // Off-grid on 1/16th grid (0.25 beats)
+        assert!((nudge_beat_snapped(0.3, 0.25, -1) - 0.25).abs() < 1e-9);
+        assert!((nudge_beat_snapped(0.3, 0.25, 1) - 0.5).abs() < 1e-9);
     }
 }

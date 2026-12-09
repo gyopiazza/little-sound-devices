@@ -34,6 +34,42 @@ pub fn wheel_zoom_factor(delta_y: f32) -> f32 {
     2.0f32.powf(delta_y / 160.0).clamp(0.7, 1.45)
 }
 
+/// Progressive edge auto-scroll velocity (in pixels per second) when a pointer
+/// coordinate `pos` approaches or crosses `[min_edge, max_edge]`.
+///
+/// - Inside `[min_edge + margin, max_edge - margin]`: returns `0.0`.
+/// - Within the inner `margin` zone: ramps smoothly from `0` to `160` px/s.
+/// - Beyond the viewport edge: accelerates smoothly as overshoot grows,
+///   clamped to `2400` px/s.
+pub fn edge_autoscroll_velocity(pos: f32, min_edge: f32, max_edge: f32, margin: f32) -> f32 {
+    if max_edge <= min_edge {
+        return 0.0;
+    }
+    let m = margin.min((max_edge - min_edge) * 0.25).max(1.0);
+    let inner_speed = 160.0_f32;
+    let max_speed = 2400.0_f32;
+
+    let speed_for_depth = |depth: f32| -> f32 {
+        if depth <= 0.0 {
+            0.0
+        } else if depth <= m {
+            let t = depth / m;
+            inner_speed * t * t
+        } else {
+            let overshoot = depth - m;
+            (inner_speed + overshoot * 9.0 + overshoot * overshoot * 0.04).min(max_speed)
+        }
+    };
+
+    if pos > max_edge - m {
+        speed_for_depth(pos - (max_edge - m))
+    } else if pos < min_edge + m {
+        -speed_for_depth((min_edge + m) - pos)
+    } else {
+        0.0
+    }
+}
+
 /// Snapshot captured at the start of a click-drag pan gesture.
 #[derive(Debug, Clone, Copy)]
 pub struct PanSession {
@@ -480,5 +516,29 @@ mod tests {
         snap.sample_position = 48_000;
         let p4 = clock.sync(&snap, t0 + Duration::from_millis(40));
         assert_eq!(p4, 48_000.0);
+    }
+
+    #[test]
+    fn edge_autoscroll_velocity_is_zero_inside_and_accelerates_past_edges() {
+        // Inside safe interior: 0
+        assert_eq!(edge_autoscroll_velocity(250.0, 0.0, 500.0, 32.0), 0.0);
+        assert_eq!(edge_autoscroll_velocity(32.0, 0.0, 500.0, 32.0), 0.0);
+        assert_eq!(edge_autoscroll_velocity(468.0, 0.0, 500.0, 32.0), 0.0);
+
+        // Right edge: ramps inside margin and accelerates past edge
+        let v_inner = edge_autoscroll_velocity(484.0, 0.0, 500.0, 32.0);
+        let v_edge = edge_autoscroll_velocity(500.0, 0.0, 500.0, 32.0);
+        let v_past_20 = edge_autoscroll_velocity(520.0, 0.0, 500.0, 32.0);
+        let v_past_80 = edge_autoscroll_velocity(580.0, 0.0, 500.0, 32.0);
+        assert!(v_inner > 0.0);
+        assert!(v_edge > v_inner);
+        assert!(v_past_20 > v_edge);
+        assert!(v_past_80 > v_past_20);
+
+        // Left edge: symmetric negative velocity
+        let v_left_edge = edge_autoscroll_velocity(0.0, 0.0, 500.0, 32.0);
+        let v_left_past = edge_autoscroll_velocity(-40.0, 0.0, 500.0, 32.0);
+        assert!((v_left_edge + v_edge).abs() < 1e-4);
+        assert!(v_left_past < v_left_edge);
     }
 }

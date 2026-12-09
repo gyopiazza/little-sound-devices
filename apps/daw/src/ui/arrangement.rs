@@ -172,6 +172,36 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
     );
     let lane_bounds_cell = app.arrangement_view.bounds.clone();
     let tracks_bounds_cell = app.arrangement_tracks_bounds.clone();
+    let marquee_rect = match app.drag_state {
+        Some(DragState::MarqueeSelectClips {
+            start_content_x,
+            start_content_y,
+            current_window_x,
+            current_window_y,
+            has_dragged: true,
+            ..
+        }) => {
+            let tracks_b = app.arrangement_tracks_bounds.get();
+            let tracks_h = f32::from(tracks_b.size.height);
+            let scroll_y = app.arrangement_scroll_y();
+            let x0 = start_content_x - scroll_x;
+            let x1 = app.arrangement_view.local_x(current_window_x);
+            let y0 = start_content_y - scroll_y;
+            let y1 = f32::from(current_window_y - tracks_b.origin.y);
+            let left = x0.min(x1).clamp(0.0, view_w);
+            let right = x0.max(x1).clamp(0.0, view_w);
+            let top = y0.min(y1).clamp(0.0, tracks_h.max(0.0));
+            let bottom = y0.max(y1).clamp(0.0, tracks_h.max(0.0));
+            let w = right - left;
+            let h = bottom - top;
+            if w > 0.5 && h > 0.5 {
+                Some((left, top, w, h))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
 
     div()
         .id("daw-arrangement-panel")
@@ -217,29 +247,15 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     lane_bounds_cell,
                     cx,
                 ))
-                // 2. Scrollable User Tracks (Audio & MIDI)
+                // 2. Scrollable User Tracks (Audio & MIDI) + Marquee Selection Overlay
                 .child(
                     div()
-                        .id("arrangement-tracks-scroll")
                         .relative()
-                        .track_scroll(&app.arrangement_view.vscroll)
                         .flex_1()
                         .w_full()
-                        .overflow_y_scroll()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                                this.active_panel = ActivePanel::Arrangement;
-                                if is_pan_mod(&ev.modifiers) {
-                                    cx.stop_propagation();
-                                    this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
-                                    return;
-                                }
-                                this.clear_time_selection(cx);
-                            }),
-                        )
                         .child(
                             canvas(
                                 move |bounds, _w, _cx| {
@@ -252,14 +268,70 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                         )
                         .child(
                             div()
+                                .id("arrangement-tracks-scroll")
+                                .relative()
+                                .track_scroll(&app.arrangement_view.vscroll)
+                                .flex_1()
                                 .w_full()
+                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
-                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
-                                    this.handle_viewport_scroll(ActivePanel::Arrangement, ev, cx);
-                                }))
-                                .children(track_rows),
-                        ),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                        this.active_panel = ActivePanel::Arrangement;
+                                        if is_pan_mod(&ev.modifiers) {
+                                            cx.stop_propagation();
+                                            this.start_pan(
+                                                ActivePanel::Arrangement,
+                                                ev.position,
+                                                true,
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        let lx = this.arrangement_view.local_x(ev.position.x);
+                                        if lx >= 0.0 && lx <= this.arrangement_view.width() {
+                                            cx.stop_propagation();
+                                            this.start_marquee_select_clips(
+                                                None,
+                                                ev.position,
+                                                ev.modifiers.shift,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.clear_time_selection(cx);
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                                            this.handle_viewport_scroll(
+                                                ActivePanel::Arrangement,
+                                                ev,
+                                                cx,
+                                            );
+                                        }))
+                                        .children(track_rows),
+                                ),
+                        )
+                        .when_some(marquee_rect, |el, (mx, my, mw, mh)| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(px(mx))
+                                    .top(px(my))
+                                    .w(px(mw))
+                                    .h(px(mh))
+                                    .bg(rgba(0x7CB8FF33))
+                                    .border_1()
+                                    .border_color(rgb(0x7CB8FF)),
+                            )
+                        }),
                 )
                 // 3. Bottom-Anchored Returns + Master Section (pinned, never scrolled out)
                 .child(
@@ -593,11 +665,10 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        this.start_time_range_select(
-                            ActivePanel::Arrangement,
-                            track_id,
-                            0.0,
-                            ev.position.x,
+                        this.start_marquee_select_clips(
+                            Some(track_id),
+                            ev.position,
+                            ev.modifiers.shift,
                             cx,
                         );
                     }),
@@ -626,6 +697,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     let a_join = app_lane.clone();
                     let a_copy = app_lane.clone();
                     let a_paste = app_lane.clone();
+                    let a_dup = app_lane.clone();
                     let a_del_sel = app_lane.clone();
                     let a_clip = app_lane.clone();
                     let a_midi_file = app_lane.clone();
@@ -648,6 +720,9 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                         }))
                         .item(PopupMenuItem::new("Paste").on_click(move |_, _w, cx| {
                             let _ = a_paste.update(cx, |this, cx| this.paste_selection(cx));
+                        }))
+                        .item(PopupMenuItem::new("Duplicate").on_click(move |_, _w, cx| {
+                            let _ = a_dup.update(cx, |this, cx| this.duplicate_selection(cx));
                         }))
                         .item(PopupMenuItem::new("Delete").on_click(move |_, _w, cx| {
                             let _ = a_del_sel.update(cx, |this, cx| this.delete_selection(cx));
@@ -1476,6 +1551,7 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
             let app_join = app_weak.clone();
             let app_copy = app_weak.clone();
             let app_paste = app_weak.clone();
+            let app_dup = app_weak.clone();
             let app_del = app_weak.clone();
             menu.item(PopupMenuItem::new("Split Clip").on_click(move |_, _w, cx| {
                 let _ = app_split.update(cx, |this, cx| {
@@ -1502,6 +1578,17 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
             .item(PopupMenuItem::new("Paste").on_click(move |_, _w, cx| {
                 let _ = app_paste.update(cx, |this, cx| {
                     this.paste_selection(cx);
+                });
+            }))
+            .item(PopupMenuItem::new("Duplicate").on_click(move |_, _w, cx| {
+                let _ = app_dup.update(cx, |this, cx| {
+                    if this.selected_clips.contains(&(track_id, clip_id))
+                        && this.selected_clips.len() > 1
+                    {
+                        this.duplicate_selection(cx);
+                    } else {
+                        this.duplicate_clips(&[(track_id, clip_id)], cx);
+                    }
                 });
             }))
             .separator()
@@ -1560,11 +1647,15 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                                 start_beat,
                             },
                         );
+                        this.last_drag_autoscroll = std::time::Instant::now();
                         this.drag_state = Some(DragState::MoveClip {
                             track_id,
                             clip_id,
                             start_beat,
                             start_x: ev.position.x,
+                            start_scroll_x: this.arrangement_view.scroll_x,
+                            current_x: ev.position.x,
+                            has_dragged: false,
                         });
                     }),
                 )
