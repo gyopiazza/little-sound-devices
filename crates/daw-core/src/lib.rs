@@ -15,7 +15,7 @@ pub mod time;
 
 pub use audio::{
     AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MidiConfig, MidiEvent,
-    MidiEventKind,
+    MidiEventKind, PEAK_BLOCK_SIZE, WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
 };
 pub use engine::{EngineCommand, MeterLevel, MeterSnapshot, TrackRuntimeState, TransportSnapshot};
 pub use history::{FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};

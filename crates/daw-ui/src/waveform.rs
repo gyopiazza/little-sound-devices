@@ -1,0 +1,356 @@
+//! High-performance, LOD-aware continuous audio waveform renderer for GPUI.
+//!
+//! Three automatic zoom tiers balance GPU throughput and visual crispness:
+//! - **Coarse / medium zoom (`frames_per_px > 8.0`)**: contiguous 1px GPU-batched
+//!   quads (`paint_quad`) queried in O(1) from [`daw_core::WaveformPyramid`].
+//! - **Cycle-level zoom (`1.5 <= frames_per_px <= 8.0`)**: single antialiased vector
+//!   envelope polygon (`PathBuilder::fill`) eliminating 1px stair-stepping on slopes.
+//! - **Sample-level zoom (`frames_per_px < 1.5`)**: crisp antialiased sample-accurate
+//!   polyline (`PathBuilder::stroke`), with sample vertex dots when `px_per_sample >= 8.0`.
+//!
+//! Every pixel maps directly to exact audio frames via `(start_secs, px_per_sec)`
+//! so split clips render seamlessly across boundaries.
+
+use daw_core::AudioBuffer;
+use gpui_kit::{Bounds, Hsla, PathBuilder, Window, fill, point, px, size};
+
+/// Zoom threshold (frames per pixel) below which we render a vector sample curve.
+const SAMPLE_CURVE_MAX_FPP: f64 = 1.5;
+/// Zoom threshold (frames per pixel) below which we render a vector envelope polygon
+/// instead of 1px axis-aligned quads.
+const VECTOR_ENVELOPE_MAX_FPP: f64 = 8.0;
+
+/// Paint a continuous, viewport-culled bipolar waveform for `[draw_x0, draw_x1]`
+/// (in coordinates relative to `ox`).
+///
+/// - `ox, oy, h`: screen-space origin X (where `local_x = 0.0`), top Y, and height.
+/// - `draw_x0..draw_x1`: visible local X span to paint (caller clips to viewport).
+/// - `start_secs`: time in `buffer` (seconds) at `local_x = 0.0`.
+/// - `px_per_sec`: horizontal scale in pixels per second (`px_per_beat * bpm / 60.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_waveform_segment(
+    buffer: &AudioBuffer,
+    ox: f32,
+    oy: f32,
+    h: f32,
+    draw_x0: f32,
+    draw_x1: f32,
+    start_secs: f64,
+    px_per_sec: f64,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let total_frames = buffer.frame_count();
+    if total_frames == 0 || buffer.sample_rate == 0 || px_per_sec <= 1e-6 || draw_x1 <= draw_x0 {
+        return;
+    }
+
+    let sr = buffer.sample_rate as f64;
+    let buf_dur = buffer.duration_secs();
+    let mid_y = oy + h * 0.5;
+    let pad = (h * 0.08).clamp(2.0, 6.0);
+    let half_h = (h * 0.5 - pad).max(2.0);
+    let frames_per_px = sr / px_per_sec;
+
+    if frames_per_px > VECTOR_ENVELOPE_MAX_FPP {
+        paint_waveform_quad_envelope(
+            buffer,
+            total_frames,
+            sr,
+            buf_dur,
+            ox,
+            mid_y,
+            half_h,
+            draw_x0,
+            draw_x1,
+            start_secs,
+            px_per_sec,
+            color,
+            window,
+        );
+    } else if frames_per_px >= SAMPLE_CURVE_MAX_FPP {
+        paint_waveform_vector_envelope(
+            buffer,
+            total_frames,
+            sr,
+            buf_dur,
+            ox,
+            mid_y,
+            half_h,
+            draw_x0,
+            draw_x1,
+            start_secs,
+            px_per_sec,
+            color,
+            window,
+        );
+    } else {
+        paint_waveform_samples(
+            buffer,
+            total_frames,
+            sr,
+            ox,
+            mid_y,
+            half_h,
+            draw_x0,
+            draw_x1,
+            start_secs,
+            px_per_sec,
+            color,
+            window,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_waveform_quad_envelope(
+    buffer: &AudioBuffer,
+    total_frames: usize,
+    sr: f64,
+    buf_dur: f64,
+    ox: f32,
+    mid_y: f32,
+    half_h: f32,
+    draw_x0: f32,
+    draw_x1: f32,
+    start_secs: f64,
+    px_per_sec: f64,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let x_start = draw_x0.floor() as i32;
+    let x_end = draw_x1.ceil() as i32;
+    let mut prev_range: Option<(f32, f32)> = None;
+
+    for xi in x_start..x_end {
+        let x0 = (xi as f32).max(draw_x0);
+        let x1 = ((xi + 1) as f32).min(draw_x1);
+        let col_w = x1 - x0;
+        if col_w <= 0.01 {
+            continue;
+        }
+
+        let t0 = start_secs + (x0 as f64) / px_per_sec;
+        let t1 = start_secs + (x1 as f64) / px_per_sec;
+        if t1 <= 0.0 || t0 >= buf_dur {
+            prev_range = None;
+            continue;
+        }
+
+        let f0 = (t0.max(0.0) * sr).floor() as usize;
+        if f0 >= total_frames {
+            prev_range = None;
+            continue;
+        }
+        let f1 = ((t1.min(buf_dur) * sr).ceil() as usize).clamp(f0 + 1, total_frames);
+
+        let (mut min_v, mut max_v) = buffer.query_min_max(f0, f1);
+        min_v = min_v.clamp(-1.0, 1.0);
+        max_v = max_v.clamp(-1.0, 1.0);
+
+        let (draw_min, draw_max) = if let Some((p_min, p_max)) = prev_range {
+            (min_v.min(p_max), max_v.max(p_min))
+        } else {
+            (min_v, max_v)
+        };
+        prev_range = Some((min_v, max_v));
+
+        let top_y = mid_y - draw_max * half_h;
+        let bot_y = mid_y - draw_min * half_h;
+        let bar_h = (bot_y - top_y).max(1.0);
+
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox + x0), px(top_y)), size(px(col_w), px(bar_h))),
+            color,
+        ));
+    }
+}
+
+/// Smooth antialiased vector envelope polygon for cycle-level zoom (`1.5..=8.0` frames/px).
+/// Traces upper max-peaks left-to-right and lower min-peaks right-to-left in one GPU path.
+#[allow(clippy::too_many_arguments)]
+fn paint_waveform_vector_envelope(
+    buffer: &AudioBuffer,
+    total_frames: usize,
+    sr: f64,
+    buf_dur: f64,
+    ox: f32,
+    mid_y: f32,
+    half_h: f32,
+    draw_x0: f32,
+    draw_x1: f32,
+    start_secs: f64,
+    px_per_sec: f64,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let x_start = draw_x0.floor() as i32;
+    let x_end = draw_x1.ceil() as i32;
+    let capacity = (x_end - x_start).max(0) as usize;
+    if capacity == 0 {
+        return;
+    }
+
+    let mut cols: Vec<(f32, f32, f32)> = Vec::with_capacity(capacity);
+    let min_half_stroke = 0.7f32;
+
+    for xi in x_start..x_end {
+        let x0 = (xi as f32).max(draw_x0);
+        let x1 = ((xi + 1) as f32).min(draw_x1);
+        if x1 - x0 <= 0.01 {
+            continue;
+        }
+        let t0 = start_secs + (x0 as f64) / px_per_sec;
+        let t1 = start_secs + (x1 as f64) / px_per_sec;
+        if t1 <= 0.0 || t0 >= buf_dur {
+            continue;
+        }
+        let f0 = (t0.max(0.0) * sr).floor() as usize;
+        if f0 >= total_frames {
+            continue;
+        }
+        let f1 = ((t1.min(buf_dur) * sr).ceil() as usize).clamp(f0 + 1, total_frames);
+        let (min_v, max_v) = buffer.query_min_max(f0, f1);
+        let mut top_y = mid_y - max_v.clamp(-1.0, 1.0) * half_h;
+        let mut bot_y = mid_y - min_v.clamp(-1.0, 1.0) * half_h;
+        if bot_y - top_y < min_half_stroke * 2.0 {
+            let cy = 0.5 * (top_y + bot_y);
+            top_y = cy - min_half_stroke;
+            bot_y = cy + min_half_stroke;
+        }
+        cols.push((ox + 0.5 * (x0 + x1), top_y, bot_y));
+    }
+
+    if cols.len() < 2 {
+        if let Some(&(cx, top_y, bot_y)) = cols.first() {
+            window.paint_quad(fill(
+                Bounds::new(point(px(cx - 0.5), px(top_y)), size(px(1.0), px(bot_y - top_y))),
+                color,
+            ));
+        }
+        return;
+    }
+
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(cols[0].0), px(cols[0].1)));
+    for &(x, top_y, _) in &cols[1..] {
+        builder.line_to(point(px(x), px(top_y)));
+    }
+    for &(x, _, bot_y) in cols.iter().rev() {
+        builder.line_to(point(px(x), px(bot_y)));
+    }
+    builder.close();
+
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+#[inline]
+fn sample_mono_interp(buffer: &AudioBuffer, frame_pos: f64, total_frames: usize) -> f32 {
+    if total_frames == 0 {
+        return 0.0;
+    }
+    let clamped = frame_pos.clamp(0.0, (total_frames - 1) as f64);
+    let i0 = clamped.floor() as usize;
+    let i1 = (i0 + 1).min(total_frames - 1);
+    let frac = (clamped - i0 as f64) as f32;
+    let s0 = buffer.sample_mono(i0);
+    let s1 = buffer.sample_mono(i1);
+    (s0 + (s1 - s0) * frac).clamp(-1.0, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_waveform_samples(
+    buffer: &AudioBuffer,
+    total_frames: usize,
+    sr: f64,
+    ox: f32,
+    mid_y: f32,
+    half_h: f32,
+    draw_x0: f32,
+    draw_x1: f32,
+    start_secs: f64,
+    px_per_sec: f64,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let t0 = start_secs + (draw_x0 as f64) / px_per_sec;
+    let t1 = start_secs + (draw_x1 as f64) / px_per_sec;
+    let buf_dur = (total_frames as f64) / sr;
+    if t1 <= 0.0 || t0 >= buf_dur {
+        return;
+    }
+
+    let clamped_t0 = t0.max(0.0);
+    let clamped_t1 = t1.min(buf_dur);
+    let f_start_exact = clamped_t0 * sr;
+    let f_end_exact = clamped_t1 * sr;
+    let first_int = (f_start_exact.ceil() as usize).min(total_frames - 1);
+    let last_int = (f_end_exact.floor() as usize).min(total_frames - 1);
+
+    let mut builder = PathBuilder::stroke(px(1.5));
+    let x_start = ((clamped_t0 - start_secs) * px_per_sec) as f32;
+    let y_start = mid_y - sample_mono_interp(buffer, f_start_exact, total_frames) * half_h;
+    builder.move_to(point(px(ox + x_start), px(y_start)));
+
+    let px_per_sample = px_per_sec / sr;
+    let draw_dots = px_per_sample >= 8.0;
+
+    if first_int <= last_int {
+        for frame in first_int..=last_int {
+            let t = (frame as f64) / sr;
+            let lx = ((t - start_secs) * px_per_sec) as f32;
+            let s = buffer.sample_mono(frame).clamp(-1.0, 1.0);
+            let sy = mid_y - s * half_h;
+            builder.line_to(point(px(ox + lx), px(sy)));
+
+            if draw_dots && lx >= draw_x0 && lx <= draw_x1 {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + lx - 1.5), px(sy - 1.5)), size(px(3.0), px(3.0))),
+                    color,
+                ));
+            }
+        }
+    }
+
+    let x_end = ((clamped_t1 - start_secs) * px_per_sec) as f32;
+    let y_end = mid_y - sample_mono_interp(buffer, f_end_exact, total_frames) * half_h;
+    builder.line_to(point(px(ox + x_end), px(y_end)));
+
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paint a crisp Ableton-style triangular region marker (`▶` when `pointing_right` is `true`,
+/// `◀` when `false`) anchored at `(x, y)` with width `w` and height `h`.
+pub fn paint_region_marker_triangle(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pointing_right: bool,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mut builder = PathBuilder::fill();
+    if pointing_right {
+        // Right-pointing flag anchored with vertical edge at `x`:
+        // (x, y) -> (x + w, y + h*0.5) -> (x, y + h)
+        builder.move_to(point(px(x), px(y)));
+        builder.line_to(point(px(x + w), px(y + h * 0.5)));
+        builder.line_to(point(px(x), px(y + h)));
+        builder.close();
+    } else {
+        // Left-pointing flag anchored with vertical edge at `x`:
+        // (x, y) -> (x - w, y + h*0.5) -> (x, y + h)
+        builder.move_to(point(px(x), px(y)));
+        builder.line_to(point(px(x - w), px(y + h * 0.5)));
+        builder.line_to(point(px(x), px(y + h)));
+        builder.close();
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}

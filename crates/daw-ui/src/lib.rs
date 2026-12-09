@@ -9,6 +9,7 @@ pub mod meter;
 pub mod slider;
 pub mod theme;
 pub mod viewport;
+pub mod waveform;
 
 pub use badge::{FormatBadge, SNAP_GRID_OPTIONS, SnapGridSelector, TogglePill};
 pub use menu::append_plugin_submenus;
@@ -19,3 +20,4 @@ pub use viewport::{
     PanSession, PlayheadClock, ScrollResult, TimelineViewport, is_pan_mod, is_primary_mod,
     wheel_zoom_factor,
 };
+pub use waveform::{paint_region_marker_triangle, paint_waveform_segment};

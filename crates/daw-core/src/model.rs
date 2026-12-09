@@ -750,10 +750,64 @@ impl Project {
     ) -> bool {
         if let Some(clip) = self.clip_mut(track_id, clip_id) {
             clip.start_beat = new_start_beat.max(0.0);
-            clip.length_beats = new_length_beats.max(0.25);
+            clip.length_beats = new_length_beats.max(0.01);
             return true;
         }
         false
+    }
+
+    /// Look up an already-loaded [`AudioBuffer`] in the project matching `path`
+    /// so repeated imports share one decoded buffer and peak pyramid in memory.
+    pub fn find_cached_audio_buffer(&self, path: &std::path::Path) -> Option<Arc<AudioBuffer>> {
+        for track in &self.tracks {
+            for clip in &track.clips {
+                if let ClipKind::Audio(audio) = &clip.kind {
+                    if audio.source_path.as_deref() == Some(path) {
+                        return Some(Arc::clone(&audio.buffer));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Update an audio clip's active playback region `[region_start_secs, region_end_secs]`
+    /// inside its underlying `AudioBuffer`, keeping the full buffer intact so non-active
+    /// portions remain visible (greyed out) and re-editable.
+    ///
+    /// When `sync_clip_length` is `true` (typically when the clip was not looped),
+    /// `clip.length_beats` is updated to match the new region duration; otherwise
+    /// `clip.length_beats` is preserved (clamped to at least `new_loop_length_beats`).
+    pub fn set_audio_clip_region(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        region_start_secs: f64,
+        region_end_secs: f64,
+        sync_clip_length: bool,
+    ) -> bool {
+        let bpm = self.bpm.max(1.0);
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let ClipKind::Audio(audio) = &mut clip.kind else {
+            return false;
+        };
+        let buf_dur = audio.buffer.duration_secs();
+        if buf_dur <= 0.0 {
+            return false;
+        }
+        let min_dur_secs = (0.01 * 60.0 / bpm).min(buf_dur);
+        let start = region_start_secs.clamp(0.0, (buf_dur - min_dur_secs).max(0.0));
+        let end = region_end_secs.clamp(start + min_dur_secs, buf_dur);
+        let new_loop_beats = ((end - start) * bpm / 60.0).max(0.01);
+
+        audio.offset_secs = start;
+        clip.loop_length_beats = new_loop_beats;
+        if sync_clip_length || clip.length_beats < new_loop_beats {
+            clip.length_beats = new_loop_beats;
+        }
+        true
     }
 
     pub fn add_midi_note(
@@ -1587,5 +1641,62 @@ mod tests {
 
         assert!(!p.rename_track(Project::MASTER_ID, "Main Out"));
         assert_eq!(p.master.name, "Master");
+    }
+
+    #[test]
+    fn audio_clip_region_editing_preserves_shared_buffer_and_clamps_bounds() {
+        let mut p = Project::new_default(48_000);
+        p.bpm = 120.0; // 0.5 secs per beat -> 4.0s buffer = 8.0 beats
+        let audio_tid = p.tracks[1].id;
+        let frames = 48_000 * 4;
+        let buf = Arc::new(AudioBuffer::from_stereo(
+            48_000,
+            vec![0.25; frames],
+            vec![0.25; frames],
+        ));
+        let cid = p
+            .add_clip(
+                audio_tid,
+                "Guitar",
+                0.0,
+                8.0,
+                ClipKind::Audio(AudioClip {
+                    buffer: Arc::clone(&buf),
+                    file_name: "guitar.wav".into(),
+                    source_path: Some(PathBuf::from("/tmp/guitar.wav")),
+                    offset_secs: 0.0,
+                }),
+            )
+            .unwrap();
+
+        // Split at beat 3.0 -> both halves share exact same AudioBuffer Arc.
+        let (left_id, right_id) = p.split_clip(audio_tid, cid, 3.0).unwrap();
+        let left_clip = p.clip(audio_tid, left_id).unwrap();
+        let right_clip = p.clip(audio_tid, right_id).unwrap();
+        let (ClipKind::Audio(la), ClipKind::Audio(ra)) = (&left_clip.kind, &right_clip.kind) else {
+            panic!("expected audio clips");
+        };
+        assert!(Arc::ptr_eq(&la.buffer, &buf));
+        assert!(Arc::ptr_eq(&ra.buffer, &buf));
+        assert!((la.offset_secs - 0.0).abs() < 1e-6);
+        assert!((ra.offset_secs - 1.5).abs() < 1e-6);
+
+        // Dragging start/end markers on the right clip can uncrop back into the full buffer.
+        assert!(p.set_audio_clip_region(audio_tid, right_id, 0.5, 3.5, true));
+        let edited = p.clip(audio_tid, right_id).unwrap();
+        let ClipKind::Audio(ea) = &edited.kind else {
+            panic!("expected audio clip");
+        };
+        assert!(Arc::ptr_eq(&ea.buffer, &buf));
+        assert!((ea.offset_secs - 0.5).abs() < 1e-6);
+        assert!((edited.loop_length_beats - 6.0).abs() < 1e-6);
+        assert!((edited.length_beats - 6.0).abs() < 1e-6);
+
+        // When looped (sync_clip_length = false), editing region preserves arrangement length_beats.
+        assert!(p.resize_clip(audio_tid, right_id, 3.0, 12.0));
+        assert!(p.set_audio_clip_region(audio_tid, right_id, 1.0, 2.0, false));
+        let looped = p.clip(audio_tid, right_id).unwrap();
+        assert!((looped.loop_length_beats - 2.0).abs() < 1e-6);
+        assert!((looped.length_beats - 12.0).abs() < 1e-6);
     }
 }

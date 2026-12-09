@@ -40,6 +40,9 @@ use crate::ui::{
     widgets::MAX_VOLUME,
 };
 
+pub const AUDIO_DETAIL_MAX_PX_PER_BEAT: f32 = 120_000.0;
+pub const MIDI_DETAIL_MAX_PX_PER_BEAT: f32 = 480.0;
+
 /// Which timeline view receives `+` / `-` keyboard zoom commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePanel {
@@ -201,6 +204,8 @@ pub enum DragState {
         clip_id: ClipId,
         orig_start_beat: f64,
         orig_length_beats: f64,
+        orig_offset_secs: f64,
+        orig_loop_length_beats: f64,
         start_x: Pixels,
     },
     MoveMidiNote {
@@ -260,6 +265,30 @@ pub enum DragState {
     AuditionPianoKey {
         track_id: TrackId,
         active_pitch: u8,
+    },
+    DragAudioRegionStart {
+        track_id: TrackId,
+        clip_id: ClipId,
+        orig_offset_secs: f64,
+        orig_end_secs: f64,
+        sync_clip_length: bool,
+        start_x: Pixels,
+    },
+    DragAudioRegionEnd {
+        track_id: TrackId,
+        clip_id: ClipId,
+        orig_offset_secs: f64,
+        orig_end_secs: f64,
+        sync_clip_length: bool,
+        start_x: Pixels,
+    },
+    DragAudioRegionSlide {
+        track_id: TrackId,
+        clip_id: ClipId,
+        orig_offset_secs: f64,
+        region_dur_secs: f64,
+        sync_clip_length: bool,
+        start_x: Pixels,
     },
 }
 
@@ -1449,8 +1478,28 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if current_beat >= clip.start_beat && current_beat <= clip.start_beat + clip.length_beats {
             let rel_beat = current_beat - clip.start_beat;
             let px_per_beat = self.detail_view.px_per_beat;
-            let content_x = (rel_beat as f32) * px_per_beat;
-            let total_content_w = (clip.length_beats as f32) * px_per_beat;
+            let (content_x, total_content_w) = match &clip.kind {
+                ClipKind::Audio(audio) => {
+                    let bpm = self.project.bpm.max(1.0);
+                    let buf_dur_beats = audio.buffer.duration_secs() * bpm / 60.0;
+                    let region_start = (audio.offset_secs * bpm / 60.0).clamp(0.0, buf_dur_beats);
+                    let loop_beats = clip.loop_length_beats.max(1e-4);
+                    let in_loop = if clip.length_beats > loop_beats + 1e-4 {
+                        rel_beat % loop_beats
+                    } else {
+                        rel_beat
+                    };
+                    let buf_beat = (region_start + in_loop).clamp(0.0, buf_dur_beats);
+                    (
+                        (buf_beat as f32) * px_per_beat,
+                        (buf_dur_beats as f32) * px_per_beat,
+                    )
+                }
+                ClipKind::Midi(_) => (
+                    (rel_beat as f32) * px_per_beat,
+                    (clip.length_beats as f32) * px_per_beat,
+                ),
+            };
             self.detail_view.follow_x(content_x, total_content_w);
         }
     }
@@ -1500,12 +1549,133 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.zoom_panel_selection(ActivePanel::ClipDetail, 1.0 / 1.25, cx);
     }
 
+    /// Keep `detail_view.max_px_per_beat` matched to the currently selected clip kind:
+    /// Audio clips support deep sample-level zoom; MIDI piano roll stays bounded for grid clarity.
+    pub fn sync_detail_zoom_limits(&mut self) {
+        let is_audio = self
+            .project
+            .selected_clip
+            .and_then(|(tid, cid)| self.project.clip(tid, cid))
+            .is_some_and(|c| matches!(c.kind, ClipKind::Audio(_)));
+        let max_ppb = if is_audio {
+            AUDIO_DETAIL_MAX_PX_PER_BEAT
+        } else {
+            MIDI_DETAIL_MAX_PX_PER_BEAT
+        };
+        self.detail_view.max_px_per_beat = max_ppb;
+        if self.detail_view.px_per_beat > max_ppb {
+            self.detail_view.px_per_beat = max_ppb;
+        }
+    }
+
+    /// Scroll the Clip Detail viewport to frame a newly selected clip (for audio clips,
+    /// ensure the active cropped region is in view rather than resetting to beat 0).
+    fn focus_detail_on_selected_clip(&mut self, track_id: TrackId, clip_id: ClipId) {
+        self.sync_detail_zoom_limits();
+        let Some(clip) = self.project.clip(track_id, clip_id) else {
+            self.detail_view.scroll_x = 0.0;
+            return;
+        };
+        match &clip.kind {
+            ClipKind::Audio(audio) => {
+                let bpm = self.project.bpm.max(1.0);
+                let buf_dur_beats = audio.buffer.duration_secs() * bpm / 60.0;
+                let region_start = (audio.offset_secs * bpm / 60.0).clamp(0.0, buf_dur_beats);
+                let ppb = self.detail_view.px_per_beat.max(1.0);
+                let total_w = (buf_dur_beats as f32) * ppb;
+                let view_w = self.detail_view.width();
+                if total_w <= view_w {
+                    self.detail_view.scroll_x = 0.0;
+                } else {
+                    let target = ((region_start as f32) * ppb - 32.0).max(0.0);
+                    self.detail_view.scroll_x = target.min((total_w - view_w).max(0.0));
+                }
+            }
+            ClipKind::Midi(_) => {
+                self.detail_view.scroll_x = 0.0;
+                self.center_piano_roll_on_clip(track_id, clip_id);
+            }
+        }
+    }
+
+    /// Begin dragging the audio clip's active region start marker, end marker, or region brace.
+    pub fn start_drag_audio_region(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        mode: u8, // 0 = start marker, 1 = end marker, 2 = slide whole region
+        start_x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_panel = ActivePanel::ClipDetail;
+        let bpm = self.project.bpm.max(1.0);
+        let Some(clip) = self.project.clip(track_id, clip_id) else {
+            return;
+        };
+        let ClipKind::Audio(audio) = &clip.kind else {
+            return;
+        };
+        let buf_dur = audio.buffer.duration_secs();
+        if buf_dur <= 0.0 {
+            return;
+        }
+        let orig_offset_secs = audio.offset_secs.clamp(0.0, buf_dur);
+        let region_dur_secs = (clip.loop_length_beats * 60.0 / bpm).clamp(0.0, buf_dur - orig_offset_secs);
+        let orig_end_secs = (orig_offset_secs + region_dur_secs).clamp(orig_offset_secs, buf_dur);
+        let sync_clip_length = (clip.length_beats - clip.loop_length_beats).abs() < 1e-2;
+        let start_beat = clip.start_beat;
+
+        let label = match mode {
+            0 => "Edit Audio Clip Start",
+            1 => "Edit Audio Clip End",
+            _ => "Move Audio Clip Region",
+        };
+        self.begin_drag_undo(
+            label,
+            FocusTarget::Clip {
+                track_id,
+                clip_id,
+                start_beat,
+            },
+        );
+        self.drag_state = Some(match mode {
+            0 => DragState::DragAudioRegionStart {
+                track_id,
+                clip_id,
+                orig_offset_secs,
+                orig_end_secs,
+                sync_clip_length,
+                start_x,
+            },
+            1 => DragState::DragAudioRegionEnd {
+                track_id,
+                clip_id,
+                orig_offset_secs,
+                orig_end_secs,
+                sync_clip_length,
+                start_x,
+            },
+            _ => DragState::DragAudioRegionSlide {
+                track_id,
+                clip_id,
+                orig_offset_secs,
+                region_dur_secs,
+                sync_clip_length,
+                start_x,
+            },
+        });
+        cx.notify();
+    }
+
     pub fn zoom_panel_selection(
         &mut self,
         panel: ActivePanel,
         factor: f32,
         cx: &mut Context<Self>,
     ) {
+        if panel == ActivePanel::ClipDetail {
+            self.sync_detail_zoom_limits();
+        }
         let anchor_beat = self.selection_anchor_beat(panel);
         let changed = self.viewport_mut(panel).zoom_around_beat(factor, anchor_beat);
         if changed {
@@ -1538,6 +1708,22 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             return Some((note.start_beat + note.duration_beats * 0.5) as f32);
                         }
                     }
+                    if let ClipKind::Audio(audio) = &clip.kind {
+                        let region_start = audio.offset_secs * bpm / 60.0;
+                        if playhead_beat >= clip.start_beat
+                            && playhead_beat <= clip.start_beat + clip.length_beats
+                        {
+                            let rel = playhead_beat - clip.start_beat;
+                            let loop_b = clip.loop_length_beats.max(1e-4);
+                            let in_loop = if clip.length_beats > loop_b + 1e-4 {
+                                rel % loop_b
+                            } else {
+                                rel
+                            };
+                            return Some((region_start + in_loop) as f32);
+                        }
+                        return None;
+                    }
                     if playhead_beat >= clip.start_beat
                         && playhead_beat <= clip.start_beat + clip.length_beats
                     {
@@ -1564,6 +1750,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         ev: &ScrollEvent,
         cx: &mut Context<Self>,
     ) {
+        if panel == ActivePanel::ClipDetail {
+            self.sync_detail_zoom_limits();
+        }
         match self.viewport_mut(panel).handle_scroll(ev) {
             ScrollResult::Zoomed => {
                 cx.stop_propagation();
@@ -1634,8 +1823,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 self.project.selected_clip = Some(key);
                 if changed {
                     self.selected_note_indices.clear();
-                    self.detail_view.scroll_x = 0.0;
-                    self.center_piano_roll_on_clip(track_id, clip_id);
+                    self.focus_detail_on_selected_clip(track_id, clip_id);
                 }
             }
             cx.notify();
@@ -1648,8 +1836,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if changed {
             self.project.selected_clip = Some(key);
             self.selected_note_indices.clear();
-            self.detail_view.scroll_x = 0.0;
-            self.center_piano_roll_on_clip(track_id, clip_id);
+            self.focus_detail_on_selected_clip(track_id, clip_id);
         }
         cx.notify();
     }
@@ -1714,8 +1901,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 self.project.selected_clip = Some((track_id, clip_id));
                 if changed {
                     self.selected_note_indices.clear();
-                    self.detail_view.scroll_x = 0.0;
-                    self.center_piano_roll_on_clip(track_id, clip_id);
+                    self.focus_detail_on_selected_clip(track_id, clip_id);
                 }
             }
         }
@@ -3050,6 +3236,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some((path, file_name, load_res)) = result {
                 let _ = this.update(cx, |app, cx| match load_res {
                     Ok(buffer) => {
+                        let buffer = app
+                            .project
+                            .find_cached_audio_buffer(&path)
+                            .unwrap_or_else(|| Arc::new(buffer));
                         let before = app.project.clone();
                         let length_beats = (buffer.duration_secs() * bpm / 60.0).max(0.25);
                         if let Some(cid) = app.project.add_clip(
@@ -3058,12 +3248,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             start_beat,
                             length_beats,
                             ClipKind::Audio(AudioClip {
-                                buffer: Arc::new(buffer),
+                                buffer,
                                 file_name,
                                 source_path: Some(path),
                                 offset_secs: 0.0,
                             }),
                         ) {
+                            app.sync_detail_zoom_limits();
                             app.record_undo(
                                 "Add Audio Clip",
                                 before,
@@ -3744,6 +3935,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 orig_start_beat,
                 orig_length_beats,
+                orig_offset_secs,
+                orig_loop_length_beats,
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
@@ -3751,14 +3944,43 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
                 let orig_end = orig_start_beat + orig_length_beats;
                 let max_start = (orig_end - snap).max(0.0);
-                let new_start = (((orig_start_beat + delta_beats) / snap).round() * snap)
+                let mut new_start = (((orig_start_beat + delta_beats) / snap).round() * snap)
                     .clamp(0.0, max_start);
-                let new_len = (orig_end - new_start).max(snap);
-                if self
-                    .project
-                    .resize_clip(track_id, clip_id, new_start, new_len)
-                {
-                    cx.notify();
+                let is_unlooped_audio = (orig_length_beats - orig_loop_length_beats).abs() < 1e-2
+                    && self
+                        .project
+                        .clip(track_id, clip_id)
+                        .is_some_and(|c| matches!(c.kind, ClipKind::Audio(_)));
+                if is_unlooped_audio {
+                    let bpm = self.project.bpm.max(1.0);
+                    let secs_per_beat = 60.0 / bpm;
+                    // Clamp left uncrop so we never move before buffer time 0.0.
+                    let min_start = (orig_start_beat - orig_offset_secs / secs_per_beat).max(0.0);
+                    new_start = new_start.clamp(min_start, max_start);
+                    let applied_delta = new_start - orig_start_beat;
+                    let new_offset_secs = (orig_offset_secs + applied_delta * secs_per_beat).max(0.0);
+                    let new_len = (orig_end - new_start).max(snap);
+                    let new_end_secs = new_offset_secs + new_len * secs_per_beat;
+                    if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
+                        clip.start_beat = new_start;
+                    }
+                    if self.project.set_audio_clip_region(
+                        track_id,
+                        clip_id,
+                        new_offset_secs,
+                        new_end_secs,
+                        true,
+                    ) {
+                        cx.notify();
+                    }
+                } else {
+                    let new_len = (orig_end - new_start).max(snap);
+                    if self
+                        .project
+                        .resize_clip(track_id, clip_id, new_start, new_len)
+                    {
+                        cx.notify();
+                    }
                 }
             }
             DragState::MoveMidiNote {
@@ -4061,6 +4283,99 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     cx.notify();
                 }
             }
+            DragState::DragAudioRegionStart {
+                track_id,
+                clip_id,
+                orig_offset_secs,
+                orig_end_secs,
+                sync_clip_length,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let bpm = self.project.bpm.max(1.0);
+                let ppb = self.detail_view.px_per_beat.max(1.0);
+                let px_per_sec = (ppb as f64) * bpm / 60.0;
+                let mut new_start_secs = (orig_offset_secs + (dx as f64) / px_per_sec).max(0.0);
+                if !ev.modifiers.alt && ppb < 1000.0 {
+                    let beat = new_start_secs * bpm / 60.0;
+                    new_start_secs = Self::snap_beat(beat, self.detail_snap_beats) * 60.0 / bpm;
+                }
+                if self.project.set_audio_clip_region(
+                    track_id,
+                    clip_id,
+                    new_start_secs,
+                    orig_end_secs,
+                    sync_clip_length,
+                ) {
+                    cx.notify();
+                }
+            }
+            DragState::DragAudioRegionEnd {
+                track_id,
+                clip_id,
+                orig_offset_secs,
+                orig_end_secs,
+                sync_clip_length,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let bpm = self.project.bpm.max(1.0);
+                let ppb = self.detail_view.px_per_beat.max(1.0);
+                let px_per_sec = (ppb as f64) * bpm / 60.0;
+                let mut new_end_secs = (orig_end_secs + (dx as f64) / px_per_sec).max(orig_offset_secs);
+                if !ev.modifiers.alt && ppb < 1000.0 {
+                    let beat = new_end_secs * bpm / 60.0;
+                    new_end_secs = Self::snap_beat(beat, self.detail_snap_beats) * 60.0 / bpm;
+                }
+                if self.project.set_audio_clip_region(
+                    track_id,
+                    clip_id,
+                    orig_offset_secs,
+                    new_end_secs,
+                    sync_clip_length,
+                ) {
+                    cx.notify();
+                }
+            }
+            DragState::DragAudioRegionSlide {
+                track_id,
+                clip_id,
+                orig_offset_secs,
+                region_dur_secs,
+                sync_clip_length,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let bpm = self.project.bpm.max(1.0);
+                let ppb = self.detail_view.px_per_beat.max(1.0);
+                let px_per_sec = (ppb as f64) * bpm / 60.0;
+                let buf_dur = self
+                    .project
+                    .clip(track_id, clip_id)
+                    .and_then(|c| match &c.kind {
+                        ClipKind::Audio(a) => Some(a.buffer.duration_secs()),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
+                let max_start = (buf_dur - region_dur_secs).max(0.0);
+                let mut new_start_secs =
+                    (orig_offset_secs + (dx as f64) / px_per_sec).clamp(0.0, max_start);
+                if !ev.modifiers.alt && ppb < 1000.0 {
+                    let beat = new_start_secs * bpm / 60.0;
+                    new_start_secs = (Self::snap_beat(beat, self.detail_snap_beats) * 60.0 / bpm)
+                        .clamp(0.0, max_start);
+                }
+                let new_end_secs = (new_start_secs + region_dur_secs).min(buf_dur);
+                if self.project.set_audio_clip_region(
+                    track_id,
+                    clip_id,
+                    new_start_secs,
+                    new_end_secs,
+                    sync_clip_length,
+                ) {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -4127,6 +4442,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 DragState::MoveClip { .. }
                 | DragState::ResizeClipRight { .. }
                 | DragState::ResizeClipLeft { .. }
+                | DragState::DragAudioRegionStart { .. }
+                | DragState::DragAudioRegionEnd { .. }
+                | DragState::DragAudioRegionSlide { .. }
                 | DragState::DrawMidiNote { .. } => true,
                 DragState::MoveMidiNote { has_dragged, .. }
                 | DragState::ResizeMidiNote { has_dragged, .. } => has_dragged,
@@ -4197,13 +4515,30 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             | DragState::ResizeClipRight {
                 track_id, clip_id, ..
+            }
+            | DragState::DragAudioRegionStart {
+                track_id, clip_id, ..
+            }
+            | DragState::DragAudioRegionEnd {
+                track_id, clip_id, ..
+            }
+            | DragState::DragAudioRegionSlide {
+                track_id, clip_id, ..
             } => {
                 let old_c = before.clip(track_id, clip_id);
                 let new_c = self.project.clip(track_id, clip_id);
                 match (old_c, new_c) {
                     (Some(a), Some(b)) => {
+                        let offset_changed = match (&a.kind, &b.kind) {
+                            (ClipKind::Audio(aa), ClipKind::Audio(bb)) => {
+                                (aa.offset_secs - bb.offset_secs).abs() > 1e-5
+                            }
+                            _ => false,
+                        };
                         let changed = (a.start_beat - b.start_beat).abs() > 1e-4
-                            || (a.length_beats - b.length_beats).abs() > 1e-4;
+                            || (a.length_beats - b.length_beats).abs() > 1e-4
+                            || (a.loop_length_beats - b.loop_length_beats).abs() > 1e-4
+                            || offset_changed;
                         (
                             changed,
                             FocusTarget::Clip {

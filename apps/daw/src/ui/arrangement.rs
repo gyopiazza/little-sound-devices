@@ -12,7 +12,9 @@ use daw_core::{
     Clip, ClipId, ClipKind, PluginDescriptor, PluginHost, Track, TrackColor, TrackId, TrackKind,
     format_mm_ss_mmm,
 };
-use daw_ui::{SnapGridSelector, TogglePill, is_pan_mod, track_rgb};
+use daw_ui::{
+    SnapGridSelector, TogglePill, is_pan_mod, paint_waveform_segment, track_rgb,
+};
 use gpui_kit::{
     component::{
         input::InputState,
@@ -546,6 +548,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
             bpm,
             px_per_beat,
             scroll_x,
+            view_w,
             cx,
         ));
     }
@@ -1302,6 +1305,7 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
 /// Render an Audio or MIDI clip on a track's arrangement lane with loop tiling,
 /// vertical repeat dividers, selection highlight, header-only drag, content time-range
 /// selection, and edge-drag loop handles.
+#[allow(clippy::too_many_arguments)]
 fn render_clip<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
     clip: Clip,
@@ -1309,21 +1313,22 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
     bpm: f64,
     px_per_beat: f32,
     scroll_x: f32,
+    view_w: f32,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
     let clip_id = clip.id;
     let start_beat = clip.start_beat;
-    let length_beats = clip.length_beats.max(0.25);
-    let loop_beats = clip.loop_length_beats.max(0.25);
+    let length_beats = clip.length_beats.max(0.01);
+    let loop_beats = clip.loop_length_beats.max(0.01);
     let clip_x = (start_beat as f32) * px_per_beat - scroll_x;
-    let clip_w = ((length_beats as f32) * px_per_beat).max(20.0);
-    let loop_w = ((loop_beats as f32) * px_per_beat).max(8.0);
+    let clip_w = ((length_beats as f32) * px_per_beat).max(4.0);
+    let loop_w = ((loop_beats as f32) * px_per_beat).max(2.0);
     let body_h = TRACK_ROW_H - 20.0;
     let app_weak = cx.entity().downgrade();
 
     // Compute vertical repeat divider positions (where the clip loops).
-    let repeat_count = ((length_beats / loop_beats).ceil() as usize).clamp(1, 64);
+    let repeat_count = ((length_beats / loop_beats).ceil() as usize).clamp(1, 256);
     let mut repeat_xs = Vec::new();
     for k in 1..repeat_count {
         let rx = (k as f32) * loop_w;
@@ -1334,68 +1339,61 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
 
     let content_el = match clip.kind {
         ClipKind::Audio(audio) => {
-            let peaks = &audio.buffer.peaks;
-            let buf_dur = audio.buffer.duration_secs().max(1e-6);
-            let loop_secs = loop_beats * 60.0 / bpm.max(1.0);
-            let start_frac = (audio.offset_secs / buf_dur).clamp(0.0, 1.0);
-            let end_frac = ((audio.offset_secs + loop_secs) / buf_dur).clamp(start_frac, 1.0);
-            let p_start = ((start_frac * peaks.len() as f64) as usize).min(peaks.len());
-            let p_end = ((end_frac * peaks.len() as f64).ceil() as usize)
-                .clamp(p_start, peaks.len());
-            let peak_slice = &peaks[p_start..p_end];
-
-            let max_bars_per_loop = ((loop_w / 3.0).floor() as usize).clamp(1, 64);
-            let mut single_loop_bars = Vec::with_capacity(max_bars_per_loop);
-            if !peak_slice.is_empty() {
-                let step = peak_slice.len() as f32 / max_bars_per_loop as f32;
-                for i in 0..max_bars_per_loop {
-                    let start = (i as f32 * step) as usize;
-                    let end = (((i + 1) as f32 * step).ceil() as usize).min(peak_slice.len());
-                    let mut amp = 0.0f32;
-                    for &(mn, mx) in &peak_slice[start..end.max(start + 1).min(peak_slice.len())] {
-                        amp = amp.max(mn.abs()).max(mx.abs());
-                    }
-                    single_loop_bars.push(amp.clamp(0.05, 1.0));
-                }
-            }
-
-            let mut tiles = Vec::with_capacity(repeat_count);
-            for tile_idx in 0..repeat_count {
-                let tile_left = (tile_idx as f32) * loop_w;
-                if tile_left >= clip_w {
-                    break;
-                }
-                let bars_copy = single_loop_bars.clone();
-                let color = clip.color;
-                tiles.push(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(tile_left))
-                        .w(px(loop_w))
-                        .px(px(2.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(1.0))
-                        .children(bars_copy.into_iter().map(move |amp| {
-                            div()
-                                .flex_1()
-                                .h(px((amp * (body_h - 4.0)).max(2.0)))
-                                .rounded(px(1.0))
-                                .bg(track_rgb(color))
-                        })),
-                );
-            }
+            let buffer = Arc::clone(&audio.buffer);
+            let offset_secs = audio.offset_secs;
+            let px_per_sec = (px_per_beat as f64) * bpm.max(1.0) / 60.0;
+            let wave_color: Hsla = track_rgb(clip.color).into();
+            // Visible local X range inside the clip so offscreen portions cost 0 CPU/GPU.
+            let vis_x0 = (-clip_x).max(0.0);
+            let vis_x1 = (view_w - clip_x).min(clip_w);
 
             div()
                 .relative()
                 .flex_1()
                 .w_full()
                 .overflow_hidden()
-                .children(tiles)
+                .child(
+                    canvas(
+                        move |bounds, _w, _cx| bounds,
+                        move |bounds, _prepaint, window, _cx| {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let h = f32::from(bounds.size.height);
+                            let bw = f32::from(bounds.size.width);
+                            let draw_start = vis_x0.clamp(0.0, bw);
+                            let draw_end = vis_x1.clamp(draw_start, bw);
+                            if draw_end <= draw_start || h <= 1.0 {
+                                return;
+                            }
+
+                            let first_tile = (draw_start / loop_w).floor().max(0.0) as usize;
+                            let last_tile = ((draw_end / loop_w).ceil().max(1.0) as usize)
+                                .min(repeat_count);
+                            for tile_idx in first_tile..last_tile {
+                                let tile_left = (tile_idx as f32) * loop_w;
+                                let tile_right = (tile_left + loop_w).min(draw_end);
+                                let seg_x0 = (draw_start - tile_left).max(0.0);
+                                let seg_x1 = (tile_right - tile_left).min(loop_w);
+                                if seg_x1 <= seg_x0 {
+                                    continue;
+                                }
+                                paint_waveform_segment(
+                                    &buffer,
+                                    ox + tile_left,
+                                    oy,
+                                    h,
+                                    seg_x0,
+                                    seg_x1,
+                                    offset_secs,
+                                    px_per_sec,
+                                    wave_color,
+                                    window,
+                                );
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
                 .into_any_element()
         }
         ClipKind::Midi(midi) => {
@@ -1645,11 +1643,21 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                                 start_beat,
                             },
                         );
+                        let orig_offset_secs = this
+                            .project
+                            .clip(track_id, clip_id)
+                            .and_then(|c| match &c.kind {
+                                ClipKind::Audio(a) => Some(a.offset_secs),
+                                _ => None,
+                            })
+                            .unwrap_or(0.0);
                         this.drag_state = Some(DragState::ResizeClipLeft {
                             track_id,
                             clip_id,
                             orig_start_beat: start_beat,
                             orig_length_beats: length_beats,
+                            orig_offset_secs,
+                            orig_loop_length_beats: loop_beats,
                             start_x: ev.position.x,
                         });
                     }),

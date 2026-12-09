@@ -156,21 +156,42 @@ impl ProjectFile {
     {
         let mut device_states = HashMap::new();
         let mut warnings = Vec::new();
+        let mut audio_cache: HashMap<PathBuf, Arc<AudioBuffer>> = HashMap::new();
         let fallback_sr = self.sample_rate.max(1);
 
         let tracks = self
             .tracks
             .into_iter()
-            .map(|t| t.into_track(fallback_sr, &mut audio_loader, &mut device_states, &mut warnings))
+            .map(|t| {
+                t.into_track(
+                    fallback_sr,
+                    &mut audio_loader,
+                    &mut audio_cache,
+                    &mut device_states,
+                    &mut warnings,
+                )
+            })
             .collect();
         let returns = self
             .returns
             .into_iter()
-            .map(|t| t.into_track(fallback_sr, &mut audio_loader, &mut device_states, &mut warnings))
+            .map(|t| {
+                t.into_track(
+                    fallback_sr,
+                    &mut audio_loader,
+                    &mut audio_cache,
+                    &mut device_states,
+                    &mut warnings,
+                )
+            })
             .collect();
-        let master = self
-            .master
-            .into_track(fallback_sr, &mut audio_loader, &mut device_states, &mut warnings);
+        let master = self.master.into_track(
+            fallback_sr,
+            &mut audio_loader,
+            &mut audio_cache,
+            &mut device_states,
+            &mut warnings,
+        );
 
         let mut project = Project::new_default(fallback_sr);
         project.name = self.name;
@@ -238,6 +259,7 @@ impl SavedTrack {
         self,
         fallback_sr: u32,
         audio_loader: &mut F,
+        audio_cache: &mut HashMap<PathBuf, Arc<AudioBuffer>>,
         device_states: &mut HashMap<DeviceId, Vec<u8>>,
         warnings: &mut Vec<String>,
     ) -> Track
@@ -247,7 +269,7 @@ impl SavedTrack {
         let clips = self
             .clips
             .into_iter()
-            .map(|c| c.into_clip(fallback_sr, audio_loader, warnings))
+            .map(|c| c.into_clip(fallback_sr, audio_loader, audio_cache, warnings))
             .collect();
 
         let devices = self
@@ -321,6 +343,7 @@ impl SavedClip {
         self,
         fallback_sr: u32,
         audio_loader: &mut F,
+        audio_cache: &mut HashMap<PathBuf, Arc<AudioBuffer>>,
         warnings: &mut Vec<String>,
     ) -> Clip
     where
@@ -335,20 +358,30 @@ impl SavedClip {
                 sample_rate,
             } => {
                 let buffer = match &source_path {
-                    Some(path) => match audio_loader(path) {
-                        Ok(buf) => Arc::new(buf),
-                        Err(err) => {
-                            warnings.push(format!(
-                                "Missing audio file '{}': {err}",
-                                path.display()
-                            ));
-                            Arc::new(AudioBuffer::from_stereo(
-                                sample_rate.max(fallback_sr),
-                                Vec::new(),
-                                Vec::new(),
-                            ))
+                    Some(path) => {
+                        if let Some(cached) = audio_cache.get(path) {
+                            Arc::clone(cached)
+                        } else {
+                            match audio_loader(path) {
+                                Ok(buf) => {
+                                    let arc = Arc::new(buf);
+                                    audio_cache.insert(path.clone(), Arc::clone(&arc));
+                                    arc
+                                }
+                                Err(err) => {
+                                    warnings.push(format!(
+                                        "Missing audio file '{}': {err}",
+                                        path.display()
+                                    ));
+                                    Arc::new(AudioBuffer::from_stereo(
+                                        sample_rate.max(fallback_sr),
+                                        Vec::new(),
+                                        Vec::new(),
+                                    ))
+                                }
+                            }
                         }
-                    },
+                    }
                     None => {
                         warnings.push(format!("Audio clip '{file_name}' has no file path"));
                         Arc::new(AudioBuffer::from_stereo(
@@ -447,5 +480,55 @@ mod tests {
             ClipKind::Midi(m) => assert_eq!(m.notes.len(), 1),
             _ => panic!("expected midi clip"),
         }
+    }
+
+    #[test]
+    fn project_file_deduplicates_shared_audio_buffers_across_split_clips() {
+        let mut p = Project::new_default(48_000);
+        let audio_tid = p.tracks[1].id;
+        let path = PathBuf::from("/tmp/shared_loop.wav");
+        let buf = Arc::new(AudioBuffer::from_stereo(
+            48_000,
+            vec![0.5; 48_000 * 4],
+            vec![0.5; 48_000 * 4],
+        ));
+        let cid = p
+            .add_clip(
+                audio_tid,
+                "Loop",
+                0.0,
+                8.0,
+                ClipKind::Audio(AudioClip {
+                    buffer: buf,
+                    file_name: "shared_loop.wav".into(),
+                    source_path: Some(path.clone()),
+                    offset_secs: 0.0,
+                }),
+            )
+            .unwrap();
+        let (left_id, right_id) = p.split_clip(audio_tid, cid, 4.0).unwrap();
+
+        let pf = ProjectFile::from_project(&p, &HashMap::new());
+        let mut load_calls = 0usize;
+        let loaded = pf.into_project(|p_in| {
+            assert_eq!(p_in, path.as_path());
+            load_calls += 1;
+            Ok(AudioBuffer::from_stereo(
+                48_000,
+                vec![0.5; 48_000 * 4],
+                vec![0.5; 48_000 * 4],
+            ))
+        });
+
+        assert_eq!(load_calls, 1, "shared audio file must only be decoded once");
+        let c1 = loaded.project.clip(audio_tid, left_id).unwrap();
+        let c2 = loaded.project.clip(audio_tid, right_id).unwrap();
+        let (ClipKind::Audio(a1), ClipKind::Audio(a2)) = (&c1.kind, &c2.kind) else {
+            panic!("expected audio clips");
+        };
+        assert!(
+            Arc::ptr_eq(&a1.buffer, &a2.buffer),
+            "split clips loaded from disk must share one Arc<AudioBuffer>"
+        );
     }
 }

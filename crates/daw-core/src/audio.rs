@@ -2,30 +2,36 @@
 
 use std::sync::Arc;
 
-/// Planar stereo (or mono-promoted-to-stereo) audio buffer with precomputed
-/// waveform overview peaks for zero-cost UI rendering.
-#[derive(Debug, Clone)]
-pub struct AudioBuffer {
-    pub sample_rate: u32,
-    pub left: Arc<[f32]>,
-    pub right: Arc<[f32]>,
-    /// Downsampled min/max peak pairs (every `PEAK_BLOCK_SIZE` frames) for fast
-    /// clip waveform rendering without scanning raw PCM on the UI thread.
-    pub peaks: Arc<[(f32, f32)]>,
-}
-
-/// Frames per waveform overview peak bucket.
+/// Frames per waveform overview peak bucket (legacy / default level).
 pub const PEAK_BLOCK_SIZE: usize = 256;
 
-impl AudioBuffer {
-    pub fn from_stereo(sample_rate: u32, left: Vec<f32>, right: Vec<f32>) -> Self {
+/// Power-of-4 mipmap block sizes (in audio frames) for O(1) LOD waveform queries.
+///
+/// - Spans `< 64` frames query raw PCM directly (at most 63 frames per pixel).
+/// - Larger spans select the coarsest level with `block_size <= span`, scanning
+///   at most ~4–5 buckets per pixel regardless of zoom level or file duration.
+pub const WAVEFORM_PYRAMID_BLOCKS: [usize; 5] = [64, 256, 1024, 4096, 16384];
+
+/// Multi-resolution min/max peak pyramid built once at audio load time.
+#[derive(Debug, Clone)]
+pub struct WaveformPyramid {
+    pub levels: [Arc<[(f32, f32)]>; 5],
+}
+
+impl WaveformPyramid {
+    /// Build all 5 mipmap levels in a single pass over raw PCM followed by
+    /// hierarchical 4-to-1 reductions (~16% of raw stereo PCM memory total).
+    pub fn build(left: &[f32], right: &[f32]) -> Self {
         let len = left.len().min(right.len());
-        let mut peaks = Vec::with_capacity(len.div_ceil(PEAK_BLOCK_SIZE));
+
+        // Level 0: 64 frames/peak directly from mono-mixed stereo PCM.
+        let b0 = WAVEFORM_PYRAMID_BLOCKS[0];
+        let mut l0 = Vec::with_capacity(len.div_ceil(b0));
         let mut i = 0;
         while i < len {
-            let end = (i + PEAK_BLOCK_SIZE).min(len);
-            let mut min_v = 0.0f32;
-            let mut max_v = 0.0f32;
+            let end = (i + b0).min(len);
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
             for j in i..end {
                 let s = 0.5 * (left[j] + right[j]);
                 if s < min_v {
@@ -35,14 +41,83 @@ impl AudioBuffer {
                     max_v = s;
                 }
             }
-            peaks.push((min_v, max_v));
+            l0.push((min_v.min(0.0), max_v.max(0.0)));
             i = end;
         }
+        let l0: Arc<[(f32, f32)]> = l0.into();
+        let l1 = Self::downsample_4x(&l0);
+        let l2 = Self::downsample_4x(&l1);
+        let l3 = Self::downsample_4x(&l2);
+        let l4 = Self::downsample_4x(&l3);
+
+        Self {
+            levels: [l0, l1, l2, l3, l4],
+        }
+    }
+
+    fn downsample_4x(src: &[(f32, f32)]) -> Arc<[(f32, f32)]> {
+        let mut out = Vec::with_capacity(src.len().div_ceil(4));
+        let mut i = 0;
+        while i < src.len() {
+            let end = (i + 4).min(src.len());
+            let mut min_v = src[i].0;
+            let mut max_v = src[i].1;
+            for &(mn, mx) in &src[i + 1..end] {
+                if mn < min_v {
+                    min_v = mn;
+                }
+                if mx > max_v {
+                    max_v = mx;
+                }
+            }
+            out.push((min_v, max_v));
+            i = end;
+        }
+        out.into()
+    }
+
+    /// Select the coarsest pyramid level index whose block size is `<= span_frames`.
+    /// Returns `None` when `span_frames < WAVEFORM_PYRAMID_BLOCKS[0]` (caller should read raw PCM).
+    #[inline]
+    pub fn select_level(span_frames: usize) -> Option<usize> {
+        if span_frames < WAVEFORM_PYRAMID_BLOCKS[0] {
+            return None;
+        }
+        let mut chosen = 0usize;
+        for (idx, &blk) in WAVEFORM_PYRAMID_BLOCKS.iter().enumerate().skip(1) {
+            if blk <= span_frames {
+                chosen = idx;
+            } else {
+                break;
+            }
+        }
+        Some(chosen)
+    }
+}
+
+/// Planar stereo (or mono-promoted-to-stereo) audio buffer with precomputed
+/// multi-resolution waveform peak pyramid for zero-cost LOD UI rendering.
+#[derive(Debug, Clone)]
+pub struct AudioBuffer {
+    pub sample_rate: u32,
+    pub left: Arc<[f32]>,
+    pub right: Arc<[f32]>,
+    /// Downsampled min/max peak pairs (every `PEAK_BLOCK_SIZE` = 256 frames).
+    pub peaks: Arc<[(f32, f32)]>,
+    /// Multi-resolution LOD peak pyramid (block sizes 64, 256, 1024, 4096, 16384).
+    pub pyramid: WaveformPyramid,
+}
+
+impl AudioBuffer {
+    pub fn from_stereo(sample_rate: u32, left: Vec<f32>, right: Vec<f32>) -> Self {
+        let pyramid = WaveformPyramid::build(&left, &right);
+        let peaks = Arc::clone(&pyramid.levels[1]);
         Self {
             sample_rate,
             left: left.into(),
             right: right.into(),
-            peaks: peaks.into(),
+            peaks,
+            pyramid,
         }
     }
 
@@ -57,6 +132,67 @@ impl AudioBuffer {
             0.0
         } else {
             self.frame_count() as f64 / self.sample_rate as f64
+        }
+    }
+
+    /// Mono-mixed sample at `frame` (`0.5 * (L + R)`), or `0.0` if out of bounds.
+    #[inline]
+    pub fn sample_mono(&self, frame: usize) -> f32 {
+        if frame < self.frame_count() {
+            0.5 * (self.left[frame] + self.right[frame])
+        } else {
+            0.0
+        }
+    }
+
+    /// Query the `(min, max)` mono-mixed amplitude over the frame range `[start_frame, end_frame)`.
+    ///
+    /// Automatically uses the coarsest [`WaveformPyramid`] level whose block size fits
+    /// `end_frame - start_frame`, or raw PCM directly when the span is `< 64` frames.
+    /// Runs in O(1) bounded work per pixel column at every zoom level.
+    #[inline]
+    pub fn query_min_max(&self, start_frame: usize, end_frame: usize) -> (f32, f32) {
+        let total = self.frame_count();
+        if total == 0 || start_frame >= total {
+            return (0.0, 0.0);
+        }
+        let f0 = start_frame;
+        let f1 = end_frame.clamp(f0 + 1, total);
+        let span = f1 - f0;
+
+        if let Some(level_idx) = WaveformPyramid::select_level(span) {
+            let blk = WAVEFORM_PYRAMID_BLOCKS[level_idx];
+            let level = &self.pyramid.levels[level_idx];
+            if level.is_empty() {
+                return (0.0, 0.0);
+            }
+            let b0 = (f0 / blk).min(level.len() - 1);
+            let b1 = f1.div_ceil(blk).clamp(b0 + 1, level.len());
+            let mut min_v = level[b0].0;
+            let mut max_v = level[b0].1;
+            for &(mn, mx) in &level[b0 + 1..b1] {
+                if mn < min_v {
+                    min_v = mn;
+                }
+                if mx > max_v {
+                    max_v = mx;
+                }
+            }
+            (min_v, max_v)
+        } else {
+            let s0 = 0.5 * (self.left[f0] + self.right[f0]);
+            let mut min_v = s0;
+            let mut max_v = s0;
+            for i in f0 + 1..f1 {
+                let s = 0.5 * (self.left[i] + self.right[i]);
+                if s < min_v {
+                    min_v = s;
+                }
+                if s > max_v {
+                    max_v = s;
+                }
+            }
+            (min_v, max_v)
         }
     }
 }
@@ -180,4 +316,51 @@ pub trait AudioBackend {
     ) -> Result<(Self::Stream, u32, usize), Self::Error>
     where
         F: FnMut(&mut [f32], usize) + Send + 'static;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_pyramid_selects_coarsest_fitting_level_and_preserves_extrema() {
+        assert_eq!(WaveformPyramid::select_level(1), None);
+        assert_eq!(WaveformPyramid::select_level(63), None);
+        assert_eq!(WaveformPyramid::select_level(64), Some(0));
+        assert_eq!(WaveformPyramid::select_level(255), Some(0));
+        assert_eq!(WaveformPyramid::select_level(256), Some(1));
+        assert_eq!(WaveformPyramid::select_level(1024), Some(2));
+        assert_eq!(WaveformPyramid::select_level(4096), Some(3));
+        assert_eq!(WaveformPyramid::select_level(16384), Some(4));
+        assert_eq!(WaveformPyramid::select_level(500_000), Some(4));
+
+        // 40_000 frames with known positive/negative spikes at specific offsets.
+        let mut left = vec![0.0f32; 40_000];
+        let mut right = vec![0.0f32; 40_000];
+        left[100] = 0.8;
+        right[100] = 0.8;
+        left[5_000] = -0.9;
+        right[5_000] = -0.9;
+        left[30_000] = 0.95;
+        right[30_000] = 0.95;
+
+        let buf = AudioBuffer::from_stereo(48_000, left, right);
+        assert_eq!(buf.peaks.len(), 40_000usize.div_ceil(PEAK_BLOCK_SIZE));
+        assert_eq!(buf.pyramid.levels[4].len(), 40_000usize.div_ceil(16384));
+
+        // Raw PCM query (< 64 frames)
+        let (mn, mx) = buf.query_min_max(90, 110);
+        assert!((mx - 0.8).abs() < 1e-5);
+        assert!(mn <= 0.0);
+
+        // Medium pyramid query (level 2 = 1024 frames)
+        let (mn2, mx2) = buf.query_min_max(4_096, 6_144);
+        assert!((mn2 + 0.9).abs() < 1e-5);
+        assert!(mx2 >= 0.0);
+
+        // Coarsest pyramid query (full buffer, level 4 = 16384 frames)
+        let (mn_all, mx_all) = buf.query_min_max(0, 40_000);
+        assert!((mn_all + 0.9).abs() < 1e-5);
+        assert!((mx_all - 0.95).abs() < 1e-5);
+    }
 }

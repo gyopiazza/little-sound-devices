@@ -1318,7 +1318,7 @@ fn mix_audio_clips(
             continue;
         }
 
-        let loop_len_samples = beats_to_samples(clip.loop_length_beats.max(0.25), sr_f64, bpm);
+        let loop_len_samples = beats_to_samples(clip.loop_length_beats.max(1e-4), sr_f64, bpm);
         let looped = loop_len_samples > 0 && clip_len > loop_len_samples;
 
         let start_frame = clip_start.saturating_sub(block_start) as usize;
