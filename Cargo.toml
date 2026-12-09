@@ -145,3 +145,7 @@ strip = "symbols"
 inherits = "release"
 strip = "none"
 debug = "line-tables-only"
+
+# Temporary patch until https://github.com/HelgeSverre/rust-vst3-host/pull/24 is released.
+[patch.crates-io]
+vst3-host = { git = "https://github.com/gyopiazza/rust-vst3-host", branch = "fix/iplug2-bus-activation-and-tempo" }

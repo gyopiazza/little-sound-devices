@@ -7,7 +7,7 @@ use std::sync::Arc;
 use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind};
 use daw_core::plugin::{PluginDescriptor, PluginFormat, PluginInstance, PluginKind};
 use parking_lot::Mutex;
-use vst3_host::audio::{AudioBusLayout, BusAudioBuffers};
+use vst3_host::audio::{AudioBusLayout, BusAudioBuffers, BusDirection, MediaType};
 use vst3_host::midi::{MidiChannel, MidiEvent as Vst3MidiEvent};
 use vst3_host::plugin::{Plugin as Vst3Plugin, TransportPosition, WindowHandle};
 use vst3_host::{Vst3Host, discovery};
@@ -130,6 +130,20 @@ pub(crate) fn instantiate(
     let layout = plugin
         .audio_bus_layout()
         .map_err(|e| format!("failed to query VST3 bus layout: {e}"))?;
+
+    // Re-activate default-active audio buses after `load_plugin` (`setBusArrangements`),
+    // since iPlug2-based VST3 plugins recreate their bus list in `setBusArrangements`
+    // and reset `bus->isActive()` to false.
+    for (idx, bus) in layout.inputs.iter().enumerate() {
+        if bus.active {
+            let _ = plugin.set_bus_active(MediaType::Audio, BusDirection::Input, idx as i32, true);
+        }
+    }
+    for (idx, bus) in layout.outputs.iter().enumerate() {
+        if bus.active {
+            let _ = plugin.set_bus_active(MediaType::Audio, BusDirection::Output, idx as i32, true);
+        }
+    }
 
     plugin
         .start_processing()
