@@ -1,17 +1,11 @@
 //! Reusable studio format badges and compact toggle pills.
 
-use std::rc::Rc;
-
 use daw_core::PluginFormat;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::theme::StudioPalette;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
-type SnapSelectHandler = Rc<dyn Fn(f64, &mut Window, &mut App) + 'static>;
-
-/// Standard musical snap-grid divisions (`label`, `beats`).
-pub const SNAP_GRID_OPTIONS: [(&str, f64); 3] = [("1/4", 1.0), ("1/8", 0.5), ("1/16", 0.25)];
 
 /// Compact pill badge displaying a plugin format (`VST3`, `CLAP`, `AU`, `NATIVE`).
 #[derive(IntoElement)]
@@ -145,77 +139,5 @@ impl RenderOnce for TogglePill {
             .cursor_pointer()
             .when_some(self.on_click, |el, handler| el.on_click(handler))
             .child(self.label)
-    }
-}
-
-/// Reusable snap-grid selector (`Grid [1/4] [1/8] [1/16]`) shared across Arrangement,
-/// Piano Roll, and Waveform views.
-#[derive(IntoElement)]
-pub struct SnapGridSelector {
-    id_prefix: SharedString,
-    snap_beats: f64,
-    palette: StudioPalette,
-    on_select: Option<SnapSelectHandler>,
-}
-
-impl SnapGridSelector {
-    pub fn new(id_prefix: impl Into<SharedString>, snap_beats: f64) -> Self {
-        Self {
-            id_prefix: id_prefix.into(),
-            snap_beats,
-            palette: StudioPalette::DARK,
-            on_select: None,
-        }
-    }
-
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
-        self
-    }
-
-    pub fn on_select(
-        mut self,
-        handler: impl Fn(f64, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_select = Some(Rc::new(handler));
-        self
-    }
-}
-
-impl RenderOnce for SnapGridSelector {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
-        let prefix = self.id_prefix;
-        let current = self.snap_beats;
-        let on_select = self.on_select;
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .pr(px(3.0))
-                    .text_size(px(9.5))
-                    .text_color(rgb(p.text_muted))
-                    .child("Grid"),
-            )
-            .children(SNAP_GRID_OPTIONS.iter().enumerate().map(move |(idx, &(label, beats))| {
-                let mut pill = TogglePill::new(
-                    (prefix.clone(), idx),
-                    label,
-                    (current - beats).abs() < 1e-4,
-                )
-                .active_bg(p.accent)
-                .inactive_bg(p.bg_surface)
-                .height(16.0);
-                if let Some(cb) = on_select.clone() {
-                    pill = pill.on_click(move |_, window, cx| {
-                        cb(beats, window, cx);
-                    });
-                }
-                pill
-            }))
     }
 }

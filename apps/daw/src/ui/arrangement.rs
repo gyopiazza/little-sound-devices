@@ -13,7 +13,8 @@ use daw_core::{
     TrackId, TrackKind, format_mm_ss_mmm,
 };
 use daw_ui::{
-    SnapGridSelector, TogglePill, is_pan_mod, paint_waveform_segment, track_rgb,
+    GridLineKind, GridSelect, GridSettings, TogglePill, grid_line_kind, is_pan_mod,
+    paint_waveform_segment, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -99,7 +100,9 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
     let selected_clip = app.project.selected_clip;
     let selected_clips = &app.selected_clips;
     let time_selection = app.time_selection;
-    let snap_beats = app.arrangement_snap_beats;
+    let grid = app.arrangement_grid;
+    let grid_step = app.arrangement_grid_step();
+    let grid_line_step = grid.line_step_beats(px_per_beat, bpb);
     let plugins = &app.scanned_plugins;
 
     let renaming_arr = app
@@ -129,7 +132,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             current_beat,
             bpm,
             bpb,
-            snap_beats,
+            grid_line_step,
             px_per_beat,
             scroll_x,
             view_w,
@@ -234,7 +237,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             this.handle_viewport_scroll(ActivePanel::Arrangement, ev, cx);
         }))
         // 0. Arrangement Toolbar (reusable Snap Grid selector)
-        .child(render_arrangement_toolbar(snap_beats, cx))
+        .child(render_arrangement_toolbar(grid, grid_step, bpb, cx))
         // 1–3. Time Ruler + Scrollable Tracks + Returns & Master, overlaid with one continuous playhead line
         .child(
             div()
@@ -379,7 +382,9 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
 }
 
 fn render_arrangement_toolbar<H: PluginHost + Send + Sync + 'static>(
-    snap_beats: f64,
+    grid: GridSettings,
+    grid_step: f64,
+    beats_per_bar: u32,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
@@ -404,11 +409,13 @@ fn render_arrangement_toolbar<H: PluginHost + Send + Sync + 'static>(
                 .child("Arrangement"),
         )
         .child(
-            SnapGridSelector::new("arr-snap", snap_beats).on_select(move |beats, _w, cx| {
-                let _ = app_snap.update(cx, |this, cx| {
-                    this.set_arrangement_snap(beats, cx);
-                });
-            }),
+            GridSelect::new("arr-grid", grid, grid_step, beats_per_bar)
+                .on_change(move |next, _w, cx| {
+                    let _ = app_snap.update(cx, |this, cx| {
+                        this.active_panel = ActivePanel::Arrangement;
+                        this.set_arrangement_grid(next, cx);
+                    });
+                }),
         )
 }
 
@@ -575,7 +582,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     current_beat: f64,
     bpm: f64,
     beats_per_bar: u32,
-    snap_beats: f64,
+    grid_line_step: f64,
     px_per_beat: f32,
     scroll_x: f32,
     view_w: f32,
@@ -591,12 +598,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     let app_lane = cx.entity().downgrade();
     let app_hdr = cx.entity().downgrade();
 
-    // Compute visible grid lines for the lane (bars + snap subdivisions when wide enough).
-    let bpb_f = beats_per_bar.max(1) as f64;
-    let mut step_beats = snap_beats.max(0.25);
-    while (step_beats as f32) * px_per_beat < 10.0 && step_beats < bpb_f {
-        step_beats *= 2.0;
-    }
+    // Visible grid lines for the lane at the effective (zoom-dependent) grid division.
+    let step_beats = grid_line_step.max(daw_ui::MIN_GRID_BEATS);
     let first_step = ((scroll_x / px_per_beat.max(1.0)) as f64 / step_beats)
         .floor()
         .max(0.0) as usize;
@@ -606,14 +609,10 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
         .map(|s| {
             let beat = (s as f64) * step_beats;
             let gx = (beat as f32) * px_per_beat - scroll_x;
-            let is_bar = (beat % bpb_f).abs() < 1e-4;
-            let is_beat = beat.fract().abs() < 1e-4;
-            let color = if is_bar {
-                0x363A44
-            } else if is_beat {
-                0x2B2E36
-            } else {
-                0x24272E
+            let color = match grid_line_kind(beat, beats_per_bar) {
+                GridLineKind::Bar => 0x363A44,
+                GridLineKind::Beat => 0x2B2E36,
+                GridLineKind::Sub => 0x24272E,
             };
             (gx, color)
         })
@@ -705,7 +704,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     let lx = this.arrangement_view.local_x(window.mouse_position().x);
                     let raw_beat = this.arrangement_view.beat_at_local_x(lx);
                     let snapped_beat =
-                        DawApp::<H>::snap_beat(raw_beat, this.arrangement_snap_beats);
+                        DawApp::<H>::snap_beat(raw_beat, this.arrangement_snap_beats());
                     this.import_dropped_files(
                         track_id,
                         paths.paths().to_vec(),
@@ -1611,7 +1610,7 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                         this.split_at_selection(cx);
                     } else {
                         let mid = start_beat + length_beats * 0.5;
-                        let snapped = DawApp::<H>::snap_beat(mid, this.arrangement_snap_beats);
+                        let snapped = DawApp::<H>::snap_beat(mid, this.arrangement_snap_beats());
                         this.split_clip_at_beat(track_id, clip_id, snapped, cx);
                     }
                 });

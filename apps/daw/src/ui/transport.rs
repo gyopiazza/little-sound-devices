@@ -235,7 +235,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                         }),
                 ),
         )
-        // Right cluster: Zoom + Audio device readout
+        // Right cluster: status + Audio device readout
         .child(
             div()
                 .flex()
@@ -252,39 +252,6 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                             .child(msg),
                     )
                 })
-                // Zoom - / +
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            TogglePill::new("btn-zoom-out", "-", false)
-                                .inactive_bg(p.bg_surface)
-                                .width(20.0)
-                                .height(22.0)
-                                .on_click(cx.listener(|this, _, _w, cx| {
-                                    this.zoom_out(cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .text_size(px(10.0))
-                                .text_color(rgb(p.text_muted))
-                                .child(format!("{:.0}px", app.arrangement_view.px_per_beat)),
-                        )
-                        .child(
-                            TogglePill::new("btn-zoom-in", "+", false)
-                                .inactive_bg(p.bg_surface)
-                                .width(20.0)
-                                .height(22.0)
-                                .on_click(cx.listener(|this, _, _w, cx| {
-                                    this.zoom_in(cx);
-                                })),
-                        ),
-                )
                 // Audio output device pill (click to open Audio Settings)
                 .child(
                     div()

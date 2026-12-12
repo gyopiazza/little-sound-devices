@@ -5,6 +5,7 @@
 
 pub mod badge;
 pub mod controls;
+pub mod grid;
 pub mod input;
 pub mod menu;
 pub mod meter;
@@ -13,8 +14,12 @@ pub mod theme;
 pub mod viewport;
 pub mod waveform;
 
-pub use badge::{FormatBadge, SNAP_GRID_OPTIONS, SnapGridSelector, TogglePill};
+pub use badge::{FormatBadge, TogglePill};
 pub use controls::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner};
+pub use grid::{
+    FixedGrid, GridDensity, GridLineKind, GridMode, GridSelect, GridSettings, MIN_GRID_BEATS,
+    grid_label, grid_line_kind, min_length, quantize, quantize_ceil, quantize_floor,
+};
 pub use input::{EditableReadout, InlineTextInput};
 pub use menu::append_plugin_submenus;
 pub use meter::PeakMeter;

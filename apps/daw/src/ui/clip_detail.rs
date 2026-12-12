@@ -15,8 +15,8 @@ use daw_core::{
     format_mm_ss_mmm,
 };
 use daw_ui::{
-    SnapGridSelector, TogglePill, is_pan_mod, paint_region_marker_triangle, paint_waveform_segment,
-    track_rgb,
+    GridLineKind, GridSelect, GridSettings, MIN_GRID_BEATS, TogglePill, grid_line_kind, is_pan_mod,
+    paint_region_marker_triangle, paint_waveform_segment, quantize_floor, track_rgb,
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -116,7 +116,11 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
     let px_per_beat = app.detail_view.px_per_beat;
     let scroll_x = app.detail_view.scroll_x;
     let view_w = app.detail_view.width();
-    let snap_beats = app.detail_snap_beats;
+    let bpb = app.project.beats_per_bar.max(1);
+    let grid = app.detail_grid;
+    let grid_step = app.detail_grid_step();
+    // (visible line spacing in beats, beats per bar) for grid painting.
+    let grid_lines = (grid.line_step_beats(px_per_beat, bpb), bpb);
     let draw_mode = app.piano_roll_draw_mode;
     let bpm = app.project.bpm.max(1.0);
     let selected_note_indices = &app.selected_note_indices;
@@ -193,8 +197,9 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
         is_midi,
         draw_mode,
         &loop_info,
-        snap_beats,
-        px_per_beat,
+        grid,
+        grid_step,
+        bpb,
         cx,
     );
 
@@ -224,6 +229,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 audio,
                 bpm,
                 px_per_beat,
+                grid_lines,
                 scroll_x,
                 view_w,
                 audio_playhead_beat,
@@ -240,7 +246,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
             px_per_beat,
             scroll_x,
             view_w,
-            snap_beats,
+            grid_lines,
             draw_mode,
             audition_pitch,
             selected_note_indices,
@@ -288,8 +294,9 @@ fn render_detail_header<H: PluginHost + Send + Sync + 'static>(
     is_midi: bool,
     draw_mode: bool,
     loop_info: &str,
-    snap_beats: f64,
-    px_per_beat: f32,
+    grid: GridSettings,
+    grid_step: f64,
+    beats_per_bar: u32,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
@@ -389,51 +396,13 @@ fn render_detail_header<H: PluginHost + Send + Sync + 'static>(
                     )
                 })
                 .child(
-                    SnapGridSelector::new("detail-snap", snap_beats).on_select(
-                        move |beats, _w, cx| {
+                    GridSelect::new("detail-grid", grid, grid_step, beats_per_bar)
+                        .on_change(move |next, _w, cx| {
                             let _ = app_snap.update(cx, |this, cx| {
-                                this.set_detail_snap(beats, cx);
+                                this.active_panel = ActivePanel::ClipDetail;
+                                this.set_detail_grid(next, cx);
                             });
-                        },
-                    ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            TogglePill::new("detail-zoom-out", "-", false)
-                                .inactive_bg(p.bg_surface)
-                                .width(18.0)
-                                .height(16.0)
-                                .on_click(cx.listener(|this, _, _w, cx| {
-                                    this.active_panel = ActivePanel::ClipDetail;
-                                    this.detail_zoom_out(cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .px(px(4.0))
-                                .text_size(px(9.5))
-                                .text_color(rgb(p.text_muted))
-                                .child(if px_per_beat >= 1000.0 {
-                                    format!("{:.1}k", px_per_beat / 1000.0)
-                                } else {
-                                    format!("{:.0}px", px_per_beat)
-                                }),
-                        )
-                        .child(
-                            TogglePill::new("detail-zoom-in", "+", false)
-                                .inactive_bg(p.bg_surface)
-                                .width(18.0)
-                                .height(16.0)
-                                .on_click(cx.listener(|this, _, _w, cx| {
-                                    this.active_panel = ActivePanel::ClipDetail;
-                                    this.detail_zoom_in(cx);
-                                })),
-                        ),
+                        }),
                 ),
         )
 }
@@ -445,6 +414,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     audio: &AudioClip,
     bpm: f64,
     px_per_beat: f32,
+    grid_lines: (f64, u32),
     scroll_x: f32,
     view_w: f32,
     buf_playhead_beat: Option<f64>,
@@ -606,6 +576,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                                 clip_color,
                                 px_per_beat,
                                 px_per_sec,
+                                grid_lines,
                                 scroll_x,
                                 region_x0,
                                 region_x1,
@@ -810,6 +781,7 @@ fn paint_audio_waveform_detail(
     clip_color: TrackColor,
     px_per_beat: f32,
     px_per_sec: f64,
+    grid_lines: (f64, u32),
     scroll_x: f32,
     region_x0: f32,
     region_x1: f32,
@@ -868,12 +840,10 @@ fn paint_audio_waveform_detail(
         ));
     }
 
-    // 3. Adaptive vertical grid lines (visible range only)
-    if px_per_beat < 600.0 {
-        let mut grid_step = if px_per_beat >= 160.0 { 0.25f64 } else { 1.0f64 };
-        while (grid_step as f32) * px_per_beat < 16.0 {
-            grid_step *= 2.0;
-        }
+    // 3. Vertical grid lines at the effective grid division (visible range only)
+    {
+        let (grid_step, bpb) = grid_lines;
+        let grid_step = grid_step.max(MIN_GRID_BEATS);
         let first_idx = ((scroll_x as f64 / px_per_beat as f64) / grid_step)
             .floor()
             .max(0.0) as usize;
@@ -884,14 +854,10 @@ fn paint_audio_waveform_detail(
             if gx < 0.0 || gx > w {
                 continue;
             }
-            let is_bar = (beat % 4.0).abs() < 1e-4;
-            let is_beat = beat.fract().abs() < 1e-4;
-            let color = if is_bar {
-                rgb(0x2E323A)
-            } else if is_beat {
-                rgb(0x23272F)
-            } else {
-                rgb(0x1C1F26)
+            let color = match grid_line_kind(beat, bpb) {
+                GridLineKind::Bar => rgb(0x2E323A),
+                GridLineKind::Beat => rgb(0x23272F),
+                GridLineKind::Sub => rgb(0x1C1F26),
             };
             window.paint_quad(fill(
                 Bounds::new(point(px(ox + gx), px(wave_oy)), size(px(1.0), px(wave_h))),
@@ -1090,7 +1056,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     px_per_beat: f32,
     scroll_x: f32,
     view_w: f32,
-    snap_beats: f64,
+    grid_lines: (f64, u32),
     draw_mode: bool,
     audition_pitch: Option<u8>,
     selected_note_indices: &BTreeSet<usize>,
@@ -1442,7 +1408,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                     let ly = f32::from(ev.position.y - b.origin.y).max(0.0);
                                     let raw_beat = (lx / px_per_beat.max(1.0)) as f64;
                                     let mut snapped_beat =
-                                        (raw_beat / snap_beats).floor() * snap_beats;
+                                        quantize_floor(raw_beat, this.detail_snap_beats());
                                     if snapped_beat >= loop_beats {
                                         snapped_beat %= loop_beats;
                                     }
@@ -1482,7 +1448,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                         bounds,
                                         px_per_beat,
                                         scroll_x,
-                                        snap_beats,
+                                        grid_lines,
                                         loop_w,
                                         length_beats,
                                         playhead_x,
@@ -1522,7 +1488,7 @@ fn paint_piano_roll_grid(
     bounds: Bounds<Pixels>,
     px_per_beat: f32,
     scroll_x: f32,
-    snap_beats: f64,
+    grid_lines: (f64, u32),
     loop_w: f32,
     length_beats: f64,
     playhead_x: Option<f32>,
@@ -1560,8 +1526,9 @@ fn paint_piano_roll_grid(
         ));
     }
 
-    // Vertical grid lines (snap subdivisions, beats, bars)
-    let step_beats = snap_beats.max(0.25);
+    // Vertical grid lines at the effective grid division (bars, beats, subdivisions)
+    let (step_beats, bpb) = grid_lines;
+    let step_beats = step_beats.max(MIN_GRID_BEATS);
     let start_step = ((scroll_x / px_per_beat.max(1.0)) as f64 / step_beats)
         .floor()
         .max(0.0) as usize;
@@ -1572,14 +1539,10 @@ fn paint_piano_roll_grid(
         if gx < 0.0 || gx > w {
             continue;
         }
-        let is_bar = (beat % 4.0).abs() < 1e-4;
-        let is_beat = (beat.fract()).abs() < 1e-4;
-        let color = if is_bar {
-            rgb(0x3D424E)
-        } else if is_beat {
-            rgb(0x2D313B)
-        } else {
-            rgb(0x242830)
+        let color = match grid_line_kind(beat, bpb) {
+            GridLineKind::Bar => rgb(0x3D424E),
+            GridLineKind::Beat => rgb(0x2D313B),
+            GridLineKind::Sub => rgb(0x242830),
         };
         window.paint_quad(fill(
             Bounds::new(point(px(ox + gx), px(oy)), size(px(1.0), px(h))),

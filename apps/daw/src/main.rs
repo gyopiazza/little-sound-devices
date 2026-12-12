@@ -7,7 +7,8 @@ use std::sync::Arc;
 use actions::{
     CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NewSong, OpenSettings, OpenSong,
     PasteSelection, Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs, SplitClip, StopAndRewind,
-    TogglePlay, ToggleRecord, Undo, setup_menus_and_keybindings,
+    NarrowGrid, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
+    setup_menus_and_keybindings,
 };
 use app::DawApp;
 use daw_host::{RackPluginHost, install_ctrl_c_handler, run_scanner_cli};
@@ -98,6 +99,9 @@ fn main() {
             bind_app_action!(TogglePlay, |app, cx| app.toggle_play(cx));
             bind_app_action!(ToggleRecord, |app, cx| app.toggle_record(cx));
             bind_app_action!(StopAndRewind, |app, cx| app.stop_and_rewind(cx));
+            bind_app_action!(ToggleSnapToGrid, |app, cx| app.toggle_snap_to_grid(cx));
+            bind_app_action!(NarrowGrid, |app, cx| app.narrow_grid(cx));
+            bind_app_action!(WidenGrid, |app, cx| app.widen_grid(cx));
 
             // Bring app to foreground on macOS so menus and keyboard shortcuts are active immediately.
             cx.activate(true);

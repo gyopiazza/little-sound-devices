@@ -25,8 +25,8 @@ use daw_engine::{
 };
 use daw_host::SpacebarMonitor;
 use daw_ui::{
-    PanSession, PlayheadClock, ScrollResult, StudioPalette, TimelineViewport,
-    edge_autoscroll_velocity,
+    GridSettings, PanSession, PlayheadClock, ScrollResult, StudioPalette, TimelineViewport,
+    edge_autoscroll_velocity, is_primary_mod, min_length, quantize, quantize_ceil,
 };
 use gpui_kit::{
     component::{
@@ -549,12 +549,14 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub active_panel: ActivePanel,
     pub arrangement_view: TimelineViewport,
     pub arrangement_tracks_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub arrangement_snap_beats: f64,
+    pub arrangement_grid: GridSettings,
     pub detail_view: TimelineViewport,
     pub detail_vscroll_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub detail_grid_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub mixer_hscroll: ScrollHandle,
-    pub detail_snap_beats: f64,
+    pub detail_grid: GridSettings,
+    /// Snap-inversion modifier (`Cmd` on macOS, `Ctrl` elsewhere) currently held.
+    pub snap_bypass: bool,
     pub piano_roll_draw_mode: bool,
     pub selected_clips: BTreeSet<(TrackId, ClipId)>,
     pub track_selection_active: bool,
@@ -749,12 +751,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             active_panel: ActivePanel::Arrangement,
             arrangement_view: TimelineViewport::new(36.0, 8.0, 320.0),
             arrangement_tracks_bounds: Rc::new(Cell::new(Bounds::default())),
-            arrangement_snap_beats: 0.25,
+            arrangement_grid: GridSettings::default(),
             detail_view: TimelineViewport::new(64.0, 16.0, 480.0),
             detail_vscroll_bounds: Rc::new(Cell::new(Bounds::default())),
             detail_grid_bounds: Rc::new(Cell::new(Bounds::default())),
             mixer_hscroll: ScrollHandle::new(),
-            detail_snap_beats: 0.25,
+            detail_grid: GridSettings::default(),
+            snap_bypass: false,
             piano_roll_draw_mode: false,
             selected_clips: BTreeSet::new(),
             track_selection_active: false,
@@ -2433,9 +2436,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         current_x: Pixels,
     ) -> bool {
         let dx = f32::from(current_x - start_x) + (self.arrangement_view.scroll_x - start_scroll_x);
-        let snap = self.arrangement_snap_beats.max(0.125);
+        let snap = self.arrangement_snap_beats();
         let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
-        let snapped_anchor = (((start_beat + delta_beats) / snap).round() * snap).max(0.0);
+        let snapped_anchor = quantize(start_beat + delta_beats, snap).max(0.0);
         let beat_shift = snapped_anchor - start_beat;
 
         let mut updated = false;
@@ -2751,22 +2754,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx.notify();
     }
 
-    pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
-        self.zoom_panel_selection(ActivePanel::Arrangement, 1.25, cx);
-    }
-
-    pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
-        self.zoom_panel_selection(ActivePanel::Arrangement, 1.0 / 1.25, cx);
-    }
-
-    pub fn detail_zoom_in(&mut self, cx: &mut Context<Self>) {
-        self.zoom_panel_selection(ActivePanel::ClipDetail, 1.25, cx);
-    }
-
-    pub fn detail_zoom_out(&mut self, cx: &mut Context<Self>) {
-        self.zoom_panel_selection(ActivePanel::ClipDetail, 1.0 / 1.25, cx);
-    }
-
     /// Keep `detail_view.max_px_per_beat` matched to the currently selected clip kind:
     /// Audio clips support deep sample-level zoom; MIDI piano roll stays bounded for grid clarity.
     pub fn sync_detail_zoom_limits(&mut self) {
@@ -3001,13 +2988,81 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx.notify();
     }
 
-    pub fn set_arrangement_snap(&mut self, snap_beats: f64, cx: &mut Context<Self>) {
-        self.arrangement_snap_beats = snap_beats.clamp(0.125, 4.0);
+    /// Effective Arrangement grid division (beats) at the current zoom level.
+    pub fn arrangement_grid_step(&self) -> f64 {
+        self.arrangement_grid
+            .step_beats(self.arrangement_view.px_per_beat, self.project.beats_per_bar)
+    }
+
+    /// Arrangement snap step in beats (`0.0` when snapping is off or inverted by the modifier).
+    pub fn arrangement_snap_beats(&self) -> f64 {
+        self.arrangement_grid.snap_beats(
+            self.arrangement_view.px_per_beat,
+            self.project.beats_per_bar,
+            self.snap_bypass,
+        )
+    }
+
+    /// Effective Clip Detail grid division (beats) at the current zoom level.
+    pub fn detail_grid_step(&self) -> f64 {
+        self.detail_grid
+            .step_beats(self.detail_view.px_per_beat, self.project.beats_per_bar)
+    }
+
+    /// Clip Detail snap step in beats (`0.0` when snapping is off or inverted by the modifier).
+    pub fn detail_snap_beats(&self) -> f64 {
+        self.detail_grid.snap_beats(
+            self.detail_view.px_per_beat,
+            self.project.beats_per_bar,
+            self.snap_bypass,
+        )
+    }
+
+    pub fn set_arrangement_grid(&mut self, grid: GridSettings, cx: &mut Context<Self>) {
+        if self.arrangement_grid != grid {
+            self.arrangement_grid = grid;
+            cx.notify();
+        }
+    }
+
+    pub fn set_detail_grid(&mut self, grid: GridSettings, cx: &mut Context<Self>) {
+        if self.detail_grid != grid {
+            self.detail_grid = grid;
+            cx.notify();
+        }
+    }
+
+    /// Track the snap-inversion modifier (no re-render: it only affects the next edit).
+    #[inline]
+    pub fn update_snap_bypass(&mut self, modifiers: &Modifiers) {
+        self.snap_bypass = is_primary_mod(modifiers);
+    }
+
+    fn active_grid_mut(&mut self) -> &mut GridSettings {
+        match self.active_panel {
+            ActivePanel::Arrangement => &mut self.arrangement_grid,
+            ActivePanel::ClipDetail => &mut self.detail_grid,
+        }
+    }
+
+    /// Toggle Snap to Grid in the active panel.
+    pub fn toggle_snap_to_grid(&mut self, cx: &mut Context<Self>) {
+        let grid = self.active_grid_mut();
+        grid.snap = !grid.snap;
         cx.notify();
     }
 
-    pub fn set_detail_snap(&mut self, snap_beats: f64, cx: &mut Context<Self>) {
-        self.detail_snap_beats = snap_beats.clamp(0.125, 4.0);
+    /// Narrow the active panel's grid.
+    pub fn narrow_grid(&mut self, cx: &mut Context<Self>) {
+        let grid = self.active_grid_mut();
+        *grid = grid.narrower();
+        cx.notify();
+    }
+
+    /// Widen the active panel's grid.
+    pub fn widen_grid(&mut self, cx: &mut Context<Self>) {
+        let grid = self.active_grid_mut();
+        *grid = grid.wider();
         cx.notify();
     }
 
@@ -3069,9 +3124,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    /// Snap a beat value to the given grid step.
+    /// Snap a beat value to the given grid step (`grid <= 0` disables snapping).
     #[inline]
     pub fn snap_beat(beat: f64, grid: f64) -> f64 {
+        if grid <= 0.0 {
+            return beat.max(0.0);
+        }
         let g = grid.max(0.0625);
         ((beat / g).round() * g).max(0.0)
     }
@@ -3092,13 +3150,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             ActivePanel::Arrangement => {
                 let lx = self.arrangement_view.local_x(window_x);
                 let raw = self.arrangement_view.beat_at_local_x(lx);
-                Self::snap_beat(raw, self.arrangement_snap_beats)
+                Self::snap_beat(raw, self.arrangement_snap_beats())
             }
             ActivePanel::ClipDetail => {
                 let lx = self.detail_view.local_x(window_x);
                 let rel = Self::snap_beat(
                     self.detail_view.beat_at_local_x(lx),
-                    self.detail_snap_beats,
+                    self.detail_snap_beats(),
                 );
                 (clip_start_beat + rel).max(0.0)
             }
@@ -3462,7 +3520,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 } else {
                     let beat = Self::snap_beat(
                         self.current_playhead_beat(),
-                        self.arrangement_snap_beats,
+                        self.arrangement_snap_beats(),
                     );
                     (self.project.selected_track, beat)
                 };
@@ -3770,7 +3828,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .iter()
             .map(|&(_, _, s)| s)
             .fold(f64::INFINITY, f64::min);
-        let grid = self.arrangement_snap_beats.max(0.0625);
+        let grid = self.arrangement_grid_step();
         let target_start = nudge_beat_snapped(min_start, grid, direction);
         let applied_shift = target_start - min_start;
         if applied_shift.abs() < 1e-9 {
@@ -3854,7 +3912,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .iter()
                 .map(|(_, n)| n.start_beat)
                 .fold(f64::INFINITY, f64::min);
-            let grid = self.detail_snap_beats.max(0.0625);
+            let grid = self.detail_grid_step();
             let target_start = nudge_beat_snapped(min_start, grid, beat_direction);
             target_start - min_start
         } else {
@@ -4019,6 +4077,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    /// Default length for a newly drawn note: the snap step, or the visible grid
+    /// division when snapping is off.
+    fn detail_default_note_len(&self) -> f64 {
+        let snap = self.detail_snap_beats();
+        if snap > 0.0 { snap } else { self.detail_grid_step() }
+    }
+
     /// Begin drawing a new MIDI note at `(pitch, start_beat)` and stretching its duration as the user drags.
     pub fn start_draw_midi_note(
         &mut self,
@@ -4029,7 +4094,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         start_x: Pixels,
         cx: &mut Context<Self>,
     ) {
-        let snap = self.detail_snap_beats.max(0.125);
+        let note_len = self.detail_default_note_len();
         self.begin_drag_undo(
             "Add MIDI Note",
             FocusTarget::MidiNote {
@@ -4047,7 +4112,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 pitch,
                 velocity: 100,
                 start_beat,
-                duration_beats: snap,
+                duration_beats: note_len,
             },
         ) {
             self.selected_note_indices.clear();
@@ -5602,6 +5667,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let Some(drag) = self.drag_state else {
             return;
         };
+        self.update_snap_bypass(&ev.modifiers);
         match drag {
             DragState::Volume {
                 track_id,
@@ -5728,10 +5794,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let snap = self.arrangement_snap_beats.max(0.125);
+                let snap = self.arrangement_snap_beats();
                 let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
                 let snapped_len =
-                    (((orig_length_beats + delta_beats) / snap).round() * snap).max(snap);
+                    quantize(orig_length_beats + delta_beats, snap).max(min_length(snap));
                 if self
                     .project
                     .resize_clip(track_id, clip_id, orig_start_beat, snapped_len)
@@ -5749,12 +5815,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let snap = self.arrangement_snap_beats.max(0.125);
+                let snap = self.arrangement_snap_beats();
+                let min_len = min_length(snap);
                 let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
                 let orig_end = orig_start_beat + orig_length_beats;
-                let max_start = (orig_end - snap).max(0.0);
-                let mut new_start = (((orig_start_beat + delta_beats) / snap).round() * snap)
-                    .clamp(0.0, max_start);
+                let max_start = (orig_end - min_len).max(0.0);
+                let mut new_start =
+                    quantize(orig_start_beat + delta_beats, snap).clamp(0.0, max_start);
                 let is_unlooped_audio = (orig_length_beats - orig_loop_length_beats).abs() < 1e-2
                     && self
                         .project
@@ -5768,7 +5835,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     new_start = new_start.clamp(min_start, max_start);
                     let applied_delta = new_start - orig_start_beat;
                     let new_offset_secs = (orig_offset_secs + applied_delta * secs_per_beat).max(0.0);
-                    let new_len = (orig_end - new_start).max(snap);
+                    let new_len = (orig_end - new_start).max(min_len);
                     let new_end_secs = new_offset_secs + new_len * secs_per_beat;
                     if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
                         clip.start_beat = new_start;
@@ -5783,7 +5850,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         cx.notify();
                     }
                 } else {
-                    let new_len = (orig_end - new_start).max(snap);
+                    let new_len = (orig_end - new_start).max(min_len);
                     if self
                         .project
                         .resize_clip(track_id, clip_id, new_start, new_len)
@@ -5822,10 +5889,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         has_dragged: true,
                     });
                 }
-                let snap = self.detail_snap_beats.max(0.125);
+                let snap = self.detail_snap_beats();
                 let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
-                let snapped_anchor =
-                    (((orig_start_beat + delta_beats) / snap).round() * snap).max(0.0);
+                let snapped_anchor = quantize(orig_start_beat + delta_beats, snap).max(0.0);
                 let beat_shift = snapped_anchor - orig_start_beat;
                 let delta_rows = (dy / PIANO_ROW_H).round() as i32;
 
@@ -5889,10 +5955,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         has_dragged: true,
                     });
                 }
-                let snap = self.detail_snap_beats.max(0.125);
+                let snap = self.detail_snap_beats();
+                let min_len = min_length(snap);
                 let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
                 let new_anchor_dur =
-                    (((orig_duration_beats + delta_beats) / snap).round() * snap).max(snap);
+                    quantize(orig_duration_beats + delta_beats, snap).max(min_len);
                 let dur_shift = new_anchor_dur - orig_duration_beats;
 
                 let mut updated = false;
@@ -5907,7 +5974,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     );
                 } else {
                     for &(idx, orig) in &self.drag_orig_notes {
-                        let new_dur = (orig.duration_beats + dur_shift).max(snap);
+                        let new_dur = (orig.duration_beats + dur_shift).max(min_len);
                         if self.project.update_midi_note(
                             track_id,
                             clip_id,
@@ -5950,13 +6017,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     ActivePanel::Arrangement => {
                         let lx = self.arrangement_view.local_x(ev.position.x);
                         let raw = self.arrangement_view.beat_at_local_x(lx);
-                        Self::snap_beat(raw, self.arrangement_snap_beats)
+                        Self::snap_beat(raw, self.arrangement_snap_beats())
                     }
                     ActivePanel::ClipDetail => {
                         let lx = self.detail_view.local_x(ev.position.x);
                         let rel = Self::snap_beat(
                             self.detail_view.beat_at_local_x(lx),
-                            self.detail_snap_beats,
+                            self.detail_snap_beats(),
                         );
                         (clip_start_beat + rel).max(0.0)
                     }
@@ -5977,12 +6044,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let snap = self.detail_snap_beats.max(0.125);
+                let snap = self.detail_snap_beats();
                 let new_dur = if dx <= 3.0 {
-                    snap
+                    self.detail_default_note_len()
                 } else {
                     let raw_dur = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
-                    ((raw_dur / snap).ceil() * snap).max(snap)
+                    quantize_ceil(raw_dur, snap).max(min_length(snap))
                 };
                 if self.project.update_midi_note(
                     track_id,
@@ -6105,9 +6172,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let ppb = self.detail_view.px_per_beat.max(1.0);
                 let px_per_sec = (ppb as f64) * bpm / 60.0;
                 let mut new_start_secs = (orig_offset_secs + (dx as f64) / px_per_sec).max(0.0);
-                if !ev.modifiers.alt && ppb < 1000.0 {
+                if self.detail_snap_beats() > 0.0 {
                     let beat = new_start_secs * bpm / 60.0;
-                    new_start_secs = Self::snap_beat(beat, self.detail_snap_beats) * 60.0 / bpm;
+                    new_start_secs = Self::snap_beat(beat, self.detail_snap_beats()) * 60.0 / bpm;
                 }
                 if self.project.set_audio_clip_region(
                     track_id,
@@ -6132,9 +6199,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let ppb = self.detail_view.px_per_beat.max(1.0);
                 let px_per_sec = (ppb as f64) * bpm / 60.0;
                 let mut new_end_secs = (orig_end_secs + (dx as f64) / px_per_sec).max(orig_offset_secs);
-                if !ev.modifiers.alt && ppb < 1000.0 {
+                if self.detail_snap_beats() > 0.0 {
                     let beat = new_end_secs * bpm / 60.0;
-                    new_end_secs = Self::snap_beat(beat, self.detail_snap_beats) * 60.0 / bpm;
+                    new_end_secs = Self::snap_beat(beat, self.detail_snap_beats()) * 60.0 / bpm;
                 }
                 if self.project.set_audio_clip_region(
                     track_id,
@@ -6169,9 +6236,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let max_start = (buf_dur - region_dur_secs).max(0.0);
                 let mut new_start_secs =
                     (orig_offset_secs + (dx as f64) / px_per_sec).clamp(0.0, max_start);
-                if !ev.modifiers.alt && ppb < 1000.0 {
+                if self.detail_snap_beats() > 0.0 {
                     let beat = new_start_secs * bpm / 60.0;
-                    new_start_secs = (Self::snap_beat(beat, self.detail_snap_beats) * 60.0 / bpm)
+                    new_start_secs = (Self::snap_beat(beat, self.detail_snap_beats()) * 60.0 / bpm)
                         .clamp(0.0, max_start);
                 }
                 let new_end_secs = (new_start_secs + region_dur_secs).min(buf_dur);
@@ -6220,7 +6287,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let lx = f32::from(start_x - b.origin.x).max(0.0) + self.detail_view.scroll_x;
                 let rel_beat = Self::snap_beat(
                     (lx / self.detail_view.px_per_beat.max(1.0)) as f64,
-                    self.detail_snap_beats,
+                    self.detail_snap_beats(),
                 );
                 let clip_start = self
                     .project
@@ -6248,7 +6315,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         self.project.selected_track = tid;
                         let lx = self.arrangement_view.local_x(start_window_x);
                         let raw_beat = self.arrangement_view.beat_at_local_x(lx);
-                        let snapped = Self::snap_beat(raw_beat, self.arrangement_snap_beats);
+                        let snapped = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
                         self.time_selection = Some(TimeSelection::point(tid, snapped));
                     } else {
                         self.time_selection = None;
@@ -6558,6 +6625,13 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
                 this.cancel_rename_track(window, cx);
+            }))
+            // Track the snap-inversion modifier before any child mouse-down handler runs.
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _w, _cx| {
+                this.update_snap_bypass(&ev.modifiers);
+            }))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _w, _cx| {
+                this.update_snap_bypass(&ev.modifiers);
             }))
             // Window-level pointer capture while any drag is active (keeps playhead scrubbing,
             // faders, marquee, and piano licks working even when cursor leaves the app window).

@@ -23,6 +23,9 @@ actions!(
         TogglePlay,
         ToggleRecord,
         StopAndRewind,
+        ToggleSnapToGrid,
+        NarrowGrid,
+        WidenGrid,
     ]
 );
 
@@ -123,6 +126,16 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
                 MenuItem::action("Join Clips", JoinClips),
                 MenuItem::separator(),
                 MenuItem::action("Rename Track", RenameTrack),
+            ],
+        },
+        Menu {
+            name: "Options".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Snap to Grid", ToggleSnapToGrid),
+                MenuItem::separator(),
+                MenuItem::action("Narrow Grid", NarrowGrid),
+                MenuItem::action("Widen Grid", WidenGrid),
             ],
         },
         Menu {
