@@ -607,6 +607,9 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub scanned_plugins: Arc<[PluginDescriptor]>,
     pub scanning_plugins: bool,
     pub plugin_instances: HashMap<DeviceId, H::Instance>,
+    /// Saved state blobs of project devices whose plugin is not live yet (e.g., restored
+    /// before the plugin scan finished). Retried after each scan and preserved on save.
+    unloaded_device_states: HashMap<DeviceId, Vec<u8>>,
     pub transport: TransportSnapshot,
     pub recording: Option<RecordingSession>,
     pub playhead_clock: PlayheadClock,
@@ -822,6 +825,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             scanned_plugins: Arc::from([]),
             scanning_plugins: false,
             plugin_instances: HashMap::new(),
+            unloaded_device_states: HashMap::new(),
             transport,
             recording: None,
             playhead_clock: PlayheadClock::new(),
@@ -862,6 +866,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             _spacebar_monitor: spacebar_monitor,
         };
 
+        // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
+        // Started first so devices of a reopened arrangement are retried once it completes.
+        app.rescan_plugins(cx);
+
         // Optionally reopen the last arrangement if enabled in General settings.
         if app.settings.general.load_last_arrangement {
             if let Some(last_path) = app.settings.general.last_arrangement_path.clone() {
@@ -878,8 +886,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
 
-        // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
-        app.rescan_plugins(cx);
         app
     }
 
@@ -933,13 +939,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         out.insert(id, bytes);
                     }
                 }
+            } else if let Some(bytes) = self.unloaded_device_states.get(&id) {
+                // Plugin not live: keep its last saved state so saves/undo never drop it.
+                out.insert(id, bytes.clone());
             }
         }
         out
     }
 
     fn capture_all_device_states(&self) -> HashMap<DeviceId, Vec<u8>> {
-        let ids: Vec<DeviceId> = self.plugin_instances.keys().copied().collect();
+        let ids: Vec<DeviceId> = self
+            .plugin_instances
+            .keys()
+            .chain(self.unloaded_device_states.keys())
+            .copied()
+            .collect();
         self.capture_device_states(&ids)
     }
 
@@ -1026,8 +1040,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.pending_rename = None;
         self.sync_engine();
 
-        // Instantiate any devices present in the restored project that aren't live yet,
-        // and sync bypass flags for all devices.
+        // Forget pending states of devices that are no longer part of the project.
+        self.unloaded_device_states
+            .retain(|id, _| desired_ids.contains(id));
+        self.instantiate_missing_devices(device_states);
+    }
+
+    /// Instantiate every project device without a live plugin instance (restoring its
+    /// saved state from `device_states` or `unloaded_device_states`) and sync bypass flags.
+    /// Devices that fail to load keep their state in `unloaded_device_states` for a retry
+    /// after the next plugin scan.
+    fn instantiate_missing_devices(&mut self, device_states: &HashMap<DeviceId, Vec<u8>>) {
         let sr = self
             .engine
             .as_ref()
@@ -1048,20 +1071,36 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .flat_map(|t| t.devices.iter().cloned().map(move |d| (t.id, d)))
             .collect();
 
+        let mut failed: Vec<String> = Vec::new();
         for (track_id, slot) in device_specs {
             if !self.plugin_instances.contains_key(&slot.id) {
-                if let Ok(mut inst) = self.host.instantiate(&slot.descriptor, sr, max_block) {
-                    if let Some(bytes) = device_states.get(&slot.id) {
-                        let _ = inst.load_state(bytes);
+                let saved = device_states
+                    .get(&slot.id)
+                    .or_else(|| self.unloaded_device_states.get(&slot.id))
+                    .cloned();
+                match self.host.instantiate(&slot.descriptor, sr, max_block) {
+                    Ok(mut inst) => {
+                        if let Some(bytes) = &saved {
+                            let _ = inst.load_state(bytes);
+                        }
+                        if let (Some(eng), Some(proc)) =
+                            (self.engine.as_mut(), inst.take_processor())
+                        {
+                            eng.send(EngineCommand::InsertDevice {
+                                track_id,
+                                device_id: slot.id,
+                                processor: proc,
+                            });
+                        }
+                        self.plugin_instances.insert(slot.id, inst);
+                        self.unloaded_device_states.remove(&slot.id);
                     }
-                    if let (Some(eng), Some(proc)) = (self.engine.as_mut(), inst.take_processor()) {
-                        eng.send(EngineCommand::InsertDevice {
-                            track_id,
-                            device_id: slot.id,
-                            processor: proc,
-                        });
+                    Err(err) => {
+                        if let Some(bytes) = saved {
+                            self.unloaded_device_states.insert(slot.id, bytes);
+                        }
+                        failed.push(format!("{} ({err})", slot.descriptor.name));
                     }
-                    self.plugin_instances.insert(slot.id, inst);
                 }
             }
             if let Some(ref mut eng) = self.engine {
@@ -1071,6 +1110,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     bypassed: slot.bypassed,
                 });
             }
+        }
+
+        // While a scan is running, failures are expected (empty catalog) and retried
+        // when it completes; otherwise surface them instead of failing silently.
+        if !failed.is_empty() && !self.scanning_plugins {
+            self.status_message = Some(format!("Plugin load failed: {}", failed.join(", ")));
         }
     }
 
@@ -4852,6 +4897,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some(mut inst) = self.plugin_instances.remove(dev_id) {
                 inst.close_editor();
             }
+            self.unloaded_device_states.remove(dev_id);
         }
         if self.project.remove_track(track_id) {
             let next_track = self.project.selected_track;
@@ -5638,6 +5684,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let _ = this.update(cx, |app, cx| {
                 app.scanned_plugins = Arc::from(found);
                 app.scanning_plugins = false;
+                // Load project devices that couldn't be instantiated before the catalog
+                // was populated (e.g., the last arrangement reopened at launch).
+                app.instantiate_missing_devices(&HashMap::new());
                 cx.notify();
             });
         })
@@ -5795,6 +5844,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some(mut inst) = self.plugin_instances.remove(&device_id) {
                 inst.close_editor();
             }
+            self.unloaded_device_states.remove(&device_id);
             self.plugin_param_cache.remove(&device_id);
             self.sync_track_automation(track_id);
             self.record_undo(
