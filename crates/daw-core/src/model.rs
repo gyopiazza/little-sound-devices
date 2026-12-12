@@ -1073,6 +1073,86 @@ impl Project {
         track.automation.len() != before
     }
 
+    /// Envelope sections of every active lane on `track_id` over `[start, end)`, as lanes
+    /// whose points are relative to `start` (for copying alongside clips / time ranges).
+    pub fn extract_track_automation(
+        &self,
+        track_id: TrackId,
+        start: f64,
+        end: f64,
+    ) -> Vec<AutomationLane> {
+        let Some(track) = self.track(track_id) else {
+            return Vec::new();
+        };
+        track
+            .automation
+            .iter()
+            .filter_map(|lane| {
+                let points = lane.extract_range(start, end);
+                (!points.is_empty()).then(|| AutomationLane {
+                    points,
+                    ..lane.clone()
+                })
+            })
+            .collect()
+    }
+
+    /// Clear every envelope of `track_id` inside `[start, end]`.
+    pub fn clear_track_automation(&mut self, track_id: TrackId, start: f64, end: f64) -> bool {
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let mut changed = false;
+        for lane in &mut track.automation {
+            changed |= lane.clear_range(start, end);
+        }
+        changed
+    }
+
+    /// Paste envelope sections (from [`Self::extract_track_automation`]) at `at` on `track_id`.
+    /// Sections go to the lane with the same target; missing mixer lanes are created, while
+    /// sections for devices that are not on this track are dropped.
+    pub fn paste_track_automation(
+        &mut self,
+        track_id: TrackId,
+        at: f64,
+        len: f64,
+        sections: &[AutomationLane],
+    ) -> bool {
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let mut changed = false;
+        for section in sections {
+            if track.automation_lane(section.target).is_none() {
+                let creatable = match section.target {
+                    AutomationTarget::Mixer(MixerParam::Send(rid)) => {
+                        track.sends.iter().any(|s| s.return_id == rid)
+                    }
+                    AutomationTarget::Mixer(MixerParam::Mute) => track.kind != TrackKind::Master,
+                    AutomationTarget::Mixer(_) => true,
+                    AutomationTarget::Device { .. } => false,
+                };
+                if !creatable {
+                    continue;
+                }
+                let AutomationTarget::Mixer(param) = section.target else {
+                    continue;
+                };
+                let current = param.current_normalized(track);
+                track.automation.push(AutomationLane {
+                    default_value: current,
+                    points: Vec::new(),
+                    ..section.clone()
+                });
+            }
+            if let Some(lane) = track.automation_lane_mut(section.target) {
+                changed |= lane.replace_range(at, len, &section.points);
+            }
+        }
+        changed
+    }
+
     /// Split a single clip at an absolute arrangement beat `split_beat`.
     /// Returns `Some((left_clip_id, right_clip_id))` when the split point lies strictly inside the clip.
     pub fn split_clip(

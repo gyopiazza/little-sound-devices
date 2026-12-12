@@ -21,7 +21,7 @@ pub use audio::{
 };
 pub use automation::{
     AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind, MAX_TRACK_VOLUME,
-    MixerParam, curve_shape,
+    MixerParam, curve_shape, move_automation_ranges,
 };
 pub use engine::{
     EngineCommand, MeterLevel, MeterSnapshot, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,

@@ -5,13 +5,40 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use daw_core::{
-    AutomationLane, AutomationTarget, AutomationValueKind, DeviceId, FocusTarget, MixerParam,
-    PluginHost, PluginInstance as _, PluginParamInfo, Project, Track, TrackId, TrackKind,
+    AutomationLane, AutomationTarget, AutomationValueKind, ClipId, DeviceId, FocusTarget,
+    MixerParam, PluginHost, PluginInstance as _, PluginParamInfo, Project, Track, TrackId,
+    TrackKind, move_automation_ranges,
 };
-use daw_ui::{envelope_y_to_value, hit_test_envelope_point};
+use daw_ui::{envelope_value_to_y, envelope_y_to_value, hit_test_envelope_point};
 use gpui_kit::*;
 
-use super::{DawApp, DragState};
+use crate::ui::arrangement::{AUTOMATION_LANE_H, track_main_height, track_total_height};
+
+use super::{ActivePanel, AutomationSection, DawApp, DawClipboard, DragState, TimeSelection};
+
+/// Vertical distance (px) from the envelope line that still counts as "on the line".
+const LINE_HIT_PX: f32 = 5.0;
+
+/// What the pointer is over in an automation lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneHover {
+    /// A breakpoint (drag to move, click to delete).
+    Point,
+    /// The envelope line (click to add a breakpoint).
+    Line,
+    /// `Alt` over a sloped segment (drag to bend it).
+    Curve,
+    /// Off the line (drag to select a time range).
+    Select,
+}
+
+/// Result of classifying a pointer position over a lane.
+struct LaneHit {
+    hover: LaneHover,
+    /// Point index for [`LaneHover::Point`], segment index for [`LaneHover::Curve`].
+    index: Option<usize>,
+    raw_beat: f64,
+}
 
 /// Device column of the track header automation chooser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +93,7 @@ pub fn mixer_param_label(project: &Project, param: MixerParam) -> String {
     match param {
         MixerParam::Volume => "Track Volume".to_string(),
         MixerParam::Pan => "Track Panning".to_string(),
-        MixerParam::Active => "Track Activator".to_string(),
+        MixerParam::Mute => "Track Mute".to_string(),
         MixerParam::Send(return_id) => project
             .track(return_id)
             .map(|r| format!("Send {}", r.name))
@@ -156,7 +183,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             AutomationDevice::Mixer => {
                 let mut params = vec![MixerParam::Volume, MixerParam::Pan];
                 if track.kind != TrackKind::Master {
-                    params.push(MixerParam::Active);
+                    params.push(MixerParam::Mute);
                 }
                 params.extend(track.sends.iter().map(|s| MixerParam::Send(s.return_id)));
                 params
@@ -380,10 +407,83 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    /// Pointer down on an automation lane body:
-    /// - on a breakpoint: drag it (double-click deletes it),
-    /// - `Alt` on a segment: drag to bend its curve,
-    /// - elsewhere: add a snapped breakpoint and drag it.
+    /// Classify the pointer over a lane (Live-style: points can only be added on the line).
+    fn lane_hit(
+        &self,
+        track_id: TrackId,
+        target: AutomationTarget,
+        pos: Point<Pixels>,
+        alt: bool,
+        bounds: Bounds<Pixels>,
+    ) -> Option<LaneHit> {
+        let track = self.project.track(track_id)?;
+        let lane = track.automation_lane(target)?;
+        let top = f32::from(bounds.origin.y);
+        let h = f32::from(bounds.size.height);
+        let origin_x = f32::from(bounds.origin.x);
+        let (x, y) = (f32::from(pos.x), f32::from(pos.y));
+        let ppb = self.arrangement_view.px_per_beat.max(1.0);
+        let scroll_x = self.arrangement_view.scroll_x;
+        let raw_beat = (((x - origin_x) + scroll_x) / ppb).max(0.0) as f64;
+        if let Some(idx) = hit_test_envelope_point(lane, x, y, origin_x, top, h, ppb, scroll_x) {
+            return Some(LaneHit {
+                hover: LaneHover::Point,
+                index: Some(idx),
+                raw_beat,
+            });
+        }
+        if alt && !lane.kind.is_discrete() {
+            if let Some(seg) = lane.segment_at(raw_beat) {
+                let (p0, p1) = (lane.points[seg], lane.points[seg + 1]);
+                if (p0.value - p1.value).abs() > 1e-4 {
+                    return Some(LaneHit {
+                        hover: LaneHover::Curve,
+                        index: Some(seg),
+                        raw_beat,
+                    });
+                }
+            }
+        }
+        let fallback = automation_fallback_value(track, lane);
+        let line_y = envelope_value_to_y(lane.display_value_at(raw_beat, fallback), top, h);
+        let hover = if (y - line_y).abs() <= LINE_HIT_PX {
+            LaneHover::Line
+        } else {
+            LaneHover::Select
+        };
+        Some(LaneHit {
+            hover,
+            index: None,
+            raw_beat,
+        })
+    }
+
+    /// Pointer moved over a lane: update the hover kind (cursor) when it changes.
+    pub fn automation_lane_hover(
+        &mut self,
+        track_id: TrackId,
+        target: AutomationTarget,
+        ev: &MouseMoveEvent,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag_state.is_some() {
+            return;
+        }
+        let hover = self
+            .lane_hit(track_id, target, ev.position, ev.modifiers.alt, bounds)
+            .map(|h| (track_id, target, h.hover));
+        if hover != self.automation_hover {
+            self.automation_hover = hover;
+            cx.notify();
+        }
+    }
+
+    /// Pointer down on an automation lane body (Live-style):
+    /// - on a breakpoint: drag it (a click without dragging deletes it),
+    /// - `Alt` on a sloped segment: drag to bend its curve,
+    /// - on the line: add a snapped breakpoint on the line and drag it,
+    /// - off the line: make a time selection in the lane (double-click adds a point there).
     pub fn automation_lane_mouse_down(
         &mut self,
         track_id: TrackId,
@@ -395,6 +495,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.update_snap_bypass(&ev.modifiers);
         self.open_automation_menu = None;
         self.project.selected_track = track_id;
+        if std::mem::take(&mut self.automation_point_just_deleted) && ev.click_count >= 2 {
+            return;
+        }
         let lane_top = f32::from(lane_bounds.origin.y);
         let lane_h = f32::from(lane_bounds.size.height);
         let origin_x = f32::from(lane_bounds.origin.x);
@@ -402,60 +505,39 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let mouse_y = f32::from(ev.position.y);
         let ppb = self.arrangement_view.px_per_beat.max(1.0);
         let scroll_x = self.arrangement_view.scroll_x;
-        let raw_beat = (((mouse_x - origin_x) + scroll_x) / ppb).max(0.0) as f64;
-        let value = envelope_y_to_value(mouse_y, lane_top, lane_h);
 
-        let Some(lane) = self
-            .project
-            .track(track_id)
-            .and_then(|t| t.automation_lane(target))
+        let Some(hit) = self.lane_hit(track_id, target, ev.position, ev.modifiers.alt, lane_bounds)
         else {
             return;
         };
-        let hit = hit_test_envelope_point(
-            lane, mouse_x, mouse_y, origin_x, lane_top, lane_h, ppb, scroll_x,
-        );
+        let Some(track) = self.project.track(track_id) else {
+            return;
+        };
+        let Some(lane) = track.automation_lane(target) else {
+            return;
+        };
+        let fallback = automation_fallback_value(track, lane);
         let focus = FocusTarget::Track { track_id };
 
-        if let Some(point_idx) = hit {
-            if ev.click_count >= 2 {
-                let before = self.project.clone();
-                if let Some(l) = self
-                    .project
-                    .track_mut(track_id)
-                    .and_then(|t| t.automation_lane_mut(target))
-                {
-                    l.remove_point(point_idx);
-                }
-                self.sync_track_automation(track_id);
-                self.record_undo(
-                    "Delete Automation Point",
-                    before,
-                    focus.clone(),
-                    focus,
-                    HashMap::new(),
-                    HashMap::new(),
-                );
+        match (hit.hover, hit.index) {
+            (LaneHover::Point, Some(point_idx)) => {
+                self.time_selection = None;
+                let point_x = origin_x + (lane.points[point_idx].beat as f32) * ppb - scroll_x;
+                self.begin_drag_undo("Move Automation Point", focus);
+                self.drag_state = Some(DragState::AutomationPoint {
+                    track_id,
+                    target,
+                    point_idx,
+                    lane_top: px(lane_top),
+                    lane_h,
+                    grab_dx: mouse_x - point_x,
+                    start: ev.position,
+                    has_dragged: false,
+                });
                 cx.notify();
-                return;
             }
-            let point_x = origin_x + (lane.points[point_idx].beat as f32) * ppb - scroll_x;
-            self.begin_drag_undo("Move Automation Point", focus);
-            self.drag_state = Some(DragState::AutomationPoint {
-                track_id,
-                target,
-                point_idx,
-                lane_top: px(lane_top),
-                lane_h,
-                grab_dx: mouse_x - point_x,
-                has_dragged: false,
-            });
-            cx.notify();
-            return;
-        }
-
-        if ev.modifiers.alt && !lane.kind.is_discrete() {
-            if let Some(seg_idx) = lane.segment_at(raw_beat) {
+            (LaneHover::Curve, Some(seg_idx)) => {
+                self.time_selection = None;
                 let (p0, p1) = (lane.points[seg_idx], lane.points[seg_idx + 1]);
                 self.begin_drag_undo("Curve Automation", focus);
                 self.drag_state = Some(DragState::AutomationCurve {
@@ -469,30 +551,346 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     lane_h,
                 });
                 cx.notify();
-                return;
+            }
+            (LaneHover::Line, _) if ev.click_count >= 2 => {}
+            (hover, _) if hover == LaneHover::Line || ev.click_count >= 2 => {
+                self.time_selection = None;
+                let beat = Self::snap_beat(hit.raw_beat, self.arrangement_snap_beats());
+                // On the line the new point sits on the line; a double-click off the line
+                // drops it where the pointer is.
+                let value = if hover == LaneHover::Line {
+                    lane.display_value_at(beat, fallback)
+                } else {
+                    envelope_y_to_value(mouse_y, lane_top, lane_h)
+                };
+                self.begin_drag_undo("Add Automation Point", focus);
+                let Some(l) = self
+                    .project
+                    .track_mut(track_id)
+                    .and_then(|t| t.automation_lane_mut(target))
+                else {
+                    return;
+                };
+                let point_idx = l.insert_point(beat, value);
+                self.sync_track_automation(track_id);
+                let point_x = origin_x + (beat as f32) * ppb - scroll_x;
+                self.drag_state = Some(DragState::AutomationPoint {
+                    track_id,
+                    target,
+                    point_idx,
+                    lane_top: px(lane_top),
+                    lane_h,
+                    grab_dx: mouse_x - point_x,
+                    start: ev.position,
+                    has_dragged: true,
+                });
+                cx.notify();
+            }
+            _ => self.start_lane_time_select(track_id, target, hit.raw_beat, cx),
+        }
+    }
+
+    /// Begin a time selection inside an automation lane (edit commands then apply only
+    /// to that lane's envelope).
+    fn start_lane_time_select(
+        &mut self,
+        track_id: TrackId,
+        target: AutomationTarget,
+        raw_beat: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let beat = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
+        self.selected_clips.clear();
+        self.track_selection_active = false;
+        self.time_selection = Some(TimeSelection {
+            track_id,
+            anchor_beat: beat,
+            head_beat: beat,
+            lane: Some(target),
+            head_lane: Some(target),
+        });
+        self.drag_state = Some(DragState::SelectTimeRange {
+            panel: ActivePanel::Arrangement,
+            track_id,
+            clip_start_beat: 0.0,
+            anchor_beat: beat,
+            lane: Some(target),
+        });
+        cx.notify();
+    }
+
+    /// Re-place the envelope sections under clips that moved since `before` (automation
+    /// follows its clips, like Live with "Lock Envelopes" off). Recomputed from `before`
+    /// so repeated calls during a drag never accumulate.
+    pub(super) fn carry_clip_automation(&mut self, before: &Project, clips: &[(TrackId, ClipId)]) {
+        let mut tracks: Vec<TrackId> = clips.iter().map(|&(tid, _)| tid).collect();
+        tracks.sort();
+        tracks.dedup();
+        for tid in tracks {
+            let Some(orig) = before.track(tid) else {
+                continue;
+            };
+            if !orig.automation.iter().any(AutomationLane::is_active) {
+                continue;
+            }
+            let moves: Vec<(f64, f64, f64)> = clips
+                .iter()
+                .filter(|&&(t, _)| t == tid)
+                .filter_map(|&(_, cid)| {
+                    let was = before.clip(tid, cid)?;
+                    let now = self.project.clip(tid, cid)?;
+                    ((now.start_beat - was.start_beat).abs() > 1e-9).then_some((
+                        was.start_beat,
+                        was.length_beats,
+                        now.start_beat,
+                    ))
+                })
+                .collect();
+            let mut lanes = orig.automation.clone();
+            move_automation_ranges(&mut lanes, &moves);
+            let changed = self
+                .project
+                .track_mut(tid)
+                .is_some_and(|t| {
+                    let changed = t.automation != lanes;
+                    t.automation = lanes;
+                    changed
+                });
+            if changed {
+                self.sync_track_automation(tid);
             }
         }
+    }
 
-        let beat = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
-        self.begin_drag_undo("Add Automation Point", focus);
-        let Some(l) = self
-            .project
-            .track_mut(track_id)
-            .and_then(|t| t.automation_lane_mut(target))
-        else {
+    /// Envelope sections under each clip, relative to `origin` (copied along with clips).
+    pub(super) fn clip_automation_sections(
+        &self,
+        clips: &[(TrackId, f64, f64)],
+        origin: f64,
+    ) -> Vec<AutomationSection> {
+        clips
+            .iter()
+            .filter_map(|&(tid, start, len)| {
+                let lanes = self.project.extract_track_automation(tid, start, start + len);
+                (!lanes.is_empty()).then(|| AutomationSection {
+                    offset: (start - origin).max(0.0),
+                    length: len,
+                    lanes,
+                })
+            })
+            .collect()
+    }
+
+    /// Lanes covered by a lane time selection, in track order (anchor lane through the
+    /// lane the drag ended on). Empty for selections on the clip row.
+    pub fn selected_lane_targets(&self, sel: &TimeSelection) -> Vec<AutomationTarget> {
+        let Some(anchor) = sel.lane else {
+            return Vec::new();
+        };
+        let Some(track) = self.project.track(sel.track_id) else {
+            return Vec::new();
+        };
+        let index_of = |t: AutomationTarget| track.automation.iter().position(|l| l.target == t);
+        let Some(a) = index_of(anchor) else {
+            return Vec::new();
+        };
+        let h = sel.head_lane.and_then(index_of).unwrap_or(a);
+        track.automation[a.min(h)..=a.max(h)]
+            .iter()
+            .map(|l| l.target)
+            .collect()
+    }
+
+    /// Lane of `track_id` under window `y` (clamped to its first / last lane), used to
+    /// extend a lane time selection vertically.
+    pub(super) fn lane_at_window_y(&self, track_id: TrackId, y: Pixels) -> Option<AutomationTarget> {
+        let tracks_b = self.arrangement_tracks_bounds.get();
+        let content_y = f32::from(y - tracks_b.origin.y) + self.arrangement_scroll_y();
+        let mut top = 0.0f32;
+        for track in &self.project.tracks {
+            if track.id == track_id {
+                if !track.automation_expanded || track.automation.is_empty() {
+                    return None;
+                }
+                let rel = content_y - top - track_main_height(track);
+                let idx = (rel / AUTOMATION_LANE_H)
+                    .floor()
+                    .clamp(0.0, (track.automation.len() - 1) as f32) as usize;
+                return Some(track.automation[idx].target);
+            }
+            top += track_total_height(track);
+        }
+        None
+    }
+
+    /// Copy the envelopes inside a lane time selection (one or more lanes).
+    pub(super) fn copy_lane_selection(&mut self, sel: TimeSelection, cx: &mut Context<Self>) {
+        let targets = self.selected_lane_targets(&sel);
+        let Some(track) = self.project.track(sel.track_id) else {
             return;
         };
-        let point_idx = l.insert_point(beat, value);
-        self.sync_track_automation(track_id);
-        self.drag_state = Some(DragState::AutomationPoint {
-            track_id,
-            target,
-            point_idx,
-            lane_top: px(lane_top),
-            lane_h,
-            grab_dx: 0.0,
-            has_dragged: true,
+        let lanes: Vec<AutomationLane> = targets
+            .iter()
+            .filter_map(|&t| track.automation_lane(t))
+            .map(|lane| AutomationLane {
+                points: lane.extract_range(sel.start(), sel.end()),
+                ..lane.clone()
+            })
+            .collect();
+        if lanes.iter().all(|l| l.points.is_empty()) {
+            self.status_message = Some("No automation in the selection".into());
+            cx.notify();
+            return;
+        }
+        let len = sel.end() - sel.start();
+        let count = lanes.len();
+        self.clipboard = Some(DawClipboard::Automation {
+            length_beats: len,
+            lanes,
         });
+        self.status_message = Some(if count == 1 {
+            format!("Copied {len:.2} beats of automation")
+        } else {
+            format!("Copied {len:.2} beats of automation from {count} lanes")
+        });
+        cx.notify();
+    }
+
+    /// Paste copied envelope sections at the selection start (or the snapped playhead).
+    ///
+    /// - one copied lane goes into the selected lane, whatever its parameter (like Live),
+    ///   or into the same parameter's lane;
+    /// - several lanes go into the lanes with the same parameters when the destination
+    ///   track has them all, otherwise in order starting at the selected lane.
+    pub(super) fn paste_automation(
+        &mut self,
+        length_beats: f64,
+        sections: Vec<AutomationLane>,
+        cx: &mut Context<Self>,
+    ) {
+        let (track_id, at, anchor) = match self.time_selection {
+            Some(sel) => (
+                sel.track_id,
+                sel.start(),
+                self.selected_lane_targets(&sel).first().copied(),
+            ),
+            None => (
+                self.project.selected_track,
+                Self::snap_beat(self.current_playhead_beat(), self.arrangement_snap_beats()),
+                None,
+            ),
+        };
+        let Some(track) = self.project.track(track_id) else {
+            return;
+        };
+        let dest: Vec<AutomationTarget> = track.automation.iter().map(|l| l.target).collect();
+        let all_match = sections.iter().all(|s| dest.contains(&s.target));
+        let mapped: Vec<AutomationLane> = if sections.len() == 1 {
+            let target = anchor.unwrap_or(sections[0].target);
+            sections
+                .into_iter()
+                .filter(|_| dest.contains(&target))
+                .map(|s| AutomationLane { target, ..s })
+                .collect()
+        } else if all_match {
+            sections
+        } else {
+            let first = anchor
+                .and_then(|a| dest.iter().position(|&t| t == a))
+                .unwrap_or(0);
+            sections
+                .into_iter()
+                .zip(dest.iter().skip(first))
+                .map(|(s, &target)| AutomationLane { target, ..s })
+                .collect()
+        };
+        if mapped.is_empty() {
+            self.status_message =
+                Some("Select an automation lane to paste the envelope into".into());
+            cx.notify();
+            return;
+        }
+        let pasted: Vec<usize> = mapped
+            .iter()
+            .filter_map(|l| dest.iter().position(|&t| t == l.target))
+            .collect();
+        let before = self.project.clone();
+        if self
+            .project
+            .paste_track_automation(track_id, at, length_beats, &mapped)
+        {
+            let lo = pasted.iter().min().map(|&i| dest[i]);
+            let hi = pasted.iter().max().map(|&i| dest[i]);
+            self.time_selection = Some(TimeSelection {
+                track_id,
+                anchor_beat: at,
+                head_beat: at + length_beats,
+                lane: lo,
+                head_lane: hi,
+            });
+            self.finish_automation_edit("Paste Automation", track_id, before, cx);
+        }
+    }
+
+    /// Delete the envelopes inside a lane time selection.
+    pub(super) fn delete_lane_selection(&mut self, sel: TimeSelection, cx: &mut Context<Self>) {
+        let targets = self.selected_lane_targets(&sel);
+        let before = self.project.clone();
+        let mut changed = false;
+        if let Some(track) = self.project.track_mut(sel.track_id) {
+            for target in targets {
+                if let Some(l) = track.automation_lane_mut(target) {
+                    changed |= l.clear_range(sel.start(), sel.end());
+                }
+            }
+        }
+        if changed {
+            self.finish_automation_edit("Delete Automation", sel.track_id, before, cx);
+        }
+    }
+
+    /// Duplicate the envelopes inside a lane time selection right after it.
+    pub(super) fn duplicate_lane_selection(&mut self, sel: TimeSelection, cx: &mut Context<Self>) {
+        let targets = self.selected_lane_targets(&sel);
+        let (s, e) = (sel.start(), sel.end());
+        let before = self.project.clone();
+        let mut changed = false;
+        if let Some(track) = self.project.track_mut(sel.track_id) {
+            for target in targets {
+                if let Some(l) = track.automation_lane_mut(target) {
+                    let section = l.extract_range(s, e);
+                    changed |= !section.is_empty() && l.replace_range(e, e - s, &section);
+                }
+            }
+        }
+        if changed {
+            self.time_selection = Some(TimeSelection {
+                anchor_beat: e,
+                head_beat: e + (e - s),
+                ..sel
+            });
+            self.finish_automation_edit("Duplicate Automation", sel.track_id, before, cx);
+        }
+    }
+
+    fn finish_automation_edit(
+        &mut self,
+        label: &str,
+        track_id: TrackId,
+        before: Project,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_track_automation(track_id);
+        let focus = FocusTarget::Track { track_id };
+        self.record_undo(
+            label,
+            before,
+            focus.clone(),
+            focus,
+            HashMap::new(),
+            HashMap::new(),
+        );
+        self.status_message = None;
         cx.notify();
     }
 
@@ -511,8 +909,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 lane_top,
                 lane_h,
                 grab_dx,
-                ..
+                start,
+                has_dragged,
             } => {
+                // Ignore tiny jitter so clicking a point (to delete it) never nudges it.
+                const DRAG_THRESHOLD_PX: f32 = 4.0;
+                if !has_dragged
+                    && f32::from(pos.x - start.x).abs() < DRAG_THRESHOLD_PX
+                    && f32::from(pos.y - start.y).abs() < DRAG_THRESHOLD_PX
+                {
+                    return true;
+                }
                 let ppb = self.arrangement_view.px_per_beat.max(1.0);
                 let lx = self.arrangement_view.local_x(pos.x) - grab_dx;
                 let raw_beat = ((lx + self.arrangement_view.scroll_x) / ppb).max(0.0) as f64;
@@ -558,6 +965,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             _ => false,
         }
+    }
+
+    /// Remove one breakpoint and push the lane to the engine.
+    pub(super) fn delete_automation_point(
+        &mut self,
+        track_id: TrackId,
+        target: AutomationTarget,
+        point_idx: usize,
+    ) -> bool {
+        let removed = self
+            .project
+            .track_mut(track_id)
+            .and_then(|t| t.automation_lane_mut(target))
+            .is_some_and(|l| l.remove_point(point_idx));
+        if removed {
+            self.sync_track_automation(track_id);
+        }
+        removed
     }
 
     /// Whether an automation drag changed the lane (for undo recording).

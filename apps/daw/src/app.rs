@@ -14,7 +14,7 @@ use daw_core::{
     AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
     ClipKind, DawSettings, DeviceId, EngineCommand, FocusTarget, MeterLevel, MeterSnapshot,
     MidiClip, MidiEventKind, MidiNote, MonitorMode, PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION,
-    AutomationTarget, PluginDescriptor, PluginHost, PluginInstance as _, PluginParamInfo, Project, ProjectFile, STANDARD_BUFFER_SIZES,
+    AutomationLane, AutomationTarget, PluginDescriptor, PluginHost, PluginInstance as _, PluginParamInfo, Project, ProjectFile, STANDARD_BUFFER_SIZES,
     STANDARD_SAMPLE_RATES, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
     beats_to_samples, default_plugin_scan_config, format_bars_beats, format_mm_ss_mmm,
     is_plugin_path, latency_ms, nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm,
@@ -43,7 +43,7 @@ mod automation;
 
 pub use automation::{
     AutomationDevice, AutomationMenuKind, AutomationMenuState,
-    AutomationPick, automation_fallback_value, automation_lane_labels,
+    AutomationPick, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 
 use crate::ui::{
@@ -171,6 +171,11 @@ pub struct TimeSelection {
     pub track_id: TrackId,
     pub anchor_beat: f64,
     pub head_beat: f64,
+    /// Automation lane the selection was started in (`None` = the track's clip row).
+    pub lane: Option<AutomationTarget>,
+    /// Lane the selection was dragged to; every lane of the track between `lane` and
+    /// `head_lane` is selected.
+    pub head_lane: Option<AutomationTarget>,
 }
 
 impl TimeSelection {
@@ -181,6 +186,8 @@ impl TimeSelection {
             track_id,
             anchor_beat: b,
             head_beat: b,
+            lane: None,
+            head_lane: None,
         }
     }
 
@@ -200,6 +207,14 @@ impl TimeSelection {
     }
 }
 
+/// Envelope sections copied with clips: relative `offset`, `length`, and per-lane points.
+#[derive(Debug, Clone)]
+pub struct AutomationSection {
+    pub offset: f64,
+    pub length: f64,
+    pub lanes: Vec<AutomationLane>,
+}
+
 /// Internal DAW clipboard for Copy / Paste of clip selections, full clips, or MIDI notes.
 #[derive(Debug, Clone)]
 pub enum DawClipboard {
@@ -207,6 +222,14 @@ pub enum DawClipboard {
         kind: TrackKind,
         length_beats: f64,
         clips: Vec<Clip>,
+        /// Envelope sections travelling with the clips: `(offset, length, lane sections)`.
+        automation: Vec<AutomationSection>,
+    },
+    /// Envelopes of one or more automation lanes over a time range (points relative to
+    /// its start), in lane order.
+    Automation {
+        length_beats: f64,
+        lanes: Vec<AutomationLane>,
     },
     MidiNotes {
         notes: Vec<MidiNote>,
@@ -474,6 +497,7 @@ pub enum DragState {
         track_id: TrackId,
         clip_start_beat: f64,
         anchor_beat: f64,
+        lane: Option<AutomationTarget>,
     },
     DrawMidiNote {
         track_id: TrackId,
@@ -530,6 +554,10 @@ pub enum DragState {
         lane_h: f32,
         /// Horizontal offset between the cursor and the grabbed point (no jump on grab).
         grab_dx: f32,
+        /// Pointer position at grab (moves below a small threshold are ignored).
+        start: Point<Pixels>,
+        /// `false` until the pointer moved past the threshold; a click without a drag
+        /// deletes the point (Live behaviour).
         has_dragged: bool,
     },
     /// `Alt`-drag bending the curve of the segment starting at `seg_idx`.
@@ -566,6 +594,11 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub automation_picks: HashMap<TrackId, AutomationPick>,
     /// Cached automatable parameters per hosted plugin (refreshed when choosers open).
     pub plugin_param_cache: HashMap<DeviceId, Arc<[PluginParamInfo]>>,
+    /// What the pointer is over in an automation lane (drives the lane cursor).
+    pub automation_hover: Option<(TrackId, AutomationTarget, LaneHover)>,
+    /// Set when a click just deleted a breakpoint, so the second click of a habitual
+    /// double-click does not add a new point.
+    automation_point_just_deleted: bool,
     pub pending_unsaved_action: Option<PendingUnsavedAction>,
     force_quit: bool,
     pub engine: Option<AudioEngine>,
@@ -779,6 +812,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             open_automation_menu: None,
             automation_picks: HashMap::new(),
             plugin_param_cache: HashMap::new(),
+            automation_hover: None,
+            automation_point_just_deleted: false,
             pending_unsaved_action: None,
             force_quit: false,
             engine,
@@ -2524,6 +2559,20 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         } else if self.project.move_clip(track_id, clip_id, snapped_anchor) {
             updated = true;
         }
+        if updated {
+            let keys: Vec<(TrackId, ClipId)> = if self.drag_orig_clips.is_empty() {
+                vec![(track_id, clip_id)]
+            } else {
+                self.drag_orig_clips
+                    .iter()
+                    .map(|&(tid, cid, _)| (tid, cid))
+                    .collect()
+            };
+            if let Some((label, before, focus)) = self.pending_drag_undo.take() {
+                self.carry_clip_automation(&before, &keys);
+                self.pending_drag_undo = Some((label, before, focus));
+            }
+        }
         updated
     }
 
@@ -3252,6 +3301,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             track_id,
             clip_start_beat,
             anchor_beat: snapped_beat,
+            lane: None,
         });
         cx.notify();
     }
@@ -3441,20 +3491,27 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
 
-        // 2. Active time-range selection on a track
+        // 2. Active time-range selection on a track (or inside one automation lane)
         if let Some(sel) = self.time_selection.filter(|s| s.is_range()) {
+            if sel.lane.is_some() {
+                self.copy_lane_selection(sel, cx);
+                return;
+            }
             let Some(kind) = self.project.track(sel.track_id).map(|t| t.kind) else {
                 return;
             };
             let clips = self
                 .project
                 .extract_track_range(sel.track_id, sel.start(), sel.end());
-            if !clips.is_empty() {
-                let len = sel.end() - sel.start();
+            let len = sel.end() - sel.start();
+            let automation =
+                self.clip_automation_sections(&[(sel.track_id, sel.start(), len)], sel.start());
+            if !clips.is_empty() || !automation.is_empty() {
                 self.clipboard = Some(DawClipboard::Clips {
                     kind,
                     length_beats: len,
                     clips,
+                    automation,
                 });
                 self.status_message = Some(format!("Copied {:.2} beat selection", len));
                 cx.notify();
@@ -3472,6 +3529,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         if !clip_keys.is_empty() {
             let mut copied = Vec::new();
+            let mut ranges: Vec<(TrackId, f64, f64)> = Vec::new();
             let mut kind = None;
             let mut min_start = f64::INFINITY;
             let mut max_end = 0.0f64;
@@ -3483,6 +3541,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     if track.kind == k {
                         min_start = min_start.min(clip.start_beat);
                         max_end = max_end.max(clip.start_beat + clip.length_beats);
+                        ranges.push((tid, clip.start_beat, clip.length_beats));
                         copied.push(clip.clone());
                     }
                 }
@@ -3493,10 +3552,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         c.start_beat = (c.start_beat - min_start).max(0.0);
                     }
                     let count = copied.len();
+                    let automation = self.clip_automation_sections(&ranges, min_start);
                     self.clipboard = Some(DawClipboard::Clips {
                         kind: track_kind,
                         length_beats: (max_end - min_start).max(0.25),
                         clips: copied,
+                        automation,
                     });
                     self.status_message = Some(format!("Copied {count} clip(s)"));
                     cx.notify();
@@ -3507,6 +3568,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     /// Paste copied clips/range at the active thin highlight line (or playhead), or paste MIDI notes.
     pub fn paste_selection(&mut self, cx: &mut Context<Self>) {
+        self.paste_clipboard(true, cx);
+    }
+
+    /// Paste copied clips without the automation copied along with them (`Cmd/Ctrl+Shift+V`).
+    pub fn paste_selection_without_automation(&mut self, cx: &mut Context<Self>) {
+        self.paste_clipboard(false, cx);
+    }
+
+    /// `true` when the clipboard holds clips that carry automation (enables
+    /// "Paste Without Automation" in context menus).
+    pub fn clipboard_has_clip_automation(&self) -> bool {
+        matches!(
+            &self.clipboard,
+            Some(DawClipboard::Clips { automation, .. }) if !automation.is_empty()
+        )
+    }
+
+    fn paste_clipboard(&mut self, with_automation: bool, cx: &mut Context<Self>) {
         if self.settings_open || self.pending_unsaved_action.is_some() {
             return;
         }
@@ -3576,10 +3655,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     cx.notify();
                 }
             }
+            DawClipboard::Automation { length_beats, lanes } => {
+                if with_automation {
+                    self.paste_automation(length_beats, lanes, cx);
+                }
+            }
             DawClipboard::Clips {
                 kind,
                 length_beats,
                 clips,
+                automation,
             } => {
                 let (target_track, target_beat) = if let Some(sel) = self.time_selection {
                     (sel.track_id, sel.start())
@@ -3628,6 +3713,20 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         pasted_ids.push((cid, start));
                     }
                 }
+                let mut automation_changed = false;
+                let automation = if with_automation {
+                    automation
+                } else {
+                    Vec::new()
+                };
+                for section in &automation {
+                    automation_changed |= self.project.paste_track_automation(
+                        target_track,
+                        target_beat + section.offset,
+                        section.length,
+                        &section.lanes,
+                    );
+                }
 
                 if let Some(&(first_cid, first_start)) = pasted_ids.first() {
                     self.selected_clips.clear();
@@ -3657,6 +3756,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.status_message = None;
                     self.sync_engine();
                     cx.notify();
+                } else if automation_changed {
+                    let focus = FocusTarget::Track {
+                        track_id: target_track,
+                    };
+                    self.record_undo(
+                        "Paste Automation",
+                        before,
+                        focus.clone(),
+                        focus,
+                        HashMap::new(),
+                        HashMap::new(),
+                    );
+                    self.status_message = None;
+                    self.sync_engine();
+                    cx.notify();
                 }
             }
         }
@@ -3667,6 +3781,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     /// are selected.
     pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
         if self.settings_open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        if let Some(sel) = self
+            .time_selection
+            .filter(|s| s.is_range() && s.lane.is_some())
+        {
+            self.duplicate_lane_selection(sel, cx);
             return;
         }
         if self.track_selection_active {
@@ -3820,6 +3941,20 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.project.delete_track_range(*tid, new_start, new_end);
         }
 
+        // Automation under each source clip travels with its duplicate.
+        for (tid, src) in &sources {
+            let lanes =
+                before.extract_track_automation(*tid, src.start_beat, src.start_beat + src.length_beats);
+            if !lanes.is_empty() {
+                self.project.paste_track_automation(
+                    *tid,
+                    src.start_beat + span,
+                    src.length_beats,
+                    &lanes,
+                );
+            }
+        }
+
         let mut created: Vec<(TrackId, ClipId, f64)> = Vec::with_capacity(sources.len());
         for (tid, src) in sources {
             let new_start = src.start_beat + span;
@@ -3915,6 +4050,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
         if updated {
+            let keys: Vec<(TrackId, ClipId)> =
+                origs.iter().map(|&(tid, cid, _)| (tid, cid)).collect();
+            self.carry_clip_automation(&before, &keys);
             let label = if origs.len() == 1 {
                 "Move Clip"
             } else {
@@ -4075,11 +4213,18 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return;
         }
         if let Some(sel) = self.time_selection.filter(|s| s.is_range()) {
+            if sel.lane.is_some() {
+                self.delete_lane_selection(sel, cx);
+                return;
+            }
             let before = self.project.clone();
-            if self
+            let clips_changed = self
                 .project
-                .delete_track_range(sel.track_id, sel.start(), sel.end())
-            {
+                .delete_track_range(sel.track_id, sel.start(), sel.end());
+            let automation_changed =
+                self.project
+                    .clear_track_automation(sel.track_id, sel.start(), sel.end());
+            if clips_changed || automation_changed {
                 self.time_selection = Some(TimeSelection::point(sel.track_id, sel.start()));
                 self.selected_clips
                     .retain(|&(tid, cid)| self.project.clip(tid, cid).is_some());
@@ -6094,6 +6239,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 track_id,
                 clip_start_beat,
                 anchor_beat,
+                lane,
             } => {
                 let head_beat = match panel {
                     ActivePanel::Arrangement => {
@@ -6110,10 +6256,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         (clip_start_beat + rel).max(0.0)
                     }
                 };
+                // Lane selections extend over the lanes the pointer crosses.
+                let head_lane = lane.and(
+                    self.lane_at_window_y(track_id, ev.position.y)
+                        .or(lane),
+                );
                 self.time_selection = Some(TimeSelection {
                     track_id,
                     anchor_beat,
                     head_beat,
+                    lane,
+                    head_lane,
                 });
                 cx.notify();
             }
@@ -6336,8 +6489,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     fn handle_mouse_up(&mut self, cx: &mut Context<Self>) {
-        let pending_undo = self.pending_drag_undo.take();
+        let mut pending_undo = self.pending_drag_undo.take();
         if let Some(drag) = self.drag_state.take() {
+            // A plain click on an automation breakpoint (no drag) deletes it.
+            if let DragState::AutomationPoint {
+                track_id,
+                target,
+                point_idx,
+                has_dragged: false,
+                ..
+            } = drag
+            {
+                if self.delete_automation_point(track_id, target, point_idx) {
+                    self.automation_point_just_deleted = true;
+                    if let Some((label, _, _)) = pending_undo.as_mut() {
+                        *label = "Delete Automation Point".to_string();
+                    }
+                }
+            }
             // Release any held audition piano key note.
             if let DragState::AuditionPianoKey {
                 track_id,

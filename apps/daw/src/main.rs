@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use actions::{
     CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid, NewSong,
-    OpenSettings, OpenSong, PasteSelection, Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs,
+    OpenSettings, OpenSong, PasteSelection, PasteWithoutAutomation, Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs,
     SplitClip, StopAndRewind, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
     setup_menus_and_keybindings,
 };
@@ -91,6 +91,9 @@ fn main() {
             bind_app_action!(Redo, |app, cx| app.redo(cx));
             bind_app_action!(CopySelection, |app, cx| app.copy_selection(cx));
             bind_app_action!(PasteSelection, |app, cx| app.paste_selection(cx));
+            bind_app_action!(PasteWithoutAutomation, |app, cx| {
+                app.paste_selection_without_automation(cx)
+            });
             bind_app_action!(DuplicateSelection, |app, cx| app.duplicate_selection(cx));
             bind_app_action!(DeleteSelection, |app, cx| app.delete_selection(cx));
             bind_app_action!(SplitClip, |app, cx| app.split_at_selection(cx));

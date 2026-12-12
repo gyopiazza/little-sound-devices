@@ -256,7 +256,7 @@ struct TrackNode {
     /// Automation overrides for the current block (`None` = manual mixer value).
     auto_volume: Option<f32>,
     auto_pan: Option<f32>,
-    auto_active: Option<bool>,
+    auto_muted: Option<bool>,
     /// Send level overrides indexed like `state.sends`.
     auto_sends: [Option<f32>; MAX_RETURNS],
     /// Last normalized value pushed to each device-parameter lane (NaN = not yet sent).
@@ -288,7 +288,7 @@ impl TrackNode {
             last_midi_len: 0,
             auto_volume: None,
             auto_pan: None,
-            auto_active: None,
+            auto_muted: None,
             auto_sends: [None; MAX_RETURNS],
             auto_last_sent: [f32::NAN; MAX_AUTOMATION_LANES],
             auto_engaged: false,
@@ -298,13 +298,10 @@ impl TrackNode {
         }
     }
 
-    /// Effective mute state (Track Activator automation overrides the manual button).
+    /// Effective mute state (Mute automation overrides the manual button).
     #[inline]
     fn eff_muted(&self) -> bool {
-        match self.auto_active {
-            Some(active) => !active,
-            None => self.state.muted,
-        }
+        self.auto_muted.unwrap_or(self.state.muted)
     }
 
     #[inline]
@@ -348,8 +345,8 @@ impl TrackNode {
                 AutomationTarget::Mixer(param @ MixerParam::Pan) => {
                     self.auto_pan = Some(param.denormalize(v));
                 }
-                AutomationTarget::Mixer(param @ MixerParam::Active) => {
-                    self.auto_active = Some(param.denormalize(v) >= 0.5);
+                AutomationTarget::Mixer(param @ MixerParam::Mute) => {
+                    self.auto_muted = Some(param.denormalize(v) >= 0.5);
                 }
                 AutomationTarget::Mixer(param @ MixerParam::Send(return_id)) => {
                     if let Some(pos) = self
@@ -384,7 +381,7 @@ impl TrackNode {
     fn clear_automation(&mut self) {
         self.auto_volume = None;
         self.auto_pan = None;
-        self.auto_active = None;
+        self.auto_muted = None;
         self.auto_sends = [None; MAX_RETURNS];
         self.auto_last_sent = [f32::NAN; MAX_AUTOMATION_LANES];
         self.auto_engaged = false;
@@ -2587,14 +2584,14 @@ mod tests {
     }
 
     #[test]
-    fn track_activator_automation_mutes_and_live_updates_swap_lanes() {
+    fn mute_automation_mutes_and_live_updates_swap_lanes() {
         let sr = 48_000;
         let (mut graph, mut cmd_tx, mut drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
         cmd_tx
             .push(EngineCommand::SyncTracks {
                 tracks: vec![TrackRuntimeState {
                     clips: vec![dc_audio_clip(0.5, sr as usize * 4, sr)],
-                    automation: vec![mixer_lane(MixerParam::Active, &[(0.0, 0.0)])],
+                    automation: vec![mixer_lane(MixerParam::Mute, &[(0.0, 1.0)])],
                     ..simple_track(TrackId(2), TrackKind::Audio)
                 }],
                 returns: Vec::new(),
@@ -2606,12 +2603,12 @@ mod tests {
         for _ in 0..4 {
             graph.process_block(&mut out, 2);
         }
-        assert!(out.iter().all(|s| s.abs() < 1e-6), "activator off must mute");
+        assert!(out.iter().all(|s| s.abs() < 1e-6), "mute on must silence the track");
 
         cmd_tx
             .push(EngineCommand::SetTrackAutomation {
                 track_id: TrackId(2),
-                lanes: vec![mixer_lane(MixerParam::Active, &[(0.0, 1.0)])],
+                lanes: vec![mixer_lane(MixerParam::Mute, &[(0.0, 0.0)])],
             })
             .unwrap();
         for _ in 0..4 {

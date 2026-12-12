@@ -669,7 +669,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
         ));
     }
 
-    let track_time_sel = time_selection.filter(|s| s.track_id == track_id);
+    let track_time_sel = time_selection.filter(|s| s.track_id == track_id && s.lane.is_none());
     let live_rec_el = active_recording.and_then(|rec| {
         render_live_recording_clip(
             rec,
@@ -736,7 +736,11 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                         DawApp::<H>::snap_beat(raw_beat, this.arrangement_snap_beats());
                     this.import_dropped_files(track_id, paths.paths().to_vec(), snapped_beat, cx);
                 }))
-                .context_menu(move |menu, _window, _cx| {
+                .context_menu(move |menu, _window, cx| {
+                    let has_clip_automation = app_lane
+                        .upgrade()
+                        .is_some_and(|app| app.read(cx).clipboard_has_clip_automation());
+                    let a_paste_bare = app_lane.clone();
                     let a_split = app_lane.clone();
                     let a_join = app_lane.clone();
                     let a_copy = app_lane.clone();
@@ -765,6 +769,15 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                         .item(PopupMenuItem::new("Paste").on_click(move |_, _w, cx| {
                             let _ = a_paste.update(cx, |this, cx| this.paste_selection(cx));
                         }))
+                        .when(has_clip_automation, |menu| {
+                            menu.item(PopupMenuItem::new("Paste Without Automation").on_click(
+                                move |_, _w, cx| {
+                                    let _ = a_paste_bare.update(cx, |this, cx| {
+                                        this.paste_selection_without_automation(cx)
+                                    });
+                                },
+                            ))
+                        })
                         .item(PopupMenuItem::new("Duplicate").on_click(move |_, _w, cx| {
                             let _ = a_dup.update(cx, |this, cx| this.duplicate_selection(cx));
                         }))
@@ -1579,7 +1592,11 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .context_menu(move |menu, _w, _cx| {
+        .context_menu(move |menu, _w, cx| {
+            let has_clip_automation = app_weak
+                .upgrade()
+                .is_some_and(|app| app.read(cx).clipboard_has_clip_automation());
+            let app_paste_bare = app_weak.clone();
             let app_split = app_weak.clone();
             let app_join = app_weak.clone();
             let app_copy = app_weak.clone();
@@ -1613,6 +1630,15 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                     this.paste_selection(cx);
                 });
             }))
+            .when(has_clip_automation, |menu| {
+                menu.item(
+                    PopupMenuItem::new("Paste Without Automation").on_click(move |_, _w, cx| {
+                        let _ = app_paste_bare.update(cx, |this, cx| {
+                            this.paste_selection_without_automation(cx);
+                        });
+                    }),
+                )
+            })
             .item(PopupMenuItem::new("Duplicate").on_click(move |_, _w, cx| {
                 let _ = app_dup.update(cx, |this, cx| {
                     if this.selected_clips.contains(&(track_id, clip_id))

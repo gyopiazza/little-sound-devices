@@ -19,8 +19,8 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    ActivePanel, AutomationDevice, AutomationMenuKind, AutomationMenuState, DawApp,
-    automation_fallback_value, automation_lane_labels,
+    ActivePanel, AutomationDevice, AutomationMenuKind, AutomationMenuState, DawApp, DragState,
+    LaneHover, automation_fallback_value, automation_lane_labels,
 };
 use crate::ui::arrangement::{AUTOMATION_LANE_H, clip_content_element};
 use crate::ui::widgets::{HEADER_WIDTH, PALETTE};
@@ -60,6 +60,9 @@ fn format_lane_value(lane: &AutomationLane, v: f32) -> String {
             format!("{} dB", format_db(param.denormalize(v)))
         }
         (AutomationTarget::Mixer(param @ MixerParam::Pan), _) => format_pan(param.denormalize(v)),
+        (AutomationTarget::Mixer(MixerParam::Mute), _) => {
+            if v >= 0.5 { "Muted" } else { "Unmuted" }.to_string()
+        }
         (_, AutomationValueKind::Toggle) => if v >= 0.5 { "On" } else { "Off" }.to_string(),
         (_, AutomationValueKind::Stepped { steps }) => {
             format!("{} / {}", (v * steps as f32).round() as u32 + 1, steps + 1)
@@ -278,6 +281,57 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
 
     let bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
     let bounds_paint = Rc::clone(&bounds_cell);
+    let bounds_hover = Rc::clone(&bounds_cell);
+
+    // Cursor tells what a click does: add a point on the line, move a point, bend a
+    // segment (Alt), or select time off the line.
+    let dragging_point = matches!(
+        app.drag_state,
+        Some(DragState::AutomationPoint { track_id: t, target: g, .. }) if t == track_id && g == target
+    );
+    let cursor = if dragging_point {
+        CursorStyle::ClosedHand
+    } else {
+        match app.automation_hover {
+            Some((t, g, hover)) if t == track_id && g == target => match hover {
+                LaneHover::Point => CursorStyle::OpenHand,
+                LaneHover::Line => CursorStyle::Crosshair,
+                LaneHover::Curve => CursorStyle::ResizeUpDown,
+                LaneHover::Select => CursorStyle::IBeam,
+            },
+            _ => CursorStyle::IBeam,
+        }
+    };
+
+    // Time selection made inside this lane.
+    let lane_sel = app
+        .time_selection
+        .filter(|s| s.track_id == track_id && app.selected_lane_targets(s).contains(&target));
+    let sel_el = lane_sel.map(|sel| {
+        if sel.is_range() {
+            let x0 = (sel.start() as f32) * px_per_beat - scroll_x;
+            let x1 = (sel.end() as f32) * px_per_beat - scroll_x;
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(x0))
+                .w(px((x1 - x0).max(2.0)))
+                .bg(rgba(0x7CB8FF33))
+                .border_l_1()
+                .border_r_1()
+                .border_color(rgb(0xA8D4FF))
+        } else {
+            let hx = (sel.start() as f32) * px_per_beat - scroll_x;
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(hx))
+                .w(px(1.5))
+                .bg(rgb(0xFFFFFF))
+        }
+    });
     let lane_paint = lane.clone();
     let style = envelope_style();
     let app_menu = cx.entity().downgrade();
@@ -304,7 +358,10 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
                 } else {
                     rgb(p.bg_lane)
                 })
-                .cursor_crosshair()
+                .cursor(cursor)
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
+                    this.automation_lane_hover(track_id, target, ev, bounds_hover.get(), cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -314,7 +371,6 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        this.clear_time_selection(cx);
                         this.automation_lane_mouse_down(
                             track_id,
                             target,
@@ -360,6 +416,7 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
                     .inset_0(),
                 )
                 .children(clip_els)
+                .children(sel_el)
                 .child(
                     canvas(
                         move |bounds, _w, _cx| bounds_paint.set(bounds),
@@ -476,7 +533,7 @@ fn lane_hash(target: AutomationTarget) -> u64 {
     match target {
         AutomationTarget::Mixer(MixerParam::Volume) => 1 << 40,
         AutomationTarget::Mixer(MixerParam::Pan) => 2 << 40,
-        AutomationTarget::Mixer(MixerParam::Active) => 3 << 40,
+        AutomationTarget::Mixer(MixerParam::Mute) => 3 << 40,
         AutomationTarget::Mixer(MixerParam::Send(id)) => (4 << 40) ^ (id.0 << 20),
         AutomationTarget::Device {
             device_id,
