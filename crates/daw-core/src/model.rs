@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioBuffer;
+use crate::automation::{AutomationLane, AutomationTarget, MixerParam};
 use crate::plugin::{PluginDescriptor, PluginFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -386,6 +387,10 @@ pub struct Track {
     pub clips: Vec<Clip>,
     pub sends: Vec<SendLevel>,
     pub devices: Vec<DeviceSlot>,
+    /// Arrangement automation envelopes (one lane per automated parameter).
+    pub automation: Vec<AutomationLane>,
+    /// Whether the track is unfolded in the Arrangement to show its automation lanes.
+    pub automation_expanded: bool,
 }
 
 impl Track {
@@ -404,7 +409,21 @@ impl Track {
             clips: Vec::new(),
             sends: Vec::new(),
             devices: Vec::new(),
+            automation: Vec::new(),
+            automation_expanded: false,
         }
+    }
+
+    /// Automation lane for `target`, if one exists on this track.
+    #[inline]
+    pub fn automation_lane(&self, target: AutomationTarget) -> Option<&AutomationLane> {
+        self.automation.iter().find(|l| l.target == target)
+    }
+
+    /// Mutable automation lane for `target`, if one exists on this track.
+    #[inline]
+    pub fn automation_lane_mut(&mut self, target: AutomationTarget) -> Option<&mut AutomationLane> {
+        self.automation.iter_mut().find(|l| l.target == target)
     }
 
     #[inline]
@@ -556,6 +575,7 @@ impl Project {
                 dev.id = new_dev_id;
                 device_map.push((old_dev_id, new_dev_id));
             }
+            remap_automation_devices(&mut cloned.automation, &device_map);
             self.tracks.insert(pos + 1, cloned);
             self.selected_track = new_id;
             self.selected_clip = None;
@@ -573,6 +593,7 @@ impl Project {
                 dev.id = new_dev_id;
                 device_map.push((old_dev_id, new_dev_id));
             }
+            remap_automation_devices(&mut cloned.automation, &device_map);
             let insert_idx = pos + 1;
             self.returns.insert(insert_idx, cloned);
             for t in &mut self.tracks {
@@ -621,6 +642,8 @@ impl Project {
             self.returns.remove(pos);
             for t in &mut self.tracks {
                 t.sends.retain(|s| s.return_id != id);
+                t.automation
+                    .retain(|l| l.target != AutomationTarget::Mixer(MixerParam::Send(id)));
                 t.routing.clear_references_to(id);
             }
             for r in &mut self.returns {
@@ -1019,9 +1042,35 @@ impl Project {
         if let Some(track) = self.track_mut(track_id) {
             let before = track.devices.len();
             track.devices.retain(|d| d.id != device_id);
+            track
+                .automation
+                .retain(|l| l.target.device_id() != Some(device_id));
             return track.devices.len() != before;
         }
         false
+    }
+
+    /// Add an automation lane to a track. Returns `false` if the track is unknown or
+    /// already has a lane for the same target.
+    pub fn add_automation_lane(&mut self, track_id: TrackId, lane: AutomationLane) -> bool {
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        if track.automation_lane(lane.target).is_some() {
+            return false;
+        }
+        track.automation.push(lane);
+        true
+    }
+
+    /// Remove the automation lane (and its envelope) for `target` from a track.
+    pub fn remove_automation_lane(&mut self, track_id: TrackId, target: AutomationTarget) -> bool {
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let before = track.automation.len();
+        track.automation.retain(|l| l.target != target);
+        track.automation.len() != before
     }
 
     /// Split a single clip at an absolute arrangement beat `split_beat`.
@@ -1306,6 +1355,17 @@ impl Project {
     }
 }
 
+/// Point duplicated device automation lanes at the cloned device ids.
+fn remap_automation_devices(lanes: &mut [AutomationLane], device_map: &[(DeviceId, DeviceId)]) {
+    for lane in lanes {
+        if let AutomationTarget::Device { device_id, .. } = &mut lane.target {
+            if let Some((_, new_id)) = device_map.iter().find(|(old, _)| old == device_id) {
+                *device_id = *new_id;
+            }
+        }
+    }
+}
+
 /// Slice a clip to the clip-relative beat range `[rel_start, rel_end]`.
 fn slice_clip_segment(
     clip: &Clip,
@@ -1518,6 +1578,50 @@ fn join_audio_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::automation::AutomationValueKind;
+
+    fn test_descriptor() -> PluginDescriptor {
+        PluginDescriptor {
+            id: "fx".into(),
+            name: "FX".into(),
+            vendor: String::new(),
+            format: PluginFormat::Clap,
+            kind: crate::plugin::PluginKind::Effect,
+            uri: String::new(),
+        }
+    }
+
+    #[test]
+    fn automation_lanes_follow_device_and_return_lifecycle() {
+        let mut p = Project::new_default(48_000);
+        let tid = p.tracks[0].id;
+        let ret_id = p.returns[0].id;
+        let dev = p.add_device(tid, test_descriptor()).unwrap();
+        let dev_target = AutomationTarget::Device {
+            device_id: dev,
+            param_id: 3,
+        };
+        let send_target = AutomationTarget::Mixer(MixerParam::Send(ret_id));
+        for target in [dev_target, send_target, AutomationTarget::Mixer(MixerParam::Pan)] {
+            let lane = AutomationLane::new(target, "x", AutomationValueKind::Continuous, 0.5);
+            assert!(p.add_automation_lane(tid, lane.clone()));
+            assert!(!p.add_automation_lane(tid, lane), "no duplicate lanes per target");
+        }
+
+        // Duplicated tracks point their device lanes at the cloned device.
+        let (dup_id, map) = p.duplicate_track(tid).unwrap();
+        let new_dev = map[0].1;
+        let dup = p.track(dup_id).unwrap();
+        assert!(dup.automation_lane(AutomationTarget::Device { device_id: new_dev, param_id: 3 }).is_some());
+
+        assert!(p.remove_device(tid, dev));
+        assert!(p.track(tid).unwrap().automation_lane(dev_target).is_none());
+        assert!(p.remove_track(ret_id));
+        assert!(p.track(tid).unwrap().automation_lane(send_target).is_none());
+        assert_eq!(p.track(tid).unwrap().automation.len(), 1);
+        assert!(p.remove_automation_lane(tid, AutomationTarget::Mixer(MixerParam::Pan)));
+        assert!(p.track(tid).unwrap().automation.is_empty());
+    }
 
     #[test]
     fn master_cannot_be_deleted() {

@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind};
+use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind, ParamChangeQueue};
+use daw_core::plugin::PluginParamInfo;
+use truce_rack::core::info::ParameterFlags;
 use parking_lot::Mutex;
 use truce_rack::core::buffer::{AudioBuffer, BusRange};
 use truce_rack::core::bus::BusLayout;
@@ -40,6 +42,92 @@ pub struct RackAudioProcessor {
     in_events: EventList,
     /// Pre-allocated output event sink passed in `ProcessContext`.
     out_events: EventList,
+    /// Parameter id -> (index, native range), sorted by id for RT binary search.
+    param_ranges: Vec<RackParamRange>,
+    /// Automation values queued by `set_parameter`, applied at the next block start.
+    param_queue: ParamChangeQueue,
+}
+
+/// Native value range of a `truce-rack` parameter.
+#[derive(Debug, Clone, Copy)]
+struct RackParamRange {
+    id: u32,
+    index: usize,
+    min: f64,
+    max: f64,
+    stepped: bool,
+}
+
+impl RackParamRange {
+    #[inline]
+    fn to_plain(self, normalized: f64) -> f64 {
+        let v = self.min + normalized.clamp(0.0, 1.0) * (self.max - self.min);
+        if self.stepped { v.round() } else { v }
+    }
+
+    #[inline]
+    fn to_normalized(self, plain: f64) -> f64 {
+        let span = self.max - self.min;
+        if span.abs() < f64::EPSILON {
+            0.0
+        } else {
+            ((plain - self.min) / span).clamp(0.0, 1.0)
+        }
+    }
+}
+
+fn rack_param_ranges(plugin: &dyn Plugin<f32>) -> Vec<RackParamRange> {
+    let mut out: Vec<RackParamRange> = (0..plugin.parameter_count())
+        .filter_map(|index| {
+            let info = plugin.parameter_info(index).ok()?;
+            Some(RackParamRange {
+                id: info.id,
+                index,
+                min: info.min,
+                max: info.max,
+                stepped: info.step_count > 1,
+            })
+        })
+        .collect();
+    out.sort_by_key(|r| r.id);
+    out
+}
+
+/// User-facing automatable parameters of a `truce-rack` plugin (main thread).
+pub(crate) fn rack_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
+    (0..plugin.parameter_count())
+        .filter_map(|index| {
+            let info = plugin.parameter_info(index).ok()?;
+            if info
+                .flags
+                .intersects(ParameterFlags::HIDDEN | ParameterFlags::READ_ONLY)
+            {
+                return None;
+            }
+            let range = RackParamRange {
+                id: info.id,
+                index,
+                min: info.min,
+                max: info.max,
+                stepped: info.step_count > 1,
+            };
+            let value = plugin.parameter_value(index).unwrap_or(info.default);
+            let span = (info.max - info.min).abs();
+            Some(PluginParamInfo {
+                id: info.id,
+                name: info.name,
+                unit: info.unit,
+                // truce-rack counts distinct values; automation counts gaps between them.
+                step_count: info.step_count.saturating_sub(1),
+                bipolar: info.step_count <= 1
+                    && info.min < 0.0
+                    && info.max > 0.0
+                    && (info.min + info.max).abs() <= span * 0.01,
+                default_normalized: range.to_normalized(info.default),
+                value_normalized: range.to_normalized(value),
+            })
+        })
+        .collect()
 }
 
 impl RackAudioProcessor {
@@ -49,6 +137,7 @@ impl RackAudioProcessor {
         sample_rate: f64,
         max_block_size: usize,
     ) -> Self {
+        let param_ranges = rack_param_ranges(plugin.lock().as_ref());
         let (in_bus_ranges, total_in_channels) = build_bus_ranges(&layout.inputs);
         let (out_bus_ranges, total_out_channels) = build_bus_ranges(&layout.outputs);
         let max_block = max_block_size.max(1);
@@ -66,6 +155,8 @@ impl RackAudioProcessor {
             out_buf: vec![0.0; total_out_channels * max_block],
             in_events: EventList::new(),
             out_events: EventList::new(),
+            param_ranges,
+            param_queue: ParamChangeQueue::new(),
         }
     }
 }
@@ -130,6 +221,15 @@ impl AudioProcessor for RackAudioProcessor {
         let Some(mut plugin) = self.plugin.try_lock() else {
             return;
         };
+
+        // Host automation at the block start (AU parameters are thread-safe to set here).
+        for &(id, value) in self.param_queue.as_slice() {
+            if let Ok(pos) = self.param_ranges.binary_search_by_key(&id, |r| r.id) {
+                let range = self.param_ranges[pos];
+                let _ = plugin.set_parameter(range.index, range.to_plain(value));
+            }
+        }
+        self.param_queue.clear();
 
         let stride = self.max_block_size;
 
@@ -258,6 +358,10 @@ impl AudioProcessor for RackAudioProcessor {
                 }
             }
         }
+    }
+
+    fn set_parameter(&mut self, param_id: u32, normalized: f64) {
+        self.param_queue.push(param_id, normalized);
     }
 
     fn reset(&mut self) {

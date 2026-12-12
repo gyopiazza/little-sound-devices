@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use atomic_float::AtomicF64;
 use daw_core::{
-    AudioChannel, AudioInputSource, AudioOutputDest, AudioProcessor, ClipKind, DeviceId,
-    EngineCommand, MeterLevel, MeterSnapshot, MidiEvent, MidiEventKind, MidiInputSource,
+    AudioChannel, AudioInputSource, AudioOutputDest, AudioProcessor, AutomationLane,
+    AutomationTarget, ClipKind, DeviceId, EngineCommand, MixerParam, MeterLevel, MeterSnapshot, MidiEvent, MidiEventKind, MidiInputSource,
     MidiOutputDest, MonitorMode, Project, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     RecordedMidiEvent, TrackId, TrackKind, TrackRouting, TrackRuntimeState, TrackTapPoint,
     TransportSnapshot, beats_to_samples, samples_to_beats,
@@ -24,11 +24,14 @@ pub const MAX_DEVICES_PER_TRACK: usize = 16;
 pub const MAX_MIDI_EVENTS: usize = 512;
 /// Maximum number of concurrent hardware audio input devices supported without RT allocation.
 pub const MAX_AUDIO_IN_SLOTS: usize = 8;
+/// Maximum number of device-parameter automation lanes per track tracked for change detection.
+pub const MAX_AUTOMATION_LANES: usize = 64;
 
 /// Heap-allocated objects retired by the audio thread and dropped on the UI thread.
 pub enum RetiredResource {
     TrackState(TrackRuntimeState),
     EmptyTrackVec(Vec<TrackRuntimeState>),
+    Automation(Vec<AutomationLane>),
     Processor(Box<dyn AudioProcessor>),
     AudioInputRx(rtrb::Consumer<f32>),
 }
@@ -167,6 +170,17 @@ impl DeviceChain {
         false
     }
 
+    /// Queue an automation value on a device's processor. Returns `false` if not found.
+    fn set_parameter(&mut self, device_id: DeviceId, param_id: u32, normalized: f64) -> bool {
+        for node in self.slots[..self.len].iter_mut().flatten() {
+            if node.id == device_id {
+                node.processor.set_parameter(param_id, normalized);
+                return true;
+            }
+        }
+        false
+    }
+
     fn prepare_all(&mut self, sample_rate: f64, max_block_size: usize) {
         for node in self.slots[..self.len].iter_mut().flatten() {
             node.processor.prepare(sample_rate, max_block_size);
@@ -239,6 +253,20 @@ struct TrackNode {
     /// Snapshot of MIDI events processed by this track in the current block (for `MidiInputSource::Track`).
     last_midi: [Option<MidiEvent>; MAX_LIVE_MIDI_EVENTS],
     last_midi_len: usize,
+    /// Automation overrides for the current block (`None` = manual mixer value).
+    auto_volume: Option<f32>,
+    auto_pan: Option<f32>,
+    auto_active: Option<bool>,
+    /// Send level overrides indexed like `state.sends`.
+    auto_sends: [Option<f32>; MAX_RETURNS],
+    /// Last normalized value pushed to each device-parameter lane (NaN = not yet sent).
+    auto_last_sent: [f32; MAX_AUTOMATION_LANES],
+    auto_engaged: bool,
+    /// Volume x pan output gains reached at the end of the previous block, ramped
+    /// per-sample toward the new target so fader moves and automation never zipper.
+    gain_l: f32,
+    gain_r: f32,
+    gain_init: bool,
 }
 
 impl TrackNode {
@@ -258,7 +286,132 @@ impl TrackNode {
             routed_midi_len: 0,
             last_midi: [None; MAX_LIVE_MIDI_EVENTS],
             last_midi_len: 0,
+            auto_volume: None,
+            auto_pan: None,
+            auto_active: None,
+            auto_sends: [None; MAX_RETURNS],
+            auto_last_sent: [f32::NAN; MAX_AUTOMATION_LANES],
+            auto_engaged: false,
+            gain_l: 1.0,
+            gain_r: 1.0,
+            gain_init: false,
         }
+    }
+
+    /// Effective mute state (Track Activator automation overrides the manual button).
+    #[inline]
+    fn eff_muted(&self) -> bool {
+        match self.auto_active {
+            Some(active) => !active,
+            None => self.state.muted,
+        }
+    }
+
+    #[inline]
+    fn eff_volume(&self) -> f32 {
+        self.auto_volume.unwrap_or(self.state.volume)
+    }
+
+    #[inline]
+    fn eff_pan(&self) -> f32 {
+        self.auto_pan.unwrap_or(self.state.pan)
+    }
+
+    /// Effective post-fader send amount for `state.sends[idx]`.
+    #[inline]
+    fn eff_send(&self, idx: usize) -> f32 {
+        self.auto_sends
+            .get(idx)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| self.state.sends.get(idx).map(|s| s.amount).unwrap_or(0.0))
+    }
+
+    /// Evaluate all active automation lanes at `beat`, setting mixer overrides and pushing
+    /// changed plugin parameter values to their processors (allocation-free).
+    fn apply_automation(&mut self, beat: f64) {
+        if self.state.automation.is_empty() {
+            if self.auto_engaged {
+                self.clear_automation();
+            }
+            return;
+        }
+        self.auto_engaged = true;
+        for (lane_idx, lane) in self.state.automation.iter().enumerate() {
+            let Some(v) = lane.value_at(beat) else {
+                continue;
+            };
+            match lane.target {
+                AutomationTarget::Mixer(param @ MixerParam::Volume) => {
+                    self.auto_volume = Some(param.denormalize(v));
+                }
+                AutomationTarget::Mixer(param @ MixerParam::Pan) => {
+                    self.auto_pan = Some(param.denormalize(v));
+                }
+                AutomationTarget::Mixer(param @ MixerParam::Active) => {
+                    self.auto_active = Some(param.denormalize(v) >= 0.5);
+                }
+                AutomationTarget::Mixer(param @ MixerParam::Send(return_id)) => {
+                    if let Some(pos) = self
+                        .state
+                        .sends
+                        .iter()
+                        .position(|s| s.return_id == return_id)
+                        .filter(|&p| p < MAX_RETURNS)
+                    {
+                        self.auto_sends[pos] = Some(param.denormalize(v));
+                    }
+                }
+                AutomationTarget::Device {
+                    device_id,
+                    param_id,
+                } => {
+                    if lane_idx >= MAX_AUTOMATION_LANES {
+                        continue;
+                    }
+                    let last = self.auto_last_sent[lane_idx];
+                    if (last.is_nan() || (last - v).abs() > 1e-6)
+                        && self.devices.set_parameter(device_id, param_id, v as f64)
+                    {
+                        self.auto_last_sent[lane_idx] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drop all automation overrides so manual mixer values apply again.
+    fn clear_automation(&mut self) {
+        self.auto_volume = None;
+        self.auto_pan = None;
+        self.auto_active = None;
+        self.auto_sends = [None; MAX_RETURNS];
+        self.auto_last_sent = [f32::NAN; MAX_AUTOMATION_LANES];
+        self.auto_engaged = false;
+    }
+
+    /// Per-sample ramp increments from the previous block's gains to the current
+    /// volume x pan target. Returns `(start_l, start_r, step_l, step_r)`.
+    #[inline]
+    fn gain_ramp(&mut self, frames: usize) -> (f32, f32, f32, f32) {
+        let (pan_l, pan_r) = pan_gains(self.eff_pan());
+        let vol = self.eff_volume();
+        let (target_l, target_r) = (vol * pan_l, vol * pan_r);
+        let (start_l, start_r) = if self.gain_init {
+            (self.gain_l, self.gain_r)
+        } else {
+            (target_l, target_r)
+        };
+        self.gain_l = target_l;
+        self.gain_r = target_r;
+        self.gain_init = true;
+        let inv = 1.0 / frames.max(1) as f32;
+        (
+            start_l,
+            start_r,
+            (target_l - start_l) * inv,
+            (target_r - start_r) * inv,
+        )
     }
 
     #[inline]
@@ -587,6 +740,7 @@ impl AudioGraph {
             midi_out_port: None,
             clips: Vec::new(),
             sends: Vec::new(),
+            automation: Vec::new(),
         };
 
         let graph = Self {
@@ -811,21 +965,12 @@ impl AudioGraph {
             };
 
             if dest.len() < dest.capacity() {
-                dest.push(TrackNode {
-                    state,
-                    devices,
-                    resolved: ResolvedRouting::default(),
-                    mute_gain,
-                    route_gain,
-                    active_notes,
-                    pending_all_notes_off: false,
-                    live_midi: [None; MAX_LIVE_MIDI_EVENTS],
-                    live_midi_len: 0,
-                    routed_midi: [None; MAX_LIVE_MIDI_EVENTS],
-                    routed_midi_len: 0,
-                    last_midi: [None; MAX_LIVE_MIDI_EVENTS],
-                    last_midi_len: 0,
-                });
+                let mut node = TrackNode::new(state);
+                node.devices = devices;
+                node.mute_gain = mute_gain;
+                node.route_gain = route_gain;
+                node.active_notes = active_notes;
+                dest.push(node);
             } else {
                 let mut devs = devices;
                 devs.retire_all(drop_tx);
@@ -1112,6 +1257,15 @@ impl AudioGraph {
                         t.devices.set_bypass(device_id, bypassed);
                     }
                 }
+                EngineCommand::SetTrackAutomation { track_id, lanes } => {
+                    if let Some(t) = self.find_track_mut(track_id) {
+                        let old = std::mem::replace(&mut t.state.automation, lanes);
+                        t.clear_automation();
+                        let _ = self.drop_tx.push(RetiredResource::Automation(old));
+                    } else {
+                        let _ = self.drop_tx.push(RetiredResource::Automation(lanes));
+                    }
+                }
                 EngineCommand::LiveMidiEvent { track_id, event } => {
                     if let Some(t) = self.find_track_mut(track_id) {
                         t.push_live_midi(event);
@@ -1221,6 +1375,27 @@ impl AudioGraph {
             }
         }
 
+        // Evaluate automation envelopes for this block (manual values apply while stopped).
+        if is_playing {
+            let beat = samples_to_beats(block_start, sr, bpm);
+            for t in &mut self.tracks {
+                t.apply_automation(beat);
+            }
+            for r in &mut self.returns {
+                r.apply_automation(beat);
+            }
+            self.master.apply_automation(beat);
+        } else {
+            for t in self.tracks.iter_mut().chain(self.returns.iter_mut()) {
+                if t.auto_engaged {
+                    t.clear_automation();
+                }
+            }
+            if self.master.auto_engaged {
+                self.master.clear_automation();
+            }
+        }
+
         let any_track_soloed = self.tracks.iter().any(|t| t.state.soloed);
         let any_return_soloed = self.returns.iter().any(|r| r.state.soloed);
         let ramp_step = 1.0 / (MUTE_RAMP_SECS * self.sample_rate.max(1) as f32).max(1.0);
@@ -1242,7 +1417,7 @@ impl AudioGraph {
                 let u = self.track_order[order_pos];
                 let r = self.tracks[u].resolved;
                 let mut needed =
-                    solo_needed[u] || (self.tracks[u].state.soloed && !self.tracks[u].state.muted);
+                    solo_needed[u] || (self.tracks[u].state.soloed && !self.tracks[u].eff_muted());
                 if !needed {
                     if let Some(dst) = r.audio_out_track_idx {
                         if solo_needed[dst] {
@@ -1257,7 +1432,7 @@ impl AudioGraph {
                         }
                     }
                 }
-                if needed && !self.tracks[u].state.muted {
+                if needed && !self.tracks[u].eff_muted() {
                     solo_needed[u] = true;
                     if let Some(src) = r.audio_in_track_idx {
                         solo_needed[src] = true;
@@ -1272,12 +1447,12 @@ impl AudioGraph {
         for order_pos in 0..order_len {
             let track_idx = self.track_order[order_pos];
             let resolved = self.tracks[track_idx].resolved;
-            let audible = !self.tracks[track_idx].state.muted
+            let audible = !self.tracks[track_idx].eff_muted()
                 && (!any_track_soloed || self.tracks[track_idx].state.soloed);
             // A track produces inter-track signal when audible OR transitively feeding a soloed track.
             let produces_signal = audible
                 || (any_track_soloed
-                    && !self.tracks[track_idx].state.muted
+                    && !self.tracks[track_idx].eff_muted()
                     && solo_needed[track_idx]);
             let has_devices = self.tracks[track_idx].devices.has_active();
             let monitoring = self.tracks[track_idx].is_monitoring();
@@ -1666,15 +1841,16 @@ impl AudioGraph {
             let active_route = produces_signal || cur_route > 0.0;
 
             if active_mute || active_route {
-                let (pan_l, pan_r) = pan_gains(self.tracks[track_idx].state.pan);
-                let gain_l = self.tracks[track_idx].state.volume * pan_l;
-                let gain_r = self.tracks[track_idx].state.volume * pan_r;
+                let (mut gain_l, mut gain_r, step_l, step_r) =
+                    self.tracks[track_idx].gain_ramp(frames);
 
                 let out_l = &mut self.track_out_left[track_idx][..frames];
                 let out_r = &mut self.track_out_right[track_idx][..frames];
                 for i in 0..frames {
                     cur_mute = step_ramp(cur_mute, target_mute, ramp_step);
                     cur_route = step_ramp(cur_route, target_route, ramp_step);
+                    gain_l += step_l;
+                    gain_r += step_r;
                     let base_l = t_l[i] * gain_l;
                     let base_r = t_r[i] * gain_r;
                     let routed_l = base_l * cur_route;
@@ -1734,15 +1910,16 @@ impl AudioGraph {
 
                 // Post-fader sends to Return buses (smoothed with `mute_gain`).
                 if active_mute {
-                    for send in &self.tracks[track_idx].state.sends {
-                        if send.amount <= 0.0 {
+                    let track_node = &self.tracks[track_idx];
+                    for (send_idx, send) in track_node.state.sends.iter().enumerate() {
+                        let amt = track_node.eff_send(send_idx);
+                        if amt <= 0.0 {
                             continue;
                         }
                         if let Some(ret_idx) = self.returns[..active_returns]
                             .iter()
                             .position(|r| r.state.id == send.return_id)
                         {
-                            let amt = send.amount;
                             let r_l = &mut self.return_left[ret_idx][..frames];
                             let r_r = &mut self.return_right[ret_idx][..frames];
                             for i in 0..frames {
@@ -1771,7 +1948,7 @@ impl AudioGraph {
         // 2. Process Return tracks (with click-free 5ms mute/solo ramp).
         for ret_idx in 0..active_returns {
             let ret = &mut self.returns[ret_idx];
-            let audible = !ret.state.muted && (!any_return_soloed || ret.state.soloed);
+            let audible = !ret.eff_muted() && (!any_return_soloed || ret.state.soloed);
             let r_l = &mut self.return_left[ret_idx][..frames];
             let r_r = &mut self.return_right[ret_idx][..frames];
 
@@ -1786,12 +1963,12 @@ impl AudioGraph {
             let mut cur_mute = ret.mute_gain;
 
             if audible || cur_mute > 0.0 {
-                let (pan_l, pan_r) = pan_gains(ret.state.pan);
-                let gain_l = ret.state.volume * pan_l;
-                let gain_r = ret.state.volume * pan_r;
+                let (mut gain_l, mut gain_r, step_l, step_r) = ret.gain_ramp(frames);
 
                 for i in 0..frames {
                     cur_mute = step_ramp(cur_mute, target_mute, ramp_step);
+                    gain_l += step_l;
+                    gain_r += step_r;
                     let l = r_l[i] * gain_l * cur_mute;
                     let r = r_r[i] * gain_r * cur_mute;
                     r_l[i] = l;
@@ -1846,17 +2023,17 @@ impl AudioGraph {
 
         let mut master_peak_l = 0.0f32;
         let mut master_peak_r = 0.0f32;
-        let master_audible = !self.master.state.muted;
+        let master_audible = !self.master.eff_muted();
         let target_master = if master_audible { 1.0f32 } else { 0.0f32 };
         let mut cur_master = self.master.mute_gain;
 
         if master_audible || cur_master > 0.0 {
-            let (pan_l, pan_r) = pan_gains(self.master.state.pan);
-            let gain_l = self.master.state.volume * pan_l;
-            let gain_r = self.master.state.volume * pan_r;
+            let (mut gain_l, mut gain_r, step_l, step_r) = self.master.gain_ramp(frames);
 
             for i in 0..frames {
                 cur_master = step_ramp(cur_master, target_master, ramp_step);
+                gain_l += step_l;
+                gain_r += step_r;
                 let l = m_l[i] * gain_l * cur_master;
                 let r = m_r[i] * gain_r * cur_master;
                 m_l[i] = l;
@@ -2322,6 +2499,189 @@ mod tests {
     use super::*;
     use daw_core::{AudioBuffer, AudioClip, Clip, ClipId, MidiClip, MidiNote, SendLevel, TrackColor};
 
+    fn dc_audio_clip(level: f32, frames: usize, sr: u32) -> Clip {
+        Clip {
+            id: ClipId(900),
+            name: "DC".into(),
+            start_beat: 0.0,
+            length_beats: 64.0,
+            loop_length_beats: 64.0,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Audio(AudioClip {
+                buffer: Arc::new(AudioBuffer::from_stereo(
+                    sr,
+                    vec![level; frames],
+                    vec![level; frames],
+                )),
+                file_name: "dc.wav".into(),
+                source_path: None,
+                offset_secs: 0.0,
+            }),
+        }
+    }
+
+    fn mixer_lane(param: MixerParam, points: &[(f64, f32)]) -> AutomationLane {
+        let mut lane = AutomationLane::new(
+            AutomationTarget::Mixer(param),
+            "lane",
+            param.value_kind(),
+            0.5,
+        );
+        for &(beat, value) in points {
+            lane.insert_point(beat, value);
+        }
+        lane
+    }
+
+    #[test]
+    fn volume_automation_overrides_fader_while_playing_and_ramps_smoothly() {
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
+        // Normalized 1/1.5 == unity gain at beat 0, ramping to silence at beat 1.
+        let lane = mixer_lane(
+            MixerParam::Volume,
+            &[(0.0, 1.0 / daw_core::MAX_TRACK_VOLUME), (1.0, 0.0)],
+        );
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![TrackRuntimeState {
+                    clips: vec![dc_audio_clip(0.5, sr as usize * 4, sr)],
+                    volume: 0.1, // manual fader value, overridden by automation
+                    automation: vec![lane],
+                    ..simple_track(TrackId(2), TrackKind::Audio)
+                }],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let mut out = vec![0.0f32; 128 * 2];
+        graph.process_block(&mut out, 2);
+        assert!((out[2] - 0.5).abs() < 1e-3, "unity at start, got {}", out[2]);
+
+        // Half a beat later (120 BPM -> 12000 samples) the gain is ~0.5 of unity.
+        cmd_tx.push(EngineCommand::SeekSamples(12_000)).unwrap();
+        let mut prev = f32::MAX;
+        for _ in 0..4 {
+            graph.process_block(&mut out, 2);
+            // Gain only falls (smooth ramp, no jumps above the previous block's level).
+            let last = out[out.len() - 2];
+            assert!(last <= prev + 1e-4);
+            prev = last;
+        }
+        assert!((prev - 0.25).abs() < 0.02, "expected ~0.25 mid-ramp, got {prev}");
+
+        // Stopping releases the override: the manual 0.1 fader applies again.
+        cmd_tx.push(EngineCommand::Stop).unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(2),
+                device_id: DeviceId(77),
+                processor: Box::new(GainDevice { gain: 1.0 }),
+            })
+            .unwrap();
+        graph.process_block(&mut out, 2);
+        assert!(graph.tracks[0].auto_volume.is_none());
+        assert!((graph.tracks[0].eff_volume() - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn track_activator_automation_mutes_and_live_updates_swap_lanes() {
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, mut drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![TrackRuntimeState {
+                    clips: vec![dc_audio_clip(0.5, sr as usize * 4, sr)],
+                    automation: vec![mixer_lane(MixerParam::Active, &[(0.0, 0.0)])],
+                    ..simple_track(TrackId(2), TrackKind::Audio)
+                }],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+        let mut out = vec![0.0f32; 128 * 2];
+        for _ in 0..4 {
+            graph.process_block(&mut out, 2);
+        }
+        assert!(out.iter().all(|s| s.abs() < 1e-6), "activator off must mute");
+
+        cmd_tx
+            .push(EngineCommand::SetTrackAutomation {
+                track_id: TrackId(2),
+                lanes: vec![mixer_lane(MixerParam::Active, &[(0.0, 1.0)])],
+            })
+            .unwrap();
+        for _ in 0..4 {
+            graph.process_block(&mut out, 2);
+        }
+        assert!((out[out.len() - 2] - 0.5).abs() < 1e-3);
+        assert!(drop_rx.pop().is_ok(), "old lanes are retired to the UI thread");
+    }
+
+    #[test]
+    fn device_parameter_automation_reaches_processor_only_on_change() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ParamProbe {
+            calls: Arc<AtomicUsize>,
+            last: Arc<AtomicU32>,
+        }
+        impl AudioProcessor for ParamProbe {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(&mut self, _: &mut [f32], _: &mut [f32], _: &[MidiEvent], _: f64, _: bool, _: u64) {}
+            fn set_parameter(&mut self, param_id: u32, normalized: f64) {
+                assert_eq!(param_id, 7);
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.last.store((normalized as f32).to_bits(), Ordering::Relaxed);
+            }
+        }
+
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
+        let mut lane = AutomationLane::new(
+            AutomationTarget::Device {
+                device_id: DeviceId(40),
+                param_id: 7,
+            },
+            "Cutoff",
+            daw_core::AutomationValueKind::Continuous,
+            0.0,
+        );
+        lane.insert_point(0.0, 0.75);
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![TrackRuntimeState {
+                    automation: vec![lane],
+                    ..simple_track(TrackId(2), TrackKind::Audio)
+                }],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(AtomicU32::new(0));
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(2),
+                device_id: DeviceId(40),
+                processor: Box::new(ParamProbe {
+                    calls: Arc::clone(&calls),
+                    last: Arc::clone(&last),
+                }),
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+        let mut out = vec![0.0f32; 128 * 2];
+        for _ in 0..5 {
+            graph.process_block(&mut out, 2);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "constant value is sent once");
+        assert_eq!(f32::from_bits(last.load(Ordering::Relaxed)), 0.75);
+    }
+
     fn make_graph(
         sr: u32,
         block: usize,
@@ -2355,6 +2715,7 @@ mod tests {
             midi_out_port: None,
             clips: Vec::new(),
             sends: Vec::new(),
+            automation: Vec::new(),
         }
     }
 
@@ -2373,6 +2734,7 @@ mod tests {
             midi_out_port: None,
             clips: Vec::new(),
             sends: Vec::new(),
+            automation: Vec::new(),
         }
     }
 

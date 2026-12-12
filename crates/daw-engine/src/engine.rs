@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use daw_core::{
-    AudioBackend, AudioConfig, AudioDeviceInfo, AudioInputSource, EngineCommand, MeterSnapshot,
+    AudioBackend, AudioConfig, AudioDeviceInfo, AudioInputSource, AutomationLane, EngineCommand,
+    MeterSnapshot,
     MidiConfig, MidiInputSource, MidiOutputDest, Project, RecordedAudioChunk, RecordedMidiEvent,
     Track, TrackRuntimeState, TransportSnapshot,
 };
@@ -508,8 +509,28 @@ impl AudioEngine {
             midi_out_port: self.resolve_midi_out_port(&track.routing.midi_out),
             clips: track.clips.clone(),
             sends: track.sends.clone(),
+            automation: active_automation_lanes(track),
         }
     }
+
+    /// Push a track's current automation envelopes to the audio thread without a full
+    /// `SyncTracks` rebuild (used for live envelope editing).
+    pub fn sync_track_automation(&mut self, track: &Track) {
+        self.send(EngineCommand::SetTrackAutomation {
+            track_id: track.id,
+            lanes: active_automation_lanes(track),
+        });
+    }
+}
+
+/// Clone only the lanes that actually drive their parameter (at least one breakpoint).
+fn active_automation_lanes(track: &Track) -> Vec<AutomationLane> {
+    track
+        .automation
+        .iter()
+        .filter(|l| l.is_active())
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

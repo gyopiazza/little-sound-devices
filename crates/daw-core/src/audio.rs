@@ -307,6 +307,70 @@ pub trait AudioProcessor: Send {
 
     /// Reset internal DSP state (delay lines, tails, active voices).
     fn reset(&mut self) {}
+
+    /// Queue an automation value (normalized `0.0..=1.0`) for parameter `param_id`,
+    /// applied at the start of the next `process` call.
+    ///
+    /// Called on the audio thread right before `process`: implementations MUST NOT
+    /// allocate, lock, or block (store into a pre-allocated queue instead).
+    fn set_parameter(&mut self, _param_id: u32, _normalized: f64) {}
+}
+
+/// Maximum parameter changes a hosted processor buffers between two `process` calls.
+pub const MAX_QUEUED_PARAM_CHANGES: usize = 64;
+
+/// Fixed-capacity, allocation-free queue of pending `(param_id, normalized)` changes
+/// for `AudioProcessor::set_parameter` implementations. A newer value for an already
+/// queued parameter replaces the older one.
+#[derive(Debug, Clone, Copy)]
+pub struct ParamChangeQueue {
+    items: [(u32, f64); MAX_QUEUED_PARAM_CHANGES],
+    len: usize,
+}
+
+impl Default for ParamChangeQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ParamChangeQueue {
+    pub const fn new() -> Self {
+        Self {
+            items: [(0, 0.0); MAX_QUEUED_PARAM_CHANGES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, param_id: u32, normalized: f64) {
+        let v = if normalized.is_finite() {
+            normalized.clamp(0.0, 1.0)
+        } else {
+            return;
+        };
+        if let Some(slot) = self.items[..self.len].iter_mut().find(|(id, _)| *id == param_id) {
+            slot.1 = v;
+        } else if self.len < MAX_QUEUED_PARAM_CHANGES {
+            self.items[self.len] = (param_id, v);
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[(u32, f64)] {
+        &self.items[..self.len]
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
 }
 
 /// Swappable audio I/O backend abstraction (e.g., `CpalBackend` with CoreAudio/WASAPI/ASIO/ALSA).

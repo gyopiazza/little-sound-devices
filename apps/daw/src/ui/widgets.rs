@@ -14,7 +14,7 @@ use crate::app::{DawApp, DragState};
 
 pub const PALETTE: StudioPalette = StudioPalette::DARK;
 pub const HEADER_WIDTH: f32 = 220.0;
-pub const MAX_VOLUME: f32 = 1.5;
+pub const MAX_VOLUME: f32 = daw_core::MAX_TRACK_VOLUME;
 
 /// Horizontal volume slider wired to `DawApp::drag_state` (double-click resets to 0.0 dB).
 pub fn volume_h_slider<H: PluginHost + Send + Sync + 'static>(

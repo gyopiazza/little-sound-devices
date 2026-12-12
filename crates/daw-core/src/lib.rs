@@ -5,6 +5,7 @@
 //! traits defined here so backends can be swapped without touching callers.
 
 pub mod audio;
+pub mod automation;
 pub mod engine;
 pub mod history;
 pub mod model;
@@ -14,8 +15,13 @@ pub mod settings;
 pub mod time;
 
 pub use audio::{
-    AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MidiConfig, MidiEvent,
-    MidiEventKind, PEAK_BLOCK_SIZE, WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
+    AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES,
+    MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue,
+    WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
+};
+pub use automation::{
+    AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind, MAX_TRACK_VOLUME,
+    MixerParam, curve_shape,
 };
 pub use engine::{
     EngineCommand, MeterLevel, MeterSnapshot, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
@@ -29,7 +35,8 @@ pub use model::{
     TrackTapPoint,
 };
 pub use plugin::{
-    PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginScanConfig,
+    PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginParamInfo,
+    PluginScanConfig, looks_bipolar,
 };
 pub use project_file::{
     LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile,

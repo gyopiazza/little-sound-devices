@@ -10,15 +10,17 @@ use std::sync::Arc;
 
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::gui::{GuiApiType, GuiConfiguration, PluginGui, Window as ClapWindow};
+use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_extensions::state::PluginState;
 use clack_host::events::event_types::{
-    MidiEvent as ClapMidiEvent, NoteOffEvent, NoteOnEvent, TransportEvent, TransportFlags,
+    MidiEvent as ClapMidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent,
+    TransportFlags,
 };
 use clack_host::events::{EventFlags, EventHeader, Match, Pckn};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
-use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind};
-use daw_core::plugin::{PluginDescriptor, PluginInstance as DawPluginInstance};
+use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind, ParamChangeQueue};
+use daw_core::plugin::{PluginDescriptor, PluginInstance as DawPluginInstance, PluginParamInfo};
 use parking_lot::Mutex;
 
 use crate::editor::NativeEditorWindow;
@@ -141,6 +143,15 @@ pub(crate) fn instantiate(
     // Query audio port channel counts so multi-bus plugins (like Sonomori's 0-in / 5-out)
     // receive exact port/channel layouts.
     let (in_port_channels, out_port_channels) = query_audio_ports(&mut instance);
+    // Plain ranges for converting normalized automation values on the audio thread.
+    let param_ranges: Vec<ClapParamRange> = {
+        let mut ranges: Vec<ClapParamRange> = query_params(&mut instance)
+            .into_iter()
+            .map(|p| p.range)
+            .collect();
+        ranges.sort_by_key(|r| r.id);
+        ranges
+    };
 
     let max_block = max_block_size.max(64);
     let config = PluginAudioConfiguration {
@@ -164,6 +175,7 @@ pub(crate) fn instantiate(
         Arc::clone(&audio_proc),
         in_port_channels,
         out_port_channels,
+        param_ranges,
         sample_rate,
         max_block,
     );
@@ -177,6 +189,90 @@ pub(crate) fn instantiate(
         editor_window: None,
         gui_created: false,
     })
+}
+
+/// Plain value range of a CLAP parameter (sorted by `id` for RT binary search).
+#[derive(Debug, Clone, Copy)]
+struct ClapParamRange {
+    id: u32,
+    min: f64,
+    max: f64,
+    stepped: bool,
+}
+
+impl ClapParamRange {
+    #[inline]
+    fn to_plain(self, normalized: f64) -> f64 {
+        let v = self.min + normalized.clamp(0.0, 1.0) * (self.max - self.min);
+        if self.stepped { v.round() } else { v }
+    }
+
+    #[inline]
+    fn to_normalized(self, plain: f64) -> f64 {
+        let span = self.max - self.min;
+        if span.abs() < f64::EPSILON {
+            0.0
+        } else {
+            ((plain - self.min) / span).clamp(0.0, 1.0)
+        }
+    }
+}
+
+struct ClapParamQuery {
+    range: ClapParamRange,
+    info: Option<PluginParamInfo>,
+}
+
+/// Enumerate the plugin's parameters (main thread). `info` is `None` for hidden/read-only ones.
+fn query_params(instance: &mut PluginInstance<DawClapHost>) -> Vec<ClapParamQuery> {
+    let handle = instance.plugin_handle();
+    let Some(ext) = handle.get_extension::<PluginParams>() else {
+        return Vec::new();
+    };
+    let count = ext.count(&handle);
+    let mut out = Vec::with_capacity(count as usize);
+    let mut buf = ParamInfoBuffer::new();
+    for i in 0..count {
+        let Some(p) = ext.get_info(&handle, i, &mut buf) else {
+            continue;
+        };
+        let id = p.id.get();
+        let stepped = p.flags.contains(ParamInfoFlags::IS_STEPPED);
+        let range = ClapParamRange {
+            id,
+            min: p.min_value,
+            max: p.max_value,
+            stepped,
+        };
+        let user_facing = !p.flags.intersects(ParamInfoFlags::IS_HIDDEN | ParamInfoFlags::IS_READONLY)
+            && p.flags.contains(ParamInfoFlags::IS_AUTOMATABLE);
+        let info = user_facing.then(|| {
+            let name = String::from_utf8_lossy(p.name).trim().to_string();
+            let default_value = p.default_value;
+            let span = (p.max_value - p.min_value).abs();
+            PluginParamInfo {
+                id,
+                name,
+                unit: String::new(),
+                step_count: if stepped { span.round() as u32 } else { 0 },
+                bipolar: !stepped
+                    && p.min_value < 0.0
+                    && p.max_value > 0.0
+                    && (p.min_value + p.max_value).abs() <= span * 0.01,
+                default_normalized: range.to_normalized(default_value),
+                value_normalized: range.to_normalized(default_value),
+            }
+        });
+        out.push(ClapParamQuery { range, info });
+    }
+    for q in &mut out {
+        if let Some(info) = q.info.as_mut() {
+            if let Some(v) = ClapId::from_raw(info.id).and_then(|cid| ext.get_value(&handle, cid)) {
+                info.value_normalized = q.range.to_normalized(v);
+            }
+        }
+    }
+    out
 }
 
 fn query_audio_ports(instance: &mut PluginInstance<DawClapHost>) -> (Vec<usize>, Vec<usize>) {
@@ -353,6 +449,14 @@ impl DawPluginInstance for ClapHostedInstance {
             .load(&mut handle, &mut cursor)
             .map_err(|e| format!("CLAP load_state failed: {e}"))
     }
+
+    fn parameters(&self) -> Vec<PluginParamInfo> {
+        let mut inst_guard = self.instance.lock();
+        query_params(&mut inst_guard)
+            .into_iter()
+            .filter_map(|q| q.info)
+            .collect()
+    }
 }
 
 impl Drop for ClapHostedInstance {
@@ -392,6 +496,8 @@ struct ClapAudioProcessor {
     sample_rate: f64,
     max_block_size: usize,
     steady_time: u64,
+    param_ranges: Vec<ClapParamRange>,
+    param_queue: ParamChangeQueue,
 }
 
 impl ClapAudioProcessor {
@@ -399,6 +505,7 @@ impl ClapAudioProcessor {
         audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>>,
         in_port_channels: Vec<usize>,
         out_port_channels: Vec<usize>,
+        param_ranges: Vec<ClapParamRange>,
         sample_rate: f64,
         max_block_size: usize,
     ) -> Self {
@@ -421,11 +528,13 @@ impl ClapAudioProcessor {
             out_ports: AudioPorts::with_capacity(out_total_ch, out_port_channels.len()),
             in_buffers,
             out_buffers,
-            in_events: EventBuffer::with_capacity(64),
+            in_events: EventBuffer::with_capacity(256),
             out_events: EventBuffer::with_capacity(64),
             sample_rate,
             max_block_size: max_block,
             steady_time: 0,
+            param_ranges,
+            param_queue: ParamChangeQueue::new(),
         }
     }
 }
@@ -486,9 +595,21 @@ impl AudioProcessor for ClapAudioProcessor {
             }
         }
 
-        // Convert MIDI events
+        // Host automation first (time 0), then MIDI events (events must be time-ordered).
         self.in_events.clear();
         self.out_events.clear();
+        for &(id, value) in self.param_queue.as_slice() {
+            let Ok(pos) = self.param_ranges.binary_search_by_key(&id, |r| r.id) else {
+                continue;
+            };
+            let Some(cid) = ClapId::from_raw(id) else {
+                continue;
+            };
+            let plain = self.param_ranges[pos].to_plain(value);
+            self.in_events
+                .push(&ParamValueEvent::new(0, cid, Pckn::match_all(), plain));
+        }
+        self.param_queue.clear();
         for ev in midi {
             let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32);
             match ev.kind {
@@ -623,6 +744,10 @@ impl AudioProcessor for ClapAudioProcessor {
                 right[..frames].fill(0.0);
             }
         }
+    }
+
+    fn set_parameter(&mut self, param_id: u32, normalized: f64) {
+        self.param_queue.push(param_id, normalized);
     }
 
     fn reset(&mut self) {

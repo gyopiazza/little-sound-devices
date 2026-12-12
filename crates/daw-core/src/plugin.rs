@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioProcessor;
+use crate::automation::AutomationValueKind;
 
 /// Supported third-party (and future native) plugin formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,6 +50,39 @@ pub struct PluginDescriptor {
     pub uri: String,
 }
 
+/// Host-facing description of one automatable plugin parameter.
+///
+/// Values are expressed in the normalized `0.0..=1.0` space used by automation lanes;
+/// each hosting backend converts to the plugin's native range when applying them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginParamInfo {
+    /// Stable format-specific parameter id (VST3 `ParamID`, CLAP id, AU address).
+    pub id: u32,
+    pub name: String,
+    pub unit: String,
+    /// Discrete step gaps: `0` = continuous, `1` = on/off toggle, `n` = `n + 1` values.
+    pub step_count: u32,
+    /// Whether the parameter is centered (e.g. pan/balance), so lanes start in the middle.
+    pub bipolar: bool,
+    pub default_normalized: f64,
+    pub value_normalized: f64,
+}
+
+impl PluginParamInfo {
+    #[inline]
+    pub fn value_kind(&self) -> AutomationValueKind {
+        AutomationValueKind::from_step_count(self.step_count, self.bipolar)
+    }
+}
+
+/// Heuristic for formats that expose no plain range (VST3): treat centered pan/balance
+/// style parameters as bipolar.
+pub fn looks_bipolar(name: &str, default_normalized: f64) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (default_normalized - 0.5).abs() < 0.01
+        && (lower.contains("pan") || lower.contains("balance") || lower.contains("width"))
+}
+
 /// Configuration specifying which plugin directories and individual bundles to scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginScanConfig {
@@ -85,6 +119,12 @@ pub trait PluginInstance: Send {
     /// Restore previously serialized internal parameter/patch state (if supported).
     fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
         Ok(())
+    }
+
+    /// List the plugin's user-facing automatable parameters with their current values
+    /// (main/UI thread only; hidden and read-only parameters are omitted).
+    fn parameters(&self) -> Vec<PluginParamInfo> {
+        Vec::new()
     }
 }
 

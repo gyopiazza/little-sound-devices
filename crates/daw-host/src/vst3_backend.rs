@@ -4,8 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind};
-use daw_core::plugin::{PluginDescriptor, PluginFormat, PluginInstance, PluginKind};
+use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind, ParamChangeQueue};
+use daw_core::plugin::{
+    PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamInfo, looks_bipolar,
+};
 use parking_lot::Mutex;
 use vst3_host::audio::{AudioBusLayout, BusAudioBuffers, BusDirection, MediaType};
 use vst3_host::midi::{MidiChannel, MidiEvent as Vst3MidiEvent};
@@ -157,6 +159,7 @@ pub(crate) fn instantiate(
         bus_buffers,
         sample_rate,
         max_block_size: max_block_size.max(64),
+        param_queue: ParamChangeQueue::new(),
     };
 
     Ok(Vst3HostedInstance {
@@ -260,6 +263,34 @@ impl PluginInstance for Vst3HostedInstance {
         let mut plugin = self.plugin.lock();
         plugin.load_state(bytes).map_err(|e| e.to_string())
     }
+
+    fn parameters(&self) -> Vec<PluginParamInfo> {
+        // VST3 `ParameterInfo` flags: kIsReadOnly, kIsHidden, kIsProgramChange.
+        const READ_ONLY: u32 = 1 << 1;
+        const HIDDEN: u32 = 1 << 4;
+        const PROGRAM_CHANGE: u32 = 1 << 15;
+        let plugin = self.plugin.lock();
+        let Ok(params) = plugin.get_parameters() else {
+            return Vec::new();
+        };
+        params
+            .into_iter()
+            .filter(|p| {
+                p.can_automate
+                    && !p.is_read_only
+                    && p.flags & (READ_ONLY | HIDDEN | PROGRAM_CHANGE) == 0
+            })
+            .map(|p| PluginParamInfo {
+                id: p.id,
+                bipolar: p.step_count == 0 && looks_bipolar(&p.name, p.default),
+                name: p.name,
+                unit: p.unit,
+                step_count: p.step_count.max(0) as u32,
+                default_normalized: p.default.clamp(0.0, 1.0),
+                value_normalized: p.value.clamp(0.0, 1.0),
+            })
+            .collect()
+    }
 }
 
 impl Drop for Vst3HostedInstance {
@@ -274,6 +305,8 @@ struct Vst3AudioProcessor {
     bus_buffers: BusAudioBuffers,
     sample_rate: f64,
     max_block_size: usize,
+    /// Automation values queued by `set_parameter`, applied at the next block start.
+    param_queue: ParamChangeQueue,
 }
 
 impl Vst3AudioProcessor {
@@ -361,6 +394,12 @@ impl AudioProcessor for Vst3AudioProcessor {
             quarter_notes,
         });
 
+        // Host automation (sample-accurate at the block start).
+        for &(id, value) in self.param_queue.as_slice() {
+            let _ = plugin.set_parameter_at(id, value, 0);
+        }
+        self.param_queue.clear();
+
         // MIDI events
         for ev in midi {
             let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32) as i32;
@@ -420,6 +459,10 @@ impl AudioProcessor for Vst3AudioProcessor {
 
     fn reset(&mut self) {
         self.bus_buffers.clear();
+    }
+
+    fn set_parameter(&mut self, param_id: u32, normalized: f64) {
+        self.param_queue.push(param_id, normalized);
     }
 }
 

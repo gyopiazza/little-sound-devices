@@ -1,4 +1,5 @@
 pub mod arrangement;
+pub mod automation;
 pub mod clip_detail;
 pub mod devices;
 pub mod dialogs;

@@ -1,6 +1,7 @@
 //! Lock-free UI <-> Audio Engine communication types.
 
 use crate::audio::{AudioProcessor, MidiEventKind};
+use crate::automation::AutomationLane;
 use crate::model::{Clip, DeviceId, MonitorMode, SendLevel, TrackId, TrackKind, TrackRouting};
 
 /// Stereo peak meter level (linear amplitude `0.0..=2.0+`).
@@ -29,6 +30,8 @@ pub struct TrackRuntimeState {
     pub midi_out_port: Option<usize>,
     pub clips: Vec<Clip>,
     pub sends: Vec<SendLevel>,
+    /// Active automation envelopes (lanes with at least one breakpoint).
+    pub automation: Vec<AutomationLane>,
 }
 
 /// Fixed inline frame count per lock-free recorded audio chunk sent from RT -> UI thread.
@@ -125,6 +128,12 @@ pub enum EngineCommand {
         track_id: TrackId,
         device_id: DeviceId,
         bypassed: bool,
+    },
+    /// Replace a track's active automation envelopes (cheap live update while editing;
+    /// the previous lanes are retired to the UI thread for deallocation).
+    SetTrackAutomation {
+        track_id: TrackId,
+        lanes: Vec<AutomationLane>,
     },
     /// Immediate live MIDI event (e.g. piano roll key auditioning) delivered on the next audio block.
     LiveMidiEvent {

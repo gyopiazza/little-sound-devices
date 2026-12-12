@@ -14,7 +14,7 @@ use daw_core::{
     AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
     ClipKind, DawSettings, DeviceId, EngineCommand, FocusTarget, MeterLevel, MeterSnapshot,
     MidiClip, MidiEventKind, MidiNote, MonitorMode, PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION,
-    PluginDescriptor, PluginHost, PluginInstance as _, Project, ProjectFile, STANDARD_BUFFER_SIZES,
+    AutomationTarget, PluginDescriptor, PluginHost, PluginInstance as _, PluginParamInfo, Project, ProjectFile, STANDARD_BUFFER_SIZES,
     STANDARD_SAMPLE_RATES, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
     beats_to_samples, default_plugin_scan_config, format_bars_beats, format_mm_ss_mmm,
     is_plugin_path, latency_ms, nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm,
@@ -39,8 +39,16 @@ use gpui_kit::{
     *,
 };
 
+mod automation;
+
+pub use automation::{
+    AutomationDevice, AutomationMenuKind, AutomationMenuState,
+    AutomationPick, automation_fallback_value, automation_lane_labels,
+};
+
 use crate::ui::{
-    arrangement::{TRACK_ROW_H, render_arrangement_panel},
+    arrangement::{TRACK_ROW_H, render_arrangement_panel, track_main_height, track_total_height},
+    automation::render_automation_menu_overlay,
     clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H, render_clip_detail_panel},
     devices::render_devices_panel,
     dialogs::render_unsaved_changes_dialog,
@@ -513,6 +521,27 @@ pub enum DragState {
         sync_clip_length: bool,
         start_x: Pixels,
     },
+    /// Dragging (or just-added) automation breakpoint on an Arrangement lane.
+    AutomationPoint {
+        track_id: TrackId,
+        target: AutomationTarget,
+        point_idx: usize,
+        lane_top: Pixels,
+        lane_h: f32,
+        /// Horizontal offset between the cursor and the grabbed point (no jump on grab).
+        grab_dx: f32,
+        has_dragged: bool,
+    },
+    /// `Alt`-drag bending the curve of the segment starting at `seg_idx`.
+    AutomationCurve {
+        track_id: TrackId,
+        target: AutomationTarget,
+        seg_idx: usize,
+        start_y: Pixels,
+        start_curve: f32,
+        direction: f32,
+        lane_h: f32,
+    },
 }
 
 pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
@@ -532,6 +561,11 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     audio_selects_dirty: bool,
     pub show_mixer_io: bool,
     pub open_routing_menu: Option<RoutingMenuState>,
+    pub open_automation_menu: Option<AutomationMenuState>,
+    /// Per-track automation chooser selection (device + parameter).
+    pub automation_picks: HashMap<TrackId, AutomationPick>,
+    /// Cached automatable parameters per hosted plugin (refreshed when choosers open).
+    pub plugin_param_cache: HashMap<DeviceId, Arc<[PluginParamInfo]>>,
     pub pending_unsaved_action: Option<PendingUnsavedAction>,
     force_quit: bool,
     pub engine: Option<AudioEngine>,
@@ -742,6 +776,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             audio_selects_dirty: true,
             show_mixer_io: true,
             open_routing_menu: None,
+            open_automation_menu: None,
+            automation_picks: HashMap::new(),
+            plugin_param_cache: HashMap::new(),
             pending_unsaved_action: None,
             force_quit: false,
             engine,
@@ -934,7 +971,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
 
+        // Folded/unfolded automation is view state: keep it across undo/redo snapshots.
+        let mut new_project = new_project;
+        for track in new_project.tracks.iter_mut() {
+            if let Some(cur) = self.project.tracks.iter().find(|t| t.id == track.id) {
+                track.automation_expanded = cur.automation_expanded;
+            }
+        }
         self.project = new_project;
+        self.open_automation_menu = None;
         self.transport.bpm = self.project.bpm;
         self.selected_note_indices.clear();
         self.selected_clips.clear();
@@ -1083,8 +1128,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let Some(idx) = self.project.tracks.iter().position(|t| t.id == track_id) else {
             return;
         };
-        let row_top = (idx as f32) * TRACK_ROW_H;
-        let row_bottom = row_top + TRACK_ROW_H;
+        let row_top: f32 = self.project.tracks[..idx]
+            .iter()
+            .map(track_total_height)
+            .sum();
+        let row_h = track_main_height(&self.project.tracks[idx]);
+        let row_bottom = row_top + row_h;
         let view_h =
             f32::from(self.arrangement_tracks_bounds.get().size.height).max(TRACK_ROW_H * 2.0);
         // GPUI ScrollHandle offset.y is <= 0.0 (negative when scrolled down).
@@ -1092,7 +1141,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let current_bottom = current_top + view_h;
 
         if row_top < current_top || row_bottom > current_bottom {
-            let target_top = (row_top - (view_h - TRACK_ROW_H) * 0.5).max(0.0);
+            let target_top = (row_top - (view_h - row_h) * 0.5).max(0.0);
             self.arrangement_view
                 .vscroll
                 .set_offset(point(px(0.0), px(-target_top)));
@@ -2505,9 +2554,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             BTreeSet::new()
         };
 
-        for (track_idx, track) in self.project.tracks.iter().enumerate() {
-            let row_top = (track_idx as f32) * TRACK_ROW_H;
-            let row_bot = row_top + TRACK_ROW_H;
+        let mut next_top = 0.0f32;
+        for track in &self.project.tracks {
+            let row_top = next_top;
+            let row_bot = row_top + track_main_height(track);
+            next_top += track_total_height(track);
             if row_bot <= y_min || row_top >= y_max {
                 continue;
             }
@@ -2566,7 +2617,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
         let tracks_b = self.arrangement_tracks_bounds.get();
         let view_h = f32::from(tracks_b.size.height);
-        let content_h = (self.project.tracks.len() as f32) * TRACK_ROW_H;
+        let content_h: f32 = self.project.tracks.iter().map(track_total_height).sum();
         let max_scroll_y = (content_h - view_h).max(0.0);
         let cur_scroll_y = self.arrangement_scroll_y();
         let vy = if allow_vertical && view_h > 1.0 && max_scroll_y > 0.0 {
@@ -2649,7 +2700,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
                 let tracks_b = self.arrangement_tracks_bounds.get();
                 let view_h = f32::from(tracks_b.size.height);
-                let content_h = (self.project.tracks.len() as f32) * TRACK_ROW_H;
+                let content_h: f32 = self.project.tracks.iter().map(track_total_height).sum();
                 let max_scroll_y = (content_h - view_h).max(0.0);
                 let old_sy = self.arrangement_scroll_y();
                 let vy = if view_h > 1.0 && max_scroll_y > 0.0 {
@@ -5599,6 +5650,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some(mut inst) = self.plugin_instances.remove(&device_id) {
                 inst.close_editor();
             }
+            self.plugin_param_cache.remove(&device_id);
+            self.sync_track_automation(track_id);
             self.record_undo(
                 "Remove Device",
                 before,
@@ -5692,6 +5745,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return;
         };
         self.update_snap_bypass(&ev.modifiers);
+        if self.handle_automation_drag_move(drag, ev.position, cx) {
+            return;
+        }
         match drag {
             DragState::Volume {
                 track_id,
@@ -6274,6 +6330,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     cx.notify();
                 }
             }
+            // Handled by `handle_automation_drag_move` above.
+            DragState::AutomationPoint { .. } | DragState::AutomationCurve { .. } => {}
         }
     }
 
@@ -6387,6 +6445,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     | DragState::MarqueeSelectNotes { .. }
                     | DragState::MarqueeSelectClips { .. }
                     | DragState::AuditionPianoKey { .. }
+                    | DragState::AutomationPoint { .. }
+                    | DragState::AutomationCurve { .. }
             ) {
                 cx.notify();
             }
@@ -6563,6 +6623,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     note_indices: vec![note_idx],
                 },
             ),
+            DragState::AutomationPoint {
+                track_id, target, ..
+            }
+            | DragState::AutomationCurve {
+                track_id, target, ..
+            } => (
+                self.automation_drag_changed(track_id, target, before),
+                FocusTarget::Track { track_id },
+            ),
             DragState::PanViewport { .. }
             | DragState::ScrubPlayhead { .. }
             | DragState::SelectTimeRange { .. }
@@ -6702,6 +6771,8 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                             this.cancel_edit_transport(window, cx);
                         } else if this.renaming_track.is_some() {
                             this.cancel_rename_track(window, cx);
+                        } else if this.open_automation_menu.is_some() {
+                            this.close_automation_chooser(cx);
                         } else if this.open_routing_menu.is_some() {
                             this.close_routing_dropdown(cx);
                         } else if this.pending_unsaved_action.is_some() {
@@ -6807,6 +6878,10 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             // Routing Dropdown Overlay (anchored at root so it never clips)
             .when_some(self.open_routing_menu, |el, menu| {
                 el.child(render_routing_dropdown_overlay(self, menu, cx))
+            })
+            // Automation device/parameter chooser overlay
+            .when_some(self.open_automation_menu, |el, menu| {
+                el.child(render_automation_menu_overlay(self, menu, cx))
             })
             // Settings Modal Overlay
             .when(settings_open, |el| {

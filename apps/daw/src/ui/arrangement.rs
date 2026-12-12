@@ -28,11 +28,39 @@ use gpui_kit::{
 use crate::app::{
     ActivePanel, ActiveTrackRecording, DawApp, DragState, RenameLocation, TimeSelection,
 };
+use crate::ui::automation::{LaneView, render_automation_lane, render_track_automation_choosers};
 use crate::ui::widgets::{
     HEADER_WIDTH, PALETTE, append_track_plugin_submenus, inline_rename_input, volume_h_slider,
 };
 
 pub const TRACK_ROW_H: f32 = 58.0;
+/// Main row height of an unfolded track (room for the automation choosers in the header).
+pub const EXPANDED_TRACK_ROW_H: f32 = 108.0;
+/// Space between the name row (18px) and the controls row (16px) inside the 58px header,
+/// placing the controls at the bottom of a collapsed row and keeping them fixed when unfolded.
+const HEADER_CONTROLS_GAP: f32 = TRACK_ROW_H - 10.0 - 18.0 - 16.0;
+/// Height of one automation lane below an unfolded track.
+pub const AUTOMATION_LANE_H: f32 = 64.0;
+
+/// Height of a user track's main (clip) row.
+#[inline]
+pub fn track_main_height(track: &Track) -> f32 {
+    if track.automation_expanded {
+        EXPANDED_TRACK_ROW_H
+    } else {
+        TRACK_ROW_H
+    }
+}
+
+/// Total vertical space of a user track: main row plus visible automation lanes.
+#[inline]
+pub fn track_total_height(track: &Track) -> f32 {
+    if track.automation_expanded {
+        EXPANDED_TRACK_ROW_H + track.automation.len() as f32 * AUTOMATION_LANE_H
+    } else {
+        TRACK_ROW_H
+    }
+}
 const RETURN_ROW_H: f32 = 40.0;
 const MASTER_ROW_H: f32 = 44.0;
 const RULER_H: f32 = 24.0;
@@ -111,13 +139,25 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         .filter(|r| r.location == RenameLocation::Arrangement)
         .map(|r| (r.track_id, r.input.clone()));
 
-    let mut track_rows = Vec::with_capacity(app.project.tracks.len());
+    let lane_view = LaneView {
+        bpm,
+        beats_per_bar: bpb,
+        grid_line_step,
+        px_per_beat,
+        scroll_x,
+        view_w,
+        current_beat,
+    };
+    let mut track_rows: Vec<AnyElement> = Vec::with_capacity(app.project.tracks.len());
     for (idx, track) in app.project.tracks.iter().enumerate() {
         let rename_input = renaming_arr
             .as_ref()
             .filter(|(id, _)| *id == track.id)
             .map(|(_, input)| input);
         let active_rec = app.recording.as_ref().and_then(|s| s.tracks.get(&track.id));
+        let choosers = track
+            .automation_expanded
+            .then(|| render_track_automation_choosers(app, track, cx));
         track_rows.push(render_user_track_row(
             track,
             idx + 1,
@@ -135,8 +175,14 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             view_w,
             rename_input,
             plugins,
+            choosers,
             cx,
-        ));
+        ).into_any_element());
+        if track.automation_expanded {
+            for lane in &track.automation {
+                track_rows.push(render_automation_lane(app, track, lane, lane_view, cx));
+            }
+        }
     }
 
     let mut return_rows = Vec::with_capacity(app.project.returns.len());
@@ -586,11 +632,15 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     view_w: f32,
     rename_input: Option<&Entity<InputState>>,
     plugins: &Arc<[PluginDescriptor]>,
+    automation_choosers: Option<AnyElement>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
     let track_id = track.id;
     let track_kind = track.kind;
+    let row_h = track_main_height(track);
+    let expanded = track.automation_expanded;
+    let has_lanes = !track.automation.is_empty();
     let is_selected = track_id == selected_id;
     let plugins_hdr = Arc::clone(plugins);
     let app_lane = cx.entity().downgrade();
@@ -610,6 +660,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
             track_id,
             clip.clone(),
             is_clip_selected,
+            row_h,
             bpm,
             px_per_beat,
             scroll_x,
@@ -634,7 +685,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     div()
         .id(("arr-track-row", track_id.0))
         .flex_none()
-        .h(px(TRACK_ROW_H))
+        .h(px(row_h))
         .w_full()
         .border_b_1()
         .border_color(rgb(p.border))
@@ -978,7 +1029,6 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                         .py(px(5.0))
                         .flex()
                         .flex_col()
-                        .justify_between()
                         .overflow_hidden()
                         .child(
                             div()
@@ -987,6 +1037,35 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                 .items_center()
                                 .justify_between()
                                 .gap(px(4.0))
+                                // Fold arrow: unfold to reveal automation choosers + lanes
+                                .child(
+                                    div()
+                                        .id(("arr-fold", track_id.0))
+                                        .flex_none()
+                                        .size(px(14.0))
+                                        .rounded(px(2.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(p.bg_elevated)))
+                                        .text_size(px(9.0))
+                                        .text_color(if has_lanes {
+                                            rgb(0xFF5A5A)
+                                        } else {
+                                            rgb(p.text_muted)
+                                        })
+                                        .child(if expanded { "▼" } else { "▶" })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_track_automation_expanded(
+                                                    track_id, cx,
+                                                );
+                                            }),
+                                        ),
+                                )
                                 .child(if let Some(input) = rename_input {
                                     inline_rename_input(
                                         ("arr-rename-input", track_id.0),
@@ -1051,6 +1130,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                 .items_center()
                                 .justify_between()
                                 .gap(px(5.0))
+                                // Fixed offset: controls stay put when the track unfolds.
+                                .mt(px(HEADER_CONTROLS_GAP))
                                 .child(
                                     div()
                                         .flex()
@@ -1129,7 +1210,11 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                     124.0,
                                     cx,
                                 )),
-                        ),
+                        )
+                        // Unfolded: automation device / parameter choosers + add-lane button
+                        .when_some(automation_choosers, |el, choosers| {
+                            el.child(div().mt(px(8.0)).child(choosers))
+                        }),
                 ),
         )
 }
@@ -1443,6 +1528,7 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
     clip: Clip,
     is_selected: bool,
+    row_h: f32,
     bpm: f64,
     px_per_beat: f32,
     scroll_x: f32,
@@ -1457,7 +1543,6 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
     let clip_x = (start_beat as f32) * px_per_beat - scroll_x;
     let clip_w = ((length_beats as f32) * px_per_beat).max(4.0);
     let loop_w = ((loop_beats as f32) * px_per_beat).max(2.0);
-    let body_h = TRACK_ROW_H - 20.0;
     let app_weak = cx.entity().downgrade();
 
     // Compute vertical repeat divider positions (where the clip loops).
@@ -1470,110 +1555,7 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
         }
     }
 
-    let content_el = match clip.kind {
-        ClipKind::Audio(audio) => {
-            let buffer = Arc::clone(&audio.buffer);
-            let offset_secs = audio.offset_secs;
-            let px_per_sec = (px_per_beat as f64) * bpm.max(1.0) / 60.0;
-            let wave_color: Hsla = track_rgb(clip.color).into();
-            // Visible local X range inside the clip so offscreen portions cost 0 CPU/GPU.
-            let vis_x0 = (-clip_x).max(0.0);
-            let vis_x1 = (view_w - clip_x).min(clip_w);
-
-            div()
-                .relative()
-                .flex_1()
-                .w_full()
-                .overflow_hidden()
-                .child(
-                    canvas(
-                        move |bounds, _w, _cx| bounds,
-                        move |bounds, _prepaint, window, _cx| {
-                            let ox = f32::from(bounds.origin.x);
-                            let oy = f32::from(bounds.origin.y);
-                            let h = f32::from(bounds.size.height);
-                            let bw = f32::from(bounds.size.width);
-                            let draw_start = vis_x0.clamp(0.0, bw);
-                            let draw_end = vis_x1.clamp(draw_start, bw);
-                            if draw_end <= draw_start || h <= 1.0 {
-                                return;
-                            }
-
-                            let first_tile = (draw_start / loop_w).floor().max(0.0) as usize;
-                            let last_tile =
-                                ((draw_end / loop_w).ceil().max(1.0) as usize).min(repeat_count);
-                            for tile_idx in first_tile..last_tile {
-                                let tile_left = (tile_idx as f32) * loop_w;
-                                let tile_right = (tile_left + loop_w).min(draw_end);
-                                let seg_x0 = (draw_start - tile_left).max(0.0);
-                                let seg_x1 = (tile_right - tile_left).min(loop_w);
-                                if seg_x1 <= seg_x0 {
-                                    continue;
-                                }
-                                paint_waveform_segment(
-                                    &buffer,
-                                    ox + tile_left,
-                                    oy,
-                                    h,
-                                    seg_x0,
-                                    seg_x1,
-                                    offset_secs,
-                                    px_per_sec,
-                                    wave_color,
-                                    window,
-                                );
-                            }
-                        },
-                    )
-                    .size_full(),
-                )
-                .into_any_element()
-        }
-        ClipKind::Midi(midi) => {
-            let (min_p, max_p) = midi.notes.iter().fold((127u8, 0u8), |(lo, hi), n| {
-                (lo.min(n.pitch), hi.max(n.pitch))
-            });
-            let span = (max_p.saturating_sub(min_p)).max(12) as f32;
-            let usable_h = (body_h - 6.0).max(10.0);
-
-            let mut note_els = Vec::new();
-            for tile_idx in 0..repeat_count {
-                let tile_left = (tile_idx as f32) * loop_w;
-                if tile_left >= clip_w {
-                    break;
-                }
-                for note in &midi.notes {
-                    if note.start_beat >= loop_beats {
-                        continue;
-                    }
-                    let note_end = (note.start_beat + note.duration_beats).min(loop_beats);
-                    let x = tile_left + ((note.start_beat / loop_beats) as f32) * loop_w;
-                    let w =
-                        ((((note_end - note.start_beat) / loop_beats) as f32) * loop_w).max(3.0);
-                    let norm_y = 1.0 - ((note.pitch.saturating_sub(min_p) as f32) / span);
-                    let y = 2.0 + norm_y * (usable_h - 4.0);
-                    note_els.push(
-                        div()
-                            .absolute()
-                            .left(px(x))
-                            .top(px(y))
-                            .w(px(w))
-                            .h(px(3.5))
-                            .rounded(px(1.0))
-                            .bg(track_rgb(clip.color)),
-                    );
-                }
-            }
-
-            div()
-                .relative()
-                .flex_1()
-                .w_full()
-                .overflow_hidden()
-                .children(note_els)
-                .into_any_element()
-        }
-    };
+    let content_el = clip_content_element(&clip, row_h, bpm, px_per_beat, scroll_x, view_w, 1.0);
 
     div()
         .id(("clip", clip_id.0))
@@ -1849,6 +1831,135 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                     }),
                 ),
         )
+}
+
+/// Clip body contents (looped waveform tiles or MIDI note bars) sized for a row of
+/// height `row_h`; `alpha` dims the contents (automation lanes mirror clips faintly).
+#[allow(clippy::too_many_arguments)]
+pub fn clip_content_element(
+    clip: &Clip,
+    row_h: f32,
+    bpm: f64,
+    px_per_beat: f32,
+    scroll_x: f32,
+    view_w: f32,
+    alpha: f32,
+) -> AnyElement {
+    let length_beats = clip.length_beats.max(0.01);
+    let loop_beats = clip.loop_length_beats.max(0.01);
+    let clip_x = (clip.start_beat as f32) * px_per_beat - scroll_x;
+    let clip_w = ((length_beats as f32) * px_per_beat).max(4.0);
+    let loop_w = ((loop_beats as f32) * px_per_beat).max(2.0);
+    let body_h = row_h - 20.0;
+    let repeat_count = ((length_beats / loop_beats).ceil() as usize).clamp(1, 256);
+
+    match &clip.kind {
+        ClipKind::Audio(audio) => {
+            let buffer = Arc::clone(&audio.buffer);
+            let offset_secs = audio.offset_secs;
+            let px_per_sec = (px_per_beat as f64) * bpm.max(1.0) / 60.0;
+            let mut wave_color: Hsla = track_rgb(clip.color).into();
+            wave_color.a *= alpha;
+            // Visible local X range inside the clip so offscreen portions cost 0 CPU/GPU.
+            let vis_x0 = (-clip_x).max(0.0);
+            let vis_x1 = (view_w - clip_x).min(clip_w);
+
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        move |bounds, _w, _cx| bounds,
+                        move |bounds, _prepaint, window, _cx| {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let h = f32::from(bounds.size.height);
+                            let bw = f32::from(bounds.size.width);
+                            let draw_start = vis_x0.clamp(0.0, bw);
+                            let draw_end = vis_x1.clamp(draw_start, bw);
+                            if draw_end <= draw_start || h <= 1.0 {
+                                return;
+                            }
+
+                            let first_tile = (draw_start / loop_w).floor().max(0.0) as usize;
+                            let last_tile =
+                                ((draw_end / loop_w).ceil().max(1.0) as usize).min(repeat_count);
+                            for tile_idx in first_tile..last_tile {
+                                let tile_left = (tile_idx as f32) * loop_w;
+                                let tile_right = (tile_left + loop_w).min(draw_end);
+                                let seg_x0 = (draw_start - tile_left).max(0.0);
+                                let seg_x1 = (tile_right - tile_left).min(loop_w);
+                                if seg_x1 <= seg_x0 {
+                                    continue;
+                                }
+                                paint_waveform_segment(
+                                    &buffer,
+                                    ox + tile_left,
+                                    oy,
+                                    h,
+                                    seg_x0,
+                                    seg_x1,
+                                    offset_secs,
+                                    px_per_sec,
+                                    wave_color,
+                                    window,
+                                );
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        }
+        ClipKind::Midi(midi) => {
+            let (min_p, max_p) = midi.notes.iter().fold((127u8, 0u8), |(lo, hi), n| {
+                (lo.min(n.pitch), hi.max(n.pitch))
+            });
+            let span = (max_p.saturating_sub(min_p)).max(12) as f32;
+            let usable_h = (body_h - 6.0).max(10.0);
+            let mut note_color: Hsla = track_rgb(clip.color).into();
+            note_color.a *= alpha;
+
+            let mut note_els = Vec::new();
+            for tile_idx in 0..repeat_count {
+                let tile_left = (tile_idx as f32) * loop_w;
+                if tile_left >= clip_w {
+                    break;
+                }
+                for note in &midi.notes {
+                    if note.start_beat >= loop_beats {
+                        continue;
+                    }
+                    let note_end = (note.start_beat + note.duration_beats).min(loop_beats);
+                    let x = tile_left + ((note.start_beat / loop_beats) as f32) * loop_w;
+                    let w =
+                        ((((note_end - note.start_beat) / loop_beats) as f32) * loop_w).max(3.0);
+                    let norm_y = 1.0 - ((note.pitch.saturating_sub(min_p) as f32) / span);
+                    let y = 2.0 + norm_y * (usable_h - 4.0);
+                    note_els.push(
+                        div()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .w(px(w))
+                            .h(px(3.5))
+                            .rounded(px(1.0))
+                            .bg(note_color),
+                    );
+                }
+            }
+
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .overflow_hidden()
+                .children(note_els)
+                .into_any_element()
+        }
+    }
 }
 
 /// Live red recording clip overlay rendered in real time while recording on an armed track

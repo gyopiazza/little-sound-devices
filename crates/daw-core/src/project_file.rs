@@ -11,6 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioBuffer;
+use crate::automation::AutomationLane;
 use crate::model::{
     AudioClip, Clip, ClipId, ClipKind, DeviceId, DeviceSlot, MidiClip, Project, SendLevel, Track,
     TrackColor, TrackId, TrackKind, TrackRouting,
@@ -55,6 +56,10 @@ pub struct SavedTrack {
     pub clips: Vec<SavedClip>,
     pub sends: Vec<SendLevel>,
     pub devices: Vec<SavedDevice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<AutomationLane>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automation_expanded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +257,8 @@ impl SavedTrack {
                         .map(|b| BASE64.encode(b)),
                 })
                 .collect(),
+            automation: track.automation.clone(),
+            automation_expanded: track.automation_expanded,
         }
     }
 
@@ -313,6 +320,8 @@ impl SavedTrack {
             clips,
             sends: self.sends,
             devices,
+            automation: self.automation,
+            automation_expanded: self.automation_expanded,
         }
     }
 }
@@ -417,6 +426,29 @@ mod tests {
     use super::*;
     use crate::model::MidiNote;
     use crate::plugin::PluginKind;
+
+    #[test]
+    fn project_file_roundtrip_preserves_automation_lanes() {
+        use crate::automation::{AutomationLane, AutomationTarget, MixerParam};
+        let mut p = Project::new_default(48_000);
+        let tid = p.tracks[0].id;
+        let target = AutomationTarget::Mixer(MixerParam::Volume);
+        let mut lane = AutomationLane::new(target, "Volume", MixerParam::Volume.value_kind(), 0.6);
+        lane.insert_point(0.0, 0.2);
+        lane.insert_point(4.0, 0.9);
+        lane.set_curve(0, 0.4);
+        assert!(p.add_automation_lane(tid, lane.clone()));
+        p.track_mut(tid).unwrap().automation_expanded = true;
+
+        let json = serde_json::to_string(&ProjectFile::from_project(&p, &HashMap::new())).unwrap();
+        let parsed: ProjectFile = serde_json::from_str(&json).unwrap();
+        let loaded = parsed.into_project(|_| Err("unused".into())).project;
+        let t = loaded.track(tid).unwrap();
+        assert!(t.automation_expanded);
+        assert_eq!(t.automation_lane(target), Some(&lane));
+        // Tracks without automation keep the file compact.
+        assert!(!json.contains("\"automation\":[]"));
+    }
 
     #[test]
     fn project_file_extension_is_daw() {

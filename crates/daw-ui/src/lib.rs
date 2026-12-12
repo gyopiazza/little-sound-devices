@@ -3,6 +3,7 @@
 //! `daw-ui` depends only on `daw-core` and `gpui-kit` — zero coupling to any
 //! specific DAW app state, audio engine, or plugin host.
 
+pub mod automation;
 pub mod badge;
 pub mod controls;
 pub mod divider;
@@ -15,6 +16,10 @@ pub mod theme;
 pub mod viewport;
 pub mod waveform;
 
+pub use automation::{
+    ENVELOPE_PAD, ENVELOPE_POINT_HIT_RADIUS, EnvelopeStyle, envelope_value_to_y,
+    envelope_y_to_value, hit_test_envelope_point, paint_automation_envelope,
+};
 pub use badge::{FormatBadge, TogglePill};
 pub use controls::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner};
 pub use divider::{PANEL_GUTTER, panel_divider_appearance};

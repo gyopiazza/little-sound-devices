@@ -2,7 +2,7 @@
 //! across VST3 (`vst3-host`), CLAP (`clack-host`), and macOS AudioUnit (`truce-rack-au`).
 
 use daw_core::audio::AudioProcessor;
-use daw_core::plugin::{PluginDescriptor, PluginInstance};
+use daw_core::plugin::{PluginDescriptor, PluginInstance, PluginParamInfo};
 
 use crate::clap_backend::ClapHostedInstance;
 use crate::vst3_backend::Vst3HostedInstance;
@@ -98,6 +98,15 @@ impl PluginInstance for RackPluginInstance {
             InstanceInner::Clap(i) => i.load_state(bytes),
             #[cfg(target_os = "macos")]
             InstanceInner::Au(i) => i.load_state(bytes),
+        }
+    }
+
+    fn parameters(&self) -> Vec<PluginParamInfo> {
+        match &self.0 {
+            InstanceInner::Vst3(i) => i.parameters(),
+            InstanceInner::Clap(i) => i.parameters(),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.parameters(),
         }
     }
 }
@@ -200,6 +209,11 @@ impl PluginInstance for AuHostedInstance {
     fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
         let mut plugin = self.plugin.lock();
         plugin.load_state(bytes).map_err(|e| e.to_string())
+    }
+
+    fn parameters(&self) -> Vec<PluginParamInfo> {
+        let plugin = self.plugin.lock();
+        crate::processor::rack_parameters(plugin.as_ref())
     }
 }
 
