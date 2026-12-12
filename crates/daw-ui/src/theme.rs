@@ -1,7 +1,9 @@
 //! Swappable studio color palette and audio formatting utilities.
 
 use daw_core::TrackColor;
-use gpui_kit::{Rgba, rgb};
+use gpui_kit::{Rgba, rgb, rgba};
+
+use crate::grid::GridLineKind;
 
 /// Studio color tokens (Ableton Live–inspired dark defaults).
 ///
@@ -13,6 +15,16 @@ pub struct StudioPalette {
     pub bg_surface: u32,
     pub bg_elevated: u32,
     pub bg_selected: u32,
+    /// Base background of an unselected track's timeline lane.
+    pub bg_lane: u32,
+    /// Body of a selected mixer strip (subtler than `bg_selected`).
+    pub bg_selected_soft: u32,
+    /// Lane tint behind a selected track's timeline row.
+    pub bg_selected_lane: u32,
+    /// Name/header bar of a selected track (one step above `bg_selected`).
+    pub bg_selected_strong: u32,
+    /// Outline drawn around a selected mixer strip.
+    pub selected_outline: u32,
     pub border: u32,
     pub border_strong: u32,
     pub accent: u32,
@@ -25,6 +37,18 @@ pub struct StudioPalette {
     pub meter_green: u32,
     pub meter_amber: u32,
     pub meter_red: u32,
+    /// Near-black gutter separating the main panels (doubles as the resize grab area).
+    pub seam: u32,
+    /// Resting color of the grip drawn in each panel resize gutter.
+    pub seam_grip: u32,
+    /// Timeline grid lines as translucent white (`0xRRGGBBAA`), so they keep
+    /// the same relative contrast over any lane, selection, or editor background.
+    pub grid_bar: u32,
+    pub grid_beat: u32,
+    pub grid_sub: u32,
+    /// Translucent white lift laid over every other bar (zebra columns); a lift
+    /// rather than a shade so it reads on near-black editor backgrounds too.
+    pub bar_shade: u32,
 }
 
 impl StudioPalette {
@@ -33,9 +57,14 @@ impl StudioPalette {
         bg_panel: 0x222428,
         bg_surface: 0x2B2E33,
         bg_elevated: 0x33373E,
-        bg_selected: 0x383D47,
-        border: 0x3A3E45,
-        border_strong: 0x4C525C,
+        bg_selected: 0x454C59,
+        bg_lane: 0x26292E,
+        bg_selected_soft: 0x393E48,
+        bg_selected_lane: 0x2F333C,
+        bg_selected_strong: 0x4A5260,
+        selected_outline: 0x6E7684,
+        border: 0x3E424A,
+        border_strong: 0x565C67,
         accent: 0xE8A85A,
         accent_dim: 0x6E512E,
         text_primary: 0xE2E5EA,
@@ -46,7 +75,23 @@ impl StudioPalette {
         meter_green: 0x52B788,
         meter_amber: 0xE8A85A,
         meter_red: 0xE05A5A,
+        seam: 0x121316,
+        seam_grip: 0x50565F,
+        grid_bar: 0xFFFFFF33,
+        grid_beat: 0xFFFFFF1C,
+        grid_sub: 0xFFFFFF10,
+        bar_shade: 0xFFFFFF0F,
     };
+
+    /// Grid line color for a bar, beat, or subdivision line.
+    #[inline]
+    pub fn grid_line(&self, kind: GridLineKind) -> Rgba {
+        rgba(match kind {
+            GridLineKind::Bar => self.grid_bar,
+            GridLineKind::Beat => self.grid_beat,
+            GridLineKind::Sub => self.grid_sub,
+        })
+    }
 }
 
 impl Default for StudioPalette {

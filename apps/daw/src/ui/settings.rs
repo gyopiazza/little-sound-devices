@@ -8,9 +8,7 @@
 use std::path::PathBuf;
 
 use daw_core::{PluginHost, latency_ms};
-use daw_ui::{
-    EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, TogglePill,
-};
+use daw_ui::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, TogglePill};
 use gpui_kit::{
     component::{
         Sizable as _,
@@ -89,10 +87,12 @@ pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
                                     .inactive_bg(p.bg_surface)
                                     .width(74.0)
                                     .height(24.0)
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.settings_tab = SettingsTab::General;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _w, cx| {
+                                            this.settings_tab = SettingsTab::General;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     TogglePill::new(
@@ -104,10 +104,12 @@ pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
                                     .inactive_bg(p.bg_surface)
                                     .width(68.0)
                                     .height(24.0)
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.settings_tab = SettingsTab::Audio;
-                                        this.refresh_audio_devices(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _w, cx| {
+                                            this.settings_tab = SettingsTab::Audio;
+                                            this.refresh_audio_devices(cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     TogglePill::new(
@@ -119,10 +121,12 @@ pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
                                     .inactive_bg(p.bg_surface)
                                     .width(64.0)
                                     .height(24.0)
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.settings_tab = SettingsTab::Midi;
-                                        this.refresh_midi_ports(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _w, cx| {
+                                            this.settings_tab = SettingsTab::Midi;
+                                            this.refresh_midi_ports(cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     TogglePill::new(
@@ -134,10 +138,12 @@ pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
                                     .inactive_bg(p.bg_surface)
                                     .width(74.0)
                                     .height(24.0)
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.settings_tab = SettingsTab::Plugins;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _w, cx| {
+                                            this.settings_tab = SettingsTab::Plugins;
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
                         ),
                 )
@@ -160,14 +166,10 @@ pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
                 .overflow_y_scroll()
                 .p(px(18.0))
                 .child(match active_tab {
-                    SettingsTab::General => {
-                        render_general_settings_tab(app, cx).into_any_element()
-                    }
+                    SettingsTab::General => render_general_settings_tab(app, cx).into_any_element(),
                     SettingsTab::Audio => render_audio_settings_tab(app, cx).into_any_element(),
                     SettingsTab::Midi => render_midi_settings_tab(app, cx).into_any_element(),
-                    SettingsTab::Plugins => {
-                        render_plugins_settings_tab(app, cx).into_any_element()
-                    }
+                    SettingsTab::Plugins => render_plugins_settings_tab(app, cx).into_any_element(),
                 }),
         );
 
@@ -188,36 +190,30 @@ fn render_general_settings_tab<H: PluginHost + Send + Sync + 'static>(
             "Automatically reopen the last arrangement on launch ({}).",
             path.display()
         ),
-        None => {
-            "Automatically reopen the most recently opened or saved arrangement on launch."
-                .to_string()
-        }
+        None => "Automatically reopen the most recently opened or saved arrangement on launch."
+            .to_string(),
     };
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(16.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(SectionHeader::new("Startup & Session"))
-                .child(
-                    SettingRow::new("Load last arrangement")
-                        .description(desc)
-                        .control(
-                            Switch::new("setting-load-last-arrangement")
-                                .small()
-                                .checked(load_last)
-                                .accessibility_label("Load last arrangement")
-                                .on_change(cx.listener(|this, _, _w, cx| {
-                                    this.toggle_load_last_arrangement(cx);
-                                })),
-                        ),
-                ),
-        )
+    div().flex().flex_col().gap(px(16.0)).child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(SectionHeader::new("Startup & Session"))
+            .child(
+                SettingRow::new("Load last arrangement")
+                    .description(desc)
+                    .control(
+                        Switch::new("setting-load-last-arrangement")
+                            .small()
+                            .checked(load_last)
+                            .accessibility_label("Load last arrangement")
+                            .on_change(cx.listener(|this, _, _w, cx| {
+                                this.toggle_load_last_arrangement(cx);
+                            })),
+                    ),
+            ),
+    )
 }
 
 fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
@@ -251,11 +247,7 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
         },
         None => "In: None".to_string(),
     };
-    let has_in_err = app
-        .engine
-        .as_ref()
-        .and_then(|e| e.input_error())
-        .is_some();
+    let has_in_err = app.engine.as_ref().and_then(|e| e.input_error()).is_some();
 
     div()
         .flex()
@@ -265,7 +257,10 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
         .child(
             StatusBanner::new(
                 "ACTIVE AUDIO ENGINE",
-                format!("Out: {} · {} Hz · {}", app.device_name, active_sr, latency_label),
+                format!(
+                    "Out: {} · {} Hz · {}",
+                    app.device_name, active_sr, latency_label
+                ),
             )
             .subtitle(input_summary, has_in_err)
             .trailing(

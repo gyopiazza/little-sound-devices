@@ -13,8 +13,8 @@ use daw_core::{
     TrackId, TrackKind, format_mm_ss_mmm,
 };
 use daw_ui::{
-    GridLineKind, GridSelect, GridSettings, TogglePill, grid_line_kind, is_pan_mod,
-    paint_waveform_segment, track_rgb,
+    GridSelect, GridSettings, TogglePill, is_pan_mod, paint_timeline_grid, paint_waveform_segment,
+    track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -117,10 +117,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             .as_ref()
             .filter(|(id, _)| *id == track.id)
             .map(|(_, input)| input);
-        let active_rec = app
-            .recording
-            .as_ref()
-            .and_then(|s| s.tracks.get(&track.id));
+        let active_rec = app.recording.as_ref().and_then(|s| s.tracks.get(&track.id));
         track_rows.push(render_user_track_row(
             track,
             idx + 1,
@@ -405,17 +402,18 @@ fn render_arrangement_toolbar<H: PluginHost + Send + Sync + 'static>(
             div()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(p.text_muted))
+                .text_color(rgb(p.text_primary))
                 .child("Arrangement"),
         )
         .child(
-            GridSelect::new("arr-grid", grid, grid_step, beats_per_bar)
-                .on_change(move |next, _w, cx| {
+            GridSelect::new("arr-grid", grid, grid_step, beats_per_bar).on_change(
+                move |next, _w, cx| {
                     let _ = app_snap.update(cx, |this, cx| {
                         this.active_panel = ActivePanel::Arrangement;
                         this.set_arrangement_grid(next, cx);
                     });
-                }),
+                },
+            ),
         )
 }
 
@@ -598,26 +596,6 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     let app_lane = cx.entity().downgrade();
     let app_hdr = cx.entity().downgrade();
 
-    // Visible grid lines for the lane at the effective (zoom-dependent) grid division.
-    let step_beats = grid_line_step.max(daw_ui::MIN_GRID_BEATS);
-    let first_step = ((scroll_x / px_per_beat.max(1.0)) as f64 / step_beats)
-        .floor()
-        .max(0.0) as usize;
-    let last_step = (((scroll_x + view_w + 120.0) / px_per_beat.max(1.0)) as f64 / step_beats)
-        .ceil() as usize;
-    let grid_lines: Vec<(f32, u32)> = (first_step..=last_step)
-        .map(|s| {
-            let beat = (s as f64) * step_beats;
-            let gx = (beat as f32) * px_per_beat - scroll_x;
-            let color = match grid_line_kind(beat, beats_per_bar) {
-                GridLineKind::Bar => 0x363A44,
-                GridLineKind::Beat => 0x2B2E36,
-                GridLineKind::Sub => 0x24272E,
-            };
-            (gx, color)
-        })
-        .collect();
-
     let mut clip_els = Vec::with_capacity(track.clips.len());
     for clip in &track.clips {
         // Horizontal viewport culling: skip offscreen clips before constructing GPUI elements.
@@ -671,9 +649,9 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                 .h_full()
                 .overflow_hidden()
                 .bg(if is_selected {
-                    rgb(0x262930)
+                    rgb(p.bg_selected_lane)
                 } else {
-                    rgb(p.bg_panel)
+                    rgb(p.bg_lane)
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -705,12 +683,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     let raw_beat = this.arrangement_view.beat_at_local_x(lx);
                     let snapped_beat =
                         DawApp::<H>::snap_beat(raw_beat, this.arrangement_snap_beats());
-                    this.import_dropped_files(
-                        track_id,
-                        paths.paths().to_vec(),
-                        snapped_beat,
-                        cx,
-                    );
+                    this.import_dropped_files(track_id, paths.paths().to_vec(), snapped_beat, cx);
                 }))
                 .context_menu(move |menu, _window, _cx| {
                     let a_split = app_lane.clone();
@@ -778,27 +751,27 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     };
 
                     m.separator()
-                        .item(PopupMenuItem::new("Add Audio Track").on_click(
-                            move |_, _w, cx| {
+                        .item(
+                            PopupMenuItem::new("Add Audio Track").on_click(move |_, _w, cx| {
                                 let _ = a_audio
                                     .update(cx, |this, cx| this.add_track(TrackKind::Audio, cx));
-                            },
-                        ))
-                        .item(PopupMenuItem::new("Add MIDI Track").on_click(
-                            move |_, _w, cx| {
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Add MIDI Track").on_click(move |_, _w, cx| {
                                 let _ = a_midi
                                     .update(cx, |this, cx| this.add_track(TrackKind::Midi, cx));
-                            },
-                        ))
-                        .item(PopupMenuItem::new("Add Return Track").on_click(
-                            move |_, _w, cx| {
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Add Return Track").on_click(move |_, _w, cx| {
                                 let _ = a_ret
                                     .update(cx, |this, cx| this.add_track(TrackKind::Return, cx));
-                            },
-                        ))
+                            }),
+                        )
                         .separator()
-                        .item(PopupMenuItem::new("Rename Track").on_click(
-                            move |_, _w, cx| {
+                        .item(
+                            PopupMenuItem::new("Rename Track").on_click(move |_, _w, cx| {
                                 let _ = a_rename.update(cx, |this, cx| {
                                     this.request_rename_track(
                                         track_id,
@@ -806,8 +779,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                         cx,
                                     );
                                 });
-                            },
-                        ))
+                            }),
+                        )
                         .item(
                             PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
                                 let _ = a_del.update(cx, |this, cx| {
@@ -816,16 +789,27 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                             }),
                         )
                 })
-                // Subtle bar & snap grid lines
-                .children(grid_lines.into_iter().map(|(gx, color)| {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(gx))
-                        .w(px(1.0))
-                        .bg(rgb(color))
-                }))
+                // Zebra bar columns + bar/beat/sub grid lines (shared timeline painter;
+                // the lane's own bg is the base so drag-over styling still applies)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_timeline_grid(
+                                window,
+                                bounds,
+                                None,
+                                px_per_beat,
+                                beats_per_bar,
+                                scroll_x,
+                                grid_line_step,
+                                &p,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 // Clips on this lane
                 .children(clip_els)
                 // Live red recording clip overlay (Ableton Live style)
@@ -925,8 +909,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     let a_dup = app_hdr.clone();
                     let a4 = app_hdr.clone();
                     let m = menu
-                        .item(PopupMenuItem::new("Rename Track").on_click(
-                            move |_, _w, cx| {
+                        .item(
+                            PopupMenuItem::new("Rename Track").on_click(move |_, _w, cx| {
                                 let _ = a_rename.update(cx, |this, cx| {
                                     this.request_rename_track(
                                         track_id,
@@ -934,34 +918,34 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                         cx,
                                     );
                                 });
-                            },
-                        ))
-                        .item(PopupMenuItem::new("Duplicate Track").on_click(
-                            move |_, _w, cx| {
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Duplicate Track").on_click(move |_, _w, cx| {
                                 let _ = a_dup.update(cx, |this, cx| {
                                     this.duplicate_track(track_id, cx);
                                 });
-                            },
-                        ))
+                            }),
+                        )
                         .separator()
-                        .item(PopupMenuItem::new("Add Audio Track").on_click(
-                            move |_, _w, cx| {
-                                let _ = a1
-                                    .update(cx, |this, cx| this.add_track(TrackKind::Audio, cx));
-                            },
-                        ))
-                        .item(PopupMenuItem::new("Add MIDI Track").on_click(
-                            move |_, _w, cx| {
+                        .item(
+                            PopupMenuItem::new("Add Audio Track").on_click(move |_, _w, cx| {
+                                let _ =
+                                    a1.update(cx, |this, cx| this.add_track(TrackKind::Audio, cx));
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Add MIDI Track").on_click(move |_, _w, cx| {
                                 let _ =
                                     a2.update(cx, |this, cx| this.add_track(TrackKind::Midi, cx));
-                            },
-                        ))
-                        .item(PopupMenuItem::new("Add Return Track").on_click(
-                            move |_, _w, cx| {
-                                let _ = a3
-                                    .update(cx, |this, cx| this.add_track(TrackKind::Return, cx));
-                            },
-                        ))
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Add Return Track").on_click(move |_, _w, cx| {
+                                let _ =
+                                    a3.update(cx, |this, cx| this.add_track(TrackKind::Return, cx));
+                            }),
+                        )
                         .separator();
                     let m = append_track_plugin_submenus(
                         m,
@@ -971,14 +955,21 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                         window,
                         cx,
                     );
-                    m.separator().item(
-                        PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
-                            let _ = a4.update(cx, |this, cx| this.delete_track(track_id, cx));
-                        }),
-                    )
+                    m.separator()
+                        .item(
+                            PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
+                                let _ = a4.update(cx, |this, cx| this.delete_track(track_id, cx));
+                            }),
+                        )
                 })
                 // Left colored strip
-                .child(div().flex_none().w(px(5.0)).h_full().bg(track_rgb(track.color)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(5.0))
+                        .h_full()
+                        .bg(track_rgb(track.color)),
+                )
                 // Header body: top row (name + kind badge), bottom row (M / S + horizontal volume slider)
                 .child(
                     div()
@@ -1076,10 +1067,12 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                             .inactive_bg(p.mute_off)
                                             .width(22.0)
                                             .height(16.0)
-                                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_mute(track_id, cx);
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_mute(track_id, cx);
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             TogglePill::new(
@@ -1091,16 +1084,18 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                             .inactive_bg(p.mute_off)
                                             .width(18.0)
                                             .height(16.0)
-                                            .on_click(cx.listener(
-                                                move |this, ev: &ClickEvent, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_solo(
-                                                        track_id,
-                                                        ev.modifiers().shift,
-                                                        cx,
-                                                    );
-                                                },
-                                            )),
+                                            .on_click(
+                                                cx.listener(
+                                                    move |this, ev: &ClickEvent, _w, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_solo(
+                                                            track_id,
+                                                            ev.modifiers().shift,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            ),
                                         )
                                         .child(
                                             TogglePill::new(
@@ -1112,16 +1107,18 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                             .inactive_bg(p.mute_off)
                                             .width(18.0)
                                             .height(16.0)
-                                            .on_click(cx.listener(
-                                                move |this, ev: &ClickEvent, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_armed(
-                                                        track_id,
-                                                        ev.modifiers().shift,
-                                                        cx,
-                                                    );
-                                                },
-                                            )),
+                                            .on_click(
+                                                cx.listener(
+                                                    move |this, ev: &ClickEvent, _w, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_armed(
+                                                            track_id,
+                                                            ev.modifiers().shift,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            ),
                                         ),
                                 )
                                 // Horizontal volume slider
@@ -1159,8 +1156,9 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
         .flex_none()
         .h(px(row_height))
         .w_full()
-        .border_b_1()
-        .border_color(rgb(p.border))
+        // Master is the panel's last row: no bottom rule, so it can't be
+        // mistaken for the panel edge / resize divider.
+        .when(!is_master, |el| el.border_b_1().border_color(rgb(p.border)))
         .flex()
         .flex_row()
         // Dimmed left lane (overlaid by the panel's single continuous playhead line)
@@ -1207,21 +1205,21 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                             },
                         ))
                         .separator()
-                        .item(PopupMenuItem::new("Add Return Track").on_click(
-                            move |_, _w, cx| {
+                        .item(
+                            PopupMenuItem::new("Add Return Track").on_click(move |_, _w, cx| {
                                 let _ = a_ret.update(cx, |this, cx| {
                                     this.add_track(TrackKind::Return, cx);
                                 });
-                            },
-                        ))
+                            }),
+                        )
                         .separator()
-                        .item(PopupMenuItem::new("Delete Return Track").on_click(
-                            move |_, _w, cx| {
+                        .item(
+                            PopupMenuItem::new("Delete Return Track").on_click(move |_, _w, cx| {
                                 let _ = a_del.update(cx, |this, cx| {
                                     this.delete_track(track_id, cx);
                                 });
-                            },
-                        ))
+                            }),
+                        )
                     })
                     .into_any_element()
             } else {
@@ -1281,13 +1279,13 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                             .separator();
                     }
                     let m = m
-                        .item(PopupMenuItem::new("Add Return Track").on_click(
-                            move |_, _w, cx| {
+                        .item(
+                            PopupMenuItem::new("Add Return Track").on_click(move |_, _w, cx| {
                                 let _ = a_ret.update(cx, |this, cx| {
                                     this.add_track(TrackKind::Return, cx);
                                 });
-                            },
-                        ))
+                            }),
+                        )
                         .separator();
                     let m = append_track_plugin_submenus(
                         m,
@@ -1298,20 +1296,25 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                         cx,
                     );
                     if !is_master {
-                        m.separator().item(
-                            PopupMenuItem::new("Delete Return Track").on_click(
+                        m.separator()
+                            .item(PopupMenuItem::new("Delete Return Track").on_click(
                                 move |_, _w, cx| {
                                     let _ = a_del.update(cx, |this, cx| {
                                         this.delete_track(track_id, cx);
                                     });
                                 },
-                            ),
-                        )
+                            ))
                     } else {
                         m
                     }
                 })
-                .child(div().flex_none().w(px(5.0)).h_full().bg(track_rgb(track.color)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(5.0))
+                        .h_full()
+                        .bg(track_rgb(track.color)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -1392,12 +1395,10 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                                                 .inactive_bg(p.mute_off)
                                                 .width(18.0)
                                                 .height(14.0)
-                                                .on_click(cx.listener(
-                                                    move |this, _, _w, cx| {
-                                                        cx.stop_propagation();
-                                                        this.toggle_mute(track_id, cx);
-                                                    },
-                                                )),
+                                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_mute(track_id, cx);
+                                                })),
                                             )
                                             .child(
                                                 TogglePill::new(
@@ -1499,8 +1500,8 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                             }
 
                             let first_tile = (draw_start / loop_w).floor().max(0.0) as usize;
-                            let last_tile = ((draw_end / loop_w).ceil().max(1.0) as usize)
-                                .min(repeat_count);
+                            let last_tile =
+                                ((draw_end / loop_w).ceil().max(1.0) as usize).min(repeat_count);
                             for tile_idx in first_tile..last_tile {
                                 let tile_left = (tile_idx as f32) * loop_w;
                                 let tile_right = (tile_left + loop_w).min(draw_end);
@@ -1529,10 +1530,9 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                 .into_any_element()
         }
         ClipKind::Midi(midi) => {
-            let (min_p, max_p) = midi
-                .notes
-                .iter()
-                .fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+            let (min_p, max_p) = midi.notes.iter().fold((127u8, 0u8), |(lo, hi), n| {
+                (lo.min(n.pitch), hi.max(n.pitch))
+            });
             let span = (max_p.saturating_sub(min_p)).max(12) as f32;
             let usable_h = (body_h - 6.0).max(10.0);
 
@@ -1548,8 +1548,8 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                     }
                     let note_end = (note.start_beat + note.duration_beats).min(loop_beats);
                     let x = tile_left + ((note.start_beat / loop_beats) as f32) * loop_w;
-                    let w = ((((note_end - note.start_beat) / loop_beats) as f32) * loop_w)
-                        .max(3.0);
+                    let w =
+                        ((((note_end - note.start_beat) / loop_beats) as f32) * loop_w).max(3.0);
                     let norm_y = 1.0 - ((note.pitch.saturating_sub(min_p) as f32) / span);
                     let y = 2.0 + norm_y * (usable_h - 4.0);
                     note_els.push(
@@ -1935,7 +1935,12 @@ fn render_live_recording_clip(
                 });
             }
             let min_p = notes.iter().map(|n| n.pitch).min().unwrap_or(48).min(60);
-            let max_p = notes.iter().map(|n| n.pitch).max().unwrap_or(72).max(min_p + 12);
+            let max_p = notes
+                .iter()
+                .map(|n| n.pitch)
+                .max()
+                .unwrap_or(72)
+                .max(min_p + 12);
             let span = (max_p - min_p).max(1) as f32;
             canvas(
                 |_bounds, _w, _cx| {},

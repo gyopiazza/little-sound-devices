@@ -5,6 +5,7 @@
 
 pub mod badge;
 pub mod controls;
+pub mod divider;
 pub mod grid;
 pub mod input;
 pub mod menu;
@@ -16,9 +17,10 @@ pub mod waveform;
 
 pub use badge::{FormatBadge, TogglePill};
 pub use controls::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner};
+pub use divider::{PANEL_GUTTER, panel_divider_appearance};
 pub use grid::{
     FixedGrid, GridDensity, GridLineKind, GridMode, GridSelect, GridSettings, MIN_GRID_BEATS,
-    grid_label, grid_line_kind, min_length, quantize, quantize_ceil, quantize_floor,
+    grid_label, grid_line_kind, paint_timeline_grid, zebra_bar_bands, min_length, quantize, quantize_ceil, quantize_floor,
 };
 pub use input::{EditableReadout, InlineTextInput};
 pub use menu::append_plugin_submenus;

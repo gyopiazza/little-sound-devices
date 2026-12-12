@@ -5,9 +5,9 @@ mod ui;
 use std::sync::Arc;
 
 use actions::{
-    CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NewSong, OpenSettings, OpenSong,
-    PasteSelection, Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs, SplitClip, StopAndRewind,
-    NarrowGrid, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
+    CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid, NewSong,
+    OpenSettings, OpenSong, PasteSelection, Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs,
+    SplitClip, StopAndRewind, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
     setup_menus_and_keybindings,
 };
 use app::DawApp;

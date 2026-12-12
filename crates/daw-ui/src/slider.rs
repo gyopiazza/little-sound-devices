@@ -132,9 +132,7 @@ impl RenderOnce for HorizontalSlider {
             (0.0, norm)
         };
 
-        let unity_rel = self
-            .unity
-            .map(|u| ((u - self.min) / span).clamp(0.0, 1.0));
+        let unity_rel = self.unity.map(|u| ((u - self.min) / span).clamp(0.0, 1.0));
 
         let on_mouse_down = self.on_mouse_down;
         let on_double_click = self.on_double_click;

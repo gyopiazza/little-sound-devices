@@ -158,7 +158,9 @@ impl GridSettings {
     /// Effective grid division in beats at the current zoom level.
     pub fn step_beats(&self, px_per_beat: f32, beats_per_bar: u32) -> f64 {
         match self.mode {
-            GridMode::Adaptive(d) => adaptive_step(px_per_beat, beats_per_bar, d.min_px(), MIN_GRID_BEATS),
+            GridMode::Adaptive(d) => {
+                adaptive_step(px_per_beat, beats_per_bar, d.min_px(), MIN_GRID_BEATS)
+            }
             GridMode::Fixed(f) => f.beats(beats_per_bar),
         }
     }
@@ -186,9 +188,9 @@ impl GridSettings {
     /// Narrow the grid (finer density / smaller fixed division).
     pub fn narrower(self) -> Self {
         let mode = match self.mode {
-            GridMode::Adaptive(d) => {
-                GridMode::Adaptive(GridDensity::ALL[(d.index() + 1).min(GridDensity::ALL.len() - 1)])
-            }
+            GridMode::Adaptive(d) => GridMode::Adaptive(
+                GridDensity::ALL[(d.index() + 1).min(GridDensity::ALL.len() - 1)],
+            ),
             GridMode::Fixed(f) => {
                 GridMode::Fixed(FixedGrid::ALL[(f.index() + 1).min(FixedGrid::ALL.len() - 1)])
             }
@@ -199,7 +201,9 @@ impl GridSettings {
     /// Widen the grid (coarser density / larger fixed division).
     pub fn wider(self) -> Self {
         let mode = match self.mode {
-            GridMode::Adaptive(d) => GridMode::Adaptive(GridDensity::ALL[d.index().saturating_sub(1)]),
+            GridMode::Adaptive(d) => {
+                GridMode::Adaptive(GridDensity::ALL[d.index().saturating_sub(1)])
+            }
             GridMode::Fixed(f) => GridMode::Fixed(FixedGrid::ALL[f.index().saturating_sub(1)]),
         };
         Self { mode, ..self }
@@ -253,7 +257,11 @@ pub fn grid_label(step_beats: f64, beats_per_bar: u32) -> String {
         let bars = step_beats / bar;
         if (bars - bars.round()).abs() < 1e-6 {
             let n = bars.round() as u64;
-            return if n == 1 { "1 Bar".into() } else { format!("{n} Bars") };
+            return if n == 1 {
+                "1 Bar".into()
+            } else {
+                format!("{n} Bars")
+            };
         }
     }
     let denom = 4.0 / step_beats.max(1e-9);
@@ -264,6 +272,86 @@ pub fn grid_label(step_beats: f64, beats_per_bar: u32) -> String {
         return format!("{}/4", step_beats.round() as u64);
     }
     format!("{step_beats:.3}b")
+}
+
+/// Minimum on-screen width of one zebra band; at tighter zooms bands span
+/// 2, 4, 8… bars so the alternation never turns into flicker.
+const MIN_ZEBRA_BAND_PX: f32 = 24.0;
+
+/// Visible shaded (odd) bands of an alternating "zebra" bar background, as
+/// `(x, width)` in view-local pixels. A band is one bar, widened to a
+/// power-of-two number of bars when bars are narrower than 24px.
+pub fn zebra_bar_bands(
+    px_per_beat: f32,
+    beats_per_bar: u32,
+    scroll_x: f32,
+    view_w: f32,
+) -> impl Iterator<Item = (f32, f32)> {
+    let bar_px = px_per_beat.max(1e-3) * beats_per_bar.max(1) as f32;
+    let mut band_px = bar_px;
+    while band_px < MIN_ZEBRA_BAND_PX {
+        band_px *= 2.0;
+    }
+    let first = (scroll_x.max(0.0) / band_px).floor() as usize;
+    let last = ((scroll_x + view_w) / band_px).ceil().max(0.0) as usize;
+    (first..=last)
+        .filter(|i| i % 2 == 1)
+        .map(move |i| (i as f32 * band_px - scroll_x, band_px))
+        .filter(move |&(x, w)| x + w > 0.0 && x < view_w)
+}
+
+/// Shared timeline background painter: optional base fill, zebra bar columns
+/// ([`zebra_bar_bands`] + `palette.bar_shade`), then bar/beat/sub grid lines.
+///
+/// Every timeline (arrangement lanes, audio detail, piano roll) paints through
+/// this so the columns and lines look identical everywhere. `bounds` is the
+/// timeline area; `scroll_x` is the view's horizontal scroll in pixels and
+/// `line_step_beats` the effective grid-line spacing.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_timeline_grid(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    base: Option<Rgba>,
+    px_per_beat: f32,
+    beats_per_bar: u32,
+    scroll_x: f32,
+    line_step_beats: f64,
+    palette: &StudioPalette,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if let Some(base) = base {
+        window.paint_quad(fill(bounds, base));
+    }
+    let shade = rgba(palette.bar_shade);
+    for (bx, bw) in zebra_bar_bands(px_per_beat, beats_per_bar, scroll_x, w) {
+        let l = bx.max(0.0);
+        let r = (bx + bw).min(w);
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox + l), px(oy)), size(px(r - l), px(h))),
+            shade,
+        ));
+    }
+    let ppb = px_per_beat.max(1e-3) as f64;
+    let step = line_step_beats.max(MIN_GRID_BEATS);
+    let first = ((scroll_x.max(0.0) as f64 / ppb) / step).floor() as usize;
+    let last = (((scroll_x + w) as f64 / ppb) / step).ceil() as usize;
+    for idx in first..=last.min(first + 4096) {
+        let beat = idx as f64 * step;
+        let gx = (beat * ppb) as f32 - scroll_x;
+        if gx < 0.0 || gx > w {
+            continue;
+        }
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox + gx), px(oy)), size(px(1.0), px(h))),
+            palette.grid_line(grid_line_kind(beat, beats_per_bar)),
+        ));
+    }
 }
 
 /// Visual weight of a grid line at `beat`.
@@ -292,19 +380,31 @@ pub fn grid_line_kind(beat: f64, beats_per_bar: u32) -> GridLineKind {
 /// Round `value` to the nearest multiple of `snap` (identity when `snap <= 0`).
 #[inline]
 pub fn quantize(value: f64, snap: f64) -> f64 {
-    if snap > 0.0 { (value / snap).round() * snap } else { value }
+    if snap > 0.0 {
+        (value / snap).round() * snap
+    } else {
+        value
+    }
 }
 
 /// Round `value` up to the next multiple of `snap` (identity when `snap <= 0`).
 #[inline]
 pub fn quantize_ceil(value: f64, snap: f64) -> f64 {
-    if snap > 0.0 { (value / snap - 1e-9).ceil() * snap } else { value }
+    if snap > 0.0 {
+        (value / snap - 1e-9).ceil() * snap
+    } else {
+        value
+    }
 }
 
 /// Round `value` down to a multiple of `snap` (identity when `snap <= 0`).
 #[inline]
 pub fn quantize_floor(value: f64, snap: f64) -> f64 {
-    if snap > 0.0 { (value / snap + 1e-9).floor() * snap } else { value }
+    if snap > 0.0 {
+        (value / snap + 1e-9).floor() * snap
+    } else {
+        value
+    }
 }
 
 /// Minimum edit length: one snap step, or a `1/64` note when snapping is off.
@@ -358,7 +458,10 @@ impl GridSelect {
         self
     }
 
-    pub fn on_change(mut self, handler: impl Fn(GridSettings, &mut Window, &mut App) + 'static) -> Self {
+    pub fn on_change(
+        mut self,
+        handler: impl Fn(GridSettings, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.on_change = Some(Rc::new(handler));
         self
     }
@@ -469,7 +572,13 @@ mod tests {
     #[test]
     fn density_changes_step() {
         let ppb = 36.0;
-        let step = |d| GridSettings { mode: GridMode::Adaptive(d), snap: true }.step_beats(ppb, 4);
+        let step = |d| {
+            GridSettings {
+                mode: GridMode::Adaptive(d),
+                snap: true,
+            }
+            .step_beats(ppb, 4)
+        };
         assert_eq!(step(GridDensity::Narrowest), 0.25);
         assert_eq!(step(GridDensity::Narrow), 0.5);
         assert_eq!(step(GridDensity::Medium), 1.0);
@@ -479,7 +588,10 @@ mod tests {
 
     #[test]
     fn odd_meters_skip_half_note_and_use_bars() {
-        let g = GridSettings { mode: GridMode::Adaptive(GridDensity::Medium), snap: true };
+        let g = GridSettings {
+            mode: GridMode::Adaptive(GridDensity::Medium),
+            snap: true,
+        };
         // 3/4 at 12 px/beat: 1/4 = 12px < 32 -> 1 bar (3 beats, 36px)
         assert_eq!(g.step_beats(12.0, 3), 3.0);
         assert_eq!(grid_label(3.0, 3), "1 Bar");
@@ -487,13 +599,23 @@ mod tests {
 
     #[test]
     fn fixed_grid_is_zoom_independent_but_draws_coarser_when_dense() {
-        let g = GridSettings { mode: GridMode::Fixed(FixedGrid::ThirtySecond), snap: true };
+        let g = GridSettings {
+            mode: GridMode::Fixed(FixedGrid::ThirtySecond),
+            snap: true,
+        };
         assert_eq!(g.step_beats(8.0, 4), 0.125);
         assert_eq!(g.step_beats(400.0, 4), 0.125);
         // 0.125 * 8 = 1px -> drawn at 1 beat (8px >= 6px)
         assert_eq!(g.line_step_beats(8.0, 4), 1.0);
         assert_eq!(g.line_step_beats(400.0, 4), 0.125);
-        assert_eq!(GridSettings { mode: GridMode::Fixed(FixedGrid::Bars2), snap: true }.step_beats(10.0, 4), 8.0);
+        assert_eq!(
+            GridSettings {
+                mode: GridMode::Fixed(FixedGrid::Bars2),
+                snap: true
+            }
+            .step_beats(10.0, 4),
+            8.0
+        );
     }
 
     #[test]
@@ -509,10 +631,22 @@ mod tests {
     #[test]
     fn narrower_wider_clamp() {
         let g = GridSettings::default();
-        assert_eq!(g.narrower().mode, GridMode::Adaptive(GridDensity::Narrowest));
-        assert_eq!(g.narrower().narrower().mode, GridMode::Adaptive(GridDensity::Narrowest));
-        assert_eq!(g.wider().wider().wider().wider().mode, GridMode::Adaptive(GridDensity::Widest));
-        let f = GridSettings { mode: GridMode::Fixed(FixedGrid::Bars8), snap: true };
+        assert_eq!(
+            g.narrower().mode,
+            GridMode::Adaptive(GridDensity::Narrowest)
+        );
+        assert_eq!(
+            g.narrower().narrower().mode,
+            GridMode::Adaptive(GridDensity::Narrowest)
+        );
+        assert_eq!(
+            g.wider().wider().wider().wider().mode,
+            GridMode::Adaptive(GridDensity::Widest)
+        );
+        let f = GridSettings {
+            mode: GridMode::Fixed(FixedGrid::Bars8),
+            snap: true,
+        };
         assert_eq!(f.wider().mode, GridMode::Fixed(FixedGrid::Bars8));
         assert_eq!(f.narrower().mode, GridMode::Fixed(FixedGrid::Bars4));
     }
@@ -536,6 +670,19 @@ mod tests {
         assert_eq!(min_length(0.0), MIN_GRID_BEATS);
         assert_eq!(grid_line_kind(4.0, 4), GridLineKind::Bar);
         assert_eq!(grid_line_kind(3.0, 4), GridLineKind::Beat);
+    }
+
+    #[test]
+    fn zebra_bands_alternate_bars_and_widen_when_dense() {
+        // 4/4 at 10 px/beat: 40px bars, odd bars shaded.
+        let bands: Vec<_> = super::zebra_bar_bands(10.0, 4, 0.0, 200.0).collect();
+        assert_eq!(bands, vec![(40.0, 40.0), (120.0, 40.0)]);
+        // 4/4 at 2 px/beat: 8px bars -> 32px (4-bar) bands.
+        let bands: Vec<_> = super::zebra_bar_bands(2.0, 4, 0.0, 100.0).collect();
+        assert_eq!(bands, vec![(32.0, 32.0), (96.0, 32.0)]);
+        // Scrolled: positions are view-local.
+        let bands: Vec<_> = super::zebra_bar_bands(10.0, 4, 50.0, 100.0).collect();
+        assert_eq!(bands, vec![(-10.0, 40.0), (70.0, 40.0)]);
         assert_eq!(grid_line_kind(3.5, 4), GridLineKind::Sub);
     }
 }

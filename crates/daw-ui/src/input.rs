@@ -276,7 +276,9 @@ impl RenderOnce for EditableReadout {
             .h(px(self.height))
             .rounded(px(3.0))
             .when_some(self.bg_color, |el, bg| el.bg(rgb(bg)))
-            .when_some(self.border_color, |el, b| el.border_1().border_color(rgb(b)))
+            .when_some(self.border_color, |el, b| {
+                el.border_1().border_color(rgb(b))
+            })
             .flex()
             .items_center()
             .justify_center()

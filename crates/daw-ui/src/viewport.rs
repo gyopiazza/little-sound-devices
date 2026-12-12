@@ -342,7 +342,9 @@ impl PlayheadClock {
             return pos;
         }
 
-        let dt = now.saturating_duration_since(self.anchor_time).as_secs_f64();
+        let dt = now
+            .saturating_duration_since(self.anchor_time)
+            .as_secs_f64();
         let extrapolated = self.anchor_samples + dt * sr;
 
         // While a seek command is in flight to the audio thread, ignore stale

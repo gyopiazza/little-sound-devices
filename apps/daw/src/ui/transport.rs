@@ -116,40 +116,36 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                                 })),
                         )
                         .child(
-                            EditableReadout::new("bpm-readout", format!("{bpm:.1} BPM"), 82.0, 24.0)
-                                .font_size(11.5)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.accent)
-                                .boxed(p.bg_panel, p.border)
-                                .draggable_vertical()
-                                .editing(bpm_input)
-                                .on_mouse_down(cx.listener(
-                                    move |this, ev: &MouseDownEvent, _w, cx| {
-                                        cx.stop_propagation();
-                                        this.begin_drag_undo(
-                                            "Change BPM",
-                                            daw_core::FocusTarget::Global,
-                                        );
-                                        this.drag_state = Some(DragState::Bpm {
-                                            start_bpm: bpm,
-                                            start_y: ev.position.y,
-                                        });
-                                    },
-                                ))
-                                .on_double_click(cx.listener(
-                                    |this, _ev: &MouseDownEvent, window, cx| {
-                                        this.begin_edit_transport(
-                                            TransportEditField::Bpm,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .on_escape(move |window, cx| {
-                                    let _ = app_weak_bpm.update(cx, |this, cx| {
-                                        this.cancel_edit_transport(window, cx);
-                                    });
-                                }),
+                            EditableReadout::new(
+                                "bpm-readout",
+                                format!("{bpm:.1} BPM"),
+                                82.0,
+                                24.0,
+                            )
+                            .font_size(11.5)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.accent)
+                            .boxed(p.bg_panel, p.border)
+                            .draggable_vertical()
+                            .editing(bpm_input)
+                            .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.begin_drag_undo("Change BPM", daw_core::FocusTarget::Global);
+                                this.drag_state = Some(DragState::Bpm {
+                                    start_bpm: bpm,
+                                    start_y: ev.position.y,
+                                });
+                            }))
+                            .on_double_click(cx.listener(
+                                |this, _ev: &MouseDownEvent, window, cx| {
+                                    this.begin_edit_transport(TransportEditField::Bpm, window, cx);
+                                },
+                            ))
+                            .on_escape(move |window, cx| {
+                                let _ = app_weak_bpm.update(cx, |this, cx| {
+                                    this.cancel_edit_transport(window, cx);
+                                });
+                            }),
                         )
                         .child(
                             TogglePill::new("btn-bpm-inc", "+", false)
@@ -197,15 +193,9 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
                         .editing(time_input)
-                        .on_double_click(cx.listener(
-                            |this, _ev: &MouseDownEvent, window, cx| {
-                                this.begin_edit_transport(
-                                    TransportEditField::TimePosition,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        ))
+                        .on_double_click(cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                            this.begin_edit_transport(TransportEditField::TimePosition, window, cx);
+                        }))
                         .on_escape(move |window, cx| {
                             let _ = app_weak_time.update(cx, |this, cx| {
                                 this.cancel_edit_transport(window, cx);
@@ -219,15 +209,9 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.accent)
                         .editing(bars_input)
-                        .on_double_click(cx.listener(
-                            |this, _ev: &MouseDownEvent, window, cx| {
-                                this.begin_edit_transport(
-                                    TransportEditField::BarsPosition,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        ))
+                        .on_double_click(cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                            this.begin_edit_transport(TransportEditField::BarsPosition, window, cx);
+                        }))
                         .on_escape(move |window, cx| {
                             let _ = app_weak_bars.update(cx, |this, cx| {
                                 this.cancel_edit_transport(window, cx);

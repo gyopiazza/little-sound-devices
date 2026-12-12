@@ -48,11 +48,11 @@ where
                 } else {
                     format!("{} — {}", desc.name, desc.vendor)
                 };
-                sub = sub.item(PopupMenuItem::new(item_label).on_click(
-                    move |_ev, window, cx| {
+                sub = sub.item(
+                    PopupMenuItem::new(item_label).on_click(move |_ev, window, cx| {
                         on_select(desc_clone.clone(), window, cx);
-                    },
-                ));
+                    }),
+                );
             }
             sub
         });

@@ -98,7 +98,8 @@ impl WaveformTileCache {
             if pt0 < buf_dur {
                 let pf0 = (pt0 * sr).floor() as usize;
                 if pf0 < total_frames {
-                    let pf1 = ((pt1.min(buf_dur) * sr).ceil() as usize).clamp(pf0 + 1, total_frames);
+                    let pf1 =
+                        ((pt1.min(buf_dur) * sr).ceil() as usize).clamp(pf0 + 1, total_frames);
                     let (mn, mx) = buffer.query_min_max(pf0, pf1);
                     Some((mn.clamp(-1.0, 1.0), mx.clamp(-1.0, 1.0)))
                 } else {
@@ -354,7 +355,10 @@ fn paint_waveform_vector_envelope(
     if cols.len() < 2 {
         if let Some(&(cx, top_y, bot_y)) = cols.first() {
             window.paint_quad(fill(
-                Bounds::new(point(px(cx - 0.5), px(top_y)), size(px(1.0), px(bot_y - top_y))),
+                Bounds::new(
+                    point(px(cx - 0.5), px(top_y)),
+                    size(px(1.0), px(bot_y - top_y)),
+                ),
                 color,
             ));
         }
@@ -437,7 +441,10 @@ fn paint_waveform_samples(
 
             if draw_dots && lx >= draw_x0 && lx <= draw_x1 {
                 window.paint_quad(fill(
-                    Bounds::new(point(px(ox + lx - 1.5), px(sy - 1.5)), size(px(3.0), px(3.0))),
+                    Bounds::new(
+                        point(px(ox + lx - 1.5), px(sy - 1.5)),
+                        size(px(3.0), px(3.0)),
+                    ),
                     color,
                 ));
             }
@@ -496,7 +503,10 @@ mod tests {
 
         let t1 = cache.get_or_build(&buf, 128.0, 0);
         let t2 = cache.get_or_build(&buf, 128.0, 0);
-        assert!(Arc::ptr_eq(&t1, &t2), "identical tile lookup must reuse cached Arc");
+        assert!(
+            Arc::ptr_eq(&t1, &t2),
+            "identical tile lookup must reuse cached Arc"
+        );
         assert_eq!(t1.len(), TILE_COLS);
         assert!((t1[0].1 - 0.5).abs() < 1e-5);
 

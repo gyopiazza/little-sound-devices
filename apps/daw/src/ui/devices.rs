@@ -73,13 +73,13 @@ pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
         .context_menu(move |menu, window, cx| {
             let app_rescan = app_weak.clone();
             let menu = menu
-                .item(PopupMenuItem::new("Rescan Plugins").on_click(
-                    move |_, _w, cx| {
+                .item(
+                    PopupMenuItem::new("Rescan Plugins").on_click(move |_, _w, cx| {
                         let _ = app_rescan.update(cx, |this, cx| {
                             this.rescan_plugins(cx);
                         });
-                    },
-                ))
+                    }),
+                )
                 .separator();
             append_track_plugin_submenus(menu, selected_id, &plugins, app_weak.clone(), window, cx)
         })
@@ -222,9 +222,11 @@ fn render_device_card<H: PluginHost + Send + Sync + 'static>(
                             .active_bg(p.accent)
                             .inactive_bg(p.mute_off)
                             .height(15.0)
-                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                this.toggle_device_bypass(track_id, device_id, cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _w, cx| {
+                                    this.toggle_device_bypass(track_id, device_id, cx);
+                                },
+                            )),
                         )
                         .child(FormatBadge::new(slot.format)),
                 )
@@ -270,18 +272,15 @@ fn render_device_card<H: PluginHost + Send + Sync + 'static>(
         )
         // Footer: Open UI button
         .child(
-            div()
-                .px(px(8.0))
-                .pb(px(6.0))
-                .child(
-                    Button::new(("dev-open-ui", device_id.0))
-                        .secondary()
-                        .xsmall()
-                        .w_full()
-                        .label("Open UI")
-                        .on_click(cx.listener(move |this, _, _w, cx| {
-                            this.open_device_editor(track_id, device_id, cx);
-                        })),
-                ),
+            div().px(px(8.0)).pb(px(6.0)).child(
+                Button::new(("dev-open-ui", device_id.0))
+                    .secondary()
+                    .xsmall()
+                    .w_full()
+                    .label("Open UI")
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.open_device_editor(track_id, device_id, cx);
+                    })),
+            ),
         )
 }

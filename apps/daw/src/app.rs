@@ -14,19 +14,20 @@ use daw_core::{
     AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
     ClipKind, DawSettings, DeviceId, EngineCommand, FocusTarget, MeterLevel, MeterSnapshot,
     MidiClip, MidiEventKind, MidiNote, MonitorMode, PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION,
-    PluginDescriptor, PluginHost, PluginInstance as _, Project, ProjectFile,
-    STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES, TrackId, TrackKind, TrackRouting,
-    TransportSnapshot, UndoHistory, beats_to_samples, default_plugin_scan_config,
-    format_bars_beats, format_mm_ss_mmm, is_plugin_path, latency_ms, nudge_beat_snapped,
-    parse_bars_beats, parse_mm_ss_mmm, samples_to_beats,
+    PluginDescriptor, PluginHost, PluginInstance as _, Project, ProjectFile, STANDARD_BUFFER_SIZES,
+    STANDARD_SAMPLE_RATES, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
+    beats_to_samples, default_plugin_scan_config, format_bars_beats, format_mm_ss_mmm,
+    is_plugin_path, latency_ms, nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm,
+    samples_to_beats,
 };
 use daw_engine::{
     AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file, write_wav_f32,
 };
 use daw_host::SpacebarMonitor;
 use daw_ui::{
-    GridSettings, PanSession, PlayheadClock, ScrollResult, StudioPalette, TimelineViewport,
-    edge_autoscroll_velocity, is_primary_mod, min_length, quantize, quantize_ceil,
+    GridSettings, PANEL_GUTTER, PanSession, PlayheadClock, ScrollResult, StudioPalette,
+    TimelineViewport, edge_autoscroll_velocity, is_primary_mod, min_length,
+    panel_divider_appearance, quantize, quantize_ceil,
 };
 use gpui_kit::{
     component::{
@@ -291,9 +292,7 @@ impl ActiveMidiRecording {
     pub fn push_event(&mut self, event: MidiEventKind, rel_beat: f64) {
         let rel = rel_beat.max(0.0);
         match event {
-            MidiEventKind::NoteOn {
-                note, velocity, ..
-            } if velocity > 0 => {
+            MidiEventKind::NoteOn { note, velocity, .. } if velocity > 0 => {
                 // Close any already-open note of the same pitch first.
                 if let Some(pos) = self.open_notes.iter().position(|&(p, _, _)| p == note) {
                     let (pitch, vel, start_b) = self.open_notes.remove(pos);
@@ -673,7 +672,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let sub_out = cx.subscribe_in(
             &output_device_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<String>>>>, _w, cx| {
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<String>>>>,
+             _w,
+             cx| {
                 if let SelectEvent::Confirm(Some(dev)) = ev {
                     this.set_audio_device(dev.clone(), cx);
                     this.audio_selects_dirty = true;
@@ -683,7 +686,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let sub_in = cx.subscribe_in(
             &input_device_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<String>>>>, _w, cx| {
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<String>>>>,
+             _w,
+             cx| {
                 if let SelectEvent::Confirm(Some(dev)) = ev {
                     this.set_audio_input_device(dev.clone(), cx);
                     this.audio_selects_dirty = true;
@@ -789,10 +796,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 if last_path.exists() {
                     if let Ok(pf) = ProjectFile::load_from_path(&last_path) {
                         let loaded_proj = pf.into_project(load_audio_file);
-                        app.apply_restored_project(
-                            loaded_proj.project,
-                            &loaded_proj.device_states,
-                        );
+                        app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
                         app.project_path = Some(last_path);
                         app.history.clear();
                         app.arrangement_view.scroll_x = 0.0;
@@ -1081,7 +1085,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         let row_top = (idx as f32) * TRACK_ROW_H;
         let row_bottom = row_top + TRACK_ROW_H;
-        let view_h = f32::from(self.arrangement_tracks_bounds.get().size.height).max(TRACK_ROW_H * 2.0);
+        let view_h =
+            f32::from(self.arrangement_tracks_bounds.get().size.height).max(TRACK_ROW_H * 2.0);
         // GPUI ScrollHandle offset.y is <= 0.0 (negative when scrolled down).
         let current_top = -f32::from(self.arrangement_view.vscroll.offset().y);
         let current_bottom = current_top + view_h;
@@ -1116,7 +1121,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let current_top = -f32::from(self.detail_view.vscroll.offset().y);
         let current_bottom = current_top + view_h;
 
-        if force_center || row_top < current_top + PIANO_ROW_H || row_bottom > current_bottom - PIANO_ROW_H {
+        if force_center
+            || row_top < current_top + PIANO_ROW_H
+            || row_bottom > current_bottom - PIANO_ROW_H
+        {
             let target_y = (row_top - (view_h - PIANO_ROW_H) * 0.5).max(0.0);
             self.detail_view
                 .vscroll
@@ -1139,8 +1147,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         let strip_w = 83.0f32;
         let target_x = ((idx as f32) * strip_w - strip_w).max(0.0);
-        self.mixer_hscroll
-            .set_offset(point(px(-target_x), px(0.0)));
+        self.mixer_hscroll.set_offset(point(px(-target_x), px(0.0)));
     }
 
     // -------------------------------------------------------------------------
@@ -1183,14 +1190,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.pending_unsaved_action = Some(PendingUnsavedAction::Quit);
             self.sync_window_title(window);
 
-        if let Some((track_id, location)) = self.pending_rename.take() {
-            self.begin_rename_track(track_id, location, window, cx);
-        }
+            if let Some((track_id, location)) = self.pending_rename.take() {
+                self.begin_rename_track(track_id, location, window, cx);
+            }
 
-        if self.settings_open && self.settings_tab == SettingsTab::Audio && self.audio_selects_dirty
-        {
-            self.sync_audio_selects(window, cx);
-        }
+            if self.settings_open
+                && self.settings_tab == SettingsTab::Audio
+                && self.audio_selects_dirty
+            {
+                self.sync_audio_selects(window, cx);
+            }
             cx.notify();
             false
         }
@@ -1826,11 +1835,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         match track.kind {
             TrackKind::Audio => {
-                let receives_track_audio_out = project
-                    .tracks
-                    .iter()
-                    .any(|t| t.id != track.id && t.routing.audio_out == AudioOutputDest::Track(track.id));
-                if track.routing.audio_in == AudioInputSource::NoInput && !receives_track_audio_out {
+                let receives_track_audio_out = project.tracks.iter().any(|t| {
+                    t.id != track.id && t.routing.audio_out == AudioOutputDest::Track(track.id)
+                });
+                if track.routing.audio_in == AudioInputSource::NoInput && !receives_track_audio_out
+                {
                     None
                 } else {
                     Some(ActiveTrackRecording::Audio(ActiveAudioRecording::new(
@@ -1842,8 +1851,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
             }
             TrackKind::Midi => Some(ActiveTrackRecording::Midi(ActiveMidiRecording::new(
-                track.id,
-                start_beat,
+                track.id, start_beat,
             ))),
             TrackKind::Return | TrackKind::Master => None,
         }
@@ -1959,14 +1967,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .map(|t| t.name.clone())
                     .unwrap_or_else(|| "Audio".to_string());
                 let wav_path = self.recording_wav_path(&track_name, take_index);
-                let saved_path = match write_wav_f32(&wav_path, rec.sample_rate, &rec.left, &rec.right)
-                {
-                    Ok(()) => Some(wav_path),
-                    Err(err) => {
-                        eprintln!("[daw] warning: failed to save recorded wav: {err}");
-                        None
-                    }
-                };
+                let saved_path =
+                    match write_wav_f32(&wav_path, rec.sample_rate, &rec.left, &rec.right) {
+                        Ok(()) => Some(wav_path),
+                        Err(err) => {
+                            eprintln!("[daw] warning: failed to save recorded wav: {err}");
+                            None
+                        }
+                    };
                 let duration_secs = rec.left.len() as f64 / rec.sample_rate.max(1) as f64;
                 let length_beats = (duration_secs * bpm / 60.0).max(0.05);
                 let file_name = saved_path
@@ -1998,7 +2006,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let track_id = rec.track_id;
                 let start_beat = rec.start_beat;
                 let length_beats = (end_beat - start_beat).max(0.0);
-                if length_beats < 0.05 && rec.completed_notes.is_empty() && rec.open_notes.is_empty()
+                if length_beats < 0.05
+                    && rec.completed_notes.is_empty()
+                    && rec.open_notes.is_empty()
                 {
                     return None;
                 }
@@ -2565,8 +2575,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         } else {
             0.0
         };
-        let needs_y =
-            (vy < 0.0 && cur_scroll_y > 0.0) || (vy > 0.0 && cur_scroll_y < max_scroll_y);
+        let needs_y = (vy < 0.0 && cur_scroll_y > 0.0) || (vy > 0.0 && cur_scroll_y < max_scroll_y);
 
         if !(needs_x || needs_y) {
             self.last_drag_autoscroll = Instant::now();
@@ -2825,7 +2834,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return;
         }
         let orig_offset_secs = audio.offset_secs.clamp(0.0, buf_dur);
-        let region_dur_secs = (clip.loop_length_beats * 60.0 / bpm).clamp(0.0, buf_dur - orig_offset_secs);
+        let region_dur_secs =
+            (clip.loop_length_beats * 60.0 / bpm).clamp(0.0, buf_dur - orig_offset_secs);
         let orig_end_secs = (orig_offset_secs + region_dur_secs).clamp(orig_offset_secs, buf_dur);
         let sync_clip_length = (clip.length_beats - clip.loop_length_beats).abs() < 1e-2;
         let start_beat = clip.start_beat;
@@ -2882,7 +2892,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.sync_detail_zoom_limits();
         }
         let anchor_beat = self.selection_anchor_beat(panel);
-        let changed = self.viewport_mut(panel).zoom_around_beat(factor, anchor_beat);
+        let changed = self
+            .viewport_mut(panel)
+            .zoom_around_beat(factor, anchor_beat);
         if changed {
             cx.notify();
         }
@@ -2905,10 +2917,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .selected_clip
                 .and_then(|(tid, cid)| self.project.clip(tid, cid))
                 .and_then(|clip| {
-                    if let (ClipKind::Midi(midi), Some(&idx)) = (
-                        &clip.kind,
-                        self.selected_note_indices.iter().next(),
-                    ) {
+                    if let (ClipKind::Midi(midi), Some(&idx)) =
+                        (&clip.kind, self.selected_note_indices.iter().next())
+                    {
                         if let Some(note) = midi.notes.get(idx) {
                             return Some((note.start_beat + note.duration_beats * 0.5) as f32);
                         }
@@ -2990,8 +3001,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     /// Effective Arrangement grid division (beats) at the current zoom level.
     pub fn arrangement_grid_step(&self) -> f64 {
-        self.arrangement_grid
-            .step_beats(self.arrangement_view.px_per_beat, self.project.beats_per_bar)
+        self.arrangement_grid.step_beats(
+            self.arrangement_view.px_per_beat,
+            self.project.beats_per_bar,
+        )
     }
 
     /// Arrangement snap step in beats (`0.0` when snapping is off or inverted by the modifier).
@@ -3291,35 +3304,34 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return;
         }
         let before = self.project.clone();
-        let joined: Option<(TrackId, ClipId, f64)> = if let Some(sel) =
-            self.time_selection.filter(|s| s.is_range())
-        {
-            self.project
-                .join_clips_in_range(sel.track_id, sel.start(), sel.end())
-                .map(|cid| (sel.track_id, cid, sel.start()))
-        } else if self.selected_clips.len() >= 2 {
-            // Group selected clips by track_id and join each track that has >= 2 selected clips.
-            let mut by_track: HashMap<TrackId, Vec<ClipId>> = HashMap::new();
-            for &(tid, cid) in &self.selected_clips {
-                by_track.entry(tid).or_default().push(cid);
-            }
-            let mut last = None;
-            for (tid, cids) in by_track {
-                if cids.len() >= 2 {
-                    if let Some(cid) = self.project.join_selected_clips(tid, &cids) {
-                        let start = self
-                            .project
-                            .clip(tid, cid)
-                            .map(|c| c.start_beat)
-                            .unwrap_or(0.0);
-                        last = Some((tid, cid, start));
+        let joined: Option<(TrackId, ClipId, f64)> =
+            if let Some(sel) = self.time_selection.filter(|s| s.is_range()) {
+                self.project
+                    .join_clips_in_range(sel.track_id, sel.start(), sel.end())
+                    .map(|cid| (sel.track_id, cid, sel.start()))
+            } else if self.selected_clips.len() >= 2 {
+                // Group selected clips by track_id and join each track that has >= 2 selected clips.
+                let mut by_track: HashMap<TrackId, Vec<ClipId>> = HashMap::new();
+                for &(tid, cid) in &self.selected_clips {
+                    by_track.entry(tid).or_default().push(cid);
+                }
+                let mut last = None;
+                for (tid, cids) in by_track {
+                    if cids.len() >= 2 {
+                        if let Some(cid) = self.project.join_selected_clips(tid, &cids) {
+                            let start = self
+                                .project
+                                .clip(tid, cid)
+                                .map(|c| c.start_beat)
+                                .unwrap_or(0.0);
+                            last = Some((tid, cid, start));
+                        }
                     }
                 }
-            }
-            last
-        } else {
-            None
-        };
+                last
+            } else {
+                None
+            };
 
         if let Some((track_id, new_cid, start_beat)) = joined {
             self.selected_clips.clear();
@@ -3482,7 +3494,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         .clip(track_id, clip_id)
                         .and_then(|c| {
                             if let ClipKind::Midi(m) = &c.kind {
-                                added_indices.first().and_then(|&i| m.notes.get(i)).map(|n| n.pitch)
+                                added_indices
+                                    .first()
+                                    .and_then(|&i| m.notes.get(i))
+                                    .map(|n| n.pitch)
                             } else {
                                 None
                             }
@@ -3540,8 +3555,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
                 let before = self.project.clone();
                 // Clear/trim any existing clips in the pasted region so clips never overlap.
-                self.project
-                    .delete_track_range(target_track, target_beat, target_beat + length_beats);
+                self.project.delete_track_range(
+                    target_track,
+                    target_beat,
+                    target_beat + length_beats,
+                );
 
                 let mut pasted_ids = Vec::new();
                 for src in clips {
@@ -3566,8 +3584,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         self.selected_clips.insert((target_track, cid));
                     }
                     self.project.selected_clip = Some((target_track, first_cid));
-                    self.time_selection =
-                        Some(TimeSelection::point(target_track, target_beat + length_beats));
+                    self.time_selection = Some(TimeSelection::point(
+                        target_track,
+                        target_beat + length_beats,
+                    ));
                     self.selected_note_indices.clear();
                     self.record_undo(
                         "Paste Clip",
@@ -3752,13 +3772,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let mut created: Vec<(TrackId, ClipId, f64)> = Vec::with_capacity(sources.len());
         for (tid, src) in sources {
             let new_start = src.start_beat + span;
-            if let Some(new_cid) = self.project.add_clip(
-                tid,
-                src.name,
-                new_start,
-                src.length_beats,
-                src.kind,
-            ) {
+            if let Some(new_cid) =
+                self.project
+                    .add_clip(tid, src.name, new_start, src.length_beats, src.kind)
+            {
                 if let Some(c) = self.project.clip_mut(tid, new_cid) {
                     c.loop_length_beats = src.loop_length_beats;
                     c.color = src.color;
@@ -3920,8 +3937,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
 
         let applied_pitch = if delta_pitch != 0 {
-            let min_p = origs.iter().map(|(_, n)| n.pitch as i32).min().unwrap_or(60);
-            let max_p = origs.iter().map(|(_, n)| n.pitch as i32).max().unwrap_or(60);
+            let min_p = origs
+                .iter()
+                .map(|(_, n)| n.pitch as i32)
+                .min()
+                .unwrap_or(60);
+            let max_p = origs
+                .iter()
+                .map(|(_, n)| n.pitch as i32)
+                .max()
+                .unwrap_or(60);
             if delta_pitch > 0 {
                 delta_pitch.min((MAX_PITCH as i32) - max_p).max(0)
             } else {
@@ -3940,8 +3965,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let affected_indices: Vec<usize> = origs.iter().map(|&(i, _)| i).collect();
         let mut updated = false;
         for &(idx, orig) in &origs {
-            let new_pitch = (orig.pitch as i32 + applied_pitch)
-                .clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
+            let new_pitch =
+                (orig.pitch as i32 + applied_pitch).clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
             let new_start = (orig.start_beat + applied_beats).max(0.0);
             if self.project.update_midi_note(
                 track_id,
@@ -4081,7 +4106,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     /// division when snapping is off.
     fn detail_default_note_len(&self) -> f64 {
         let snap = self.detail_snap_beats();
-        if snap > 0.0 { snap } else { self.detail_grid_step() }
+        if snap > 0.0 {
+            snap
+        } else {
+            self.detail_grid_step()
+        }
     }
 
     /// Begin drawing a new MIDI note at `(pitch, start_beat)` and stretching its duration as the user drags.
@@ -4204,12 +4233,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let center_pitch = if midi.notes.is_empty() {
             64u8 // E4
         } else {
-            let (lo, hi) = midi
-                .notes
-                .iter()
-                .fold((MAX_PITCH, MIN_PITCH), |(a, b), n| {
-                    (a.min(n.pitch), b.max(n.pitch))
-                });
+            let (lo, hi) = midi.notes.iter().fold((MAX_PITCH, MIN_PITCH), |(a, b), n| {
+                (a.min(n.pitch), b.max(n.pitch))
+            });
             ((lo as u16 + hi as u16) / 2) as u8
         };
         let row = (MAX_PITCH.saturating_sub(center_pitch)) as f32;
@@ -4564,12 +4590,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    fn apply_track_rename(
-        &mut self,
-        track_id: TrackId,
-        new_name: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_track_rename(&mut self, track_id: TrackId, new_name: String, cx: &mut Context<Self>) {
         let before = self.project.clone();
         if self.project.rename_track(track_id, new_name) {
             let focus = FocusTarget::Track { track_id };
@@ -4822,8 +4843,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let sr = self.transport.sample_rate.max(1);
             let bpm = self.project.bpm.max(1.0);
             let now_sample = self.transport.sample_position;
-            let now_beat = samples_to_beats(now_sample, sr as f64, bpm)
-                .max(self.current_playhead_beat());
+            let now_beat =
+                samples_to_beats(now_sample, sr as f64, bpm).max(self.current_playhead_beat());
 
             let mut punched_out = Vec::new();
             if let Some(ref mut session) = self.recording {
@@ -4835,9 +4856,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         }
                     } else if !session.tracks.contains_key(&tid) {
                         if let Some(track) = self.project.track(tid) {
-                            if let Some(take) =
-                                Self::start_track_take(&self.project, track, now_sample, now_beat, sr)
-                            {
+                            if let Some(take) = Self::start_track_take(
+                                &self.project,
+                                track,
+                                now_sample,
+                                now_beat,
+                                sr,
+                            ) {
                                 session.tracks.insert(tid, take);
                             }
                         }
@@ -5017,12 +5042,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    pub fn reset_send(
-        &mut self,
-        track_id: TrackId,
-        return_id: TrackId,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn reset_send(&mut self, track_id: TrackId, return_id: TrackId, cx: &mut Context<Self>) {
         let current = self
             .project
             .track(track_id)
@@ -5057,7 +5077,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .background_executor()
                 .spawn(async move {
                     let path = rfd::FileDialog::new()
-                        .add_filter("Audio", &["wav", "aiff", "aif", "flac", "mp3", "ogg", "m4a"])
+                        .add_filter(
+                            "Audio",
+                            &["wav", "aiff", "aif", "flac", "mp3", "ogg", "m4a"],
+                        )
                         .pick_file()?;
                     let file_name = path
                         .file_name()
@@ -5471,9 +5494,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
 
                 if added_descs.is_empty() {
-                    app.status_message = Some(
-                        last_err.unwrap_or_else(|| "No compatible plugins found in dropped file".into()),
-                    );
+                    app.status_message =
+                        Some(last_err.unwrap_or_else(|| {
+                            "No compatible plugins found in dropped file".into()
+                        }));
                     cx.notify();
                     return;
                 }
@@ -5682,8 +5706,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 } else {
                     f32::from(ev.position.x - start_x)
                 };
-                let new_val = (start_val + (delta / length.max(1.0)) * MAX_VOLUME)
-                    .clamp(0.0, MAX_VOLUME);
+                let new_val =
+                    (start_val + (delta / length.max(1.0)) * MAX_VOLUME).clamp(0.0, MAX_VOLUME);
                 self.set_track_volume(track_id, new_val, cx);
             }
             DragState::Pan {
@@ -5834,7 +5858,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     let min_start = (orig_start_beat - orig_offset_secs / secs_per_beat).max(0.0);
                     new_start = new_start.clamp(min_start, max_start);
                     let applied_delta = new_start - orig_start_beat;
-                    let new_offset_secs = (orig_offset_secs + applied_delta * secs_per_beat).max(0.0);
+                    let new_offset_secs =
+                        (orig_offset_secs + applied_delta * secs_per_beat).max(0.0);
                     let new_len = (orig_end - new_start).max(min_len);
                     let new_end_secs = new_offset_secs + new_len * secs_per_beat;
                     if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
@@ -5898,7 +5923,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let mut updated = false;
                 if self.drag_orig_notes.is_empty() {
                     let new_pitch = (orig_pitch as i32 - delta_rows)
-                        .clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
+                        .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
+                        as u8;
                     updated = self.project.update_midi_note(
                         track_id,
                         clip_id,
@@ -5910,7 +5936,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 } else {
                     for &(idx, orig) in &self.drag_orig_notes {
                         let new_pitch = (orig.pitch as i32 - delta_rows)
-                            .clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
+                            .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
+                            as u8;
                         let new_start = (orig.start_beat + beat_shift).max(0.0);
                         if self.project.update_midi_note(
                             track_id,
@@ -5958,8 +5985,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let snap = self.detail_snap_beats();
                 let min_len = min_length(snap);
                 let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
-                let new_anchor_dur =
-                    quantize(orig_duration_beats + delta_beats, snap).max(min_len);
+                let new_anchor_dur = quantize(orig_duration_beats + delta_beats, snap).max(min_len);
                 let dur_shift = new_anchor_dur - orig_duration_beats;
 
                 let mut updated = false;
@@ -6051,14 +6077,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     let raw_dur = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
                     quantize_ceil(raw_dur, snap).max(min_length(snap))
                 };
-                if self.project.update_midi_note(
-                    track_id,
-                    clip_id,
-                    note_idx,
-                    pitch,
-                    start_beat,
-                    new_dur,
-                ) {
+                if self
+                    .project
+                    .update_midi_note(track_id, clip_id, note_idx, pitch, start_beat, new_dur)
+                {
                     cx.notify();
                 }
             }
@@ -6132,9 +6154,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let b = self.detail_grid_bounds.get();
                 let ly = f32::from(ev.position.y - b.origin.y).max(0.0);
                 let row_idx = (ly / PIANO_ROW_H).floor() as i32;
-                let new_pitch = (MAX_PITCH as i32 - row_idx)
-                    .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
-                    as u8;
+                let new_pitch =
+                    (MAX_PITCH as i32 - row_idx).clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
                 if new_pitch != active_pitch {
                     self.send_live_midi(
                         track_id,
@@ -6198,7 +6219,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let bpm = self.project.bpm.max(1.0);
                 let ppb = self.detail_view.px_per_beat.max(1.0);
                 let px_per_sec = (ppb as f64) * bpm / 60.0;
-                let mut new_end_secs = (orig_end_secs + (dx as f64) / px_per_sec).max(orig_offset_secs);
+                let mut new_end_secs =
+                    (orig_end_secs + (dx as f64) / px_per_sec).max(orig_offset_secs);
                 if self.detail_snap_beats() > 0.0 {
                     let beat = new_end_secs * bpm / 60.0;
                     new_end_secs = Self::snap_beat(beat, self.detail_snap_beats()) * 60.0 / bpm;
@@ -6385,12 +6407,18 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .track(track_id)
                     .map(|t| t.volume)
                     .unwrap_or(0.0);
-                ((old_v - new_v).abs() > 1e-4, FocusTarget::Track { track_id })
+                (
+                    (old_v - new_v).abs() > 1e-4,
+                    FocusTarget::Track { track_id },
+                )
             }
             DragState::Pan { track_id, .. } => {
                 let old_p = before.track(track_id).map(|t| t.pan).unwrap_or(0.0);
                 let new_p = self.project.track(track_id).map(|t| t.pan).unwrap_or(0.0);
-                ((old_p - new_p).abs() > 1e-4, FocusTarget::Track { track_id })
+                (
+                    (old_p - new_p).abs() > 1e-4,
+                    FocusTarget::Track { track_id },
+                )
             }
             DragState::Send {
                 track_id,
@@ -6651,17 +6679,14 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                                 },
                             );
                             let up_entity = drag_entity.clone();
-                            window.on_mouse_event(
-                                move |ev: &MouseUpEvent, phase, _window, cx| {
-                                    if phase == DispatchPhase::Bubble
-                                        && ev.button == MouseButton::Left
-                                    {
-                                        let _ = up_entity.update(cx, |this, cx| {
-                                            this.handle_mouse_up(cx);
-                                        });
-                                    }
-                                },
-                            );
+                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                                if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left
+                                {
+                                    let _ = up_entity.update(cx, |this, cx| {
+                                        this.handle_mouse_up(cx);
+                                    });
+                                }
+                            });
                         },
                     )
                     .absolute()
@@ -6747,6 +6772,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .child(
                 div().flex_1().w_full().overflow_hidden().child(
                     v_resizable("daw-v-split")
+                        .with_handle_appearance(panel_divider_appearance(StudioPalette::DARK))
                         .child(
                             resizable_panel()
                                 .size_range(px(140.0)..Pixels::MAX)
@@ -6754,18 +6780,24 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                         )
                         .child(
                             resizable_panel()
+                                .pt(px(PANEL_GUTTER))
+                                .bg(rgb(StudioPalette::DARK.seam))
                                 .size(px(190.0))
                                 .size_range(px(110.0)..Pixels::MAX)
                                 .child(render_clip_detail_panel(self, cx)),
                         )
                         .child(
                             resizable_panel()
+                                .pt(px(PANEL_GUTTER))
+                                .bg(rgb(StudioPalette::DARK.seam))
                                 .size(px(310.0))
                                 .size_range(px(120.0)..Pixels::MAX)
                                 .child(render_mixer_panel(self, cx)),
                         )
                         .child(
                             resizable_panel()
+                                .pt(px(PANEL_GUTTER))
+                                .bg(rgb(StudioPalette::DARK.seam))
                                 .size(px(120.0))
                                 .size_range(px(96.0)..Pixels::MAX)
                                 .child(render_devices_panel(self, cx)),
@@ -6777,7 +6809,9 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                 el.child(render_routing_dropdown_overlay(self, menu, cx))
             })
             // Settings Modal Overlay
-            .when(settings_open, |el| el.child(render_settings_panel(self, cx)))
+            .when(settings_open, |el| {
+                el.child(render_settings_panel(self, cx))
+            })
             // Unsaved Changes Confirmation Modal Overlay
             .when_some(pending_unsaved, |el, action| {
                 el.child(render_unsaved_changes_dialog(self, action, cx))
