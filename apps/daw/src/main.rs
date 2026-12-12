@@ -35,6 +35,13 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            // Boost input selection contrast against the dark studio background (`#181A1F`)
+            // so selected text in inline editors (track rename, BPM, time, bars) is clearly visible.
+            {
+                let theme = Theme::global_mut(cx);
+                theme.colors.selection = hsla(0.59, 0.85, 0.56, 0.55);
+                theme.colors.caret = rgb(0xE6E8EC).into();
+            }
             setup_menus_and_keybindings(cx);
 
             let host = Arc::new(RackPluginHost::with_current_exe());

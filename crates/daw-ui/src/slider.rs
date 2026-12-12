@@ -29,6 +29,7 @@ pub struct HorizontalSlider {
     thumb_color: u32,
     palette: StudioPalette,
     on_mouse_down: Option<MouseDownHandler>,
+    on_double_click: Option<MouseDownHandler>,
 }
 
 impl HorizontalSlider {
@@ -48,6 +49,7 @@ impl HorizontalSlider {
             thumb_color: palette.accent,
             palette,
             on_mouse_down: None,
+            on_double_click: None,
         }
     }
 
@@ -104,6 +106,14 @@ impl HorizontalSlider {
         self.on_mouse_down = Some(Box::new(handler));
         self
     }
+
+    pub fn on_double_click(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_double_click = Some(Box::new(handler));
+        self
+    }
 }
 
 impl RenderOnce for HorizontalSlider {
@@ -126,6 +136,10 @@ impl RenderOnce for HorizontalSlider {
             .unity
             .map(|u| ((u - self.min) / span).clamp(0.0, 1.0));
 
+        let on_mouse_down = self.on_mouse_down;
+        let on_double_click = self.on_double_click;
+        let has_pointer_handler = on_mouse_down.is_some() || on_double_click.is_some();
+
         div()
             .id(self.id)
             .relative()
@@ -138,8 +152,19 @@ impl RenderOnce for HorizontalSlider {
             .border_color(rgb(p.border))
             .cursor_ew_resize()
             .overflow_hidden()
-            .when_some(self.on_mouse_down, |el, handler| {
-                el.on_mouse_down(MouseButton::Left, handler)
+            .when(has_pointer_handler, |el| {
+                el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    if ev.click_count >= 2 {
+                        if let Some(ref dbl) = on_double_click {
+                            cx.stop_propagation();
+                            dbl(ev, window, cx);
+                            return;
+                        }
+                    }
+                    if let Some(ref down) = on_mouse_down {
+                        down(ev, window, cx);
+                    }
+                })
             })
             // Fill bar
             .child(
@@ -215,6 +240,7 @@ pub struct VerticalFader {
     palette: StudioPalette,
     on_mouse_down: Option<MouseDownHandler>,
     on_mouse_down_with_travel: Option<FaderMouseDownHandler>,
+    on_double_click: Option<MouseDownHandler>,
 }
 
 impl VerticalFader {
@@ -230,6 +256,7 @@ impl VerticalFader {
             palette: StudioPalette::DARK,
             on_mouse_down: None,
             on_mouse_down_with_travel: None,
+            on_double_click: None,
         }
     }
 
@@ -276,6 +303,14 @@ impl VerticalFader {
         self.on_mouse_down_with_travel = Some(Box::new(handler));
         self
     }
+
+    pub fn on_double_click(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_double_click = Some(Box::new(handler));
+        self
+    }
 }
 
 impl RenderOnce for VerticalFader {
@@ -291,6 +326,13 @@ impl RenderOnce for VerticalFader {
         let measured_h_paint = Rc::clone(&measured_h);
         let measured_h_click = Rc::clone(&measured_h);
 
+        let on_mouse_down = self.on_mouse_down;
+        let on_mouse_down_with_travel = self.on_mouse_down_with_travel;
+        let on_double_click = self.on_double_click;
+        let has_pointer_handler = on_mouse_down.is_some()
+            || on_mouse_down_with_travel.is_some()
+            || on_double_click.is_some();
+
         div()
             .id(self.id)
             .relative()
@@ -301,13 +343,22 @@ impl RenderOnce for VerticalFader {
             .items_center()
             .justify_center()
             .cursor_ns_resize()
-            .when_some(self.on_mouse_down, |el, handler| {
-                el.on_mouse_down(MouseButton::Left, handler)
-            })
-            .when_some(self.on_mouse_down_with_travel, |el, handler| {
+            .when(has_pointer_handler, |el| {
                 el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                    let travel = (measured_h_click.get() - thumb_h).max(1.0);
-                    handler(ev, travel, window, cx);
+                    if ev.click_count >= 2 {
+                        if let Some(ref dbl) = on_double_click {
+                            cx.stop_propagation();
+                            dbl(ev, window, cx);
+                            return;
+                        }
+                    }
+                    if let Some(ref down) = on_mouse_down {
+                        down(ev, window, cx);
+                    }
+                    if let Some(ref down_travel) = on_mouse_down_with_travel {
+                        let travel = (measured_h_click.get() - thumb_h).max(1.0);
+                        down_travel(ev, travel, window, cx);
+                    }
                 })
             })
             // Measure actual rendered height for 1:1 mouse drag tracking

@@ -5,7 +5,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,9 +14,11 @@ use daw_core::{
     AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
     ClipKind, DawSettings, DeviceId, EngineCommand, FocusTarget, MeterLevel, MeterSnapshot,
     MidiClip, MidiEventKind, MidiNote, MonitorMode, PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION,
-    PluginDescriptor, PluginHost, PluginInstance as _, Project, ProjectFile, TrackId, TrackKind,
-    TrackRouting, TransportSnapshot, UndoHistory, beats_to_samples, default_plugin_scan_config,
-    is_plugin_path, nudge_beat_snapped, samples_to_beats,
+    PluginDescriptor, PluginHost, PluginInstance as _, Project, ProjectFile,
+    STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES, TrackId, TrackKind, TrackRouting,
+    TransportSnapshot, UndoHistory, beats_to_samples, default_plugin_scan_config,
+    format_bars_beats, format_mm_ss_mmm, is_plugin_path, latency_ms, nudge_beat_snapped,
+    parse_bars_beats, parse_mm_ss_mmm, samples_to_beats,
 };
 use daw_engine::{
     AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file, write_wav_f32,
@@ -30,6 +32,7 @@ use gpui_kit::{
     component::{
         input::{Escape as InputEscape, InputEvent, InputState},
         resizable::{resizable_panel, v_resizable},
+        select::{SearchableVec, SelectEvent, SelectItem, SelectState},
     },
     prelude::FluentBuilder,
     *,
@@ -71,12 +74,56 @@ pub struct TrackRenameState {
     _subscription: Subscription,
 }
 
+/// Which transport bar readout is currently being edited inline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportEditField {
+    Bpm,
+    TimePosition,
+    BarsPosition,
+}
+
+/// Active inline editor state for a transport bar readout (BPM, MM:SS.mmm, or Bar.Beat.16th).
+pub struct TransportEditState {
+    pub field: TransportEditField,
+    pub input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
 /// Active tab inside the Settings modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    General,
     Audio,
     Midi,
     Plugins,
+}
+
+/// Generic option item for `gpui_kit::component::select::Select`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioSelectOption<T: Clone + PartialEq> {
+    pub value: T,
+    pub label: SharedString,
+}
+
+impl<T: Clone + PartialEq> SelectItem for AudioSelectOption<T> {
+    type Value = T;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+/// `gpui-kit` `SelectState` entities backing the Audio Settings tab dropdowns.
+pub struct AudioSettingsSelects {
+    pub output_device: Entity<SelectState<SearchableVec<AudioSelectOption<Option<String>>>>>,
+    pub input_device: Entity<SelectState<SearchableVec<AudioSelectOption<Option<String>>>>>,
+    pub sample_rate: Entity<SelectState<SearchableVec<AudioSelectOption<Option<u32>>>>>,
+    pub buffer_size: Entity<SelectState<SearchableVec<AudioSelectOption<Option<u32>>>>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// Which routing dropdown on a mixer channel strip is currently open.
@@ -482,6 +529,8 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub midi_output_ports: Vec<String>,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
+    pub audio_selects: AudioSettingsSelects,
+    audio_selects_dirty: bool,
     pub show_mixer_io: bool,
     pub open_routing_menu: Option<RoutingMenuState>,
     pub pending_unsaved_action: Option<PendingUnsavedAction>,
@@ -508,6 +557,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub detail_snap_beats: f64,
     pub piano_roll_draw_mode: bool,
     pub selected_clips: BTreeSet<(TrackId, ClipId)>,
+    pub track_selection_active: bool,
     pub drag_orig_clips: Vec<(TrackId, ClipId, f64)>,
     pub drag_marquee_orig_clips: BTreeSet<(TrackId, ClipId)>,
     pub time_selection: Option<TimeSelection>,
@@ -520,6 +570,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub last_rename_location: RenameLocation,
     pending_rename: Option<(TrackId, RenameLocation)>,
     pub renaming_track: Option<TrackRenameState>,
+    pub editing_transport: Option<TransportEditState>,
     next_frame_scheduled: bool,
     scrub_autoscroll_scheduled: bool,
     drag_autoscroll_scheduled: bool,
@@ -584,6 +635,87 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         })
         .detach();
 
+        let output_device_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(Vec::<AudioSelectOption<Option<String>>>::new()),
+                None,
+                window,
+                cx,
+            )
+        });
+        let input_device_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(Vec::<AudioSelectOption<Option<String>>>::new()),
+                None,
+                window,
+                cx,
+            )
+        });
+        let sample_rate_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(Vec::<AudioSelectOption<Option<u32>>>::new()),
+                None,
+                window,
+                cx,
+            )
+        });
+        let buffer_size_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(Vec::<AudioSelectOption<Option<u32>>>::new()),
+                None,
+                window,
+                cx,
+            )
+        });
+
+        let sub_out = cx.subscribe_in(
+            &output_device_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<String>>>>, _w, cx| {
+                if let SelectEvent::Confirm(Some(dev)) = ev {
+                    this.set_audio_device(dev.clone(), cx);
+                    this.audio_selects_dirty = true;
+                }
+            },
+        );
+        let sub_in = cx.subscribe_in(
+            &input_device_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<String>>>>, _w, cx| {
+                if let SelectEvent::Confirm(Some(dev)) = ev {
+                    this.set_audio_input_device(dev.clone(), cx);
+                    this.audio_selects_dirty = true;
+                }
+            },
+        );
+        let sub_sr = cx.subscribe_in(
+            &sample_rate_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<u32>>>>, _w, cx| {
+                if let SelectEvent::Confirm(Some(sr)) = ev {
+                    this.set_audio_sample_rate(*sr, cx);
+                    this.audio_selects_dirty = true;
+                }
+            },
+        );
+        let sub_buf = cx.subscribe_in(
+            &buffer_size_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<u32>>>>, _w, cx| {
+                if let SelectEvent::Confirm(Some(buf)) = ev {
+                    this.set_audio_buffer_size(*buf, cx);
+                    this.audio_selects_dirty = true;
+                }
+            },
+        );
+        let audio_selects = AudioSettingsSelects {
+            output_device: output_device_select,
+            input_device: input_device_select,
+            sample_rate: sample_rate_select,
+            buffer_size: buffer_size_select,
+            _subscriptions: vec![sub_out, sub_in, sub_sr, sub_buf],
+        };
+
         let mut app = Self {
             focus_handle,
             project,
@@ -596,7 +728,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             midi_input_ports,
             midi_output_ports,
             settings_open: false,
-            settings_tab: SettingsTab::Audio,
+            settings_tab: SettingsTab::General,
+            audio_selects,
+            audio_selects_dirty: true,
             show_mixer_io: true,
             open_routing_menu: None,
             pending_unsaved_action: None,
@@ -623,6 +757,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             detail_snap_beats: 0.25,
             piano_roll_draw_mode: false,
             selected_clips: BTreeSet::new(),
+            track_selection_active: false,
             drag_orig_clips: Vec::new(),
             drag_marquee_orig_clips: BTreeSet::new(),
             time_selection: None,
@@ -635,6 +770,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             last_rename_location: RenameLocation::Arrangement,
             pending_rename: None,
             renaming_track: None,
+            editing_transport: None,
             next_frame_scheduled: false,
             scrub_autoscroll_scheduled: false,
             drag_autoscroll_scheduled: false,
@@ -643,6 +779,25 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             last_window_title: String::new(),
             _spacebar_monitor: spacebar_monitor,
         };
+
+        // Optionally reopen the last arrangement if enabled in General settings.
+        if app.settings.general.load_last_arrangement {
+            if let Some(last_path) = app.settings.general.last_arrangement_path.clone() {
+                if last_path.exists() {
+                    if let Ok(pf) = ProjectFile::load_from_path(&last_path) {
+                        let loaded_proj = pf.into_project(load_audio_file);
+                        app.apply_restored_project(
+                            loaded_proj.project,
+                            &loaded_proj.device_states,
+                        );
+                        app.project_path = Some(last_path);
+                        app.history.clear();
+                        app.arrangement_view.scroll_x = 0.0;
+                        app.detail_view.scroll_x = 0.0;
+                    }
+                }
+            }
+        }
 
         // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
         app.rescan_plugins(cx);
@@ -1028,6 +1183,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if let Some((track_id, location)) = self.pending_rename.take() {
             self.begin_rename_track(track_id, location, window, cx);
         }
+
+        if self.settings_open && self.settings_tab == SettingsTab::Audio && self.audio_selects_dirty
+        {
+            self.sync_audio_selects(window, cx);
+        }
             cx.notify();
             false
         }
@@ -1128,6 +1288,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     match pf.save_to_path(&path) {
                         Ok(()) => {
                             app.project_path = Some(path.clone());
+                            app.record_last_arrangement_path(&path);
                             app.history.mark_saved();
                             app.status_message = Some(format!("Saved {}", app.project.name));
                             if let Some(act) = follow_up {
@@ -1158,6 +1319,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let pf = ProjectFile::from_project(&self.project, &states);
         match pf.save_to_path(&path) {
             Ok(()) => {
+                self.record_last_arrangement_path(&path);
                 self.project_path = Some(path);
                 self.history.mark_saved();
                 self.status_message = Some(format!("Saved {}", self.project.name));
@@ -1220,6 +1382,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             inst.close_editor();
                         }
                         app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
+                        app.record_last_arrangement_path(&path);
                         app.project_path = Some(path);
                         app.history.clear();
                         app.arrangement_view.scroll_x = 0.0;
@@ -1250,13 +1413,27 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     // Settings Panel (Audio + Plugin Paths / Individual Plugins)
     // -------------------------------------------------------------------------
 
+    fn record_last_arrangement_path(&mut self, path: &Path) {
+        let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if self.settings.general.last_arrangement_path.as_ref() != Some(&normalized) {
+            self.settings.general.last_arrangement_path = Some(normalized);
+            let _ = self.settings.save_default();
+        }
+    }
+
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_tab(self.settings_tab, cx);
+    }
+
+    pub fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.commit_rename_track_without_window(cx);
         self.audio_devices = AudioEngine::list_output_devices();
         self.audio_input_devices = AudioEngine::list_input_devices();
         self.midi_input_ports = AudioEngine::list_midi_input_ports();
         self.midi_output_ports = AudioEngine::list_midi_output_ports();
         self.open_routing_menu = None;
+        self.audio_selects_dirty = true;
+        self.settings_tab = tab;
         self.settings_open = true;
         cx.notify();
     }
@@ -1266,10 +1443,112 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx.notify();
     }
 
+    pub fn toggle_load_last_arrangement(&mut self, cx: &mut Context<Self>) {
+        self.settings.general.load_last_arrangement = !self.settings.general.load_last_arrangement;
+        let _ = self.settings.save_default();
+        cx.notify();
+    }
+
     pub fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
         self.audio_devices = AudioEngine::list_output_devices();
         self.audio_input_devices = AudioEngine::list_input_devices();
+        self.audio_selects_dirty = true;
         cx.notify();
+    }
+
+    fn sync_audio_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.audio_selects_dirty = false;
+        let active_sr = self.transport.sample_rate.max(1);
+        let selected_out = self.settings.audio.device_name.clone();
+        let selected_in = self.settings.audio.input_device_name.clone();
+        let selected_sr = self.settings.audio.sample_rate;
+        let selected_buf = self.settings.audio.buffer_size;
+
+        let mut out_items = vec![AudioSelectOption {
+            value: None,
+            label: "System Default Output".into(),
+        }];
+        for dev in &self.audio_devices {
+            let label = format!(
+                "{} ({} ch · {} Hz{})",
+                dev.name,
+                dev.channels,
+                dev.default_sample_rate,
+                if dev.is_default { " · Default" } else { "" }
+            );
+            out_items.push(AudioSelectOption {
+                value: Some(dev.name.clone()),
+                label: label.into(),
+            });
+        }
+        self.audio_selects.output_device.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(out_items), window, cx);
+            state.set_selected_value(&selected_out, window, cx);
+        });
+
+        let mut in_items = vec![AudioSelectOption {
+            value: None,
+            label: "System Default Input".into(),
+        }];
+        for dev in &self.audio_input_devices {
+            let label = format!(
+                "{} ({} ch · {} Hz{})",
+                dev.name,
+                dev.channels,
+                dev.default_sample_rate,
+                if dev.is_default { " · Default" } else { "" }
+            );
+            in_items.push(AudioSelectOption {
+                value: Some(dev.name.clone()),
+                label: label.into(),
+            });
+        }
+        self.audio_selects.input_device.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(in_items), window, cx);
+            state.set_selected_value(&selected_in, window, cx);
+        });
+
+        let available_rates: Vec<u32> = self
+            .audio_devices
+            .iter()
+            .find(|d| match &selected_out {
+                Some(name) => &d.name == name,
+                None => d.is_default,
+            })
+            .map(|d| d.supported_sample_rates.clone())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| STANDARD_SAMPLE_RATES.to_vec());
+
+        let mut sr_items = vec![AudioSelectOption {
+            value: None,
+            label: format!("Device Default ({active_sr} Hz)").into(),
+        }];
+        for sr in available_rates {
+            sr_items.push(AudioSelectOption {
+                value: Some(sr),
+                label: format!("{sr} Hz").into(),
+            });
+        }
+        self.audio_selects.sample_rate.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(sr_items), window, cx);
+            state.set_selected_value(&selected_sr, window, cx);
+        });
+
+        let mut buf_items = vec![AudioSelectOption {
+            value: None,
+            label: "Device Default".into(),
+        }];
+        for &frames in STANDARD_BUFFER_SIZES {
+            let ms = latency_ms(frames, active_sr);
+            buf_items.push(AudioSelectOption {
+                value: Some(frames),
+                label: format!("{frames} frames ({ms:.1} ms)").into(),
+            });
+        }
+        self.audio_selects.buffer_size.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(buf_items), window, cx);
+            state.set_selected_value(&selected_buf, window, cx);
+        });
     }
 
     pub fn refresh_midi_ports(&mut self, cx: &mut Context<Self>) {
@@ -1865,15 +2144,25 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn seek_to_beat(&mut self, beat: f64, cx: &mut Context<Self>) {
-        let was_recording = self.recording.is_some();
-        if was_recording {
-            self.stop_recording(cx);
-        }
         let samples = beats_to_samples(
             beat.max(0.0),
             self.transport.sample_rate.max(1) as f64,
             self.project.bpm,
         );
+        self.seek_to_samples(samples, cx);
+    }
+
+    pub fn seek_to_seconds(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        let sr = self.transport.sample_rate.max(1) as f64;
+        let samples = (seconds.max(0.0) * sr).round() as u64;
+        self.seek_to_samples(samples, cx);
+    }
+
+    fn seek_to_samples(&mut self, samples: u64, cx: &mut Context<Self>) {
+        let was_recording = self.recording.is_some();
+        if was_recording {
+            self.stop_recording(cx);
+        }
         self.transport.sample_position = samples;
         self.playhead_clock.snap_to(samples, Instant::now());
         self.playhead_samples = samples as f64;
@@ -1885,6 +2174,107 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return;
         }
         cx.notify();
+    }
+
+    /// Begin inline editing of a transport bar readout (BPM, MM:SS.mmm, or Bar.Beat.16th).
+    pub fn begin_edit_transport(
+        &mut self,
+        field: TransportEditField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &self.editing_transport {
+            if existing.field == field {
+                existing.input.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                });
+                return;
+            }
+        }
+        if self.editing_transport.is_some() {
+            self.commit_edit_transport(window, cx);
+        }
+        if self.renaming_track.is_some() {
+            self.commit_rename_track(window, cx);
+        }
+        self.open_routing_menu = None;
+
+        let sr = self.transport.sample_rate.max(1) as f64;
+        let initial_value = match field {
+            TransportEditField::Bpm => format!("{:.1}", self.project.bpm),
+            TransportEditField::TimePosition => format_mm_ss_mmm(self.playhead_samples / sr),
+            TransportEditField::BarsPosition => {
+                format_bars_beats(self.current_playhead_beat(), self.project.beats_per_bar)
+            }
+        };
+
+        let input = cx.new(|cx| InputState::new(window, cx));
+        input.update(cx, |state, cx| {
+            state.set_value(initial_value, window, cx);
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.commit_edit_transport(window, cx);
+                }
+                InputEvent::Change | InputEvent::Focus => {}
+            },
+        );
+
+        self.editing_transport = Some(TransportEditState {
+            field,
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Commit the active inline transport edit (if any) and restore focus to the DAW workspace.
+    pub fn commit_edit_transport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.editing_transport.take() else {
+            return;
+        };
+        let raw = state.input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        match state.field {
+            TransportEditField::Bpm => {
+                let numeric = trimmed
+                    .strip_suffix("BPM")
+                    .or_else(|| trimmed.strip_suffix("bpm"))
+                    .unwrap_or(trimmed)
+                    .trim();
+                if let Ok(val) = numeric.parse::<f64>() {
+                    if val.is_finite() {
+                        self.set_bpm(val, cx);
+                    }
+                }
+            }
+            TransportEditField::TimePosition => {
+                if let Some(secs) = parse_mm_ss_mmm(trimmed) {
+                    self.seek_to_seconds(secs, cx);
+                }
+            }
+            TransportEditField::BarsPosition => {
+                if let Some(beats) = parse_bars_beats(trimmed, self.project.beats_per_bar) {
+                    self.seek_to_beat(beats, cx);
+                }
+            }
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Cancel the active inline transport edit without changing BPM or playhead position.
+    pub fn cancel_edit_transport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_transport.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
     }
 
     /// Begin a press-and-drag playhead scrub gesture on the Arrangement or Clip Detail ruler.
@@ -2112,6 +2502,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let clip_end = clip.start_beat + clip.length_beats;
                 if clip_end > beat_min && clip.start_beat < beat_max {
                     self.selected_clips.insert((track.id, clip.id));
+                    self.track_selection_active = false;
                 }
             }
         }
@@ -2636,6 +3027,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
+        self.track_selection_active = false;
         self.project.selected_track = track_id;
         let key = (track_id, clip_id);
         if shift {
@@ -3142,10 +3534,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     /// Duplicate the currently selected clip(s) in the Arrangement panel (`Cmd/Ctrl+D`,
-    /// Edit menu, or context menu), placing each duplicate immediately after the
-    /// selection span (preserving relative offsets across multi-clip selections).
+    /// Edit menu, or context menu), or duplicate the currently selected track if no clips
+    /// are selected.
     pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
         if self.settings_open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        if self.track_selection_active {
+            self.duplicate_track(self.project.selected_track, cx);
             return;
         }
         let targets: Vec<(TrackId, ClipId)> = if !self.selected_clips.is_empty() {
@@ -3153,9 +3549,105 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         } else if let Some(sel) = self.project.selected_clip {
             vec![sel]
         } else {
+            self.duplicate_track(self.project.selected_track, cx);
             return;
         };
         self.duplicate_clips(&targets, cx);
+    }
+
+    /// Duplicate an Audio, MIDI, or Return track (including its clips, routing, and
+    /// plugin devices with cloned plugin state), placing the duplicate right after it.
+    pub fn duplicate_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        if track_id == Project::MASTER_ID {
+            return;
+        }
+        let Some(src_track) = self.project.track(track_id) else {
+            return;
+        };
+        let src_dev_ids: Vec<DeviceId> = src_track.devices.iter().map(|d| d.id).collect();
+        let mut src_states: HashMap<DeviceId, Vec<u8>> = HashMap::new();
+        for &dev_id in &src_dev_ids {
+            if let Some(inst) = self.plugin_instances.get(&dev_id) {
+                if let Ok(bytes) = inst.save_state() {
+                    src_states.insert(dev_id, bytes);
+                }
+            }
+        }
+
+        let before = self.project.clone();
+        let Some((new_track_id, device_map)) = self.project.duplicate_track(track_id) else {
+            return;
+        };
+
+        // Instantiate cloned plugins with the captured state from the source track.
+        let sr = self
+            .engine
+            .as_ref()
+            .map(|e| e.sample_rate() as f64)
+            .unwrap_or(48_000.0);
+        let max_block = self
+            .engine
+            .as_ref()
+            .and_then(|e| e.buffer_size())
+            .unwrap_or(2048)
+            .max(1024) as usize;
+        let mut new_device_states: HashMap<DeviceId, Vec<u8>> = HashMap::new();
+        let cloned_slots: Vec<daw_core::DeviceSlot> = self
+            .project
+            .track(new_track_id)
+            .map(|t| t.devices.clone())
+            .unwrap_or_default();
+
+        for (old_dev_id, new_dev_id) in &device_map {
+            if let Some(bytes) = src_states.get(old_dev_id) {
+                new_device_states.insert(*new_dev_id, bytes.clone());
+            }
+        }
+
+        self.sync_engine();
+
+        for slot in cloned_slots {
+            if let Ok(mut inst) = self.host.instantiate(&slot.descriptor, sr, max_block) {
+                if let Some(bytes) = new_device_states.get(&slot.id) {
+                    let _ = inst.load_state(bytes);
+                }
+                if let (Some(eng), Some(proc)) = (self.engine.as_mut(), inst.take_processor()) {
+                    eng.send(EngineCommand::InsertDevice {
+                        track_id: new_track_id,
+                        device_id: slot.id,
+                        processor: proc,
+                    });
+                }
+                if let Some(ref mut eng) = self.engine {
+                    eng.send(EngineCommand::SetDeviceBypass {
+                        track_id: new_track_id,
+                        device_id: slot.id,
+                        bypassed: slot.bypassed,
+                    });
+                }
+                self.plugin_instances.insert(slot.id, inst);
+            }
+        }
+
+        self.selected_clips.clear();
+        self.project.selected_clip = None;
+        self.time_selection = None;
+        self.selected_note_indices.clear();
+        self.scroll_arrangement_to_track(new_track_id);
+        self.scroll_mixer_to_track(new_track_id);
+
+        self.record_undo(
+            "Duplicate Track",
+            before,
+            FocusTarget::Track { track_id },
+            FocusTarget::Track {
+                track_id: new_track_id,
+            },
+            HashMap::new(),
+            new_device_states,
+        );
+        self.status_message = None;
+        cx.notify();
     }
 
     /// Duplicate a specific list of `(TrackId, ClipId)` clips immediately after their
@@ -3218,6 +3710,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
 
         if let Some(&(first_tid, first_cid, first_start)) = created.first() {
+            self.track_selection_active = false;
             self.selected_clips.clear();
             for &(tid, cid, _) in &created {
                 self.selected_clips.insert((tid, cid));
@@ -3843,7 +4336,30 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     // -------------------------------------------------------------------------
 
     pub fn select_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
-        if self.project.selected_track != track_id {
+        self.track_selection_active = true;
+        let prev_clip_count = self.selected_clips.len();
+        self.selected_clips.retain(|(tid, _)| *tid == track_id);
+        let cleared_other_clips = self.selected_clips.len() != prev_clip_count;
+
+        let cleared_detail_clip = if self
+            .project
+            .selected_clip
+            .is_some_and(|(tid, _)| tid != track_id)
+        {
+            self.project.selected_clip = None;
+            self.selected_note_indices.clear();
+            true
+        } else {
+            false
+        };
+
+        let cleared_time_sel = self.time_selection.take().is_some();
+
+        if self.project.selected_track != track_id
+            || cleared_other_clips
+            || cleared_detail_clip
+            || cleared_time_sel
+        {
             self.project.selected_track = track_id;
             cx.notify();
         }
@@ -4116,6 +4632,26 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    pub fn reset_track_volume(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        let Some(current) = self.project.track(track_id).map(|t| t.volume) else {
+            return;
+        };
+        if (current - 1.0).abs() < 1e-5 {
+            return;
+        }
+        let before = self.project.clone();
+        self.set_track_volume(track_id, 1.0, cx);
+        let focus = FocusTarget::Track { track_id };
+        self.record_undo(
+            "Reset Volume",
+            before,
+            focus.clone(),
+            focus,
+            HashMap::new(),
+            HashMap::new(),
+        );
+    }
+
     pub fn set_track_pan(&mut self, track_id: TrackId, pan: f32, cx: &mut Context<Self>) {
         let clamped = pan.clamp(-1.0, 1.0);
         if let Some(track) = self.project.track_mut(track_id) {
@@ -4128,6 +4664,26 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             cx.notify();
         }
+    }
+
+    pub fn reset_track_pan(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        let Some(current) = self.project.track(track_id).map(|t| t.pan) else {
+            return;
+        };
+        if current.abs() < 1e-5 {
+            return;
+        }
+        let before = self.project.clone();
+        self.set_track_pan(track_id, 0.0, cx);
+        let focus = FocusTarget::Track { track_id };
+        self.record_undo(
+            "Reset Pan",
+            before,
+            focus.clone(),
+            focus,
+            HashMap::new(),
+            HashMap::new(),
+        );
     }
 
     pub fn toggle_mute(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
@@ -4394,6 +4950,33 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             cx.notify();
         }
+    }
+
+    pub fn reset_send(
+        &mut self,
+        track_id: TrackId,
+        return_id: TrackId,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .project
+            .track(track_id)
+            .and_then(|t| t.sends.iter().find(|s| s.return_id == return_id))
+            .map(|s| s.amount);
+        if current.is_none_or(|v| v.abs() < 1e-5) {
+            return;
+        }
+        let before = self.project.clone();
+        self.set_send(track_id, return_id, 0.0, cx);
+        let focus = FocusTarget::Track { track_id };
+        self.record_undo(
+            "Reset Send",
+            before,
+            focus.clone(),
+            focus,
+            HashMap::new(),
+            HashMap::new(),
+        );
     }
 
     /// Open native file dialog and decode an audio file on a background thread.
@@ -5909,6 +6492,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             self.begin_rename_track(track_id, location, window, cx);
         }
 
+        if self.settings_open && self.settings_tab == SettingsTab::Audio && self.audio_selects_dirty
+        {
+            self.sync_audio_selects(window, cx);
+        }
+
         if self.transport.is_playing {
             if let Some(ref mut eng) = self.engine {
                 eng.drain_retired();
@@ -6011,7 +6599,9 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        if this.renaming_track.is_some() {
+                        if this.editing_transport.is_some() {
+                            this.cancel_edit_transport(window, cx);
+                        } else if this.renaming_track.is_some() {
                             this.cancel_rename_track(window, cx);
                         } else if this.open_routing_menu.is_some() {
                             this.close_routing_dropdown(cx);
@@ -6025,6 +6615,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     }
                     "+" | "="
                         if this.renaming_track.is_none()
+                            && this.editing_transport.is_none()
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none() =>
                     {
@@ -6032,6 +6623,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     }
                     "-" | "_"
                         if this.renaming_track.is_none()
+                            && this.editing_transport.is_none()
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none() =>
                     {
@@ -6039,6 +6631,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     }
                     "left" | "right"
                         if this.renaming_track.is_none()
+                            && this.editing_transport.is_none()
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none()
                             && this.open_routing_menu.is_none()
@@ -6058,6 +6651,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     }
                     "up" | "down"
                         if this.renaming_track.is_none()
+                            && this.editing_transport.is_none()
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none()
                             && this.open_routing_menu.is_none()

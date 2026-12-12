@@ -4,7 +4,11 @@
 use daw_core::{DeviceSlot, PluginHost, TrackColor, TrackId};
 use daw_ui::{FormatBadge, TogglePill, track_rgb};
 use gpui_kit::{
-    component::menu::{ContextMenuExt as _, PopupMenuItem},
+    component::{
+        Sizable as _,
+        button::{Button, ButtonVariants as _},
+        menu::{ContextMenuExt as _, PopupMenuItem},
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -225,22 +229,13 @@ fn render_device_card<H: PluginHost + Send + Sync + 'static>(
                         .child(FormatBadge::new(slot.format)),
                 )
                 .child(
-                    div()
-                        .id(("dev-remove", device_id.0))
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded(px(2.0))
-                        .hover(|s| s.bg(rgb(0x6B2D2D)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(11.0))
-                        .text_color(rgb(p.text_muted))
+                    Button::new(("dev-remove", device_id.0))
+                        .ghost()
+                        .xsmall()
+                        .label("×")
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             this.remove_device(track_id, device_id, cx);
-                        }))
-                        .child("×"),
+                        })),
                 ),
         )
         // Body: Plugin Name + Vendor
@@ -279,25 +274,14 @@ fn render_device_card<H: PluginHost + Send + Sync + 'static>(
                 .px(px(8.0))
                 .pb(px(6.0))
                 .child(
-                    div()
-                        .id(("dev-open-ui", device_id.0))
+                    Button::new(("dev-open-ui", device_id.0))
+                        .secondary()
+                        .xsmall()
                         .w_full()
-                        .h(px(20.0))
-                        .rounded(px(3.0))
-                        .bg(rgb(p.bg_dark))
-                        .hover(|s| s.bg(rgb(p.bg_elevated)))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(10.0))
-                        .text_color(rgb(p.text_primary))
+                        .label("Open UI")
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             this.open_device_editor(track_id, device_id, cx);
-                        }))
-                        .child("Open UI"),
+                        })),
                 ),
         )
 }

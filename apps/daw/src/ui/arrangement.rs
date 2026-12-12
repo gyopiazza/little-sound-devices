@@ -923,6 +923,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     let a2 = app_hdr.clone();
                     let a3 = app_hdr.clone();
                     let a_rename = app_hdr.clone();
+                    let a_dup = app_hdr.clone();
                     let a4 = app_hdr.clone();
                     let m = menu
                         .item(PopupMenuItem::new("Rename Track").on_click(
@@ -933,6 +934,13 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                         RenameLocation::Arrangement,
                                         cx,
                                     );
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Duplicate Track").on_click(
+                            move |_, _w, cx| {
+                                let _ = a_dup.update(cx, |this, cx| {
+                                    this.duplicate_track(track_id, cx);
                                 });
                             },
                         ))

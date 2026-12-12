@@ -2,13 +2,11 @@
 
 use daw_core::{PluginDescriptor, PluginHost, TrackId};
 use daw_ui::{
-    HorizontalSlider, StudioPalette, VerticalFader, append_plugin_submenus, format_db, format_pan,
+    HorizontalSlider, InlineTextInput, StudioPalette, VerticalFader, append_plugin_submenus,
+    format_db, format_pan,
 };
 use gpui_kit::{
-    component::{
-        input::{Escape as InputEscape, Input, InputState},
-        menu::PopupMenu,
-    },
+    component::{input::InputState, menu::PopupMenu},
     *,
 };
 
@@ -18,7 +16,7 @@ pub const PALETTE: StudioPalette = StudioPalette::DARK;
 pub const HEADER_WIDTH: f32 = 220.0;
 pub const MAX_VOLUME: f32 = 1.5;
 
-/// Horizontal volume slider wired to `DawApp::drag_state`.
+/// Horizontal volume slider wired to `DawApp::drag_state` (double-click resets to 0.0 dB).
 pub fn volume_h_slider<H: PluginHost + Send + Sync + 'static>(
     id: impl Into<ElementId>,
     track_id: TrackId,
@@ -31,6 +29,9 @@ pub fn volume_h_slider<H: PluginHost + Send + Sync + 'static>(
         .width(width)
         .height(16.0)
         .label(format_db(volume))
+        .on_double_click(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+            this.reset_track_volume(track_id, cx);
+        }))
         .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
             cx.stop_propagation();
             this.begin_drag_undo("Change Volume", daw_core::FocusTarget::Track { track_id });
@@ -45,7 +46,7 @@ pub fn volume_h_slider<H: PluginHost + Send + Sync + 'static>(
         }))
 }
 
-/// Vertical volume fader wired to `DawApp::drag_state` (stretches to fill available height).
+/// Vertical volume fader wired to `DawApp::drag_state` (double-click resets to 0.0 dB).
 pub fn volume_v_fader<H: PluginHost + Send + Sync + 'static>(
     id: impl Into<ElementId>,
     track_id: TrackId,
@@ -56,6 +57,9 @@ pub fn volume_v_fader<H: PluginHost + Send + Sync + 'static>(
     VerticalFader::new(id, volume, 0.0, MAX_VOLUME)
         .unity(1.0)
         .fill_height()
+        .on_double_click(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+            this.reset_track_volume(track_id, cx);
+        }))
         .on_mouse_down_with_travel(move |ev: &MouseDownEvent, travel, _window, cx| {
             cx.stop_propagation();
             let _ = app_weak.update(cx, |this, _cx| {
@@ -72,7 +76,7 @@ pub fn volume_v_fader<H: PluginHost + Send + Sync + 'static>(
         })
 }
 
-/// Horizontal send level slider wired to `DawApp::drag_state` (matches full strip inner width).
+/// Horizontal send level slider wired to `DawApp::drag_state` (double-click resets to 0%).
 pub fn send_h_slider<H: PluginHost + Send + Sync + 'static>(
     id: impl Into<ElementId>,
     label: &str,
@@ -88,6 +92,9 @@ pub fn send_h_slider<H: PluginHost + Send + Sync + 'static>(
         .fill_color(0x3D6A8A)
         .thumb_color(PALETTE.solo_active)
         .label(format!("{label} {pct}%"))
+        .on_double_click(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+            this.reset_send(track_id, return_id, cx);
+        }))
         .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
             cx.stop_propagation();
             this.begin_drag_undo("Change Send", daw_core::FocusTarget::Track { track_id });
@@ -100,7 +107,7 @@ pub fn send_h_slider<H: PluginHost + Send + Sync + 'static>(
         }))
 }
 
-/// Bipolar horizontal pan slider wired to `DawApp::drag_state` (matches full strip inner width).
+/// Bipolar horizontal pan slider wired to `DawApp::drag_state` (double-click resets to Center).
 pub fn pan_h_slider<H: PluginHost + Send + Sync + 'static>(
     id: impl Into<ElementId>,
     track_id: TrackId,
@@ -112,6 +119,9 @@ pub fn pan_h_slider<H: PluginHost + Send + Sync + 'static>(
         .fill_width()
         .height(15.0)
         .label(format_pan(pan))
+        .on_double_click(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+            this.reset_track_pan(track_id, cx);
+        }))
         .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
             cx.stop_propagation();
             this.begin_drag_undo("Change Pan", daw_core::FocusTarget::Track { track_id });
@@ -132,47 +142,18 @@ pub fn inline_rename_input<H: PluginHost + Send + Sync + 'static>(
     line_height: f32,
     centered: bool,
     cx: &mut Context<DawApp<H>>,
-) -> Stateful<Div> {
-    let p = PALETTE;
-    let pad_x = 2.0;
-    let mut field = Input::new(input)
-        .appearance(false)
-        .w_full()
-        .px(px(pad_x))
-        .py(px(0.0))
-        .text_size(px(font_size))
-        .line_height(px(line_height))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(p.text_primary))
-        .bg(rgb(p.bg_dark))
-        .border_1()
-        .border_color(rgb(p.accent))
-        .rounded(px(2.0));
-    if centered {
-        field = field.text_center();
-    }
-    // `Input::h` only applies to multi-line inputs and shadows `Styled::h`, so call
-    // `Styled::h` explicitly to override `Input`'s default single-line `.input_h(...)`.
-    field = Styled::h(field, px(height));
-
-    let mut container = div()
-        .id(id)
-        .flex_1()
-        .min_w(px(24.0))
-        .h(px(height))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
+) -> InlineTextInput {
+    let app_weak = cx.entity().downgrade();
+    InlineTextInput::new(id, input.clone(), height)
+        .font_size(font_size)
+        .line_height(line_height)
+        .centered(centered)
+        .flush_left(!centered)
+        .on_escape(move |window, cx| {
+            let _ = app_weak.update(cx, |this, cx| {
+                this.cancel_rename_track(window, cx);
+            });
         })
-        .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
-            this.cancel_rename_track(window, cx);
-        }))
-        .child(field);
-    // For left-aligned labels, pull the input left by border (1px) + horizontal
-    // padding so the text stays at the exact same X coordinate when editing begins.
-    if !centered {
-        container = container.ml(px(-(pad_x + 1.0)));
-    }
-    container
 }
 
 /// Append plugin submenus from `daw_ui` wired to `DawApp::insert_plugin`.

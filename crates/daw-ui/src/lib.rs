@@ -4,6 +4,8 @@
 //! specific DAW app state, audio engine, or plugin host.
 
 pub mod badge;
+pub mod controls;
+pub mod input;
 pub mod menu;
 pub mod meter;
 pub mod slider;
@@ -12,6 +14,8 @@ pub mod viewport;
 pub mod waveform;
 
 pub use badge::{FormatBadge, SNAP_GRID_OPTIONS, SnapGridSelector, TogglePill};
+pub use controls::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner};
+pub use input::{EditableReadout, InlineTextInput};
 pub use menu::append_plugin_submenus;
 pub use meter::PeakMeter;
 pub use slider::{HorizontalSlider, VerticalFader};

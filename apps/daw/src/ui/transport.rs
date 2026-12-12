@@ -2,10 +2,10 @@
 //! MM:SS.mmm + Bar.Beat.16th readouts, horizontal zoom, audio device readout).
 
 use daw_core::{PluginHost, format_bars_beats, format_mm_ss_mmm};
-use daw_ui::TogglePill;
+use daw_ui::{EditableReadout, TogglePill};
 use gpui_kit::{prelude::FluentBuilder, *};
 
-use crate::app::{DawApp, DragState};
+use crate::app::{DawApp, DragState, SettingsTab, TransportEditField};
 use crate::ui::widgets::PALETTE;
 
 pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
@@ -21,6 +21,25 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
     let is_playing = app.transport.is_playing;
     let is_recording = app.is_recording();
     let bpm = app.project.bpm;
+
+    let bpm_input = app
+        .editing_transport
+        .as_ref()
+        .filter(|e| e.field == TransportEditField::Bpm)
+        .map(|e| e.input.clone());
+    let time_input = app
+        .editing_transport
+        .as_ref()
+        .filter(|e| e.field == TransportEditField::TimePosition)
+        .map(|e| e.input.clone());
+    let bars_input = app
+        .editing_transport
+        .as_ref()
+        .filter(|e| e.field == TransportEditField::BarsPosition)
+        .map(|e| e.input.clone());
+    let app_weak_bpm = cx.entity().downgrade();
+    let app_weak_time = cx.entity().downgrade();
+    let app_weak_bars = cx.entity().downgrade();
 
     div()
         .id("daw-transport-bar")
@@ -97,33 +116,40 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                                 })),
                         )
                         .child(
-                            div()
-                                .id("bpm-readout")
-                                .px(px(8.0))
-                                .h(px(24.0))
-                                .rounded(px(3.0))
-                                .bg(rgb(p.bg_panel))
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_ns_resize()
-                                .text_size(px(11.5))
+                            EditableReadout::new("bpm-readout", format!("{bpm:.1} BPM"), 82.0, 24.0)
+                                .font_size(11.5)
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.accent))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                .text_color(p.accent)
+                                .boxed(p.bg_panel, p.border)
+                                .draggable_vertical()
+                                .editing(bpm_input)
+                                .on_mouse_down(cx.listener(
+                                    move |this, ev: &MouseDownEvent, _w, cx| {
                                         cx.stop_propagation();
-                                        this.begin_drag_undo("Change BPM", daw_core::FocusTarget::Global);
+                                        this.begin_drag_undo(
+                                            "Change BPM",
+                                            daw_core::FocusTarget::Global,
+                                        );
                                         this.drag_state = Some(DragState::Bpm {
                                             start_bpm: bpm,
                                             start_y: ev.position.y,
                                         });
-                                    }),
-                                )
-                                .child(format!("{bpm:.1} BPM")),
+                                    },
+                                ))
+                                .on_double_click(cx.listener(
+                                    |this, _ev: &MouseDownEvent, window, cx| {
+                                        this.begin_edit_transport(
+                                            TransportEditField::Bpm,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .on_escape(move |window, cx| {
+                                    let _ = app_weak_bpm.update(cx, |this, cx| {
+                                        this.cancel_edit_transport(window, cx);
+                                    });
+                                }),
                         )
                         .child(
                             TogglePill::new("btn-bpm-inc", "+", false)
@@ -166,18 +192,47 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                 .border_1()
                 .border_color(rgb(p.border))
                 .child(
-                    div()
-                        .text_size(px(13.0))
+                    EditableReadout::new("transport-time-readout", time_mm_ss, 78.0, 20.0)
+                        .font_size(13.0)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.text_primary))
-                        .child(time_mm_ss),
+                        .text_color(p.text_primary)
+                        .editing(time_input)
+                        .on_double_click(cx.listener(
+                            |this, _ev: &MouseDownEvent, window, cx| {
+                                this.begin_edit_transport(
+                                    TransportEditField::TimePosition,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .on_escape(move |window, cx| {
+                            let _ = app_weak_time.update(cx, |this, cx| {
+                                this.cancel_edit_transport(window, cx);
+                            });
+                        }),
                 )
                 .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(p.border)))
                 .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(p.accent))
-                        .child(bars_beats),
+                    EditableReadout::new("transport-bars-readout", bars_beats, 62.0, 20.0)
+                        .font_size(12.0)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent)
+                        .editing(bars_input)
+                        .on_double_click(cx.listener(
+                            |this, _ev: &MouseDownEvent, window, cx| {
+                                this.begin_edit_transport(
+                                    TransportEditField::BarsPosition,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .on_escape(move |window, cx| {
+                            let _ = app_weak_bars.update(cx, |this, cx| {
+                                this.cancel_edit_transport(window, cx);
+                            });
+                        }),
                 ),
         )
         // Right cluster: Zoom + Audio device readout
@@ -249,7 +304,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                         .text_size(px(10.5))
                         .text_color(rgb(p.text_muted))
                         .on_click(cx.listener(|this, _, _w, cx| {
-                            this.open_settings(cx);
+                            this.open_settings_tab(SettingsTab::Audio, cx);
                         }))
                         .child(app.device_name.clone()),
                 ),

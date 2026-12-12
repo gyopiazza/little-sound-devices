@@ -528,6 +528,70 @@ impl Project {
         id
     }
 
+    /// Duplicate an Audio, MIDI, or Return track, placing the copy immediately after
+    /// the source track with fresh track, clip, and device IDs.
+    ///
+    /// Returns `Some((new_track_id, device_id_map))` where `device_id_map` pairs each
+    /// `(source_device_id, cloned_device_id)` so the host can clone plugin states.
+    /// Returns `None` for Master or unknown track IDs.
+    pub fn duplicate_track(
+        &mut self,
+        id: TrackId,
+    ) -> Option<(TrackId, Vec<(DeviceId, DeviceId)>)> {
+        if id == Self::MASTER_ID {
+            return None;
+        }
+        if let Some(pos) = self.tracks.iter().position(|t| t.id == id) {
+            let mut cloned = self.tracks[pos].clone();
+            let new_id = TrackId(self.alloc_id());
+            cloned.id = new_id;
+            cloned.armed = false;
+            for clip in &mut cloned.clips {
+                clip.id = ClipId(self.alloc_id());
+            }
+            let mut device_map = Vec::with_capacity(cloned.devices.len());
+            for dev in &mut cloned.devices {
+                let old_dev_id = dev.id;
+                let new_dev_id = DeviceId(self.alloc_id());
+                dev.id = new_dev_id;
+                device_map.push((old_dev_id, new_dev_id));
+            }
+            self.tracks.insert(pos + 1, cloned);
+            self.selected_track = new_id;
+            self.selected_clip = None;
+            return Some((new_id, device_map));
+        }
+        if let Some(pos) = self.returns.iter().position(|r| r.id == id) {
+            let mut cloned = self.returns[pos].clone();
+            let new_id = TrackId(self.alloc_id());
+            cloned.id = new_id;
+            cloned.armed = false;
+            let mut device_map = Vec::with_capacity(cloned.devices.len());
+            for dev in &mut cloned.devices {
+                let old_dev_id = dev.id;
+                let new_dev_id = DeviceId(self.alloc_id());
+                dev.id = new_dev_id;
+                device_map.push((old_dev_id, new_dev_id));
+            }
+            let insert_idx = pos + 1;
+            self.returns.insert(insert_idx, cloned);
+            for t in &mut self.tracks {
+                let send_idx = insert_idx.min(t.sends.len());
+                t.sends.insert(
+                    send_idx,
+                    SendLevel {
+                        return_id: new_id,
+                        amount: 0.0,
+                    },
+                );
+            }
+            self.selected_track = new_id;
+            self.selected_clip = None;
+            return Some((new_id, device_map));
+        }
+        None
+    }
+
     /// Delete a track or return track by ID. Returns `false` for Master (cannot be deleted).
     pub fn remove_track(&mut self, id: TrackId) -> bool {
         if id == Self::MASTER_ID {
@@ -1826,5 +1890,50 @@ mod tests {
         assert!((clips[1].length_beats - 4.0).abs() < 1e-6);
         assert!((clips[2].start_beat - 6.0).abs() < 1e-6);
         assert!((clips[2].length_beats - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn duplicate_track_clones_clips_and_returns_sends() {
+        let mut p = Project::new_default(48_000);
+        let src_tid = p.tracks[0].id;
+        p.tracks[0].volume = 0.75;
+        p.tracks[0].pan = -0.25;
+        p.tracks[0].armed = true;
+        let clip_id = p
+            .add_clip(
+                src_tid,
+                "Lead",
+                0.0,
+                4.0,
+                ClipKind::Midi(MidiClip { notes: Vec::new() }),
+            )
+            .unwrap();
+        p.selected_clip = Some((src_tid, clip_id));
+
+        // Master cannot be duplicated
+        assert!(p.duplicate_track(Project::MASTER_ID).is_none());
+
+        // Duplicate user track
+        let (dup_tid, dev_map) = p.duplicate_track(src_tid).expect("duplicate user track");
+        assert!(dev_map.is_empty());
+        assert_eq!(p.tracks.len(), 3);
+        assert_eq!(p.tracks[1].id, dup_tid);
+        assert_eq!(p.selected_track, dup_tid);
+        assert!(p.selected_clip.is_none());
+        assert!((p.tracks[1].volume - 0.75).abs() < 1e-6);
+        assert!((p.tracks[1].pan - (-0.25)).abs() < 1e-6);
+        assert!(!p.tracks[1].armed);
+        assert_eq!(p.tracks[1].clips.len(), 1);
+        assert_ne!(p.tracks[1].clips[0].id, clip_id);
+
+        // Duplicate return track -> appends send slot to all user tracks
+        let ret_id = p.returns[0].id;
+        let (dup_ret, _) = p.duplicate_track(ret_id).expect("duplicate return track");
+        assert_eq!(p.returns.len(), 3);
+        assert_eq!(p.returns[1].id, dup_ret);
+        for t in &p.tracks {
+            assert_eq!(t.sends.len(), 3);
+            assert_eq!(t.sends[1].return_id, dup_ret);
+        }
     }
 }

@@ -14,9 +14,35 @@ pub const STANDARD_BUFFER_SIZES: &[u32] = &[64, 128, 256, 512, 1024, 2048];
 /// Standard sample rates offered in the Audio Settings UI (in Hz).
 pub const STANDARD_SAMPLE_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000];
 
+/// General application preferences (startup behavior, last arrangement path).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneralConfig {
+    /// Automatically reopen the most recently opened/saved arrangement on startup.
+    #[serde(default = "default_load_last_arrangement")]
+    pub load_last_arrangement: bool,
+    /// Path to the most recently opened or saved `.daw` arrangement file.
+    #[serde(default)]
+    pub last_arrangement_path: Option<PathBuf>,
+}
+
+fn default_load_last_arrangement() -> bool {
+    true
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            load_last_arrangement: true,
+            last_arrangement_path: None,
+        }
+    }
+}
+
 /// Root persistent settings for DAW.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DawSettings {
+    #[serde(default)]
+    pub general: GeneralConfig,
     #[serde(default)]
     pub audio: AudioConfig,
     #[serde(default)]
@@ -28,6 +54,7 @@ pub struct DawSettings {
 impl Default for DawSettings {
     fn default() -> Self {
         Self {
+            general: GeneralConfig::default(),
             audio: AudioConfig::default(),
             midi: MidiConfig::default(),
             plugins: default_plugin_scan_config(),
@@ -229,5 +256,17 @@ mod tests {
     fn latency_calculation_is_accurate() {
         let ms = latency_ms(256, 48_000);
         assert!((ms - 5.3333).abs() < 0.01);
+    }
+
+    #[test]
+    fn general_settings_default_load_last_arrangement_true() {
+        let defaults = DawSettings::default();
+        assert!(defaults.general.load_last_arrangement);
+        assert!(defaults.general.last_arrangement_path.is_none());
+
+        // Legacy settings JSON without `general` field still defaults to true.
+        let parsed: DawSettings = serde_json::from_str("{}").unwrap();
+        assert!(parsed.general.load_last_arrangement);
+        assert!(parsed.general.last_arrangement_path.is_none());
     }
 }

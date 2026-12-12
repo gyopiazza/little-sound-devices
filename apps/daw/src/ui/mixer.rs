@@ -239,10 +239,21 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                 } else {
                     "Rename Track"
                 };
+                let dup_label = if is_return {
+                    "Duplicate Return Track"
+                } else {
+                    "Duplicate Track"
+                };
+                let a_dup = app_weak.clone();
                 m = m
                     .item(PopupMenuItem::new(rename_label).on_click(move |_, _w, cx| {
                         let _ = a_rename.update(cx, |this, cx| {
                             this.request_rename_track(track_id, RenameLocation::Mixer, cx);
+                        });
+                    }))
+                    .item(PopupMenuItem::new(dup_label).on_click(move |_, _w, cx| {
+                        let _ = a_dup.update(cx, |this, cx| {
+                            this.duplicate_track(track_id, cx);
                         });
                     }))
                     .separator();
