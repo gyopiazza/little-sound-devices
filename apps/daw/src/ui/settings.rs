@@ -343,10 +343,40 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.accent))
                                 .child(format!(
-                                    "{} · {} Hz · {}",
+                                    "Out: {} · {} Hz · {}",
                                     app.device_name, active_sr, latency_label
                                 )),
-                        ),
+                        )
+                        .child({
+                            let input_summary = match app.engine.as_ref() {
+                                Some(eng) => match eng.input_device_name() {
+                                    Some(name) => format!(
+                                        "In: {} · {} ch · {} Hz",
+                                        name,
+                                        eng.input_channels(),
+                                        eng.input_sample_rate()
+                                    ),
+                                    None => match eng.input_error() {
+                                        Some(err) => format!("In: Unavailable ({err})"),
+                                        None => "In: None".to_string(),
+                                    },
+                                },
+                                None => "In: None".to_string(),
+                            };
+                            let has_err = app
+                                .engine
+                                .as_ref()
+                                .and_then(|e| e.input_error())
+                                .is_some();
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(if has_err {
+                                    rgb(0xE07A5F)
+                                } else {
+                                    rgb(p.text_muted)
+                                })
+                                .child(input_summary)
+                        }),
                 )
                 .child(
                     TogglePill::new("btn-refresh-audio-devs", "Refresh Devices", false)

@@ -5,6 +5,7 @@ This is a Cargo workspace monorepo for CLAP/VST3/standalone audio plugins sharin
 See crate-specific instructions before editing:
 - Shared UI runtime & widget kit: [crates/ui/AGENTS.md](crates/ui/AGENTS.md)
 - Sonomori plugin: [apps/sonomori/AGENTS.md](apps/sonomori/AGENTS.md)
+- DAW application & crates: [apps/daw/AGENTS.md](apps/daw/AGENTS.md)
 
 ## Commands
 

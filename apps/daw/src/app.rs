@@ -11,14 +11,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use daw_core::{
-    AudioClip, AudioDeviceInfo, Clip, ClipId, ClipKind, DawSettings, DeviceId, EngineCommand,
-    FocusTarget, MeterLevel, MeterSnapshot, MidiClip, MidiEventKind, MidiNote, MonitorMode,
-    PROJECT_FILE_EXTENSION, PluginDescriptor, PluginHost, PluginInstance as _, Project,
-    ProjectFile, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
-    beats_to_samples, default_plugin_scan_config, is_plugin_path, nudge_beat_snapped,
-    samples_to_beats,
+    AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
+    ClipKind, DawSettings, DeviceId, EngineCommand, FocusTarget, MeterLevel, MeterSnapshot,
+    MidiClip, MidiEventKind, MidiNote, MonitorMode, PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION,
+    PluginDescriptor, PluginHost, PluginInstance as _, Project, ProjectFile, TrackId, TrackKind,
+    TrackRouting, TransportSnapshot, UndoHistory, beats_to_samples, default_plugin_scan_config,
+    is_plugin_path, nudge_beat_snapped, samples_to_beats,
 };
-use daw_engine::{AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file};
+use daw_engine::{
+    AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file, write_wav_f32,
+};
 use daw_host::SpacebarMonitor;
 use daw_ui::{
     PanSession, PlayheadClock, ScrollResult, StudioPalette, TimelineViewport,
@@ -161,6 +163,163 @@ pub enum PendingUnsavedAction {
     Quit,
     NewSong,
     OpenSong,
+}
+
+/// Live in-progress audio recording buffer for one armed Audio track.
+pub struct ActiveAudioRecording {
+    pub track_id: TrackId,
+    pub start_sample: u64,
+    pub start_beat: f64,
+    pub sample_rate: u32,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    /// Live peak buckets (every `PEAK_BLOCK_SIZE` frames) for real-time Arrangement waveform preview.
+    pub peaks: Vec<(f32, f32)>,
+    pending_min: f32,
+    pending_max: f32,
+    pending_count: usize,
+}
+
+impl ActiveAudioRecording {
+    pub fn new(track_id: TrackId, start_sample: u64, start_beat: f64, sample_rate: u32) -> Self {
+        Self {
+            track_id,
+            start_sample,
+            start_beat,
+            sample_rate: sample_rate.max(1),
+            left: Vec::with_capacity(sample_rate as usize * 4),
+            right: Vec::with_capacity(sample_rate as usize * 4),
+            peaks: Vec::with_capacity(1024),
+            pending_min: 0.0,
+            pending_max: 0.0,
+            pending_count: 0,
+        }
+    }
+
+    pub fn push_samples(&mut self, left: &[f32], right: &[f32]) {
+        let n = left.len().min(right.len());
+        self.left.extend_from_slice(&left[..n]);
+        self.right.extend_from_slice(&right[..n]);
+        for i in 0..n {
+            let s = 0.5 * (left[i] + right[i]);
+            if self.pending_count == 0 {
+                self.pending_min = s.min(0.0);
+                self.pending_max = s.max(0.0);
+            } else {
+                if s < self.pending_min {
+                    self.pending_min = s;
+                }
+                if s > self.pending_max {
+                    self.pending_max = s;
+                }
+            }
+            self.pending_count += 1;
+            if self.pending_count >= PEAK_BLOCK_SIZE {
+                self.peaks.push((self.pending_min, self.pending_max));
+                self.pending_count = 0;
+            }
+        }
+    }
+}
+
+/// Live in-progress MIDI recording buffer for one armed MIDI track.
+pub struct ActiveMidiRecording {
+    pub track_id: TrackId,
+    pub start_beat: f64,
+    pub completed_notes: Vec<MidiNote>,
+    /// Currently held notes: `(pitch, velocity, start_beat_rel)`.
+    pub open_notes: Vec<(u8, u8, f64)>,
+}
+
+impl ActiveMidiRecording {
+    pub fn new(track_id: TrackId, start_beat: f64) -> Self {
+        Self {
+            track_id,
+            start_beat,
+            completed_notes: Vec::new(),
+            open_notes: Vec::new(),
+        }
+    }
+
+    pub fn push_event(&mut self, event: MidiEventKind, rel_beat: f64) {
+        let rel = rel_beat.max(0.0);
+        match event {
+            MidiEventKind::NoteOn {
+                note, velocity, ..
+            } if velocity > 0 => {
+                // Close any already-open note of the same pitch first.
+                if let Some(pos) = self.open_notes.iter().position(|&(p, _, _)| p == note) {
+                    let (pitch, vel, start_b) = self.open_notes.remove(pos);
+                    self.completed_notes.push(MidiNote {
+                        pitch,
+                        velocity: vel,
+                        start_beat: start_b,
+                        duration_beats: (rel - start_b).max(1.0 / 32.0),
+                    });
+                }
+                self.open_notes.push((note, velocity, rel));
+            }
+            MidiEventKind::NoteOff { note, .. }
+            | MidiEventKind::NoteOn {
+                note, velocity: 0, ..
+            } => {
+                if let Some(pos) = self.open_notes.iter().position(|&(p, _, _)| p == note) {
+                    let (pitch, vel, start_b) = self.open_notes.remove(pos);
+                    self.completed_notes.push(MidiNote {
+                        pitch,
+                        velocity: vel,
+                        start_beat: start_b,
+                        duration_beats: (rel - start_b).max(1.0 / 32.0),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Close all still-held notes at `end_rel_beat` and return sorted notes.
+    pub fn finalize_notes(mut self, end_rel_beat: f64) -> Vec<MidiNote> {
+        let end = end_rel_beat.max(0.0);
+        for (pitch, vel, start_b) in self.open_notes.drain(..) {
+            self.completed_notes.push(MidiNote {
+                pitch,
+                velocity: vel,
+                start_beat: start_b,
+                duration_beats: (end - start_b).max(1.0 / 32.0),
+            });
+        }
+        self.completed_notes.sort_by(|a, b| {
+            a.start_beat
+                .total_cmp(&b.start_beat)
+                .then(a.pitch.cmp(&b.pitch))
+        });
+        self.completed_notes
+    }
+}
+
+/// Per-track live recording take.
+pub enum ActiveTrackRecording {
+    Audio(ActiveAudioRecording),
+    Midi(ActiveMidiRecording),
+}
+
+impl ActiveTrackRecording {
+    #[inline]
+    pub fn start_beat(&self) -> f64 {
+        match self {
+            Self::Audio(r) => r.start_beat,
+            Self::Midi(r) => r.start_beat,
+        }
+    }
+}
+
+/// Active Arrangement recording session (supports simultaneous multi-track Audio + MIDI
+/// recording, punch-in/punch-out, and single-step Undo/Redo).
+pub struct RecordingSession {
+    pub before_project: Project,
+    pub tracks: HashMap<TrackId, ActiveTrackRecording>,
+    pub committed_any: bool,
+    pub take_counter: usize,
 }
 
 /// Active pointer-drag gesture tracked at the root level so dragging remains
@@ -334,6 +493,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub scanning_plugins: bool,
     pub plugin_instances: HashMap<DeviceId, H::Instance>,
     pub transport: TransportSnapshot,
+    pub recording: Option<RecordingSession>,
     pub playhead_clock: PlayheadClock,
     pub playhead_samples: f64,
     pub meters: MeterSnapshot,
@@ -404,6 +564,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
         let transport = TransportSnapshot {
             is_playing: false,
+            is_recording: false,
             sample_position: 0,
             sample_rate,
             bpm: project.bpm,
@@ -447,6 +608,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             scanning_plugins: false,
             plugin_instances: HashMap::new(),
             transport,
+            recording: None,
             playhead_clock: PlayheadClock::new(),
             playhead_samples: 0.0,
             meters: MeterSnapshot::default(),
@@ -1168,6 +1330,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     fn apply_audio_settings(&mut self, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
+            self.stop_recording(cx);
+        }
         let _ = self.settings.save_default();
         let was_playing = self.transport.is_playing;
         let saved_pos = self.transport.sample_position;
@@ -1318,14 +1483,352 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         (self.playhead_samples / sr) * (bpm / 60.0)
     }
 
+    #[inline]
+    pub fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    #[inline]
+    pub fn has_any_monitoring_track(&self) -> bool {
+        self.project.tracks.iter().any(|t| {
+            t.routing.has_input(t.kind)
+                && match t.routing.monitor {
+                    MonitorMode::In => true,
+                    MonitorMode::Auto => t.armed,
+                    MonitorMode::Off => false,
+                }
+        })
+    }
+
+    fn recording_wav_path(&self, track_name: &str, take_index: usize) -> PathBuf {
+        let base_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("Recordings")))
+            .or_else(|| {
+                DawSettings::default_config_path()
+                    .and_then(|p| p.parent().map(|d| d.join("Recordings")))
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("daw").join("Recordings"));
+        let safe_name: String = track_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe_name = if safe_name.is_empty() {
+            "Audio".to_string()
+        } else {
+            safe_name
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        base_dir.join(format!("{safe_name}_{stamp}_{take_index}.wav"))
+    }
+
+    fn start_track_take(
+        project: &Project,
+        track: &daw_core::Track,
+        start_sample: u64,
+        start_beat: f64,
+        sample_rate: u32,
+    ) -> Option<ActiveTrackRecording> {
+        if !track.armed {
+            return None;
+        }
+        match track.kind {
+            TrackKind::Audio => {
+                let receives_track_audio_out = project
+                    .tracks
+                    .iter()
+                    .any(|t| t.id != track.id && t.routing.audio_out == AudioOutputDest::Track(track.id));
+                if track.routing.audio_in == AudioInputSource::NoInput && !receives_track_audio_out {
+                    None
+                } else {
+                    Some(ActiveTrackRecording::Audio(ActiveAudioRecording::new(
+                        track.id,
+                        start_sample,
+                        start_beat,
+                        sample_rate,
+                    )))
+                }
+            }
+            TrackKind::Midi => Some(ActiveTrackRecording::Midi(ActiveMidiRecording::new(
+                track.id,
+                start_beat,
+            ))),
+            TrackKind::Return | TrackKind::Master => None,
+        }
+    }
+
+    /// Toggle Ableton-style Arrangement Record (`F9` or transport Record button).
+    ///
+    /// - If stopped: starts playback and records on all armed Audio/MIDI tracks.
+    /// - If already playing: punches in recording at the current playhead position.
+    /// - If currently recording: punches out (commits clips and keeps playback running).
+    pub fn toggle_record(&mut self, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
+            self.stop_recording(cx);
+            return;
+        }
+
+        let now = Instant::now();
+        if let Some(ref mut eng) = self.engine {
+            eng.clear_recorded_buffers();
+            let snap = eng.transport();
+            self.transport.sample_position = snap.sample_position;
+            self.transport.sample_rate = snap.sample_rate;
+        }
+
+        let sr = self.transport.sample_rate.max(1);
+        let bpm = self.project.bpm.max(1.0);
+        let start_sample = self.transport.sample_position;
+        let start_beat = samples_to_beats(start_sample, sr as f64, bpm);
+
+        let mut tracks = HashMap::new();
+        for track in &self.project.tracks {
+            if let Some(take) =
+                Self::start_track_take(&self.project, track, start_sample, start_beat, sr)
+            {
+                tracks.insert(track.id, take);
+            }
+        }
+
+        self.recording = Some(RecordingSession {
+            before_project: self.project.clone(),
+            tracks,
+            committed_any: false,
+            take_counter: 0,
+        });
+        self.transport.is_recording = true;
+
+        if !self.transport.is_playing {
+            self.transport.is_playing = true;
+            if let Some(ref mut eng) = self.engine {
+                eng.send(EngineCommand::SetRecording(true));
+                eng.send(EngineCommand::Play);
+            }
+            self.playhead_clock.snap_to(start_sample, now);
+            self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
+        } else if let Some(ref mut eng) = self.engine {
+            eng.send(EngineCommand::SetRecording(true));
+        }
+
+        self.status_message = Some("Recording...".to_string());
+        cx.notify();
+    }
+
+    /// Drain lock-free recorded audio chunks and MIDI events from the RT thread into the active session.
+    pub fn drain_recording_buffers(&mut self) {
+        let Some(ref mut session) = self.recording else {
+            return;
+        };
+        let Some(ref mut eng) = self.engine else {
+            return;
+        };
+        let sr = self.transport.sample_rate.max(1) as f64;
+        let bpm = self.project.bpm.max(1.0);
+
+        eng.drain_recorded_audio(|chunk| {
+            if let Some(ActiveTrackRecording::Audio(rec)) = session.tracks.get_mut(&chunk.track_id)
+            {
+                let n = (chunk.frames as usize).min(chunk.left.len());
+                if n == 0 {
+                    return;
+                }
+                if rec.left.is_empty() {
+                    rec.start_sample = chunk.start_sample;
+                    rec.start_beat = samples_to_beats(chunk.start_sample, sr, bpm);
+                }
+                rec.push_samples(&chunk.left[..n], &chunk.right[..n]);
+            }
+        });
+
+        eng.drain_recorded_midi(|ev| {
+            if let Some(ActiveTrackRecording::Midi(rec)) = session.tracks.get_mut(&ev.track_id) {
+                let ev_beat = samples_to_beats(ev.sample_position, sr, bpm);
+                let rel_beat = (ev_beat - rec.start_beat).max(0.0);
+                rec.push_event(ev.event, rel_beat);
+            }
+        });
+    }
+
+    fn commit_track_take(
+        &mut self,
+        take: ActiveTrackRecording,
+        end_beat: f64,
+        take_index: usize,
+    ) -> Option<(TrackId, ClipId, f64)> {
+        let bpm = self.project.bpm.max(1.0);
+        match take {
+            ActiveTrackRecording::Audio(rec) => {
+                if rec.left.is_empty() {
+                    return None;
+                }
+                let track_name = self
+                    .project
+                    .track(rec.track_id)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| "Audio".to_string());
+                let wav_path = self.recording_wav_path(&track_name, take_index);
+                let saved_path = match write_wav_f32(&wav_path, rec.sample_rate, &rec.left, &rec.right)
+                {
+                    Ok(()) => Some(wav_path),
+                    Err(err) => {
+                        eprintln!("[daw] warning: failed to save recorded wav: {err}");
+                        None
+                    }
+                };
+                let duration_secs = rec.left.len() as f64 / rec.sample_rate.max(1) as f64;
+                let length_beats = (duration_secs * bpm / 60.0).max(0.05);
+                let file_name = saved_path
+                    .as_ref()
+                    .and_then(|p| p.file_name().and_then(|s| s.to_str()))
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("{track_name} Rec"));
+                let buffer = Arc::new(AudioBuffer::from_stereo(
+                    rec.sample_rate,
+                    rec.left,
+                    rec.right,
+                ));
+                let clip_name = format!("{track_name} Rec");
+                let clip_id = self.project.commit_recorded_clip(
+                    rec.track_id,
+                    clip_name,
+                    rec.start_beat,
+                    length_beats,
+                    ClipKind::Audio(AudioClip {
+                        buffer,
+                        file_name,
+                        source_path: saved_path,
+                        offset_secs: 0.0,
+                    }),
+                )?;
+                Some((rec.track_id, clip_id, rec.start_beat))
+            }
+            ActiveTrackRecording::Midi(rec) => {
+                let track_id = rec.track_id;
+                let start_beat = rec.start_beat;
+                let length_beats = (end_beat - start_beat).max(0.0);
+                if length_beats < 0.05 && rec.completed_notes.is_empty() && rec.open_notes.is_empty()
+                {
+                    return None;
+                }
+                let clip_len = length_beats.max(0.25);
+                let notes = rec.finalize_notes(clip_len);
+                let track_name = self
+                    .project
+                    .track(track_id)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| "MIDI".to_string());
+                let clip_id = self.project.commit_recorded_clip(
+                    track_id,
+                    format!("{track_name} Rec"),
+                    start_beat,
+                    clip_len,
+                    ClipKind::Midi(MidiClip { notes }),
+                )?;
+                Some((track_id, clip_id, start_beat))
+            }
+        }
+    }
+
+    /// Stop global recording, commit all in-progress takes to the project with Undo support,
+    /// and sync the updated project to the audio engine. Does not stop playback.
+    pub fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording.is_none() {
+            return;
+        }
+        self.transport.is_recording = false;
+        if let Some(ref mut eng) = self.engine {
+            eng.send(EngineCommand::SetRecording(false));
+        }
+        self.drain_recording_buffers();
+
+        let Some(mut session) = self.recording.take() else {
+            return;
+        };
+
+        let sr = self.transport.sample_rate.max(1) as f64;
+        let bpm = self.project.bpm.max(1.0);
+        let end_beat = samples_to_beats(self.transport.sample_position, sr, bpm)
+            .max(self.current_playhead_beat());
+
+        let mut last_committed: Option<(TrackId, ClipId, f64)> = None;
+        let mut committed_count = 0usize;
+        let takes: Vec<ActiveTrackRecording> = session.tracks.drain().map(|(_, t)| t).collect();
+        for take in takes {
+            session.take_counter += 1;
+            let idx = session.take_counter;
+            if let Some(info) = self.commit_track_take(take, end_beat, idx) {
+                last_committed = Some(info);
+                committed_count += 1;
+                session.committed_any = true;
+            }
+        }
+
+        if session.committed_any {
+            if let Some((tid, cid, start_beat)) = last_committed {
+                self.selected_clips.clear();
+                self.selected_clips.insert((tid, cid));
+                self.project.selected_track = tid;
+                self.project.selected_clip = Some((tid, cid));
+                let focus_after = FocusTarget::Clip {
+                    track_id: tid,
+                    clip_id: cid,
+                    start_beat,
+                };
+                self.record_undo(
+                    "Record",
+                    session.before_project,
+                    FocusTarget::Track { track_id: tid },
+                    focus_after,
+                    HashMap::new(),
+                    HashMap::new(),
+                );
+            } else {
+                self.record_undo(
+                    "Record",
+                    session.before_project,
+                    FocusTarget::Global,
+                    FocusTarget::Global,
+                    HashMap::new(),
+                    HashMap::new(),
+                );
+            }
+            if let Some(ref mut eng) = self.engine {
+                eng.sync_project(&self.project);
+            }
+            self.status_message = Some(if committed_count == 1 {
+                "Recorded 1 clip".to_string()
+            } else {
+                format!("Recorded {committed_count} clips")
+            });
+        } else {
+            self.status_message = None;
+        }
+        cx.notify();
+    }
+
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         if self.transport.is_playing {
+            if self.recording.is_some() {
+                self.stop_recording(cx);
+            }
             self.transport.is_playing = false;
+            self.transport.is_recording = false;
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::Stop);
                 self.transport = eng.transport();
                 self.transport.is_playing = false;
+                self.transport.is_recording = false;
                 eng.drain_retired();
             }
             self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
@@ -1345,7 +1848,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     pub fn stop_and_rewind(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
+        if self.recording.is_some() {
+            self.stop_recording(cx);
+        }
         self.transport.is_playing = false;
+        self.transport.is_recording = false;
         self.transport.sample_position = 0;
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::Stop);
@@ -1358,6 +1865,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn seek_to_beat(&mut self, beat: f64, cx: &mut Context<Self>) {
+        let was_recording = self.recording.is_some();
+        if was_recording {
+            self.stop_recording(cx);
+        }
         let samples = beats_to_samples(
             beat.max(0.0),
             self.transport.sample_rate.max(1) as f64,
@@ -1368,6 +1879,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.playhead_samples = samples as f64;
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::SeekSamples(samples));
+        }
+        if was_recording && self.transport.is_playing {
+            self.toggle_record(cx);
+            return;
         }
         cx.notify();
     }
@@ -3663,18 +4178,71 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn toggle_armed(&mut self, track_id: TrackId, additive: bool, cx: &mut Context<Self>) {
+        // If actively recording, drain any audio/MIDI captured up to this instant before punch-in/out.
+        if self.recording.is_some() {
+            self.drain_recording_buffers();
+        }
         let before = self.project.clone();
         let changes = self.project.toggle_armed(track_id, additive);
         if changes.is_empty() {
             return;
         }
         if let Some(ref mut eng) = self.engine {
-            for (tid, armed) in changes {
+            for &(tid, armed) in &changes {
                 eng.send(EngineCommand::SetArmed {
                     track_id: tid,
                     armed,
                 });
             }
+        }
+
+        // Punch tracks in or out dynamically if global recording is active (Ableton Live behavior).
+        if self.recording.is_some() {
+            let sr = self.transport.sample_rate.max(1);
+            let bpm = self.project.bpm.max(1.0);
+            let now_sample = self.transport.sample_position;
+            let now_beat = samples_to_beats(now_sample, sr as f64, bpm)
+                .max(self.current_playhead_beat());
+
+            let mut punched_out = Vec::new();
+            if let Some(ref mut session) = self.recording {
+                for &(tid, armed) in &changes {
+                    if !armed {
+                        if let Some(take) = session.tracks.remove(&tid) {
+                            session.take_counter += 1;
+                            punched_out.push((take, session.take_counter));
+                        }
+                    } else if !session.tracks.contains_key(&tid) {
+                        if let Some(track) = self.project.track(tid) {
+                            if let Some(take) =
+                                Self::start_track_take(&self.project, track, now_sample, now_beat, sr)
+                            {
+                                session.tracks.insert(tid, take);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut committed_any = false;
+            for (take, idx) in punched_out {
+                if self.commit_track_take(take, now_beat, idx).is_some() {
+                    committed_any = true;
+                }
+            }
+            if committed_any {
+                if let Some(ref mut session) = self.recording {
+                    session.committed_any = true;
+                }
+                if let Some(ref mut eng) = self.engine {
+                    eng.sync_project(&self.project);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if !self.transport.is_playing && !self.has_any_monitoring_track() {
+            self.meters = MeterSnapshot::default();
         }
         let focus = FocusTarget::Track { track_id };
         self.record_undo(
@@ -3738,11 +4306,19 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.open_routing_menu = None;
         if let Some(routing) = updated {
             if let Some(ref mut eng) = self.engine {
+                if let AudioInputSource::Device(ref dev_name) = routing.audio_in {
+                    if let Err(err) = eng.ensure_audio_input_device(dev_name) {
+                        self.status_message = Some(format!("Audio input error: {err}"));
+                    }
+                }
+                eng.prune_unused_audio_inputs(&self.project);
+                let audio_in_slot = eng.resolve_audio_in_slot(&routing.audio_in);
                 let midi_in_port = eng.resolve_midi_in_port(&routing.midi_in);
                 let midi_out_port = eng.resolve_midi_out_port(&routing.midi_out);
                 eng.send(EngineCommand::SetTrackRouting {
                     track_id,
                     routing,
+                    audio_in_slot,
                     midi_in_port,
                     midi_out_port,
                 });
@@ -3773,6 +4349,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 cx.notify();
                 return;
             }
+        }
+        if kind == RoutingMenuKind::AudioInType {
+            self.audio_input_devices = AudioEngine::list_input_devices();
         }
         self.open_routing_menu = Some(RoutingMenuState {
             track_id,
@@ -5334,14 +5913,25 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             if let Some(ref mut eng) = self.engine {
                 eng.drain_retired();
                 let mut snap = eng.transport();
-                // Keep UI playing state authoritative while `EngineCommand::Play` is in flight.
+                // Keep UI playing/recording state authoritative while commands are in flight.
                 snap.is_playing = true;
+                snap.is_recording = self.recording.is_some();
                 self.transport = snap;
                 self.meters = eng.meters().clone();
                 eng.flush_midi_out();
             }
+            if self.recording.is_some() {
+                self.drain_recording_buffers();
+            }
             self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
             self.follow_clip_detail_playhead();
+            self.schedule_next_playback_frame(window, cx);
+        } else if self.has_any_monitoring_track() {
+            if let Some(ref mut eng) = self.engine {
+                eng.drain_retired();
+                self.meters = eng.meters().clone();
+                eng.flush_midi_out();
+            }
             self.schedule_next_playback_frame(window, cx);
         }
 

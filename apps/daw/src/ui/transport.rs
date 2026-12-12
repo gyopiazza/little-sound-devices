@@ -19,6 +19,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
     let time_mm_ss = format_mm_ss_mmm(secs);
     let bars_beats = format_bars_beats(beats, app.project.beats_per_bar);
     let is_playing = app.transport.is_playing;
+    let is_recording = app.is_recording();
     let bpm = app.project.bpm;
 
     div()
@@ -65,6 +66,17 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                     .on_click(cx.listener(|this, _, _w, cx| {
                         this.toggle_play(cx);
                     })),
+                )
+                // Arrangement Record button (●, F9) — Ableton Live style
+                .child(
+                    TogglePill::new("btn-record", "●", is_recording)
+                        .active_bg(0xE03E3E)
+                        .inactive_bg(p.bg_surface)
+                        .width(28.0)
+                        .height(24.0)
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.toggle_record(cx);
+                        })),
                 )
                 // Separator
                 .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(p.border)))

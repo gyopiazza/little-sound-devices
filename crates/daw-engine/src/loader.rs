@@ -363,6 +363,62 @@ fn read_vlq(bytes: &[u8], cur: &mut usize) -> Option<u64> {
     Some(val)
 }
 
+/// Write a stereo 32-bit IEEE float WAV file from planar `left` and `right` buffers.
+///
+/// Creates parent directories automatically if they do not exist.
+pub fn write_wav_f32(
+    path: &Path,
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+) -> Result<(), String> {
+    use std::io::{BufWriter, Write as _};
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+    }
+    let frames = left.len().min(right.len());
+    let channels: u16 = 2;
+    let bits_per_sample: u16 = 32;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let sr = sample_rate.max(1);
+    let byte_rate: u32 = sr.saturating_mul(block_align as u32);
+    let data_bytes: u32 = (frames as u64)
+        .saturating_mul(block_align as u64)
+        .min(u32::MAX as u64 - 36) as u32;
+    let riff_size: u32 = 36u32.saturating_add(data_bytes);
+
+    let file = File::create(path)
+        .map_err(|e| format!("failed to create '{}': {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+
+    w.write_all(b"RIFF")
+        .and_then(|_| w.write_all(&riff_size.to_le_bytes()))
+        .and_then(|_| w.write_all(b"WAVE"))
+        .and_then(|_| w.write_all(b"fmt "))
+        .and_then(|_| w.write_all(&16u32.to_le_bytes()))
+        .and_then(|_| w.write_all(&3u16.to_le_bytes())) // IEEE float
+        .and_then(|_| w.write_all(&channels.to_le_bytes()))
+        .and_then(|_| w.write_all(&sr.to_le_bytes()))
+        .and_then(|_| w.write_all(&byte_rate.to_le_bytes()))
+        .and_then(|_| w.write_all(&block_align.to_le_bytes()))
+        .and_then(|_| w.write_all(&bits_per_sample.to_le_bytes()))
+        .and_then(|_| w.write_all(b"data"))
+        .and_then(|_| w.write_all(&data_bytes.to_le_bytes()))
+        .map_err(|e| format!("failed to write WAV header to '{}': {e}", path.display()))?;
+
+    let writable_frames = (data_bytes / block_align as u32) as usize;
+    for i in 0..writable_frames {
+        w.write_all(&left[i].to_le_bytes())
+            .and_then(|_| w.write_all(&right[i].to_le_bytes()))
+            .map_err(|e| format!("failed to write WAV samples to '{}': {e}", path.display()))?;
+    }
+    w.flush()
+        .map_err(|e| format!("failed to flush '{}': {e}", path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +509,26 @@ mod tests {
         assert!((loaded.clip.notes[1].start_beat - 1.0).abs() < 1e-6);
         assert!((loaded.clip.notes[1].duration_beats - 2.0).abs() < 1e-6);
         assert_eq!(loaded.length_beats, 3.0);
+    }
+
+    #[test]
+    fn write_and_load_wav_f32_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "daw_wav_f32_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("recorded_take.wav");
+        let left = vec![0.0f32, 0.25, -0.5, 0.75, -1.0];
+        let right = vec![0.1f32, -0.25, 0.5, -0.75, 0.9];
+
+        write_wav_f32(&path, 48_000, &left, &right).expect("write f32 wav");
+        let loaded = load_audio_file(&path).expect("load f32 wav");
+        assert_eq!(loaded.sample_rate, 48_000);
+        assert_eq!(loaded.frame_count(), left.len());
+        for i in 0..left.len() {
+            assert!((loaded.left[i] - left[i]).abs() < 1e-5);
+            assert!((loaded.right[i] - right[i]).abs() < 1e-5);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

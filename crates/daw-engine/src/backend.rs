@@ -1,7 +1,7 @@
 //! Cross-platform audio I/O backend implemented on top of `cpal` (CoreAudio, WASAPI/ASIO, ALSA/JACK).
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, HostId, Stream, StreamConfig};
+use cpal::{BufferSize, HostId, Sample, SampleFormat, Stream, StreamConfig};
 use daw_core::{AudioBackend, AudioConfig, AudioDeviceInfo, STANDARD_SAMPLE_RATES};
 
 /// Default pre-allocated scratch block size used when the host uses a dynamic buffer size.
@@ -114,53 +114,87 @@ impl CpalBackend {
         out
     }
 
-    /// Start an audio input capture stream pushing interleaved `f32` samples into `tx`.
-    /// Returns `(stream, input_channels, resolved_device_name)`.
+    /// Start an audio input capture stream pushing interleaved `f32` samples into a
+    /// newly created lock-free `rtrb` ring buffer of `ring_capacity` samples.
+    ///
+    /// Negotiates sample rate (preferring `preferred_sample_rate` when supported by the
+    /// input device, falling back to the device default), handles fixed vs. default buffer
+    /// size fallback, and converts native sample formats (`f32`, `i16`, `u16`, `i32`, `f64`)
+    /// to normalized `f32`.
+    ///
+    /// Returns `(stream, consumer, input_channels, actual_input_sample_rate, resolved_device_name)`.
     pub fn start_input_stream_with_config(
         &self,
         audio_cfg: &AudioConfig,
-        mut tx: rtrb::Producer<f32>,
-    ) -> Result<(Stream, usize, String), String> {
+        preferred_sample_rate: u32,
+        ring_capacity: usize,
+    ) -> Result<(Stream, rtrb::Consumer<f32>, usize, u32, String), String> {
         let (device, resolved_name) =
             self.find_input_device(audio_cfg.input_device_name.as_deref())?;
         let default_cfg = device
             .default_input_config()
             .map_err(|e| format!("failed to query input config for '{resolved_name}': {e}"))?;
 
-        let sample_rate = audio_cfg.sample_rate.unwrap_or_else(|| default_cfg.sample_rate());
         let channels = default_cfg.channels().max(1);
-        let requested_buf = audio_cfg
-            .buffer_size
-            .map(BufferSize::Fixed)
-            .unwrap_or(BufferSize::Default);
+        let sample_format = default_cfg.sample_format();
+        let default_sr = default_cfg.sample_rate();
 
-        let config = StreamConfig {
-            channels,
-            sample_rate,
-            buffer_size: requested_buf,
+        // Prefer the output stream's sample rate if this input device supports it.
+        let target_sr = if preferred_sample_rate > 0 {
+            preferred_sample_rate
+        } else {
+            audio_cfg.sample_rate.unwrap_or(default_sr)
         };
-        let stream = device
-            .build_input_stream(
-                config,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    for &sample in data {
-                        if tx.push(sample).is_err() {
-                            break;
-                        }
-                    }
-                },
-                |err| {
-                    eprintln!("[daw-engine] audio input stream error: {err}");
-                },
-                None,
-            )
-            .map_err(|e| format!("failed to build input stream on '{resolved_name}': {e}"))?;
+        let supports_target_sr = device
+            .supported_input_configs()
+            .ok()
+            .is_some_and(|configs| {
+                configs.into_iter().any(|c| {
+                    c.channels() == channels
+                        && c.sample_format() == sample_format
+                        && target_sr >= c.min_sample_rate()
+                        && target_sr <= c.max_sample_rate()
+                })
+            });
+        let chosen_sr = if supports_target_sr {
+            target_sr
+        } else {
+            default_sr
+        };
 
-        stream
-            .play()
-            .map_err(|e| format!("failed to start input stream on '{resolved_name}': {e}"))?;
+        let mut candidates: Vec<(u32, BufferSize)> = Vec::new();
+        if let Some(buf) = audio_cfg.buffer_size {
+            candidates.push((chosen_sr, BufferSize::Fixed(buf)));
+        }
+        candidates.push((chosen_sr, BufferSize::Default));
+        if chosen_sr != default_sr {
+            candidates.push((default_sr, BufferSize::Default));
+        }
 
-        Ok((stream, channels as usize, resolved_name))
+        let mut last_err = String::new();
+        for (sr, buffer_size) in candidates {
+            let config = StreamConfig {
+                channels,
+                sample_rate: sr,
+                buffer_size,
+            };
+            let (tx, rx) = rtrb::RingBuffer::new(ring_capacity);
+            match build_input_stream_for_format(&device, config, sample_format, tx) {
+                Ok(stream) => {
+                    stream.play().map_err(|e| {
+                        format!("failed to start input stream on '{resolved_name}': {e}")
+                    })?;
+                    return Ok((stream, rx, channels as usize, sr, resolved_name));
+                }
+                Err(err) => {
+                    last_err = err;
+                }
+            }
+        }
+
+        Err(format!(
+            "failed to build input stream on '{resolved_name}': {last_err}"
+        ))
     }
 
     fn find_input_device(&self, device_name: Option<&str>) -> Result<(cpal::Device, String), String> {
@@ -215,6 +249,103 @@ impl CpalBackend {
             .ok_or_else(|| "no default audio output device available".to_string())?;
         let name = device_display_name(&dev);
         Ok((dev, name))
+    }
+}
+
+fn build_input_stream_for_format(
+    device: &cpal::Device,
+    config: StreamConfig,
+    sample_format: SampleFormat,
+    mut tx: rtrb::Producer<f32>,
+) -> Result<Stream, String> {
+    let err_fn = |err| {
+        eprintln!("[daw-engine] audio input stream error: {err}");
+    };
+    match sample_format {
+        SampleFormat::F32 => device
+            .build_input_stream(
+                config,
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    for &s in data {
+                        if tx.push(s).is_err() {
+                            break;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string()),
+        SampleFormat::I16 => device
+            .build_input_stream(
+                config,
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    for &s in data {
+                        if tx.push(s.to_sample::<f32>()).is_err() {
+                            break;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string()),
+        SampleFormat::U16 => device
+            .build_input_stream(
+                config,
+                move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                    for &s in data {
+                        if tx.push(s.to_sample::<f32>()).is_err() {
+                            break;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string()),
+        SampleFormat::I32 => device
+            .build_input_stream(
+                config,
+                move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                    for &s in data {
+                        if tx.push(s.to_sample::<f32>()).is_err() {
+                            break;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string()),
+        SampleFormat::F64 => device
+            .build_input_stream(
+                config,
+                move |data: &[f64], _: &cpal::InputCallbackInfo| {
+                    for &s in data {
+                        if tx.push(s as f32).is_err() {
+                            break;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string()),
+        _ => device
+            .build_input_stream(
+                config,
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    for &s in data {
+                        if tx.push(s).is_err() {
+                            break;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string()),
     }
 }
 

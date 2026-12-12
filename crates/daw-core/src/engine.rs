@@ -21,6 +21,8 @@ pub struct TrackRuntimeState {
     pub soloed: bool,
     pub armed: bool,
     pub routing: TrackRouting,
+    /// Resolved 0-based hardware audio input slot index (for `AudioInputSource::ExtIn` / `Device`).
+    pub audio_in_slot: Option<usize>,
     /// Resolved 0-based external MIDI input port index (for `MidiInputSource::Device`).
     pub midi_in_port: Option<usize>,
     /// Resolved 0-based external MIDI output port index (for `MidiOutputDest::Device`).
@@ -29,10 +31,35 @@ pub struct TrackRuntimeState {
     pub sends: Vec<SendLevel>,
 }
 
+/// Fixed inline frame count per lock-free recorded audio chunk sent from RT -> UI thread.
+pub const RECORD_AUDIO_CHUNK_FRAMES: usize = 256;
+
+/// Lock-free, fixed-size stereo audio chunk captured on the real-time thread for an armed track.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordedAudioChunk {
+    pub track_id: TrackId,
+    /// Timeline sample position of `left[0]` / `right[0]`.
+    pub start_sample: u64,
+    /// Number of valid frames in `left` / `right` (`1..=RECORD_AUDIO_CHUNK_FRAMES`).
+    pub frames: u16,
+    pub left: [f32; RECORD_AUDIO_CHUNK_FRAMES],
+    pub right: [f32; RECORD_AUDIO_CHUNK_FRAMES],
+}
+
+/// Lock-free MIDI event captured on the real-time thread for an armed MIDI track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedMidiEvent {
+    pub track_id: TrackId,
+    /// Exact timeline sample position when the MIDI event arrived.
+    pub sample_position: u64,
+    pub event: MidiEventKind,
+}
+
 /// Commands sent lock-free over `rtrb` from UI thread -> Audio thread.
 pub enum EngineCommand {
     Play,
     Stop,
+    SetRecording(bool),
     SeekSamples(u64),
     SetBpm(f64),
     /// Replace track/return/master layout & clips (built on UI thread, swapped on RT thread;
@@ -69,8 +96,16 @@ pub enum EngineCommand {
     SetTrackRouting {
         track_id: TrackId,
         routing: TrackRouting,
+        audio_in_slot: Option<usize>,
         midi_in_port: Option<usize>,
         midi_out_port: Option<usize>,
+    },
+    /// Hot-attach or detach a hardware audio input stream slot without restarting output.
+    SetAudioInputSlot {
+        slot: usize,
+        rx: Option<rtrb::Consumer<f32>>,
+        channels: usize,
+        sample_rate: u32,
     },
     SetSend {
         track_id: TrackId,
@@ -120,6 +155,7 @@ impl Default for MeterSnapshot {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TransportSnapshot {
     pub is_playing: bool,
+    pub is_recording: bool,
     pub sample_position: u64,
     pub sample_rate: u32,
     pub bpm: f64,

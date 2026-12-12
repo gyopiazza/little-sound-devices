@@ -125,10 +125,10 @@ pub struct DeviceSlot {
 pub enum MonitorMode {
     /// Always monitor incoming input (muting clip playback on this track).
     In,
-    /// Monitor incoming input when the track is armed; otherwise play clips.
+    /// Monitor incoming input when the track is armed; plays back clips unless actively recording.
     #[default]
     Auto,
-    /// Never monitor incoming input (only play clips).
+    /// Never monitor incoming input (plays back clips unless actively recording).
     Off,
 }
 
@@ -161,12 +161,37 @@ impl AudioChannel {
     }
 }
 
+/// Tap point when an Audio track receives audio from another track (`AudioInputSource::Track`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TrackTapPoint {
+    /// Before the source track's device chain and mixer (dry clip/input audio).
+    PreFx,
+    /// After the source track's device chain, before volume/pan/mute.
+    PostFx,
+    /// After the source track's device chain, volume fader, pan, and mute (Ableton Live default).
+    #[default]
+    PostMixer,
+}
+
+impl TrackTapPoint {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PreFx => "Pre FX",
+            Self::PostFx => "Post FX",
+            Self::PostMixer => "Post Mixer",
+        }
+    }
+}
+
 /// Audio input source for an Audio track.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AudioInputSource {
     NoInput,
     #[default]
     ExtIn,
+    /// A specific system audio input device by name (e.g. "MacBook Pro Microphone").
+    Device(String),
     Track(TrackId),
 }
 
@@ -236,6 +261,8 @@ pub struct TrackRouting {
     #[serde(default)]
     pub audio_in_channel: AudioChannel,
     #[serde(default)]
+    pub audio_in_tap: TrackTapPoint,
+    #[serde(default)]
     pub audio_out: AudioOutputDest,
     #[serde(default)]
     pub audio_out_channel: AudioChannel,
@@ -267,6 +294,7 @@ impl TrackRouting {
                 monitor: MonitorMode::Auto,
                 audio_in: AudioInputSource::ExtIn,
                 audio_in_channel: AudioChannel::Stereo(1),
+                audio_in_tap: TrackTapPoint::PostMixer,
                 audio_out: AudioOutputDest::Master,
                 audio_out_channel: AudioChannel::Stereo(1),
                 midi_in: MidiInputSource::NoInput,
@@ -278,6 +306,7 @@ impl TrackRouting {
                 monitor: MonitorMode::Auto,
                 audio_in: AudioInputSource::NoInput,
                 audio_in_channel: AudioChannel::Stereo(1),
+                audio_in_tap: TrackTapPoint::PostMixer,
                 audio_out: AudioOutputDest::Master,
                 audio_out_channel: AudioChannel::Stereo(1),
                 midi_in: MidiInputSource::AllIns,
@@ -289,6 +318,7 @@ impl TrackRouting {
                 monitor: MonitorMode::Off,
                 audio_in: AudioInputSource::NoInput,
                 audio_in_channel: AudioChannel::Stereo(1),
+                audio_in_tap: TrackTapPoint::PostMixer,
                 audio_out: AudioOutputDest::Master,
                 audio_out_channel: AudioChannel::Stereo(1),
                 midi_in: MidiInputSource::NoInput,
@@ -300,6 +330,7 @@ impl TrackRouting {
                 monitor: MonitorMode::Off,
                 audio_in: AudioInputSource::NoInput,
                 audio_in_channel: AudioChannel::Stereo(1),
+                audio_in_tap: TrackTapPoint::PostMixer,
                 audio_out: AudioOutputDest::ExtOut,
                 audio_out_channel: AudioChannel::Stereo(1),
                 midi_in: MidiInputSource::NoInput,
@@ -694,6 +725,39 @@ impl Project {
             color,
             kind,
         });
+        self.selected_track = track_id;
+        self.selected_clip = Some((track_id, clip_id));
+        Some(clip_id)
+    }
+
+    /// Commit a newly recorded clip onto `track_id`, trimming/splitting any existing clips
+    /// overlapping `[start_beat, start_beat + length_beats]` (matching Ableton Live Arrangement Recording).
+    pub fn commit_recorded_clip(
+        &mut self,
+        track_id: TrackId,
+        name: impl Into<String>,
+        start_beat: f64,
+        length_beats: f64,
+        kind: ClipKind,
+    ) -> Option<ClipId> {
+        let start = start_beat.max(0.0);
+        let len = length_beats.max(0.01);
+        self.delete_track_range(track_id, start, start + len);
+        let clip_id = ClipId(self.alloc_id());
+        let track = self.tracks.iter_mut().find(|t| t.id == track_id)?;
+        let color = track.color;
+        track.clips.push(Clip {
+            id: clip_id,
+            name: name.into(),
+            start_beat: start,
+            length_beats: len,
+            loop_length_beats: len,
+            color,
+            kind,
+        });
+        track
+            .clips
+            .sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
         self.selected_track = track_id;
         self.selected_clip = Some((track_id, clip_id));
         Some(clip_id)
@@ -1698,5 +1762,69 @@ mod tests {
         let looped = p.clip(audio_tid, right_id).unwrap();
         assert!((looped.loop_length_beats - 2.0).abs() < 1e-6);
         assert!((looped.length_beats - 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn commit_recorded_clip_splits_and_overwrites_existing_clips() {
+        let mut p = Project::new_default(48_000);
+        let midi_tid = p
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Midi)
+            .unwrap()
+            .id;
+
+        // Existing 8-beat clip at [0.0, 8.0]
+        p.add_clip(
+            midi_tid,
+            "Original",
+            0.0,
+            8.0,
+            ClipKind::Midi(MidiClip {
+                notes: vec![
+                    MidiNote {
+                        pitch: 60,
+                        velocity: 100,
+                        start_beat: 0.5,
+                        duration_beats: 0.5,
+                    },
+                    MidiNote {
+                        pitch: 64,
+                        velocity: 100,
+                        start_beat: 6.5,
+                        duration_beats: 0.5,
+                    },
+                ],
+            }),
+        );
+
+        // Punch-in recording over [2.0, 6.0] should trim left to [0, 2], insert recorded [2, 6],
+        // and trim right to [6, 8].
+        let rec_id = p
+            .commit_recorded_clip(
+                midi_tid,
+                "1 MIDI Rec",
+                2.0,
+                4.0,
+                ClipKind::Midi(MidiClip {
+                    notes: vec![MidiNote {
+                        pitch: 67,
+                        velocity: 110,
+                        start_beat: 0.0,
+                        duration_beats: 1.0,
+                    }],
+                }),
+            )
+            .expect("commit recorded clip");
+
+        let clips = &p.track(midi_tid).unwrap().clips;
+        assert_eq!(clips.len(), 3);
+        assert!((clips[0].start_beat - 0.0).abs() < 1e-6);
+        assert!((clips[0].length_beats - 2.0).abs() < 1e-6);
+        assert_eq!(clips[1].id, rec_id);
+        assert!((clips[1].start_beat - 2.0).abs() < 1e-6);
+        assert!((clips[1].length_beats - 4.0).abs() < 1e-6);
+        assert!((clips[2].start_beat - 6.0).abs() < 1e-6);
+        assert!((clips[2].length_beats - 2.0).abs() < 1e-6);
     }
 }

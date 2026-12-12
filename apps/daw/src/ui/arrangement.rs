@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use daw_core::{
-    Clip, ClipId, ClipKind, PluginDescriptor, PluginHost, Track, TrackColor, TrackId, TrackKind,
-    format_mm_ss_mmm,
+    Clip, ClipId, ClipKind, PEAK_BLOCK_SIZE, PluginDescriptor, PluginHost, Track, TrackColor,
+    TrackId, TrackKind, format_mm_ss_mmm,
 };
 use daw_ui::{
     SnapGridSelector, TogglePill, is_pan_mod, paint_waveform_segment, track_rgb,
@@ -24,7 +24,9 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::{ActivePanel, DawApp, DragState, RenameLocation, TimeSelection};
+use crate::app::{
+    ActivePanel, ActiveTrackRecording, DawApp, DragState, RenameLocation, TimeSelection,
+};
 use crate::ui::widgets::{
     HEADER_WIDTH, PALETTE, append_track_plugin_submenus, inline_rename_input, volume_h_slider,
 };
@@ -112,6 +114,10 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             .as_ref()
             .filter(|(id, _)| *id == track.id)
             .map(|(_, input)| input);
+        let active_rec = app
+            .recording
+            .as_ref()
+            .and_then(|s| s.tracks.get(&track.id));
         track_rows.push(render_user_track_row(
             track,
             idx + 1,
@@ -119,6 +125,8 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             selected_clip,
             selected_clips,
             time_selection,
+            active_rec,
+            current_beat,
             bpm,
             bpb,
             snap_beats,
@@ -563,6 +571,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     selected_clip: Option<(TrackId, ClipId)>,
     selected_clips: &BTreeSet<(TrackId, ClipId)>,
     time_selection: Option<TimeSelection>,
+    active_recording: Option<&ActiveTrackRecording>,
+    current_beat: f64,
     bpm: f64,
     beats_per_bar: u32,
     snap_beats: f64,
@@ -632,6 +642,17 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     }
 
     let track_time_sel = time_selection.filter(|s| s.track_id == track_id);
+    let live_rec_el = active_recording.and_then(|rec| {
+        render_live_recording_clip(
+            rec,
+            &track.name,
+            current_beat,
+            bpm,
+            px_per_beat,
+            scroll_x,
+            view_w,
+        )
+    });
 
     div()
         .id(("arr-track-row", track_id.0))
@@ -808,6 +829,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                 }))
                 // Clips on this lane
                 .children(clip_els)
+                // Live red recording clip overlay (Ableton Live style)
+                .when_some(live_rec_el, |el, rec_el| el.child(rec_el))
                 // Active time-range selection or thin snapped highlight line
                 .when_some(track_time_sel, |el, sel| {
                     if sel.is_range() {
@@ -1071,6 +1094,27 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                                     );
                                                 },
                                             )),
+                                        )
+                                        .child(
+                                            TogglePill::new(
+                                                ("arr-arm", track_id.0),
+                                                "●",
+                                                track.armed,
+                                            )
+                                            .active_bg(0xE03E3E)
+                                            .inactive_bg(p.mute_off)
+                                            .width(18.0)
+                                            .height(16.0)
+                                            .on_click(cx.listener(
+                                                move |this, ev: &ClickEvent, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_armed(
+                                                        track_id,
+                                                        ev.modifiers().shift,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
                                         ),
                                 )
                                 // Horizontal volume slider
@@ -1078,7 +1122,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                     ("arr-vol", track_id.0),
                                     track_id,
                                     track.volume,
-                                    146.0,
+                                    124.0,
                                     cx,
                                 )),
                         ),
@@ -1798,4 +1842,149 @@ fn render_clip<H: PluginHost + Send + Sync + 'static>(
                     }),
                 ),
         )
+}
+
+/// Live red recording clip overlay rendered in real time while recording on an armed track
+/// (Ableton Live Arrangement Recording style).
+fn render_live_recording_clip(
+    rec: &ActiveTrackRecording,
+    track_name: &str,
+    current_beat: f64,
+    bpm: f64,
+    px_per_beat: f32,
+    scroll_x: f32,
+    view_w: f32,
+) -> Option<AnyElement> {
+    let start_beat = rec.start_beat();
+    let len_beats = (current_beat - start_beat).max(0.0);
+    let x = (start_beat as f32) * px_per_beat - scroll_x;
+    let w = (len_beats as f32 * px_per_beat).max(4.0);
+    if x + w < -20.0 || x > view_w + 40.0 {
+        return None;
+    }
+
+    let body: AnyElement = match rec {
+        ActiveTrackRecording::Audio(audio) => {
+            let peaks = audio.peaks.clone();
+            let sr = audio.sample_rate.max(1) as f64;
+            let beats_per_peak = (PEAK_BLOCK_SIZE as f64 / sr) * (bpm.max(1.0) / 60.0);
+            let px_per_peak = (beats_per_peak as f32) * px_per_beat;
+            canvas(
+                |_bounds, _w, _cx| {},
+                move |bounds, _, window, _cx| {
+                    if peaks.is_empty() || px_per_peak <= 0.0 {
+                        return;
+                    }
+                    let bw = f32::from(bounds.size.width);
+                    let bh = f32::from(bounds.size.height);
+                    if bw <= 1.0 || bh <= 2.0 {
+                        return;
+                    }
+                    let mid_y = f32::from(bounds.origin.y) + bh * 0.5;
+                    let half_h = (bh * 0.45).max(1.0);
+                    let cols = bw.ceil() as usize;
+                    let col_color = hsla(0.0, 0.85, 0.88, 0.9);
+                    for col in 0..cols {
+                        let p0 = ((col as f32) / px_per_peak).floor().max(0.0) as usize;
+                        let p1 = (((col + 1) as f32) / px_per_peak).ceil().max(1.0) as usize;
+                        if p0 >= peaks.len() {
+                            break;
+                        }
+                        let end = p1.clamp(p0 + 1, peaks.len());
+                        let mut mn = 0.0f32;
+                        let mut mx = 0.0f32;
+                        for &(lo, hi) in &peaks[p0..end] {
+                            if lo < mn {
+                                mn = lo;
+                            }
+                            if hi > mx {
+                                mx = hi;
+                            }
+                        }
+                        let top = mid_y - mx.clamp(0.0, 1.0) * half_h;
+                        let bot = mid_y - mn.clamp(-1.0, 0.0) * half_h;
+                        let h = (bot - top).max(1.0);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x + px(col as f32), px(top)),
+                                size(px(1.0), px(h)),
+                            ),
+                            col_color,
+                        ));
+                    }
+                },
+            )
+            .size_full()
+            .into_any_element()
+        }
+        ActiveTrackRecording::Midi(midi) => {
+            let mut notes = midi.completed_notes.clone();
+            for &(pitch, vel, start_b) in &midi.open_notes {
+                notes.push(daw_core::MidiNote {
+                    pitch,
+                    velocity: vel,
+                    start_beat: start_b,
+                    duration_beats: (len_beats - start_b).max(0.05),
+                });
+            }
+            let min_p = notes.iter().map(|n| n.pitch).min().unwrap_or(48).min(60);
+            let max_p = notes.iter().map(|n| n.pitch).max().unwrap_or(72).max(min_p + 12);
+            let span = (max_p - min_p).max(1) as f32;
+            canvas(
+                |_bounds, _w, _cx| {},
+                move |bounds, _, window, _cx| {
+                    let bh = f32::from(bounds.size.height);
+                    let note_h = (bh / (span + 2.0)).clamp(2.0, 5.0);
+                    let color = hsla(0.0, 0.9, 0.9, 0.95);
+                    for n in &notes {
+                        let nx = (n.start_beat as f32) * px_per_beat;
+                        let nw = ((n.duration_beats as f32) * px_per_beat).max(2.0);
+                        let norm = (n.pitch.saturating_sub(min_p) as f32) / span;
+                        let ny = (1.0 - norm) * (bh - note_h).max(0.0);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x + px(nx), bounds.origin.y + px(ny)),
+                                size(px(nw), px(note_h)),
+                            ),
+                            color,
+                        ));
+                    }
+                },
+            )
+            .size_full()
+            .into_any_element()
+        }
+    };
+
+    Some(
+        div()
+            .absolute()
+            .top(px(3.0))
+            .bottom(px(3.0))
+            .left(px(x))
+            .w(px(w))
+            .rounded(px(3.0))
+            .overflow_hidden()
+            .bg(rgba(0xB82828CC))
+            .border_1()
+            .border_color(rgb(0xFF5555))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(14.0))
+                    .px(px(5.0))
+                    .bg(rgb(0xD93636))
+                    .flex()
+                    .items_center()
+                    .truncate()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(format!("● {track_name} Rec")),
+            )
+            .child(div().flex_1().w_full().overflow_hidden().child(body))
+            .into_any_element(),
+    )
 }

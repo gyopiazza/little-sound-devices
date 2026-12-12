@@ -6,7 +6,7 @@ use std::sync::Arc;
 use daw_core::{
     AudioChannel, AudioInputSource, AudioOutputDest, MeterLevel, MidiChannelFilter,
     MidiInputSource, MidiOutputDest, MonitorMode, PluginDescriptor, PluginHost, Track, TrackId,
-    TrackKind,
+    TrackKind, TrackTapPoint,
 };
 use daw_ui::{PeakMeter, TogglePill, format_db, track_rgb};
 use gpui_kit::{
@@ -522,8 +522,13 @@ fn render_io_section<H: PluginHost + Send + Sync + 'static>(
     match track.kind {
         TrackKind::Audio => {
             let in_type_label = audio_in_source_label(app, &routing.audio_in);
-            let in_ch_enabled = routing.audio_in == AudioInputSource::ExtIn;
-            let in_ch_label = if in_ch_enabled {
+            let is_hw_in = matches!(
+                routing.audio_in,
+                AudioInputSource::ExtIn | AudioInputSource::Device(_)
+            );
+            let is_track_in = matches!(routing.audio_in, AudioInputSource::Track(_));
+            let in_ch_enabled = is_hw_in || is_track_in;
+            let in_ch_label = if is_hw_in {
                 format!(
                     "{} {}",
                     if routing.audio_in_channel.is_stereo() {
@@ -533,8 +538,8 @@ fn render_io_section<H: PluginHost + Send + Sync + 'static>(
                     },
                     routing.audio_in_channel.label()
                 )
-            } else if matches!(routing.audio_in, AudioInputSource::Track(_)) {
-                "Post Mixer".to_string()
+            } else if is_track_in {
+                routing.audio_in_tap.label().to_string()
             } else {
                 String::new()
             };
@@ -883,6 +888,7 @@ fn audio_in_source_label<H: PluginHost + Send + Sync + 'static>(
     match src {
         AudioInputSource::NoInput => "No Input".to_string(),
         AudioInputSource::ExtIn => "Ext. In".to_string(),
+        AudioInputSource::Device(name) => name.clone(),
         AudioInputSource::Track(id) => app
             .project
             .track(*id)
@@ -1024,9 +1030,13 @@ pub fn render_routing_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
 
     match menu.kind {
         RoutingMenuKind::AudioInType => {
+            let ext_in_label = match app.engine.as_ref().and_then(|e| e.input_device_name()) {
+                Some(dev) => format!("Ext. In ({dev})"),
+                None => "Ext. In".to_string(),
+            };
             push_item(
                 &mut items,
-                "Ext. In".to_string(),
+                ext_in_label,
                 routing.audio_in == AudioInputSource::ExtIn,
                 Box::new(move |app, cx| {
                     app.update_track_routing(
@@ -1050,6 +1060,29 @@ pub fn render_routing_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
                     );
                 }),
             );
+            // Individual system audio input devices (allows recording different devices per track!)
+            if !app.audio_input_devices.is_empty() {
+                push_sep(&mut items);
+                for dev in &app.audio_input_devices {
+                    let dev_name = dev.name.clone();
+                    let dev_label = format!("{} ({} ch)", dev.name, dev.channels);
+                    let is_sel = routing.audio_in == AudioInputSource::Device(dev_name.clone());
+                    push_item(
+                        &mut items,
+                        dev_label,
+                        is_sel,
+                        Box::new(move |app, cx| {
+                            let name = dev_name.clone();
+                            app.update_track_routing(
+                                track_id,
+                                "Set Audio Input Device",
+                                move |r| r.audio_in = AudioInputSource::Device(name),
+                                cx,
+                            );
+                        }),
+                    );
+                }
+            }
             let other_tracks: Vec<(TrackId, String)> = app
                 .project
                 .tracks
@@ -1075,51 +1108,85 @@ pub fn render_routing_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
                     );
                 }
             }
+            push_sep(&mut items);
+            push_item(
+                &mut items,
+                "Audio Input Settings...".to_string(),
+                false,
+                Box::new(move |app, cx| {
+                    app.settings_tab = crate::app::SettingsTab::Audio;
+                    app.open_settings(cx);
+                }),
+            );
         }
         RoutingMenuKind::AudioInChannel => {
-            let max_ch = app
-                .engine
-                .as_ref()
-                .map(|e| e.input_channels())
-                .unwrap_or(2)
-                .max(2)
-                .min(16) as u16;
-            // Stereo pairs (1/2, 3/4, ...)
-            let mut ch = 1u16;
-            while ch + 1 <= max_ch {
-                let chan = AudioChannel::Stereo(ch);
-                push_item(
-                    &mut items,
-                    format!("‖ {}", chan.label()),
-                    routing.audio_in_channel == chan,
-                    Box::new(move |app, cx| {
-                        app.update_track_routing(
-                            track_id,
-                            "Set Audio Input Channel",
-                            |r| r.audio_in_channel = chan,
-                            cx,
+            if matches!(routing.audio_in, AudioInputSource::Track(_)) {
+                for tap in [
+                    TrackTapPoint::PreFx,
+                    TrackTapPoint::PostFx,
+                    TrackTapPoint::PostMixer,
+                ] {
+                    push_item(
+                        &mut items,
+                        tap.label().to_string(),
+                        routing.audio_in_tap == tap,
+                        Box::new(move |app, cx| {
+                            app.update_track_routing(
+                                track_id,
+                                "Set Audio Tap Point",
+                                move |r| r.audio_in_tap = tap,
+                                cx,
+                            );
+                        }),
+                    );
+                }
+            } else {
+                let max_ch = app
+                    .engine
+                    .as_ref()
+                    .map(|e| e.input_channels_for_source(&routing.audio_in))
+                    .unwrap_or(2)
+                    .max(1)
+                    .min(16) as u16;
+                // Stereo pairs (1/2, 3/4, ...) when device has >= 2 channels
+                if max_ch >= 2 {
+                    let mut ch = 1u16;
+                    while ch + 1 <= max_ch {
+                        let chan = AudioChannel::Stereo(ch);
+                        push_item(
+                            &mut items,
+                            format!("‖ {}", chan.label()),
+                            routing.audio_in_channel == chan,
+                            Box::new(move |app, cx| {
+                                app.update_track_routing(
+                                    track_id,
+                                    "Set Audio Input Channel",
+                                    |r| r.audio_in_channel = chan,
+                                    cx,
+                                );
+                            }),
                         );
-                    }),
-                );
-                ch += 2;
-            }
-            push_sep(&mut items);
-            // Mono channels (1, 2, ...)
-            for m in 1..=max_ch {
-                let chan = AudioChannel::Mono(m);
-                push_item(
-                    &mut items,
-                    format!("| {}", chan.label()),
-                    routing.audio_in_channel == chan,
-                    Box::new(move |app, cx| {
-                        app.update_track_routing(
-                            track_id,
-                            "Set Audio Input Channel",
-                            |r| r.audio_in_channel = chan,
-                            cx,
-                        );
-                    }),
-                );
+                        ch += 2;
+                    }
+                    push_sep(&mut items);
+                }
+                // Mono channels (1, 2, ...)
+                for m in 1..=max_ch {
+                    let chan = AudioChannel::Mono(m);
+                    push_item(
+                        &mut items,
+                        format!("| {}", chan.label()),
+                        routing.audio_in_channel == chan,
+                        Box::new(move |app, cx| {
+                            app.update_track_routing(
+                                track_id,
+                                "Set Audio Input Channel",
+                                |r| r.audio_in_channel = chan,
+                                cx,
+                            );
+                        }),
+                    );
+                }
             }
         }
         RoutingMenuKind::AudioOutType => {

@@ -21,6 +21,7 @@ actions!(
         JoinClips,
         RenameTrack,
         TogglePlay,
+        ToggleRecord,
         StopAndRewind,
     ]
 );
@@ -46,6 +47,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("backspace", DeleteSelection, Some("!Input")),
         KeyBinding::new("delete", DeleteSelection, Some("!Input")),
         KeyBinding::new("space", TogglePlay, Some("!Input")),
+        KeyBinding::new("f9", ToggleRecord, Some("!Input")),
     ];
 
     #[cfg(not(target_os = "macos"))]
@@ -68,6 +70,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("backspace", DeleteSelection, Some("!Input")),
         KeyBinding::new("delete", DeleteSelection, Some("!Input")),
         KeyBinding::new("space", TogglePlay, Some("!Input")),
+        KeyBinding::new("f9", ToggleRecord, Some("!Input")),
     ];
 
     cx.bind_keys(bindings);
@@ -127,6 +130,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
             disabled: false,
             items: vec![
                 MenuItem::action("Play / Pause", TogglePlay),
+                MenuItem::action("Record", ToggleRecord),
                 MenuItem::action("Stop & Rewind", StopAndRewind),
             ],
         },

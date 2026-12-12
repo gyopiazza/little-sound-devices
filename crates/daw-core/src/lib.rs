@@ -17,12 +17,16 @@ pub use audio::{
     AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MidiConfig, MidiEvent,
     MidiEventKind, PEAK_BLOCK_SIZE, WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
 };
-pub use engine::{EngineCommand, MeterLevel, MeterSnapshot, TrackRuntimeState, TransportSnapshot};
+pub use engine::{
+    EngineCommand, MeterLevel, MeterSnapshot, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
+    RecordedMidiEvent, TrackRuntimeState, TransportSnapshot,
+};
 pub use history::{FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
     DeviceSlot, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiOutputDest,
     MonitorMode, Project, SendLevel, Track, TrackColor, TrackId, TrackKind, TrackRouting,
+    TrackTapPoint,
 };
 pub use plugin::{
     PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginScanConfig,

@@ -482,6 +482,7 @@ mod tests {
         let t0 = Instant::now();
         let mut snap = TransportSnapshot {
             is_playing: true,
+            is_recording: false,
             sample_position: 0,
             sample_rate: 48_000,
             bpm: 120.0,
