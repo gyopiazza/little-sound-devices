@@ -25,6 +25,14 @@ impl CpalBackend {
         Some((name, config.sample_rate()))
     }
 
+    /// Inspect an audio input device's display name, channel count, and default sample rate
+    /// without opening an active CoreAudio capture stream.
+    pub fn probe_input_device(&self, preferred: Option<&str>) -> Option<(String, u16, u32)> {
+        let (device, name) = self.find_input_device(preferred).ok()?;
+        let cfg = device.default_input_config().ok()?;
+        Some((name, cfg.channels().max(1), cfg.sample_rate()))
+    }
+
     /// Start an output stream honoring optional device name, sample rate, and fixed buffer size.
     /// Returns `(stream, actual_sample_rate, max_block_size, resolved_device_name, applied_buffer_size)`.
     pub fn start_output_stream_with_config<F>(

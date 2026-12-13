@@ -249,8 +249,14 @@ impl TimelineViewport {
         }
     }
 
-    /// Auto-scroll horizontally to keep `content_x` centered in the viewport
-    /// whenever `total_content_w` exceeds the visible viewport width.
+    /// Page-turn auto-scroll horizontally so `content_x` stays inside the visible
+    /// viewport whenever `total_content_w` exceeds the viewport width.
+    ///
+    /// While `content_x` remains inside `[scroll_x, scroll_x + view_w * 0.92]`, the
+    /// viewport stays stationary so only the hardware playhead overlay moves (zero
+    /// GPUI redraws/presents). When the playhead crosses past the right margin or
+    /// wraps/seeks left of `scroll_x`, turns the page to place `content_x` near the
+    /// left margin (`0.08 * view_w`).
     ///
     /// Returns `true` if `scroll_x` changed.
     pub fn follow_x(&mut self, content_x: f32, total_content_w: f32) -> bool {
@@ -259,7 +265,13 @@ impl TimelineViewport {
             return false;
         }
         let max_scroll = (total_content_w - view_w).max(0.0);
-        let target = (content_x - view_w * 0.5).clamp(0.0, max_scroll);
+        let right_trigger = self.scroll_x + view_w * 0.92;
+        let left_trigger = self.scroll_x;
+        if content_x >= left_trigger && content_x <= right_trigger {
+            return false;
+        }
+        let lead_margin = view_w * 0.08;
+        let target = (content_x - lead_margin).clamp(0.0, max_scroll);
         if (target - self.scroll_x).abs() > 0.25 {
             self.scroll_x = target;
             true
@@ -462,18 +474,32 @@ mod tests {
         assert!(!vp.follow_x(250.0, 400.0));
         assert_eq!(vp.scroll_x, 0.0);
 
-        // Clip is wider than viewport (1200 > 500):
-        // Before midpoint (150 < 250) -> stays at 0.
+        // Clip is wider than viewport (1200 > 500), inside visible page [0, 460]: must stay stationary.
         assert!(!vp.follow_x(150.0, 1200.0));
         assert_eq!(vp.scroll_x, 0.0);
+        assert!(!vp.follow_x(450.0, 1200.0));
+        assert_eq!(vp.scroll_x, 0.0);
 
-        // Past midpoint (450) -> centers at 450 - 250 = 200.
-        assert!(vp.follow_x(450.0, 1200.0));
-        assert!((vp.scroll_x - 200.0).abs() < 1e-3);
+        // Crosses right trigger (470 > 460) -> turns page to 470 - 0.08*500 = 430.
+        assert!(vp.follow_x(470.0, 1200.0));
+        assert!((vp.scroll_x - 430.0).abs() < 1e-3);
 
-        // Near end of clip (1150) -> clamps cleanly at max_scroll (1200 - 500 = 700).
+        // Inside new page [430, 890] -> stays stationary.
+        assert!(!vp.follow_x(600.0, 1200.0));
+        assert!((vp.scroll_x - 430.0).abs() < 1e-3);
+
+        // Past new right trigger (1150 > 890) -> clamps cleanly at max_scroll (1200 - 500 = 700).
         assert!(vp.follow_x(1150.0, 1200.0));
         assert!((vp.scroll_x - 700.0).abs() < 1e-3);
+
+        // Past right trigger near end of clip (1180) -> target clamps to max_scroll == 700,
+        // so scroll_x is unchanged (returns false).
+        assert!(!vp.follow_x(1180.0, 1200.0));
+        assert!((vp.scroll_x - 700.0).abs() < 1e-3);
+
+        // Loop wrap back left of scroll_x (10 < 700) -> turns page back to 0.
+        assert!(vp.follow_x(10.0, 1200.0));
+        assert_eq!(vp.scroll_x, 0.0);
     }
 
     #[test]

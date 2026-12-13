@@ -22,7 +22,9 @@ use crate::app::{
     ActivePanel, AutomationDevice, AutomationMenuKind, AutomationMenuState, DawApp, DragState,
     LaneHover, automation_fallback_value, automation_lane_labels,
 };
-use crate::ui::arrangement::{AUTOMATION_LANE_H, clip_content_element};
+use crate::ui::arrangement::{
+    AUTOMATION_LANE_H, collect_visible_paint_clips, paint_track_clips_in_canvas,
+};
 use crate::ui::widgets::{HEADER_WIDTH, PALETTE};
 
 /// Ableton-style automation red.
@@ -241,43 +243,18 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
         ..
     } = view;
 
-    // Mirrored clips (dimmed) so waveforms / notes stay visible while editing.
-    let mut clip_els = Vec::new();
-    for clip in &track.clips {
-        let clip_x = (clip.start_beat as f32) * px_per_beat - scroll_x;
-        let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(4.0);
-        if clip_x + clip_w < -24.0 || clip_x > view_w + 24.0 {
-            continue;
-        }
-        let mut bg: Hsla = track_rgb(clip.color).into();
-        bg.a = 0.10;
-        let mut border: Hsla = track_rgb(clip.color).into();
-        border.a = 0.35;
-        clip_els.push(
-            div()
-                .absolute()
-                .top(px(2.0))
-                .bottom(px(2.0))
-                .left(px(clip_x))
-                .w(px(clip_w))
-                .rounded(px(2.0))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(clip_content_element(
-                    clip,
-                    AUTOMATION_LANE_H + 14.0,
-                    bpm,
-                    px_per_beat,
-                    scroll_x,
-                    view_w,
-                    0.38,
-                )),
-        );
-    }
+    // Mirrored clips (dimmed) so waveforms / notes stay visible while editing — painted directly in canvas.
+    let mirrored_clips = collect_visible_paint_clips(
+        track,
+        track_id,
+        None,
+        &app.selected_clips,
+        None,
+        px_per_beat,
+        scroll_x,
+        view_w,
+        false,
+    );
 
     let bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
     let bounds_paint = Rc::clone(&bounds_cell);
@@ -399,7 +376,7 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
                 .child(
                     canvas(
                         |_, _, _| {},
-                        move |bounds, _, window, _| {
+                        move |bounds, _, window, cx| {
                             paint_timeline_grid(
                                 window,
                                 bounds,
@@ -410,12 +387,21 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
                                 grid_line_step,
                                 &p,
                             );
+                            paint_track_clips_in_canvas(
+                                &mirrored_clips,
+                                bounds,
+                                bpm,
+                                px_per_beat,
+                                scroll_x,
+                                true,
+                                window,
+                                cx,
+                            );
                         },
                     )
                     .absolute()
                     .inset_0(),
                 )
-                .children(clip_els)
                 .children(sel_el)
                 .child(
                     canvas(

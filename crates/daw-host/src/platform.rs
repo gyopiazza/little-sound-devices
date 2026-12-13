@@ -75,17 +75,102 @@ impl Drop for SpacebarMonitor {
     }
 }
 
+/// Trigger a single AppKit display pass on `window`'s underlying view (no-op off macOS).
+pub fn request_window_display(window: &impl raw_window_handle::HasWindowHandle) {
+    #[cfg(target_os = "macos")]
+    mac::request_window_display(window);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
+/// Demand-driven display driver for profiling in headless/background macOS
+/// sessions where `CAMetalDisplayLink` pauses while the app is not frontmost.
+///
+/// Only calls `-[NSView setNeedsDisplay:YES]` when `demand` is `true` (e.g. a
+/// pending GPUI `on_next_frame` or synthetic interaction benchmark step).
+pub struct DisplayDriver {
+    #[cfg(target_os = "macos")]
+    timer: Option<objc2::rc::Retained<objc2_foundation::NSTimer>>,
+}
+
+impl DisplayDriver {
+    pub fn start(
+        window: &impl raw_window_handle::HasWindowHandle,
+        demand: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        interval_secs: f64,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                timer: mac::start_display_driver(window, demand, interval_secs),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, demand, interval_secs);
+            Self {}
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DisplayDriver {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.invalidate();
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use std::ptr::{NonNull, null_mut};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, msg_send};
-    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSWindow};
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindow};
+    use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use crate::editor::is_hosted_plugin_window;
+
+    pub(super) fn request_window_display(window: &impl HasWindowHandle) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        let view = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+        view.setNeedsDisplay(true);
+    }
+
+    pub(super) fn start_display_driver(
+        window: &impl HasWindowHandle,
+        demand: Arc<AtomicBool>,
+        interval_secs: f64,
+    ) -> Option<Retained<NSTimer>> {
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return None;
+        };
+        let ptr = appkit.ns_view.as_ptr().cast::<NSView>();
+        let view = unsafe { Retained::retain(ptr) }?;
+        let interval = interval_secs.max(1.0 / 240.0);
+        let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+            if demand.load(Ordering::Acquire) {
+                view.setNeedsDisplay(true);
+            }
+        });
+        let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(interval, true, &block) };
+        let mode = unsafe { NSRunLoopCommonModes };
+        unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, mode) };
+        Some(timer)
+    }
 
     pub(super) fn attach<F: Fn() + 'static>(on_space: F) -> Option<Retained<AnyObject>> {
         const VK_SPACE: u16 = 49;

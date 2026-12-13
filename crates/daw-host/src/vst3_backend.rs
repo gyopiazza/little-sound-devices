@@ -159,6 +159,8 @@ pub(crate) fn instantiate(
         bus_buffers,
         sample_rate,
         max_block_size: max_block_size.max(64),
+        last_bpm: f64::NAN,
+        last_playing: None,
         param_queue: ParamChangeQueue::new(),
     };
 
@@ -305,6 +307,8 @@ struct Vst3AudioProcessor {
     bus_buffers: BusAudioBuffers,
     sample_rate: f64,
     max_block_size: usize,
+    last_bpm: f64,
+    last_playing: Option<bool>,
     /// Automation values queued by `set_parameter`, applied at the next block start.
     param_queue: ParamChangeQueue,
 }
@@ -381,11 +385,18 @@ impl AudioProcessor for Vst3AudioProcessor {
             }
         }
 
-        // Transport
-        let _ = plugin.set_tempo(bpm.max(1.0));
-        let _ = plugin.set_playing(is_playing);
-        let quarter_notes = if self.sample_rate > 0.0 && bpm > 0.0 {
-            (sample_position as f64 / self.sample_rate) * (bpm / 60.0)
+        // Transport (only notify plugin host wrapper when values change)
+        let clamped_bpm = bpm.max(1.0);
+        if (self.last_bpm - clamped_bpm).abs() > 1e-6 {
+            let _ = plugin.set_tempo(clamped_bpm);
+            self.last_bpm = clamped_bpm;
+        }
+        if self.last_playing != Some(is_playing) {
+            let _ = plugin.set_playing(is_playing);
+            self.last_playing = Some(is_playing);
+        }
+        let quarter_notes = if self.sample_rate > 0.0 && clamped_bpm > 0.0 {
+            (sample_position as f64 / self.sample_rate) * (clamped_bpm / 60.0)
         } else {
             0.0
         };

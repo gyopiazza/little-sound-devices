@@ -1,7 +1,10 @@
 //! Fixed 38px top transport bar (Play/Stop, Rewind, BPM, Time Sig,
 //! MM:SS.mmm + Bar.Beat.16th readouts, horizontal zoom, audio device readout).
 
+use std::rc::Rc;
+
 use daw_core::{PluginHost, format_bars_beats, format_mm_ss_mmm};
+use daw_host::OverlayRect;
 use daw_ui::{EditableReadout, TogglePill};
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -21,6 +24,8 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
     let is_playing = app.transport.is_playing;
     let is_recording = app.is_recording();
     let bpm = app.project.bpm;
+    let overlay_active = app.overlay_active();
+    let overlay_layout = Rc::clone(&app.overlay_layout);
 
     let bpm_input = app
         .editing_transport
@@ -40,6 +45,21 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
     let app_weak_bpm = cx.entity().downgrade();
     let app_weak_time = cx.entity().downgrade();
     let app_weak_bars = cx.entity().downgrade();
+
+    let show_time_overlay = overlay_active && time_input.is_none();
+    let show_bars_overlay = overlay_active && bars_input.is_none();
+    let time_display = if show_time_overlay {
+        String::new()
+    } else {
+        time_mm_ss
+    };
+    let bars_display = if show_bars_overlay {
+        String::new()
+    } else {
+        bars_beats
+    };
+    let time_layout_rc = Rc::clone(&overlay_layout);
+    let bars_layout_rc = Rc::clone(&overlay_layout);
 
     div()
         .id("daw-transport-bar")
@@ -188,35 +208,107 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                 .border_1()
                 .border_color(rgb(p.border))
                 .child(
-                    EditableReadout::new("transport-time-readout", time_mm_ss, 78.0, 20.0)
-                        .font_size(13.0)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .editing(time_input)
-                        .on_double_click(cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
-                            this.begin_edit_transport(TransportEditField::TimePosition, window, cx);
-                        }))
-                        .on_escape(move |window, cx| {
-                            let _ = app_weak_time.update(cx, |this, cx| {
-                                this.cancel_edit_transport(window, cx);
-                            });
-                        }),
+                    div()
+                        .relative()
+                        .w(px(78.0))
+                        .h(px(20.0))
+                        .flex_none()
+                        .child(
+                            canvas(
+                                {
+                                    let time_layout_rc = Rc::clone(&time_layout_rc);
+                                    move |bounds, _w, _cx| {
+                                        let rect = if show_time_overlay {
+                                            OverlayRect {
+                                                x: f32::from(bounds.origin.x),
+                                                y: f32::from(bounds.origin.y),
+                                                w: f32::from(bounds.size.width),
+                                                h: f32::from(bounds.size.height),
+                                            }
+                                        } else {
+                                            OverlayRect::default()
+                                        };
+                                        time_layout_rc.borrow_mut().time_rect = rect;
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
+                            EditableReadout::new("transport-time-readout", time_display, 78.0, 20.0)
+                                .font_size(13.0)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .editing(time_input)
+                                .on_double_click(cx.listener(
+                                    |this, _ev: &MouseDownEvent, window, cx| {
+                                        this.begin_edit_transport(
+                                            TransportEditField::TimePosition,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .on_escape(move |window, cx| {
+                                    let _ = app_weak_time.update(cx, |this, cx| {
+                                        this.cancel_edit_transport(window, cx);
+                                    });
+                                }),
+                        ),
                 )
                 .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(p.border)))
                 .child(
-                    EditableReadout::new("transport-bars-readout", bars_beats, 62.0, 20.0)
-                        .font_size(12.0)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.accent)
-                        .editing(bars_input)
-                        .on_double_click(cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
-                            this.begin_edit_transport(TransportEditField::BarsPosition, window, cx);
-                        }))
-                        .on_escape(move |window, cx| {
-                            let _ = app_weak_bars.update(cx, |this, cx| {
-                                this.cancel_edit_transport(window, cx);
-                            });
-                        }),
+                    div()
+                        .relative()
+                        .w(px(62.0))
+                        .h(px(20.0))
+                        .flex_none()
+                        .child(
+                            canvas(
+                                {
+                                    let bars_layout_rc = Rc::clone(&bars_layout_rc);
+                                    move |bounds, _w, _cx| {
+                                        let rect = if show_bars_overlay {
+                                            OverlayRect {
+                                                x: f32::from(bounds.origin.x),
+                                                y: f32::from(bounds.origin.y),
+                                                w: f32::from(bounds.size.width),
+                                                h: f32::from(bounds.size.height),
+                                            }
+                                        } else {
+                                            OverlayRect::default()
+                                        };
+                                        bars_layout_rc.borrow_mut().bars_rect = rect;
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
+                            EditableReadout::new("transport-bars-readout", bars_display, 62.0, 20.0)
+                                .font_size(12.0)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .editing(bars_input)
+                                .on_double_click(cx.listener(
+                                    |this, _ev: &MouseDownEvent, window, cx| {
+                                        this.begin_edit_transport(
+                                            TransportEditField::BarsPosition,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .on_escape(move |window, cx| {
+                                    let _ = app_weak_bars.update(cx, |this, cx| {
+                                        this.cancel_edit_transport(window, cx);
+                                    });
+                                }),
+                        ),
                 ),
         )
         // Right cluster: status + Audio device readout

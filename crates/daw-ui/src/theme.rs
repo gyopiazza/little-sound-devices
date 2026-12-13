@@ -1,9 +1,119 @@
 //! Swappable studio color palette and audio formatting utilities.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+
 use daw_core::TrackColor;
-use gpui_kit::{Rgba, rgb, rgba};
+use gpui_kit::{
+    App, Hsla, Pixels, Point, Rgba, ShapedLine, SharedString, TextAlign, TextRun, Window, px, rgb,
+    rgba,
+};
 
 use crate::grid::GridLineKind;
+
+const MAX_CACHED_TEXT_LINES: usize = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextCacheKey {
+    text: SharedString,
+    font_size_q: u32,
+    color_hex: u32,
+}
+
+struct TextCache {
+    map: HashMap<TextCacheKey, ShapedLine>,
+    order: VecDeque<TextCacheKey>,
+}
+
+impl TextCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(MAX_CACHED_TEXT_LINES),
+            order: VecDeque::with_capacity(MAX_CACHED_TEXT_LINES),
+        }
+    }
+
+    fn get_or_shape(
+        &mut self,
+        window: &mut Window,
+        text: &SharedString,
+        font_size: f32,
+        color_hex: u32,
+        color: Hsla,
+    ) -> ShapedLine {
+        let font_size_q = (font_size.max(4.0) * 100.0).round() as u32;
+        let key = TextCacheKey {
+            text: text.clone(),
+            font_size_q,
+            color_hex,
+        };
+        if let Some(line) = self.map.get(&key) {
+            return line.clone();
+        }
+        if self.map.len() >= MAX_CACHED_TEXT_LINES {
+            let evict = MAX_CACHED_TEXT_LINES / 4;
+            for _ in 0..evict {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+        let line = window.text_system().shape_line(
+            text.clone(),
+            px(font_size),
+            &[TextRun {
+                len: text.len(),
+                font: window.text_style().font(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        self.map.insert(key.clone(), line.clone());
+        self.order.push_back(key);
+        line
+    }
+}
+
+thread_local! {
+    static TEXT_LINE_CACHE: RefCell<TextCache> = RefCell::new(TextCache::new());
+}
+
+/// Shape (and LRU-cache) a single UI text line for canvas painting.
+pub fn shape_line_cached(
+    window: &mut Window,
+    text: &SharedString,
+    font_size: f32,
+    color_hex: u32,
+    color: Hsla,
+) -> ShapedLine {
+    TEXT_LINE_CACHE.with(|c| {
+        c.borrow_mut()
+            .get_or_shape(window, text, font_size, color_hex, color)
+    })
+}
+
+/// Paint a cached text line at `origin` with optional horizontal alignment width.
+pub fn paint_text_cached(
+    window: &mut Window,
+    cx: &mut App,
+    text: &SharedString,
+    font_size: f32,
+    color_hex: u32,
+    color: Hsla,
+    origin: Point<Pixels>,
+    line_height: f32,
+    align: TextAlign,
+    align_width: Option<Pixels>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let line = shape_line_cached(window, text, font_size, color_hex, color);
+    let _ = line.paint(origin, px(line_height), align, align_width, window, cx);
+}
 
 /// Studio color tokens (Ableton Live–inspired dark defaults).
 ///

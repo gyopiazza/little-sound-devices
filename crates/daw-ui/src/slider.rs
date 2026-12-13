@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use crate::theme::StudioPalette;
+use crate::theme::{StudioPalette, paint_text_cached};
 
 type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 type FaderMouseDownHandler = Box<dyn Fn(&MouseDownEvent, f32, &mut Window, &mut App) + 'static>;
@@ -133,10 +133,14 @@ impl RenderOnce for HorizontalSlider {
         };
 
         let unity_rel = self.unity.map(|u| ((u - self.min) / span).clamp(0.0, 1.0));
+        let marker_rel = unity_rel.or(if self.bipolar { Some(0.5) } else { None });
 
         let on_mouse_down = self.on_mouse_down;
         let on_double_click = self.on_double_click;
         let has_pointer_handler = on_mouse_down.is_some() || on_double_click.is_some();
+        let fill_color = self.fill_color;
+        let thumb_color = self.thumb_color;
+        let label = self.label;
 
         div()
             .id(self.id)
@@ -144,12 +148,7 @@ impl RenderOnce for HorizontalSlider {
             .when_some(self.width, |el, w| el.w(px(w)))
             .when(self.width.is_none(), |el| el.w_full())
             .h(px(self.height))
-            .rounded(px(2.0))
-            .bg(rgb(p.bg_dark))
-            .border_1()
-            .border_color(rgb(p.border))
             .cursor_ew_resize()
-            .overflow_hidden()
             .when(has_pointer_handler, |el| {
                 el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     if ev.click_count >= 2 {
@@ -164,64 +163,82 @@ impl RenderOnce for HorizontalSlider {
                     }
                 })
             })
-            // Fill bar
             .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(relative(fill_left_rel))
-                    .w(relative(fill_w_rel))
-                    .bg(rgb(self.fill_color)),
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let ox = f32::from(bounds.origin.x);
+                        let oy = f32::from(bounds.origin.y);
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        if w <= 1.0 || h <= 1.0 {
+                            return;
+                        }
+                        let mut track = fill(bounds, rgb(p.bg_dark));
+                        track.corner_radii = Corners::all(px(2.0));
+                        track.border_widths = Edges::all(px(1.0));
+                        track.border_color = rgb(p.border).into();
+                        window.paint_quad(track);
+
+                        let inner_x = ox + 1.0;
+                        let inner_y = oy + 1.0;
+                        let inner_w = (w - 2.0).max(0.0);
+                        let inner_h = (h - 2.0).max(0.0);
+
+                        window.with_content_mask(
+                            Some(ContentMask {
+                                bounds: Bounds::new(
+                                    point(px(inner_x), px(inner_y)),
+                                    size(px(inner_w), px(inner_h)),
+                                ),
+                            }),
+                            |window| {
+                                if fill_w_rel > 0.001 && inner_w > 0.0 {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(inner_x + inner_w * fill_left_rel), px(inner_y)),
+                                            size(px(inner_w * fill_w_rel), px(inner_h)),
+                                        ),
+                                        rgb(fill_color),
+                                    ));
+                                }
+                                if let Some(mr) = marker_rel {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(inner_x + inner_w * mr), px(inner_y)),
+                                            size(px(1.0), px(inner_h)),
+                                        ),
+                                        rgb(p.border_strong),
+                                    ));
+                                }
+                                let tx = (inner_x + inner_w * norm - 1.0)
+                                    .clamp(inner_x, (inner_x + inner_w - 2.0).max(inner_x));
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(tx), px(inner_y)), size(px(2.0), px(inner_h))),
+                                    rgb(thumb_color),
+                                ));
+                                if let Some(ref label) = label {
+                                    let text_h = 12.0;
+                                    let text_y = oy + ((h - text_h) * 0.5).max(0.0);
+                                    paint_text_cached(
+                                        window,
+                                        cx,
+                                        label,
+                                        10.0,
+                                        p.text_primary,
+                                        rgb(p.text_primary).into(),
+                                        point(px(ox), px(text_y)),
+                                        text_h,
+                                        TextAlign::Center,
+                                        Some(px(w)),
+                                    );
+                                }
+                            },
+                        );
+                    },
+                )
+                .size_full(),
             )
-            // Optional center / unity tick
-            .when_some(unity_rel, |el, ur| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(relative(ur))
-                        .w(px(1.0))
-                        .bg(rgb(p.border_strong)),
-                )
-            })
-            .when(self.bipolar && unity_rel.is_none(), |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(relative(0.5))
-                        .w(px(1.0))
-                        .bg(rgb(p.border_strong)),
-                )
-            })
-            // Thumb indicator
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(relative(norm))
-                    .ml(px(-1.0))
-                    .w(px(2.0))
-                    .bg(rgb(self.thumb_color)),
-            )
-            // Optional centered readout label
-            .when_some(self.label, |el, label| {
-                el.child(
-                    div()
-                        .relative()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.0))
-                        .text_color(rgb(p.text_primary))
-                        .child(label),
-                )
-            })
     }
 }
 
@@ -337,9 +354,6 @@ impl RenderOnce for VerticalFader {
             .w(px(self.width))
             .when_some(self.height, |el, h| el.h(px(h)))
             .when(self.height.is_none(), |el| el.h_full())
-            .flex()
-            .items_center()
-            .justify_center()
             .cursor_ns_resize()
             .when(has_pointer_handler, |el| {
                 el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
@@ -359,65 +373,67 @@ impl RenderOnce for VerticalFader {
                     }
                 })
             })
-            // Measure actual rendered height for 1:1 mouse drag tracking
             .child(
                 canvas(
                     move |bounds, _w, _cx| {
                         measured_h_paint.set(f32::from(bounds.size.height));
                     },
-                    |_bounds, _, _w, _cx| {},
+                    move |bounds, _, window, _cx| {
+                        let ox = f32::from(bounds.origin.x);
+                        let oy = f32::from(bounds.origin.y);
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        if w <= 2.0 || h <= thumb_h {
+                            return;
+                        }
+                        let travel = (h - thumb_h).max(1.0);
+
+                        // Center rail (3px wide, full height)
+                        let rail_w = 3.0;
+                        let rail_x = ox + (w - rail_w) * 0.5;
+                        let mut rail = fill(
+                            Bounds::new(point(px(rail_x), px(oy)), size(px(rail_w), px(h))),
+                            rgb(p.bg_dark),
+                        );
+                        rail.corner_radii = Corners::all(px(1.5));
+                        rail.border_widths = Edges::all(px(1.0));
+                        rail.border_color = rgb(p.border).into();
+                        window.paint_quad(rail);
+
+                        // Unity tick centered vertically on thumb travel
+                        if let Some(ur) = unity_rel {
+                            let uy = oy + ur * travel + thumb_h * 0.5;
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(ox + 2.0), px(uy)),
+                                    size(px((w - 4.0).max(0.0)), px(1.0)),
+                                ),
+                                rgb(p.border_strong),
+                            ));
+                        }
+
+                        // Fader cap with dark border and center grip line
+                        let cap_y = oy + (1.0 - norm) * travel;
+                        let cap_w = (w - 2.0).max(2.0);
+                        let mut cap = fill(
+                            Bounds::new(point(px(ox + 1.0), px(cap_y)), size(px(cap_w), px(thumb_h))),
+                            rgb(p.text_primary),
+                        );
+                        cap.corner_radii = Corners::all(px(2.0));
+                        cap.border_widths = Edges::all(px(1.0));
+                        cap.border_color = rgb(p.bg_dark).into();
+                        window.paint_quad(cap);
+
+                        let grip_w = 12.0f32.min((cap_w - 4.0).max(2.0));
+                        let grip_x = ox + (w - grip_w) * 0.5;
+                        let grip_y = cap_y + (thumb_h - 1.5) * 0.5;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(grip_x), px(grip_y)), size(px(grip_w), px(1.5))),
+                            rgb(p.bg_dark),
+                        ));
+                    },
                 )
-                .absolute()
-                .inset_0(),
-            )
-            // Center rail
-            .child(
-                div()
-                    .w(px(3.0))
-                    .h_full()
-                    .rounded(px(1.5))
-                    .bg(rgb(p.bg_dark))
-                    .border_1()
-                    .border_color(rgb(p.border)),
-            )
-            // Usable travel track (inset bottom by thumb_h so relative(0..1) maps cleanly)
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom(px(thumb_h))
-                    .left_0()
-                    .right_0()
-                    // Unity tick (centered vertically on the thumb center)
-                    .when_some(unity_rel, |el, ur| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .left(px(2.0))
-                                .right(px(2.0))
-                                .top(relative(ur))
-                                .mt(px(thumb_h * 0.5))
-                                .h(px(1.0))
-                                .bg(rgb(p.border_strong)),
-                        )
-                    })
-                    // Fader cap
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(1.0))
-                            .right(px(1.0))
-                            .top(relative(1.0 - norm))
-                            .h(px(thumb_h))
-                            .rounded(px(2.0))
-                            .bg(rgb(p.text_primary))
-                            .border_1()
-                            .border_color(rgb(p.bg_dark))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().w(px(12.0)).h(px(1.5)).bg(rgb(p.bg_dark))),
-                    ),
+                .size_full(),
             )
     }
 }

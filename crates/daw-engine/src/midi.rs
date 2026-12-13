@@ -211,6 +211,10 @@ impl MidiRuntime {
     pub fn resolve_output_port(&self, name: &str) -> Option<usize> {
         self.output_names.iter().position(|n| n == name)
     }
+
+    pub fn has_active_outputs(&self) -> bool {
+        self.output_conns.iter().any(Option::is_some)
+    }
 }
 
 #[cfg(test)]

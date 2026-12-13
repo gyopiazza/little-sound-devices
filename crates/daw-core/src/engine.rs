@@ -72,6 +72,12 @@ pub enum EngineCommand {
         returns: Vec<TrackRuntimeState>,
         master: TrackRuntimeState,
     },
+    /// Replace only a single track's clips (preserving device chains, routing plan, and ramp state;
+    /// old clip vector is pushed back to the drop queue so the RT thread never deallocates).
+    SyncTrackClips {
+        track_id: TrackId,
+        clips: Vec<Clip>,
+    },
     SetVolume {
         track_id: TrackId,
         volume: f32,

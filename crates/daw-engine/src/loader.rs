@@ -345,7 +345,9 @@ pub fn parse_midi_bytes(bytes: &[u8]) -> Result<LoadedMidi, String> {
     };
 
     Ok(LoadedMidi {
-        clip: MidiClip { notes },
+        clip: MidiClip {
+            notes: notes.into(),
+        },
         length_beats,
     })
 }

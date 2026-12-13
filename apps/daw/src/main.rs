@@ -10,7 +10,7 @@ use actions::{
     SplitClip, StopAndRewind, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
     setup_menus_and_keybindings,
 };
-use app::DawApp;
+use app::{DawApp, DawShell};
 use daw_host::{RackPluginHost, install_ctrl_c_handler, run_scanner_cli};
 use gpui_kit::{
     component::{Theme, ThemeMode},
@@ -26,6 +26,9 @@ fn main() {
         .is_some_and(|a| a == "--scan-plugins" || a == "--scan-single")
     {
         std::process::exit(run_scanner_cli(&args[1..]));
+    }
+    if args.get(1).is_some_and(|a| a == "--bench-audio") {
+        std::process::exit(run_bench_audio_cli(&args[2..]));
     }
 
     // Ensure Ctrl+C (SIGINT) in the terminal always terminates the app cleanly.
@@ -57,16 +60,17 @@ fn main() {
                 ..Default::default()
             };
 
-            let (_window_handle, app_entity) = gpui_kit::open_window(options, cx, |window, cx| {
+            let (_window_handle, shell_entity) = gpui_kit::open_window(options, cx, |window, cx| {
                 let app_entity = cx.new(|cx| DawApp::new(host, window, cx));
                 let weak = app_entity.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
                     weak.update(cx, |app, cx| app.should_close_window(window, cx))
                         .unwrap_or(true)
                 });
-                app_entity
+                cx.new(|_| DawShell { app: app_entity })
             })
             .expect("failed to open DAW window");
+            let app_entity = shell_entity.read(cx).app.clone();
 
             // Route global menu bar & shortcut actions directly to `DawApp` without
             // re-borrowing the `Window` (which is already borrowed during key dispatch).
@@ -109,4 +113,59 @@ fn main() {
             // Bring app to foreground on macOS so menus and keyboard shortcuts are active immediately.
             cx.activate(true);
         });
+}
+
+fn run_bench_audio_cli(args: &[String]) -> i32 {
+    let Some(path) = args.first() else {
+        eprintln!("Usage: daw --bench-audio <song.daw> [--seconds 10] [--block-size 512]");
+        return 2;
+    };
+    let mut seconds = 10.0f64;
+    let mut block_size = 512usize;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seconds" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
+                    seconds = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--block-size" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    block_size = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let path_ref = std::path::Path::new(path);
+    let pf = match daw_core::ProjectFile::load_from_path(path_ref) {
+        Ok(pf) => pf,
+        Err(err) => {
+            eprintln!("Failed to load '{}': {err}", path_ref.display());
+            return 1;
+        }
+    };
+    let loaded = pf.into_project(daw_engine::load_audio_file);
+    let tracks = loaded.project.tracks.len();
+    let clips: usize = loaded.project.tracks.iter().map(|t| t.clips.len()).sum();
+    let res = daw_engine::AudioEngine::bench_project_offline(&loaded.project, seconds, block_size);
+    println!(
+        "AUDIO_BENCH song={} tracks={} clips={} audio_secs={:.2} wall_secs={:.4} cpu_percent={:.4} blocks={} peak={:.4}",
+        path_ref.display(),
+        tracks,
+        clips,
+        res.audio_secs,
+        res.wall_secs,
+        res.cpu_percent,
+        res.blocks,
+        res.peak
+    );
+    0
 }

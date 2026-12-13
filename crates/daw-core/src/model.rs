@@ -1,7 +1,9 @@
 //! Arrangement-only DAW domain model (Tracks, Returns, Master, Clips, Devices).
 
+use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +64,190 @@ pub struct MidiNote {
     pub duration_beats: f64,
 }
 
+static NEXT_NOTES_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_notes_id() -> u64 {
+    NEXT_NOTES_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Cached pitch bounds and start-beat-sorted slice for a `SharedNotes` buffer.
+#[derive(Debug, Clone)]
+pub struct MidiNoteStats {
+    pub min_pitch: u8,
+    pub max_pitch: u8,
+    pub max_duration_beats: f64,
+    pub sorted: Arc<[MidiNote]>,
+}
+
+fn compute_note_stats(notes: &[MidiNote]) -> MidiNoteStats {
+    if notes.is_empty() {
+        return MidiNoteStats {
+            min_pitch: 127,
+            max_pitch: 0,
+            max_duration_beats: 0.0,
+            sorted: Arc::from([]),
+        };
+    }
+    let mut min_pitch = 127u8;
+    let mut max_pitch = 0u8;
+    let mut max_duration_beats = 0.0f64;
+    for n in notes {
+        min_pitch = min_pitch.min(n.pitch);
+        max_pitch = max_pitch.max(n.pitch);
+        max_duration_beats = max_duration_beats.max(n.duration_beats);
+    }
+    let mut sorted = notes.to_vec();
+    sorted.sort_by(|a, b| {
+        a.start_beat
+            .total_cmp(&b.start_beat)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+    });
+    MidiNoteStats {
+        min_pitch,
+        max_pitch,
+        max_duration_beats,
+        sorted: Arc::from(sorted),
+    }
+}
+
+#[derive(Debug)]
+struct NotesInner {
+    id: u64,
+    notes: Vec<MidiNote>,
+    stats: OnceLock<MidiNoteStats>,
+}
+
+/// Copy-on-write shared MIDI note collection (`O(1)` clone) with lazily computed
+/// sorted index & pitch bounds (`OnceLock`). Transparently serializes as `Vec<MidiNote>`.
+#[derive(Debug, Clone)]
+pub struct SharedNotes(Arc<NotesInner>);
+
+impl SharedNotes {
+    pub fn new(notes: Vec<MidiNote>) -> Self {
+        Self(Arc::new(NotesInner {
+            id: alloc_notes_id(),
+            notes,
+            stats: OnceLock::new(),
+        }))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.notes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.notes.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[MidiNote] {
+        &self.0.notes
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, MidiNote> {
+        self.0.notes.iter()
+    }
+
+    /// Copy-on-write mutable access; invalidates cached stats and bumps the buffer ID.
+    pub fn make_mut(&mut self) -> &mut Vec<MidiNote> {
+        if Arc::get_mut(&mut self.0).is_none() {
+            self.0 = Arc::new(NotesInner {
+                id: alloc_notes_id(),
+                notes: self.0.notes.clone(),
+                stats: OnceLock::new(),
+            });
+        }
+        let inner = Arc::get_mut(&mut self.0).expect("unique SharedNotes");
+        inner.id = alloc_notes_id();
+        inner.stats = OnceLock::new();
+        &mut inner.notes
+    }
+
+    pub fn push(&mut self, note: MidiNote) {
+        self.make_mut().push(note);
+    }
+
+    pub fn remove(&mut self, idx: usize) -> MidiNote {
+        self.make_mut().remove(idx)
+    }
+
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut MidiNote> {
+        self.make_mut().get_mut(idx)
+    }
+
+    pub fn retain<F: FnMut(&MidiNote) -> bool>(&mut self, f: F) {
+        self.make_mut().retain(f);
+    }
+
+    pub fn clear(&mut self) {
+        self.make_mut().clear();
+    }
+
+    pub fn stats(&self) -> &MidiNoteStats {
+        self.0.stats.get_or_init(|| compute_note_stats(&self.0.notes))
+    }
+
+    pub fn sorted(&self) -> &[MidiNote] {
+        &self.stats().sorted
+    }
+
+    /// Pre-populate `OnceLock` stats on the UI thread before sending to the RT audio thread.
+    pub fn ensure_stats(&self) {
+        let _ = self.stats();
+    }
+}
+
+impl Default for SharedNotes {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl From<Vec<MidiNote>> for SharedNotes {
+    fn from(notes: Vec<MidiNote>) -> Self {
+        Self::new(notes)
+    }
+}
+
+impl PartialEq for SharedNotes {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.notes == other.0.notes
+    }
+}
+
+impl Deref for SharedNotes {
+    type Target = [MidiNote];
+
+    fn deref(&self) -> &[MidiNote] {
+        &self.0.notes
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedNotes {
+    type Item = &'a MidiNote;
+    type IntoIter = std::slice::Iter<'a, MidiNote>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.notes.iter()
+    }
+}
+
+impl Serialize for SharedNotes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.notes.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedNotes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let notes = Vec::<MidiNote>::deserialize(deserializer)?;
+        Ok(Self::new(notes))
+    }
+}
+
 /// An audio clip on an Audio track.
 #[derive(Debug, Clone)]
 pub struct AudioClip {
@@ -74,9 +260,9 @@ pub struct AudioClip {
 }
 
 /// A MIDI clip on a MIDI track.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MidiClip {
-    pub notes: Vec<MidiNote>,
+    pub notes: SharedNotes,
 }
 
 #[derive(Debug, Clone)]
@@ -1377,7 +1563,9 @@ impl Project {
                         .total_cmp(&b.start_beat)
                         .then_with(|| a.pitch.cmp(&b.pitch))
                 });
-                ClipKind::Midi(MidiClip { notes: merged })
+                ClipKind::Midi(MidiClip {
+                    notes: merged.into(),
+                })
             }
             TrackKind::Audio => {
                 let audio_clip = join_audio_segments(&overlapping, total_len, bpm, sample_rate)?;
@@ -1490,7 +1678,9 @@ fn slice_clip_segment(
                     .total_cmp(&b.start_beat)
                     .then_with(|| a.pitch.cmp(&b.pitch))
             });
-            ClipKind::Midi(MidiClip { notes })
+            ClipKind::Midi(MidiClip {
+                notes: notes.into(),
+            })
         }
         ClipKind::Audio(audio) => {
             let secs_per_beat = 60.0 / bpm.max(1.0);
@@ -1744,7 +1934,9 @@ mod tests {
                 "Pattern",
                 0.0,
                 4.0,
-                ClipKind::Midi(MidiClip { notes: Vec::new() }),
+                ClipKind::Midi(MidiClip {
+                    notes: SharedNotes::default(),
+                }),
             )
             .unwrap();
         assert_eq!(p.selected_clip, Some((midi_tid, cid)));
@@ -1794,7 +1986,8 @@ mod tests {
                         velocity: 100,
                         start_beat: 0.0,
                         duration_beats: 4.0,
-                    }],
+                    }]
+                    .into(),
                 }),
             )
             .unwrap();
@@ -2042,7 +2235,8 @@ mod tests {
                         start_beat: 6.5,
                         duration_beats: 0.5,
                     },
-                ],
+                ]
+                .into(),
             }),
         );
 
@@ -2060,7 +2254,8 @@ mod tests {
                         velocity: 110,
                         start_beat: 0.0,
                         duration_beats: 1.0,
-                    }],
+                    }]
+                    .into(),
                 }),
             )
             .expect("commit recorded clip");
@@ -2089,7 +2284,9 @@ mod tests {
                 "Lead",
                 0.0,
                 4.0,
-                ClipKind::Midi(MidiClip { notes: Vec::new() }),
+                ClipKind::Midi(MidiClip {
+                    notes: SharedNotes::default(),
+                }),
             )
             .unwrap();
         p.selected_clip = Some((src_tid, clip_id));
@@ -2119,5 +2316,50 @@ mod tests {
             assert_eq!(t.sends.len(), 3);
             assert_eq!(t.sends[1].return_id, dup_ret);
         }
+    }
+
+    #[test]
+    fn shared_notes_clones_o1_cow_invalidates_stats_and_serializes_as_array() {
+        let a = SharedNotes::from(vec![
+            MidiNote {
+                pitch: 72,
+                velocity: 100,
+                start_beat: 2.0,
+                duration_beats: 1.5,
+            },
+            MidiNote {
+                pitch: 48,
+                velocity: 90,
+                start_beat: 0.5,
+                duration_beats: 0.5,
+            },
+        ]);
+        let mut b = a.clone();
+        assert_eq!(a.id(), b.id());
+        assert_eq!(a.stats().min_pitch, 48);
+        assert_eq!(a.stats().max_pitch, 72);
+        assert!((a.stats().max_duration_beats - 1.5).abs() < 1e-9);
+        assert_eq!(a.sorted()[0].pitch, 48);
+        assert_eq!(a.sorted()[1].pitch, 72);
+
+        // Mutating `b` forks via COW, updates id & cached stats without touching `a`.
+        b.push(MidiNote {
+            pitch: 84,
+            velocity: 110,
+            start_beat: 1.0,
+            duration_beats: 3.0,
+        });
+        assert_ne!(a.id(), b.id());
+        assert_eq!(a.len(), 2);
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.stats().max_pitch, 84);
+        assert!((b.stats().max_duration_beats - 3.0).abs() < 1e-9);
+        assert_eq!(b.sorted()[1].pitch, 84);
+
+        // JSON format remains a bare array matching prior `.daw` files.
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(json.starts_with('['));
+        let decoded: SharedNotes = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, a);
     }
 }

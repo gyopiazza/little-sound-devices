@@ -6,7 +6,7 @@ use std::sync::Arc;
 use atomic_float::AtomicF64;
 use daw_core::{
     AudioChannel, AudioInputSource, AudioOutputDest, AudioProcessor, AutomationLane,
-    AutomationTarget, ClipKind, DeviceId, EngineCommand, MixerParam, MeterLevel, MeterSnapshot, MidiEvent, MidiEventKind, MidiInputSource,
+    AutomationTarget, Clip, ClipKind, DeviceId, EngineCommand, MixerParam, MeterLevel, MeterSnapshot, MidiEvent, MidiEventKind, MidiInputSource,
     MidiOutputDest, MonitorMode, Project, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     RecordedMidiEvent, TrackId, TrackKind, TrackRouting, TrackRuntimeState, TrackTapPoint,
     TransportSnapshot, beats_to_samples, samples_to_beats,
@@ -31,6 +31,7 @@ pub const MAX_AUTOMATION_LANES: usize = 64;
 pub enum RetiredResource {
     TrackState(TrackRuntimeState),
     EmptyTrackVec(Vec<TrackRuntimeState>),
+    Clips(Vec<Clip>),
     Automation(Vec<AutomationLane>),
     Processor(Box<dyn AudioProcessor>),
     AudioInputRx(rtrb::Consumer<f32>),
@@ -267,6 +268,9 @@ struct TrackNode {
     gain_l: f32,
     gain_r: f32,
     gain_init: bool,
+    /// Smoothed meter levels (~180ms decay) maintained on the RT thread.
+    meter_l: f32,
+    meter_r: f32,
 }
 
 impl TrackNode {
@@ -295,6 +299,8 @@ impl TrackNode {
             gain_l: 1.0,
             gain_r: 1.0,
             gain_init: false,
+            meter_l: 0.0,
+            meter_r: 0.0,
         }
     }
 
@@ -402,13 +408,49 @@ impl TrackNode {
         self.gain_l = target_l;
         self.gain_r = target_r;
         self.gain_init = true;
-        let inv = 1.0 / frames.max(1) as f32;
-        (
-            start_l,
-            start_r,
-            (target_l - start_l) * inv,
-            (target_r - start_r) * inv,
-        )
+        if (target_l - start_l).abs() <= f32::EPSILON && (target_r - start_r).abs() <= f32::EPSILON {
+            (target_l, target_r, 0.0, 0.0)
+        } else {
+            let inv = 1.0 / frames.max(1) as f32;
+            (
+                start_l,
+                start_r,
+                (target_l - start_l) * inv,
+                (target_r - start_r) * inv,
+            )
+        }
+    }
+
+    /// Synchronize stored volume x pan gains while the track is silent so a later
+    /// non-silent block does not ramp from stale fader positions.
+    #[inline]
+    fn sync_gain_targets(&mut self) {
+        let (pan_l, pan_r) = pan_gains(self.eff_pan());
+        let vol = self.eff_volume();
+        self.gain_l = vol * pan_l;
+        self.gain_r = vol * pan_r;
+        self.gain_init = true;
+    }
+
+    #[inline]
+    fn update_meter(&mut self, peak_l: f32, peak_r: f32, decay: f32) -> MeterLevel {
+        let mut l = peak_l.max(self.meter_l * decay);
+        let mut r = peak_r.max(self.meter_r * decay);
+        if l < 1e-4 {
+            l = 0.0;
+        }
+        if r < 1e-4 {
+            r = 0.0;
+        }
+        self.meter_l = l;
+        self.meter_r = r;
+        MeterLevel { left: l, right: r }
+    }
+
+    #[inline]
+    fn reset_meter(&mut self) {
+        self.meter_l = 0.0;
+        self.meter_r = 0.0;
     }
 
     #[inline]
@@ -544,6 +586,19 @@ fn step_ramp(current: f32, target: f32, step: f32) -> f32 {
     }
 }
 
+/// Analytically advance a linear gain ramp across an entire silent block of `frames` samples.
+#[inline]
+fn advance_ramp(current: f32, target: f32, step: f32, frames: usize) -> f32 {
+    let delta = step * frames as f32;
+    if current < target {
+        (current + delta).min(target)
+    } else if current > target {
+        (current - delta).max(target)
+    } else {
+        target
+    }
+}
+
 /// Pre-allocated hardware audio input slot with its own lock-free ring buffer and resampler.
 struct AudioInputSlot {
     rx: Option<rtrb::Consumer<f32>>,
@@ -666,9 +721,15 @@ pub struct AudioGraph {
     /// Cached topological processing order of `tracks` (recomputed only on `SyncTracks`/`SetTrackRouting`).
     track_order: [usize; MAX_TRACKS],
     track_order_len: usize,
-    /// Whether any downstream track taps this track's `PreFx` / `PostFx` bus (cached in `rebuild_routing_plan`).
+    /// Whether any downstream track taps this track's buses (cached in `rebuild_routing_plan`).
     pre_fx_tapped: [bool; MAX_TRACKS],
     post_fx_tapped: [bool; MAX_TRACKS],
+    post_mixer_tapped: [bool; MAX_TRACKS],
+    has_in_bus_source: [bool; MAX_TRACKS],
+    midi_tapped: [bool; MAX_TRACKS],
+    send_return_idx: [[Option<u8>; MAX_RETURNS]; MAX_TRACKS],
+    return_has_audio: [bool; MAX_RETURNS],
+    idle_zero_meter_publishes: u8,
 
     track_left: Vec<f32>,
     track_right: Vec<f32>,
@@ -755,6 +816,12 @@ impl AudioGraph {
             track_order_len: 0,
             pre_fx_tapped: [false; MAX_TRACKS],
             post_fx_tapped: [false; MAX_TRACKS],
+            post_mixer_tapped: [false; MAX_TRACKS],
+            has_in_bus_source: [false; MAX_TRACKS],
+            midi_tapped: [false; MAX_TRACKS],
+            send_return_idx: [[None; MAX_RETURNS]; MAX_TRACKS],
+            return_has_audio: [false; MAX_RETURNS],
+            idle_zero_meter_publishes: 0,
             track_left: vec![0.0; block],
             track_right: vec![0.0; block],
             rec_track_left: vec![0.0; block],
@@ -988,12 +1055,23 @@ impl AudioGraph {
     /// Called only on topology changes (`SyncTracks` / `SetTrackRouting`), zero heap allocations.
     fn rebuild_routing_plan(&mut self) {
         let track_count = self.tracks.len().min(MAX_TRACKS);
+        let active_returns = self.returns.len().min(MAX_RETURNS);
         let mut in_degree = [0u16; MAX_TRACKS];
         self.pre_fx_tapped = [false; MAX_TRACKS];
         self.post_fx_tapped = [false; MAX_TRACKS];
+        self.post_mixer_tapped = [false; MAX_TRACKS];
+        self.has_in_bus_source = [false; MAX_TRACKS];
+        self.midi_tapped = [false; MAX_TRACKS];
+        self.send_return_idx = [[None; MAX_RETURNS]; MAX_TRACKS];
 
-        // 1. Resolve all track-index and hardware-slot references once.
+        // 1. Resolve all track-index, return-send, and hardware-slot references once.
         for i in 0..track_count {
+            for (s_idx, send) in self.tracks[i].state.sends.iter().take(MAX_RETURNS).enumerate() {
+                self.send_return_idx[i][s_idx] = self.returns[..active_returns]
+                    .iter()
+                    .position(|r| r.state.id == send.return_id)
+                    .map(|idx| idx as u8);
+            }
             let tid = self.tracks[i].state.id;
             let audio_in_slot = match self.tracks[i].state.routing.audio_in {
                 AudioInputSource::ExtIn => Some(
@@ -1047,17 +1125,21 @@ impl AudioGraph {
                 match self.tracks[i].state.routing.audio_in_tap {
                     TrackTapPoint::PreFx => self.pre_fx_tapped[src_idx] = true,
                     TrackTapPoint::PostFx => self.post_fx_tapped[src_idx] = true,
-                    TrackTapPoint::PostMixer => {}
+                    TrackTapPoint::PostMixer => self.post_mixer_tapped[src_idx] = true,
                 }
             }
-            if midi_in_track_idx.is_some() {
+            if let Some(src_idx) = midi_in_track_idx {
                 in_degree[i] = in_degree[i].saturating_add(1);
+                self.midi_tapped[src_idx] = true;
             }
             if let Some(dst_idx) = audio_out_track_idx {
                 in_degree[dst_idx] = in_degree[dst_idx].saturating_add(1);
+                self.has_in_bus_source[dst_idx] = true;
+                self.post_mixer_tapped[i] = true;
             }
             if let Some(dst_idx) = midi_out_track_idx {
                 in_degree[dst_idx] = in_degree[dst_idx].saturating_add(1);
+                self.midi_tapped[i] = true;
             }
         }
 
@@ -1103,6 +1185,7 @@ impl AudioGraph {
             match cmd {
                 EngineCommand::Play => {
                     self.is_playing = true;
+                    self.idle_zero_meter_publishes = 0;
                 }
                 EngineCommand::Stop => {
                     self.is_recording = false;
@@ -1110,6 +1193,7 @@ impl AudioGraph {
                         self.is_playing = false;
                         self.mark_all_midi_notes_off();
                     }
+                    self.idle_zero_meter_publishes = 0;
                 }
                 EngineCommand::SetRecording(recording) => {
                     self.is_recording = recording;
@@ -1117,6 +1201,7 @@ impl AudioGraph {
                 EngineCommand::SeekSamples(pos) => {
                     self.sample_position = pos;
                     self.mark_all_midi_notes_off();
+                    self.idle_zero_meter_publishes = 0;
                 }
                 EngineCommand::SetBpm(bpm) => {
                     if bpm.is_finite() && bpm > 0.0 {
@@ -1144,6 +1229,15 @@ impl AudioGraph {
                         &mut self.drop_tx,
                     );
                     self.rebuild_routing_plan();
+                    self.idle_zero_meter_publishes = 0;
+                }
+                EngineCommand::SyncTrackClips { track_id, clips } => {
+                    if let Some(t) = self.tracks.iter_mut().find(|t| t.state.id == track_id) {
+                        let old = std::mem::replace(&mut t.state.clips, clips);
+                        let _ = self.drop_tx.push(RetiredResource::Clips(old));
+                    } else {
+                        let _ = self.drop_tx.push(RetiredResource::Clips(clips));
+                    }
                 }
                 EngineCommand::SetVolume { track_id, volume } => {
                     if let Some(t) = self.find_track_mut(track_id) {
@@ -1189,6 +1283,7 @@ impl AudioGraph {
                         t.state.midi_out_port = midi_out_port;
                     }
                     self.rebuild_routing_plan();
+                    self.idle_zero_meter_publishes = 0;
                 }
                 EngineCommand::SetAudioInputSlot {
                     slot,
@@ -1305,8 +1400,16 @@ impl AudioGraph {
             for t in &mut self.tracks {
                 t.active_notes = [0, 0];
                 t.pending_all_notes_off = false;
+                t.reset_meter();
             }
-            self.publish_zero_meters();
+            if self.idle_zero_meter_publishes < 3 {
+                for r in &mut self.returns {
+                    r.reset_meter();
+                }
+                self.master.reset_meter();
+                self.publish_zero_meters();
+                self.idle_zero_meter_publishes += 1;
+            }
             self.transport.store(
                 false,
                 self.is_recording,
@@ -1338,21 +1441,20 @@ impl AudioGraph {
     }
 
     fn process_chunk(&mut self, out_interleaved: &mut [f32], frames: usize, channels: usize) {
+        self.idle_zero_meter_publishes = 0;
         let sr = self.sample_rate as f64;
         let bpm = self.bpm;
         let is_playing = self.is_playing;
         let block_start = self.sample_position;
         let block_end = block_start + frames as u64;
+        let meter_decay = (-(frames as f32) / (0.180 * self.sample_rate.max(1) as f32)).exp();
 
-        // Zero output, master, and active return buses.
+        // Zero output and master bus; return buses are lazily zeroed only if written to or holding devices.
         out_interleaved.fill(0.0);
         self.master_left[..frames].fill(0.0);
         self.master_right[..frames].fill(0.0);
         let active_returns = self.returns.len().min(MAX_RETURNS);
-        for r in 0..active_returns {
-            self.return_left[r][..frames].fill(0.0);
-            self.return_right[r][..frames].fill(0.0);
-        }
+        self.return_has_audio = [false; MAX_RETURNS];
 
         // Drain & resample all active hardware audio input slots into their scratch buffers.
         let out_sr = self.sample_rate;
@@ -1465,15 +1567,24 @@ impl AudioGraph {
                 && !tapped_pre_mixer
                 && !ramping_out
             {
-                self.track_pre_fx_left[track_idx][..frames].fill(0.0);
-                self.track_pre_fx_right[track_idx][..frames].fill(0.0);
-                self.track_post_fx_left[track_idx][..frames].fill(0.0);
-                self.track_post_fx_right[track_idx][..frames].fill(0.0);
-                self.track_out_left[track_idx][..frames].fill(0.0);
-                self.track_out_right[track_idx][..frames].fill(0.0);
-                self.track_in_bus_left[track_idx][..frames].fill(0.0);
-                self.track_in_bus_right[track_idx][..frames].fill(0.0);
+                if self.pre_fx_tapped[track_idx] {
+                    self.track_pre_fx_left[track_idx][..frames].fill(0.0);
+                    self.track_pre_fx_right[track_idx][..frames].fill(0.0);
+                }
+                if self.post_fx_tapped[track_idx] {
+                    self.track_post_fx_left[track_idx][..frames].fill(0.0);
+                    self.track_post_fx_right[track_idx][..frames].fill(0.0);
+                }
+                if self.post_mixer_tapped[track_idx] {
+                    self.track_out_left[track_idx][..frames].fill(0.0);
+                    self.track_out_right[track_idx][..frames].fill(0.0);
+                }
+                if self.has_in_bus_source[track_idx] {
+                    self.track_in_bus_left[track_idx][..frames].fill(0.0);
+                    self.track_in_bus_right[track_idx][..frames].fill(0.0);
+                }
                 self.tracks[track_idx].last_midi_len = 0;
+                self.tracks[track_idx].reset_meter();
                 if meter_buf.track_meters.len() < meter_buf.track_meters.capacity() {
                     meter_buf
                         .track_meters
@@ -1484,21 +1595,26 @@ impl AudioGraph {
 
             let t_l = &mut self.track_left[..frames];
             let t_r = &mut self.track_right[..frames];
-            // Seed with any audio pushed to this track via another track's `AudioOutputDest::Track`.
-            let in_bus_l = &mut self.track_in_bus_left[track_idx][..frames];
-            let in_bus_r = &mut self.track_in_bus_right[track_idx][..frames];
+            // Seed from inter-track `AudioOutputDest::Track` bus only if any upstream track targets us.
             let mut has_in_bus = false;
-            for i in 0..frames {
-                let l = in_bus_l[i];
-                let r = in_bus_r[i];
-                t_l[i] = l;
-                t_r[i] = r;
-                if l != 0.0 || r != 0.0 {
-                    has_in_bus = true;
+            let mut buf_zeroed = false;
+            if self.has_in_bus_source[track_idx] {
+                let in_bus_l = &mut self.track_in_bus_left[track_idx][..frames];
+                let in_bus_r = &mut self.track_in_bus_right[track_idx][..frames];
+                for i in 0..frames {
+                    let l = in_bus_l[i];
+                    let r = in_bus_r[i];
+                    t_l[i] = l;
+                    t_r[i] = r;
+                    if l != 0.0 || r != 0.0 {
+                        has_in_bus = true;
+                    }
                 }
+                in_bus_l.fill(0.0);
+                in_bus_r.fill(0.0);
+                buf_zeroed = true;
             }
-            in_bus_l.fill(0.0);
-            in_bus_r.fill(0.0);
+            let mut has_audio = has_in_bus;
 
             self.midi_buf.clear();
             self.rec_midi_buf.clear();
@@ -1602,10 +1718,16 @@ impl AudioGraph {
                         // Mix configured `Audio From` source into track audio when monitoring,
                         // BEFORE merging `in_bus` into `rec_l/rec_r` (avoids double-counting `in_bus`).
                         if monitoring && has_audio_input {
+                            if !buf_zeroed {
+                                t_l.fill(0.0);
+                                t_r.fill(0.0);
+                                buf_zeroed = true;
+                            }
                             for i in 0..frames {
                                 t_l[i] += rec_l[i];
                                 t_r[i] += rec_r[i];
                             }
+                            has_audio = true;
                         }
 
                         if recording_track && (has_audio_input || has_in_bus) {
@@ -1737,42 +1859,66 @@ impl AudioGraph {
             {
                 match track_kind {
                     TrackKind::Audio => {
-                        mix_audio_clips(
+                        if mix_audio_clips(
                             &self.tracks[track_idx].state.clips,
                             t_l,
                             t_r,
+                            &mut buf_zeroed,
                             block_start,
                             block_end,
                             self.sample_rate,
                             bpm,
-                        );
+                        ) {
+                            has_audio = true;
+                        }
                     }
                     TrackKind::Midi => {
-                        collect_midi_events(
-                            &mut self.tracks[track_idx],
-                            &mut self.midi_buf,
-                            block_start,
-                            block_end,
-                            sr,
-                            bpm,
-                        );
+                        if has_devices
+                            || self.midi_tapped[track_idx]
+                            || !matches!(
+                                self.tracks[track_idx].state.routing.midi_out,
+                                MidiOutputDest::NoOutput
+                            )
+                        {
+                            collect_midi_events(
+                                &mut self.tracks[track_idx],
+                                &mut self.midi_buf,
+                                block_start,
+                                block_end,
+                                sr,
+                                bpm,
+                            );
+                        }
                     }
                     TrackKind::Return | TrackKind::Master => {}
                 }
             }
 
-            // Record MIDI events processed on this track so downstream tracks can tap `MIDI From`.
+            // Record MIDI events processed on this track only when a downstream track taps `MIDI From`.
             if track_kind == TrackKind::Midi {
-                self.tracks[track_idx].record_last_midi(&self.midi_buf);
+                if self.midi_tapped[track_idx] {
+                    self.tracks[track_idx].record_last_midi(&self.midi_buf);
+                } else {
+                    self.tracks[track_idx].last_midi_len = 0;
+                }
             }
 
             // Capture Pre-FX tap before running this track's device chain (only when tapped).
             if self.pre_fx_tapped[track_idx] {
-                self.track_pre_fx_left[track_idx][..frames].copy_from_slice(t_l);
-                self.track_pre_fx_right[track_idx][..frames].copy_from_slice(t_r);
+                if buf_zeroed {
+                    self.track_pre_fx_left[track_idx][..frames].copy_from_slice(t_l);
+                    self.track_pre_fx_right[track_idx][..frames].copy_from_slice(t_r);
+                } else {
+                    self.track_pre_fx_left[track_idx][..frames].fill(0.0);
+                    self.track_pre_fx_right[track_idx][..frames].fill(0.0);
+                }
             }
 
             if has_devices {
+                if !buf_zeroed {
+                    t_l.fill(0.0);
+                    t_r.fill(0.0);
+                }
                 self.tracks[track_idx].devices.process_in_place(
                     t_l,
                     t_r,
@@ -1781,12 +1927,18 @@ impl AudioGraph {
                     is_playing,
                     block_start,
                 );
+                has_audio = true;
             }
 
             // Capture Post-FX tap after devices, before volume/pan/mute (only when tapped).
             if self.post_fx_tapped[track_idx] {
-                self.track_post_fx_left[track_idx][..frames].copy_from_slice(t_l);
-                self.track_post_fx_right[track_idx][..frames].copy_from_slice(t_r);
+                if has_audio {
+                    self.track_post_fx_left[track_idx][..frames].copy_from_slice(t_l);
+                    self.track_post_fx_right[track_idx][..frames].copy_from_slice(t_r);
+                } else {
+                    self.track_post_fx_left[track_idx][..frames].fill(0.0);
+                    self.track_post_fx_right[track_idx][..frames].fill(0.0);
+                }
             }
 
             // MIDI To routing (when a MIDI track has no audio devices or routes MIDI out)
@@ -1827,9 +1979,6 @@ impl AudioGraph {
                 }
             }
 
-            let mut peak_l = 0.0f32;
-            let mut peak_r = 0.0f32;
-
             let target_mute = if audible { 1.0f32 } else { 0.0f32 };
             let target_route = if produces_signal { 1.0f32 } else { 0.0f32 };
             let mut cur_mute = self.tracks[track_idx].mute_gain;
@@ -1837,174 +1986,317 @@ impl AudioGraph {
             let active_mute = audible || cur_mute > 0.0;
             let active_route = produces_signal || cur_route > 0.0;
 
+            if !has_audio {
+                // Silent audio track or uninstrumented MIDI track: advance gain ramps analytically
+                // without running any per-sample mix/pan/send loops.
+                self.tracks[track_idx].mute_gain =
+                    advance_ramp(cur_mute, target_mute, ramp_step, frames);
+                self.tracks[track_idx].route_gain =
+                    advance_ramp(cur_route, target_route, ramp_step, frames);
+                self.tracks[track_idx].sync_gain_targets();
+                if self.post_mixer_tapped[track_idx] {
+                    self.track_out_left[track_idx][..frames].fill(0.0);
+                    self.track_out_right[track_idx][..frames].fill(0.0);
+                }
+                let meter = if active_mute || active_route {
+                    self.tracks[track_idx].update_meter(0.0, 0.0, meter_decay)
+                } else {
+                    self.tracks[track_idx].reset_meter();
+                    MeterLevel::default()
+                };
+                if meter_buf.track_meters.len() < meter_buf.track_meters.capacity() {
+                    meter_buf
+                        .track_meters
+                        .push((self.tracks[track_idx].state.id, meter));
+                }
+                continue;
+            }
+
+            let mut peak_l = 0.0f32;
+            let mut peak_r = 0.0f32;
+
             if active_mute || active_route {
                 let (mut gain_l, mut gain_r, step_l, step_r) =
                     self.tracks[track_idx].gain_ramp(frames);
+                let is_master_out = matches!(
+                    self.tracks[track_idx].state.routing.audio_out,
+                    AudioOutputDest::Master
+                );
+                let settled = step_l == 0.0
+                    && step_r == 0.0
+                    && cur_mute == target_mute
+                    && cur_route == target_route;
+                let has_active_sends = active_mute
+                    && self.tracks[track_idx]
+                        .state
+                        .sends
+                        .iter()
+                        .enumerate()
+                        .any(|(s_idx, _)| {
+                            s_idx < MAX_RETURNS
+                                && self.send_return_idx[track_idx][s_idx].is_some()
+                                && self.tracks[track_idx].eff_send(s_idx) > 0.0
+                        });
 
-                let out_l = &mut self.track_out_left[track_idx][..frames];
-                let out_r = &mut self.track_out_right[track_idx][..frames];
-                for i in 0..frames {
-                    cur_mute = step_ramp(cur_mute, target_mute, ramp_step);
-                    cur_route = step_ramp(cur_route, target_route, ramp_step);
-                    gain_l += step_l;
-                    gain_r += step_r;
-                    let base_l = t_l[i] * gain_l;
-                    let base_r = t_r[i] * gain_r;
-                    let routed_l = base_l * cur_route;
-                    let routed_r = base_r * cur_route;
-                    let main_l = base_l * cur_mute;
-                    let main_r = base_r * cur_mute;
-                    out_l[i] = routed_l;
-                    out_r[i] = routed_r;
-                    t_l[i] = main_l;
-                    t_r[i] = main_r;
-                    peak_l = peak_l.max(routed_l.abs());
-                    peak_r = peak_r.max(routed_r.abs());
-                }
-                self.tracks[track_idx].mute_gain = cur_mute;
-                self.tracks[track_idx].route_gain = cur_route;
-
-                // Route main audio output according to `AudioOutputDest`.
-                match self.tracks[track_idx].state.routing.audio_out {
-                    AudioOutputDest::Master => {
-                        if active_mute {
-                            for i in 0..frames {
-                                self.master_left[i] += t_l[i];
-                                self.master_right[i] += t_r[i];
+                if settled
+                    && active_mute
+                    && !self.post_mixer_tapped[track_idx]
+                    && is_master_out
+                {
+                    let eff_gl = gain_l * cur_mute;
+                    let eff_gr = gain_r * cur_mute;
+                    let m_l = &mut self.master_left[..frames];
+                    let m_r = &mut self.master_right[..frames];
+                    if !has_active_sends {
+                        for i in 0..frames {
+                            let l = t_l[i] * eff_gl;
+                            let r = t_r[i] * eff_gr;
+                            m_l[i] += l;
+                            m_r[i] += r;
+                            peak_l = peak_l.max(l.abs());
+                            peak_r = peak_r.max(r.abs());
+                        }
+                    } else {
+                        for i in 0..frames {
+                            let l = t_l[i] * eff_gl;
+                            let r = t_r[i] * eff_gr;
+                            t_l[i] = l;
+                            t_r[i] = r;
+                            m_l[i] += l;
+                            m_r[i] += r;
+                            peak_l = peak_l.max(l.abs());
+                            peak_r = peak_r.max(r.abs());
+                        }
+                        let send_count = self.tracks[track_idx].state.sends.len().min(MAX_RETURNS);
+                        for send_idx in 0..send_count {
+                            let amt = self.tracks[track_idx].eff_send(send_idx);
+                            if amt <= 0.0 {
+                                continue;
+                            }
+                            if let Some(ret_idx) = self.send_return_idx[track_idx][send_idx] {
+                                let ret_idx = ret_idx as usize;
+                                if !self.return_has_audio[ret_idx] {
+                                    self.return_left[ret_idx][..frames].fill(0.0);
+                                    self.return_right[ret_idx][..frames].fill(0.0);
+                                    self.return_has_audio[ret_idx] = true;
+                                }
+                                let r_l = &mut self.return_left[ret_idx][..frames];
+                                let r_r = &mut self.return_right[ret_idx][..frames];
+                                for i in 0..frames {
+                                    r_l[i] += t_l[i] * amt;
+                                    r_r[i] += t_r[i] * amt;
+                                }
                             }
                         }
                     }
-                    AudioOutputDest::SendsOnly => {
-                        // Intentionally bypasses Master; sends below still receive signal.
+                } else {
+                    let out_l = &mut self.track_out_left[track_idx][..frames];
+                    let out_r = &mut self.track_out_right[track_idx][..frames];
+                    for i in 0..frames {
+                        cur_mute = step_ramp(cur_mute, target_mute, ramp_step);
+                        cur_route = step_ramp(cur_route, target_route, ramp_step);
+                        gain_l += step_l;
+                        gain_r += step_r;
+                        let base_l = t_l[i] * gain_l;
+                        let base_r = t_r[i] * gain_r;
+                        let routed_l = base_l * cur_route;
+                        let routed_r = base_r * cur_route;
+                        let main_l = base_l * cur_mute;
+                        let main_r = base_r * cur_mute;
+                        out_l[i] = routed_l;
+                        out_r[i] = routed_r;
+                        t_l[i] = main_l;
+                        t_r[i] = main_r;
+                        peak_l = peak_l.max(routed_l.abs());
+                        peak_r = peak_r.max(routed_r.abs());
                     }
-                    AudioOutputDest::ExtOut => {
-                        if active_mute {
-                            add_to_hw_out(
-                                out_interleaved,
-                                channels,
-                                self.tracks[track_idx].state.routing.audio_out_channel,
-                                t_l,
-                                t_r,
-                                frames,
-                            );
+                    self.tracks[track_idx].mute_gain = cur_mute;
+                    self.tracks[track_idx].route_gain = cur_route;
+
+                    // Route main audio output according to `AudioOutputDest`.
+                    match self.tracks[track_idx].state.routing.audio_out {
+                        AudioOutputDest::Master => {
+                            if active_mute {
+                                for i in 0..frames {
+                                    self.master_left[i] += t_l[i];
+                                    self.master_right[i] += t_r[i];
+                                }
+                            }
+                        }
+                        AudioOutputDest::SendsOnly => {
+                            // Intentionally bypasses Master; sends below still receive signal.
+                        }
+                        AudioOutputDest::ExtOut => {
+                            if active_mute {
+                                add_to_hw_out(
+                                    out_interleaved,
+                                    channels,
+                                    self.tracks[track_idx].state.routing.audio_out_channel,
+                                    t_l,
+                                    t_r,
+                                    frames,
+                                );
+                            }
+                        }
+                        AudioOutputDest::Track(_) => {
+                            if active_route {
+                                if let Some(dest_idx) = resolved.audio_out_track_idx {
+                                    let d_l = &mut self.track_in_bus_left[dest_idx][..frames];
+                                    let d_r = &mut self.track_in_bus_right[dest_idx][..frames];
+                                    let s_l = &self.track_out_left[track_idx][..frames];
+                                    let s_r = &self.track_out_right[track_idx][..frames];
+                                    for i in 0..frames {
+                                        d_l[i] += s_l[i];
+                                        d_r[i] += s_r[i];
+                                    }
+                                }
+                            }
                         }
                     }
-                    AudioOutputDest::Track(_) => {
-                        if active_route {
-                            if let Some(dest_idx) = resolved.audio_out_track_idx {
-                                let d_l = &mut self.track_in_bus_left[dest_idx][..frames];
-                                let d_r = &mut self.track_in_bus_right[dest_idx][..frames];
-                                let s_l = &self.track_out_left[track_idx][..frames];
-                                let s_r = &self.track_out_right[track_idx][..frames];
+
+                    // Post-fader sends to Return buses (smoothed with `mute_gain`).
+                    if has_active_sends {
+                        let send_count = self.tracks[track_idx].state.sends.len().min(MAX_RETURNS);
+                        for send_idx in 0..send_count {
+                            let amt = self.tracks[track_idx].eff_send(send_idx);
+                            if amt <= 0.0 {
+                                continue;
+                            }
+                            if let Some(ret_idx) = self.send_return_idx[track_idx][send_idx] {
+                                let ret_idx = ret_idx as usize;
+                                if !self.return_has_audio[ret_idx] {
+                                    self.return_left[ret_idx][..frames].fill(0.0);
+                                    self.return_right[ret_idx][..frames].fill(0.0);
+                                    self.return_has_audio[ret_idx] = true;
+                                }
+                                let r_l = &mut self.return_left[ret_idx][..frames];
+                                let r_r = &mut self.return_right[ret_idx][..frames];
                                 for i in 0..frames {
-                                    d_l[i] += s_l[i];
-                                    d_r[i] += s_r[i];
+                                    r_l[i] += t_l[i] * amt;
+                                    r_r[i] += t_r[i] * amt;
                                 }
                             }
                         }
                     }
                 }
-
-                // Post-fader sends to Return buses (smoothed with `mute_gain`).
-                if active_mute {
-                    let track_node = &self.tracks[track_idx];
-                    for (send_idx, send) in track_node.state.sends.iter().enumerate() {
-                        let amt = track_node.eff_send(send_idx);
-                        if amt <= 0.0 {
-                            continue;
-                        }
-                        if let Some(ret_idx) = self.returns[..active_returns]
-                            .iter()
-                            .position(|r| r.state.id == send.return_id)
-                        {
-                            let r_l = &mut self.return_left[ret_idx][..frames];
-                            let r_r = &mut self.return_right[ret_idx][..frames];
-                            for i in 0..frames {
-                                r_l[i] += t_l[i] * amt;
-                                r_r[i] += t_r[i] * amt;
-                            }
-                        }
-                    }
-                }
-            } else {
+            } else if self.post_mixer_tapped[track_idx] {
                 self.track_out_left[track_idx][..frames].fill(0.0);
                 self.track_out_right[track_idx][..frames].fill(0.0);
             }
 
+            let meter = if active_mute || active_route {
+                self.tracks[track_idx].update_meter(peak_l, peak_r, meter_decay)
+            } else {
+                self.tracks[track_idx].reset_meter();
+                MeterLevel::default()
+            };
             if meter_buf.track_meters.len() < meter_buf.track_meters.capacity() {
-                meter_buf.track_meters.push((
-                    self.tracks[track_idx].state.id,
-                    MeterLevel {
-                        left: peak_l,
-                        right: peak_r,
-                    },
-                ));
+                meter_buf
+                    .track_meters
+                    .push((self.tracks[track_idx].state.id, meter));
             }
         }
 
-        // 2. Process Return tracks (with click-free 5ms mute/solo ramp).
+        // 2. Process Return tracks (with click-free 5ms mute/solo ramp & idle culling).
         for ret_idx in 0..active_returns {
             let ret = &mut self.returns[ret_idx];
             let audible = !ret.eff_muted() && (!any_return_soloed || ret.state.soloed);
+            let target_mute = if audible { 1.0f32 } else { 0.0f32 };
+            let ret_devices = ret.devices.has_active();
+            let has_ret_audio = self.return_has_audio[ret_idx];
+
+            if !has_ret_audio && !ret_devices {
+                ret.mute_gain = advance_ramp(ret.mute_gain, target_mute, ramp_step, frames);
+                ret.sync_gain_targets();
+                let meter = if audible || ret.mute_gain > 0.0 {
+                    ret.update_meter(0.0, 0.0, meter_decay)
+                } else {
+                    ret.reset_meter();
+                    MeterLevel::default()
+                };
+                if meter_buf.return_meters.len() < meter_buf.return_meters.capacity() {
+                    meter_buf.return_meters.push((ret.state.id, meter));
+                }
+                continue;
+            }
+
             let r_l = &mut self.return_left[ret_idx][..frames];
             let r_r = &mut self.return_right[ret_idx][..frames];
+            if !has_ret_audio {
+                r_l.fill(0.0);
+                r_r.fill(0.0);
+            }
 
-            if ret.devices.has_active() {
+            if ret_devices {
                 ret.devices
                     .process_in_place(r_l, r_r, &[], bpm, is_playing, block_start);
             }
 
             let mut peak_l = 0.0f32;
             let mut peak_r = 0.0f32;
-            let target_mute = if audible { 1.0f32 } else { 0.0f32 };
             let mut cur_mute = ret.mute_gain;
 
             if audible || cur_mute > 0.0 {
                 let (mut gain_l, mut gain_r, step_l, step_r) = ret.gain_ramp(frames);
+                let settled = step_l == 0.0 && step_r == 0.0 && cur_mute == target_mute;
+                if settled && matches!(ret.state.routing.audio_out, AudioOutputDest::Master) {
+                    let eff_gl = gain_l * cur_mute;
+                    let eff_gr = gain_r * cur_mute;
+                    let m_l = &mut self.master_left[..frames];
+                    let m_r = &mut self.master_right[..frames];
+                    for i in 0..frames {
+                        let l = r_l[i] * eff_gl;
+                        let r = r_r[i] * eff_gr;
+                        m_l[i] += l;
+                        m_r[i] += r;
+                        peak_l = peak_l.max(l.abs());
+                        peak_r = peak_r.max(r.abs());
+                    }
+                } else {
+                    for i in 0..frames {
+                        cur_mute = step_ramp(cur_mute, target_mute, ramp_step);
+                        gain_l += step_l;
+                        gain_r += step_r;
+                        let l = r_l[i] * gain_l * cur_mute;
+                        let r = r_r[i] * gain_r * cur_mute;
+                        r_l[i] = l;
+                        r_r[i] = r;
+                        peak_l = peak_l.max(l.abs());
+                        peak_r = peak_r.max(r.abs());
+                    }
+                    ret.mute_gain = cur_mute;
 
-                for i in 0..frames {
-                    cur_mute = step_ramp(cur_mute, target_mute, ramp_step);
-                    gain_l += step_l;
-                    gain_r += step_r;
-                    let l = r_l[i] * gain_l * cur_mute;
-                    let r = r_r[i] * gain_r * cur_mute;
-                    r_l[i] = l;
-                    r_r[i] = r;
-                    peak_l = peak_l.max(l.abs());
-                    peak_r = peak_r.max(r.abs());
-                }
-                ret.mute_gain = cur_mute;
-
-                match ret.state.routing.audio_out {
-                    AudioOutputDest::Master => {
-                        for i in 0..frames {
-                            self.master_left[i] += r_l[i];
-                            self.master_right[i] += r_r[i];
+                    match ret.state.routing.audio_out {
+                        AudioOutputDest::Master => {
+                            for i in 0..frames {
+                                self.master_left[i] += r_l[i];
+                                self.master_right[i] += r_r[i];
+                            }
                         }
+                        AudioOutputDest::SendsOnly => {}
+                        AudioOutputDest::ExtOut => {
+                            add_to_hw_out(
+                                out_interleaved,
+                                channels,
+                                ret.state.routing.audio_out_channel,
+                                r_l,
+                                r_r,
+                                frames,
+                            );
+                        }
+                        AudioOutputDest::Track(_) => {}
                     }
-                    AudioOutputDest::SendsOnly => {}
-                    AudioOutputDest::ExtOut => {
-                        add_to_hw_out(
-                            out_interleaved,
-                            channels,
-                            ret.state.routing.audio_out_channel,
-                            r_l,
-                            r_r,
-                            frames,
-                        );
-                    }
-                    AudioOutputDest::Track(_) => {}
                 }
             }
 
+            let meter = if audible || cur_mute > 0.0 {
+                ret.update_meter(peak_l, peak_r, meter_decay)
+            } else {
+                ret.reset_meter();
+                MeterLevel::default()
+            };
             if meter_buf.return_meters.len() < meter_buf.return_meters.capacity() {
-                meter_buf.return_meters.push((
-                    ret.state.id,
-                    MeterLevel {
-                        left: peak_l,
-                        right: peak_r,
-                    },
-                ));
+                meter_buf.return_meters.push((ret.state.id, meter));
             }
         }
 
@@ -2026,19 +2318,38 @@ impl AudioGraph {
 
         if master_audible || cur_master > 0.0 {
             let (mut gain_l, mut gain_r, step_l, step_r) = self.master.gain_ramp(frames);
-
-            for i in 0..frames {
-                cur_master = step_ramp(cur_master, target_master, ramp_step);
-                gain_l += step_l;
-                gain_r += step_r;
-                let l = m_l[i] * gain_l * cur_master;
-                let r = m_r[i] * gain_r * cur_master;
-                m_l[i] = l;
-                m_r[i] = r;
-                master_peak_l = master_peak_l.max(l.abs());
-                master_peak_r = master_peak_r.max(r.abs());
+            if step_l == 0.0 && step_r == 0.0 && cur_master == target_master {
+                let eff_gl = gain_l * cur_master;
+                let eff_gr = gain_r * cur_master;
+                if (eff_gl - 1.0).abs() > f32::EPSILON || (eff_gr - 1.0).abs() > f32::EPSILON {
+                    for i in 0..frames {
+                        let l = m_l[i] * eff_gl;
+                        let r = m_r[i] * eff_gr;
+                        m_l[i] = l;
+                        m_r[i] = r;
+                        master_peak_l = master_peak_l.max(l.abs());
+                        master_peak_r = master_peak_r.max(r.abs());
+                    }
+                } else {
+                    for i in 0..frames {
+                        master_peak_l = master_peak_l.max(m_l[i].abs());
+                        master_peak_r = master_peak_r.max(m_r[i].abs());
+                    }
+                }
+            } else {
+                for i in 0..frames {
+                    cur_master = step_ramp(cur_master, target_master, ramp_step);
+                    gain_l += step_l;
+                    gain_r += step_r;
+                    let l = m_l[i] * gain_l * cur_master;
+                    let r = m_r[i] * gain_r * cur_master;
+                    m_l[i] = l;
+                    m_r[i] = r;
+                    master_peak_l = master_peak_l.max(l.abs());
+                    master_peak_r = master_peak_r.max(r.abs());
+                }
+                self.master.mute_gain = cur_master;
             }
-            self.master.mute_gain = cur_master;
 
             add_to_hw_out(
                 out_interleaved,
@@ -2055,9 +2366,12 @@ impl AudioGraph {
             *s = s.clamp(-1.0, 1.0);
         }
 
-        meter_buf.master_meter = MeterLevel {
-            left: master_peak_l,
-            right: master_peak_r,
+        meter_buf.master_meter = if master_audible || cur_master > 0.0 {
+            self.master
+                .update_meter(master_peak_l, master_peak_r, meter_decay)
+        } else {
+            self.master.reset_meter();
+            MeterLevel::default()
         };
         self.meter_tx.publish();
 
@@ -2093,12 +2407,15 @@ fn mix_audio_clips(
     clips: &[daw_core::Clip],
     out_l: &mut [f32],
     out_r: &mut [f32],
+    buf_zeroed: &mut bool,
     block_start: u64,
     block_end: u64,
     engine_sr: u32,
     bpm: f64,
-) {
+) -> bool {
     let sr_f64 = engine_sr as f64;
+    let mut wrote_any = false;
+
     for clip in clips {
         let ClipKind::Audio(audio) = &clip.kind else {
             continue;
@@ -2121,56 +2438,113 @@ fn mix_audio_clips(
 
         let start_frame = clip_start.saturating_sub(block_start) as usize;
         let end_frame = (clip_end.min(block_end) - block_start) as usize;
+        if start_frame >= end_frame {
+            continue;
+        }
 
-        if buf.sample_rate == engine_sr && audio.offset_secs <= 0.0 {
-            // Fast 1:1 copy path (no resampling).
-            for f in start_frame..end_frame {
+        let offset_secs = audio.offset_secs.max(0.0);
+        let offset_engine_f64 = offset_secs * sr_f64;
+        let offset_engine_round = offset_engine_f64.round();
+        let exact_one_to_one = buf.sample_rate == engine_sr
+            && (offset_engine_f64 - offset_engine_round).abs() < 1e-6;
+
+        if exact_one_to_one {
+            // Span-split 1:1 copy path (zero `%` modulo per sample, vectorizes across slices).
+            let offset_samples = offset_engine_round as usize;
+            let mut f = start_frame;
+            while f < end_frame {
                 let rel = block_start + f as u64 - clip_start;
-                let src_idx = if looped {
-                    (rel % loop_len_samples) as usize
+                let (rel_loop, max_loop_span) = if looped {
+                    let r = (rel % loop_len_samples) as usize;
+                    (r, (loop_len_samples as usize).saturating_sub(r))
                 } else {
-                    rel as usize
+                    (rel as usize, usize::MAX)
                 };
+                let src_idx = offset_samples.saturating_add(rel_loop);
+                let remaining = end_frame - f;
                 if src_idx >= buf_frames {
-                    if looped {
+                    if looped && max_loop_span > 0 {
+                        f += remaining.min(max_loop_span);
                         continue;
-                    } else {
-                        break;
                     }
+                    break;
                 }
-                out_l[f] += buf.left[src_idx];
-                out_r[f] += buf.right[src_idx];
+                let avail_buf = buf_frames - src_idx;
+                let span = remaining.min(max_loop_span).min(avail_buf);
+                if span == 0 {
+                    break;
+                }
+                if !*buf_zeroed {
+                    out_l.fill(0.0);
+                    out_r.fill(0.0);
+                    *buf_zeroed = true;
+                }
+                wrote_any = true;
+                let src_l = &buf.left[src_idx..src_idx + span];
+                let src_r = &buf.right[src_idx..src_idx + span];
+                for (d, &s) in out_l[f..f + span].iter_mut().zip(src_l) {
+                    *d += s;
+                }
+                for (d, &s) in out_r[f..f + span].iter_mut().zip(src_r) {
+                    *d += s;
+                }
+                f += span;
             }
         } else {
-            // Linear interpolation for sample-rate mismatch or sub-sample offset.
+            // Span-split linear interpolation (sample-rate mismatch or sub-sample offset),
+            // also zero `%` per sample across each contiguous loop span.
             let buf_sr = buf.sample_rate as f64;
             let ratio = buf_sr / sr_f64;
-            let offset_src = audio.offset_secs.max(0.0) * buf_sr;
+            let offset_src = offset_secs * buf_sr;
             let last_idx = buf_frames - 1;
+            let buf_l = &buf.left;
+            let buf_r = &buf.right;
 
-            for f in start_frame..end_frame {
+            let mut f = start_frame;
+            while f < end_frame {
                 let rel = block_start + f as u64 - clip_start;
-                let rel_engine = if looped {
-                    (rel % loop_len_samples) as f64
+                let (rel_loop, max_loop_span) = if looped {
+                    let r = rel % loop_len_samples;
+                    (r, (loop_len_samples - r) as usize)
                 } else {
-                    rel as f64
+                    (rel, usize::MAX)
                 };
-                let src_pos = offset_src + rel_engine * ratio;
-                let idx0 = src_pos as usize;
-                if idx0 >= buf_frames {
+                let remaining = end_frame - f;
+                let span = remaining.min(max_loop_span);
+                if span == 0 {
+                    break;
+                }
+                let mut src_pos = offset_src + (rel_loop as f64) * ratio;
+                if (src_pos as usize) >= buf_frames {
                     if looped {
+                        f += span;
                         continue;
-                    } else {
+                    }
+                    break;
+                }
+                if !*buf_zeroed {
+                    out_l.fill(0.0);
+                    out_r.fill(0.0);
+                    *buf_zeroed = true;
+                }
+                wrote_any = true;
+                for dst_idx in f..f + span {
+                    let idx0 = src_pos as usize;
+                    if idx0 >= buf_frames {
                         break;
                     }
+                    let frac = (src_pos - idx0 as f64) as f32;
+                    let idx1 = (idx0 + 1).min(last_idx);
+                    out_l[dst_idx] += buf_l[idx0] + (buf_l[idx1] - buf_l[idx0]) * frac;
+                    out_r[dst_idx] += buf_r[idx0] + (buf_r[idx1] - buf_r[idx0]) * frac;
+                    src_pos += ratio;
                 }
-                let frac = (src_pos - idx0 as f64) as f32;
-                let idx1 = (idx0 + 1).min(last_idx);
-                out_l[f] += buf.left[idx0] + (buf.left[idx1] - buf.left[idx0]) * frac;
-                out_r[f] += buf.right[idx0] + (buf.right[idx1] - buf.right[idx0]) * frac;
+                f += span;
             }
         }
     }
+
+    wrote_any
 }
 
 fn collect_midi_events(
@@ -2187,11 +2561,18 @@ fn collect_midi_events(
         let ClipKind::Midi(midi_clip) = &clip.kind else {
             continue;
         };
+        if midi_clip.notes.is_empty() {
+            continue;
+        }
         let clip_start = beats_to_samples(clip.start_beat, sr_f64, bpm);
         let clip_end = clip_start.saturating_add(beats_to_samples(clip.length_beats, sr_f64, bpm));
         if clip_end <= block_start || clip_start >= block_end {
             continue;
         }
+
+        let stats = midi_clip.notes.stats();
+        let sorted = &stats.sorted;
+        let max_dur = stats.max_duration_beats.max(0.0);
 
         let clip_end_beat = clip.start_beat + clip.length_beats;
         let loop_len = clip.loop_length_beats.max(0.25);
@@ -2210,9 +2591,13 @@ fn collect_midi_events(
             }
             let iter_end_beat = (iter_start_beat + loop_len).min(clip_end_beat);
 
-            for note in &midi_clip.notes {
-                if note.start_beat >= loop_len {
-                    continue;
+            let rel_lo = (block_start_beat - iter_start_beat - max_dur - 1e-6).max(0.0);
+            let rel_hi = (block_end_beat - iter_start_beat + 1e-6).min(loop_len);
+            let start_idx = sorted.partition_point(|n| n.start_beat < rel_lo);
+
+            for note in &sorted[start_idx..] {
+                if note.start_beat >= loop_len || note.start_beat > rel_hi {
+                    break;
                 }
                 let note_start_beat = iter_start_beat + note.start_beat;
                 if note_start_beat >= iter_end_beat {
@@ -2784,7 +3169,8 @@ mod tests {
                     velocity: 127,
                     start_beat: 0.0,
                     duration_beats: 2.0,
-                }],
+                }]
+                .into(),
             }),
         };
 
@@ -2969,7 +3355,8 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.0,
                     duration_beats: 0.125,
-                }],
+                }]
+                .into(),
             }),
         };
 
@@ -3467,7 +3854,8 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.0,
                     duration_beats: 2.0,
-                }],
+                }]
+                .into(),
             }),
         });
 
@@ -3539,7 +3927,8 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.0,
                     duration_beats: 4.0,
-                }],
+                }]
+                .into(),
             }),
         });
 
@@ -3771,5 +4160,250 @@ mod tests {
             .unwrap();
         graph.process_block(&mut out, 2);
         assert!((graph.track_out_left[3][255] - 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sync_track_clips_swaps_clips_and_retires_old_vec() {
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, mut drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
+        let t1 = simple_track(TrackId(1), TrackKind::Audio);
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![t1],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+        let mut out = vec![0.0f32; 128 * 2];
+        graph.process_block(&mut out, 2);
+        while drop_rx.pop().is_ok() {}
+
+        let replacement = vec![Clip {
+            id: ClipId(99),
+            name: "Replaced".into(),
+            start_beat: 0.0,
+            length_beats: 4.0,
+            loop_length_beats: 4.0,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Audio(AudioClip {
+                buffer: Arc::new(AudioBuffer::from_stereo(sr, vec![0.4; 256], vec![0.4; 256])),
+                file_name: "rep.wav".into(),
+                source_path: None,
+                offset_secs: 0.0,
+            }),
+        }];
+        cmd_tx
+            .push(EngineCommand::SyncTrackClips {
+                track_id: TrackId(1),
+                clips: replacement,
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+        graph.process_block(&mut out, 2);
+
+        assert!((out[0] - 0.4).abs() < 1e-5);
+        assert!(matches!(drop_rx.pop(), Ok(RetiredResource::Clips(_))));
+    }
+
+    #[test]
+    fn span_split_looped_audio_mix_matches_one_to_one_and_resampled_across_boundaries() {
+        // 1:1 non-zero integer offset + loop boundary split mid-block.
+        let sr = 48_000u32; // 120 BPM -> 24000 samples/beat -> loop of 0.01 beats = 240 samples
+        let ramp_l: Vec<f32> = (0..1000).map(|i| i as f32 * 0.001).collect();
+        let ramp_r: Vec<f32> = (0..1000).map(|i| -(i as f32 * 0.001)).collect();
+        let buf_1_to_1 = Arc::new(AudioBuffer::from_stereo(sr, ramp_l, ramp_r));
+        let offset_samples = 100usize;
+        let offset_secs = offset_samples as f64 / sr as f64;
+        let clip = Clip {
+            id: ClipId(1),
+            name: "Loop".into(),
+            start_beat: 0.0,
+            length_beats: 0.1,
+            loop_length_beats: 0.01, // 240 samples @ 48kHz 120 BPM
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Audio(AudioClip {
+                buffer: Arc::clone(&buf_1_to_1),
+                file_name: "loop.wav".into(),
+                source_path: None,
+                offset_secs,
+            }),
+        };
+        let mut out_l = vec![0.0f32; 512];
+        let mut out_r = vec![0.0f32; 512];
+        let mut zeroed = true;
+        assert!(mix_audio_clips(
+            &[clip],
+            &mut out_l,
+            &mut out_r,
+            &mut zeroed,
+            100,
+            612,
+            sr,
+            120.0,
+        ));
+        for f in 0..512 {
+            let rel = (100 + f) % 240;
+            let expected = (offset_samples + rel) as f32 * 0.001;
+            assert!(
+                (out_l[f] - expected).abs() < 1e-6,
+                "1:1 mismatch at frame {f}: got {}, expected {expected}",
+                out_l[f]
+            );
+            assert!((out_r[f] + expected).abs() < 1e-6);
+        }
+
+        // Resampled clip (44.1kHz -> 48kHz) wrapping multiple loop boundaries inside one block.
+        let clip_resamp = Clip {
+            id: ClipId(2),
+            name: "Resamp".into(),
+            start_beat: 0.0,
+            length_beats: 0.1,
+            loop_length_beats: 0.01,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Audio(AudioClip {
+                buffer: Arc::new(AudioBuffer::from_stereo(
+                    44_100,
+                    (0..1000).map(|i| i as f32 * 0.001).collect(),
+                    (0..1000).map(|i| i as f32 * 0.001).collect(),
+                )),
+                file_name: "resamp.wav".into(),
+                source_path: None,
+                offset_secs: 0.0025,
+            }),
+        };
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        zeroed = true;
+        assert!(mix_audio_clips(
+            &[clip_resamp],
+            &mut out_l,
+            &mut out_r,
+            &mut zeroed,
+            100,
+            612,
+            sr,
+            120.0,
+        ));
+        let ratio = 44_100.0 / 48_000.0;
+        let off_src = 0.0025 * 44_100.0;
+        for f in 0..512 {
+            let rel = ((100 + f) % 240) as f64;
+            let pos = off_src + rel * ratio;
+            let idx0 = pos as usize;
+            let frac = (pos - idx0 as f64) as f32;
+            let expected = (idx0 as f32 * 0.001) + 0.001 * frac;
+            assert!(
+                (out_l[f] - expected).abs() < 1e-5,
+                "resamp mismatch at frame {f}: got {}, expected {expected}",
+                out_l[f]
+            );
+        }
+    }
+
+    #[test]
+    fn binary_search_midi_collection_matches_dense_looped_and_long_notes() {
+        let mut notes = Vec::new();
+        // Long overlapping note starting at beat 0.25 with duration 6.0 (spans into later loop blocks)
+        notes.push(MidiNote {
+            pitch: 48,
+            velocity: 110,
+            start_beat: 0.25,
+            duration_beats: 6.0,
+        });
+        // Add 500 dense short notes unsorted
+        for i in (0..500).rev() {
+            notes.push(MidiNote {
+                pitch: 60 + (i % 12) as u8,
+                velocity: 90,
+                start_beat: (i as f64) * 0.015,
+                duration_beats: 0.01,
+            });
+        }
+        let mut track = TrackNode::new(TrackRuntimeState {
+            clips: vec![Clip {
+                id: ClipId(1),
+                name: "Dense".into(),
+                start_beat: 0.0,
+                length_beats: 32.0,
+                loop_length_beats: 8.0,
+                color: TrackColor::PALETTE[0],
+                kind: ClipKind::Midi(MidiClip {
+                    notes: daw_core::SharedNotes::from(notes),
+                }),
+            }],
+            ..simple_track(TrackId(1), TrackKind::Midi)
+        });
+        let sr = 48_000.0;
+        let bpm = 120.0;
+        // Block covering beat [6.20..6.30) in iter 0, then [14.20..14.30) in iter 1
+        // Note at start_beat=0.25 duration=6.0 ends at 6.25 -> must fire NoteOff!
+        let b0 = beats_to_samples(6.20, sr, bpm);
+        let b1 = beats_to_samples(6.30, sr, bpm);
+        let mut midi_buf = Vec::with_capacity(512);
+        collect_midi_events(&mut track, &mut midi_buf, b0, b1, sr, bpm);
+        assert!(
+            midi_buf.iter().any(|e| matches!(
+                e.kind,
+                MidiEventKind::NoteOff { note: 48, .. }
+            )),
+            "expected NoteOff for long overlapping note at beat 6.25"
+        );
+        assert!(
+            midi_buf.iter().any(|e| matches!(
+                e.kind,
+                MidiEventKind::NoteOn { .. }
+            )),
+            "expected dense NoteOns in [6.20..6.30)"
+        );
+    }
+
+    #[test]
+    fn meter_decay_and_idle_three_publish_cap() {
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, mut meter_rx, _transport) = make_graph(sr, 256);
+
+        let mut audio_t = simple_track(TrackId(1), TrackKind::Audio);
+        // Impulse only in first 256 samples (beat 0..0.01067), silence afterward.
+        audio_t.clips.push(Clip {
+            id: ClipId(1),
+            name: "Hit".into(),
+            start_beat: 0.0,
+            length_beats: 0.01, // 240 samples @ 48kHz 120 BPM
+            loop_length_beats: 0.01,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Audio(AudioClip {
+                buffer: Arc::new(AudioBuffer::from_stereo(sr, vec![0.8; 256], vec![0.8; 256])),
+                file_name: "hit.wav".into(),
+                source_path: None,
+                offset_secs: 0.0,
+            }),
+        });
+        let midi_silent = simple_track(TrackId(2), TrackKind::Midi);
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![audio_t, midi_silent],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let mut out = vec![0.0f32; 256 * 2];
+        graph.process_block(&mut out, 2);
+        let peak1 = meter_rx.read().track_meters[0].1.left;
+        assert!((peak1 - 0.8).abs() < 1e-4);
+
+        // Next block has no clip audio -> meter should smoothly decay (~0.777), NOT drop to 0!
+        graph.process_block(&mut out, 2);
+        let peak2 = meter_rx.read().track_meters[0].1.left;
+        assert!(peak2 > 0.7 && peak2 < 0.8, "expected smoothed meter decay, got {peak2}");
+
+        // Stop playback -> idle fast path publishes zero meters 3 times then stops republishing.
+        cmd_tx.push(EngineCommand::Stop).unwrap();
+        for _ in 0..5 {
+            graph.process_block(&mut out, 2);
+        }
+        assert_eq!(graph.idle_zero_meter_publishes, 3);
+        assert_eq!(meter_rx.read().master_meter.left, 0.0);
     }
 }

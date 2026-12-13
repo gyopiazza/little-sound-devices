@@ -6,12 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+async-channel.workspace = true
 clack-extensions.workspace = true
 clack-host.workspace = true
 daw-core.workspace = true
+daw-engine.workspace = true
 parking_lot.workspace = true
+raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+triple_buffer.workspace = true
 vst3-host.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -24,4 +28,5 @@ objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
 objc2-core-foundation.workspace = true
-raw-window-handle.workspace = true
+objc2-core-graphics.workspace = true
+objc2-quartz-core.workspace = true

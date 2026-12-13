@@ -3,10 +3,11 @@
 //! generic `PluginHost` scanning/hosting, vsync-locked smooth playback animation
 //! (0% idle CPU when stopped), keyboard shortcuts, and smooth drag interactions.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use daw_core::{
 use daw_engine::{
     AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file, write_wav_f32,
 };
-use daw_host::SpacebarMonitor;
+use daw_host::{LiveOverlay, OverlayLayout, OverlayRect, SpacebarMonitor};
 use daw_ui::{
     GridSettings, PANEL_GUTTER, PanSession, PlayheadClock, ScrollResult, StudioPalette,
     TimelineViewport, edge_autoscroll_velocity, is_primary_mod, min_length,
@@ -40,14 +41,16 @@ use gpui_kit::{
 };
 
 mod automation;
+mod profile;
 
 pub use automation::{
     AutomationDevice, AutomationMenuKind, AutomationMenuState,
     AutomationPick, LaneHover, automation_fallback_value, automation_lane_labels,
 };
+use profile::ProfileState;
 
 use crate::ui::{
-    arrangement::{TRACK_ROW_H, render_arrangement_panel, track_main_height, track_total_height},
+    arrangement::{ArrHoverZone, TRACK_ROW_H, render_arrangement_panel, track_main_height, track_total_height},
     automation::render_automation_menu_overlay,
     clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H, render_clip_detail_panel},
     devices::render_devices_panel,
@@ -60,6 +63,169 @@ use crate::ui::{
 
 pub const AUDIO_DETAIL_MAX_PX_PER_BEAT: f32 = 120_000.0;
 pub const MIDI_DETAIL_MAX_PX_PER_BEAT: f32 = 480.0;
+const PIANO_CONTENT_H: f32 = (MAX_PITCH as usize - MIN_PITCH as usize + 1) as f32 * PIANO_ROW_H;
+
+/// Outer shell view mounting `DawApp` as a cached view so GPUI's `splice_cached`
+/// path splices consecutive single-panel updates without alternating full `DawApp::render` passes.
+pub struct DawShell<H: PluginHost + Send + Sync + 'static> {
+    pub app: Entity<DawApp<H>>,
+}
+
+impl<H: PluginHost + Send + Sync + 'static> Render for DawShell<H> {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.app
+            .clone()
+            .cached(StyleRefinement::default().size_full())
+    }
+}
+
+/// Cached sub-view wrapper for the top Transport bar so spliced updates skip sibling panels.
+pub struct TransportPanelView<H: PluginHost + Send + Sync + 'static> {
+    daw: WeakEntity<DawApp<H>>,
+}
+
+impl<H: PluginHost + Send + Sync + 'static> Render for TransportPanelView<H> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.daw.upgrade() else {
+            return div().w_full().h(px(38.0)).into_any_element();
+        };
+        app.update(cx, |this, daw_cx| {
+            this.profile_begin_render(false, window, daw_cx);
+            this.update_overlay_layout_state();
+            div()
+                .w_full()
+                .h(px(38.0))
+                .relative()
+                .child(render_transport_bar(this, daw_cx))
+                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
+                .into_any_element()
+        })
+    }
+}
+
+/// Cached sub-view wrapper for the Arrangement panel.
+pub struct ArrangementPanelView<H: PluginHost + Send + Sync + 'static> {
+    daw: WeakEntity<DawApp<H>>,
+}
+
+impl<H: PluginHost + Send + Sync + 'static> Render for ArrangementPanelView<H> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.daw.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        app.update(cx, |this, daw_cx| {
+            this.profile_begin_render(false, window, daw_cx);
+            this.update_overlay_layout_state();
+            if matches!(
+                this.drag_state,
+                Some(DragState::ScrubPlayhead {
+                    panel: ActivePanel::Arrangement,
+                    ..
+                })
+            ) {
+                this.schedule_scrub_autoscroll(window, daw_cx);
+            }
+            if matches!(
+                this.drag_state,
+                Some(
+                    DragState::MoveClip {
+                        has_dragged: true,
+                        ..
+                    } | DragState::MarqueeSelectClips {
+                        has_dragged: true,
+                        ..
+                    }
+                )
+            ) {
+                this.schedule_arrangement_drag_autoscroll(window, daw_cx);
+            }
+            div()
+                .size_full()
+                .relative()
+                .child(render_arrangement_panel(this, daw_cx))
+                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
+                .into_any_element()
+        })
+    }
+}
+
+/// Cached sub-view wrapper for the Clip Detail / Piano Roll panel.
+pub struct ClipDetailPanelView<H: PluginHost + Send + Sync + 'static> {
+    daw: WeakEntity<DawApp<H>>,
+}
+
+impl<H: PluginHost + Send + Sync + 'static> Render for ClipDetailPanelView<H> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.daw.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        app.update(cx, |this, daw_cx| {
+            this.profile_begin_render(false, window, daw_cx);
+            this.update_overlay_layout_state();
+            if matches!(
+                this.drag_state,
+                Some(DragState::ScrubPlayhead {
+                    panel: ActivePanel::ClipDetail,
+                    ..
+                })
+            ) {
+                this.schedule_scrub_autoscroll(window, daw_cx);
+            }
+            div()
+                .size_full()
+                .relative()
+                .child(render_clip_detail_panel(this, daw_cx))
+                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
+                .into_any_element()
+        })
+    }
+}
+
+/// Cached sub-view wrapper for the Mixer panel.
+pub struct MixerPanelView<H: PluginHost + Send + Sync + 'static> {
+    daw: WeakEntity<DawApp<H>>,
+}
+
+impl<H: PluginHost + Send + Sync + 'static> Render for MixerPanelView<H> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.daw.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        app.update(cx, |this, daw_cx| {
+            this.profile_begin_render(false, window, daw_cx);
+            this.update_overlay_layout_state();
+            div()
+                .size_full()
+                .relative()
+                .child(render_mixer_panel(this, daw_cx))
+                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
+                .into_any_element()
+        })
+    }
+}
+
+/// Cached sub-view wrapper for the Devices chain panel.
+pub struct DevicesPanelView<H: PluginHost + Send + Sync + 'static> {
+    daw: WeakEntity<DawApp<H>>,
+}
+
+impl<H: PluginHost + Send + Sync + 'static> Render for DevicesPanelView<H> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.daw.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        app.update(cx, |this, daw_cx| {
+            this.profile_begin_render(false, window, daw_cx);
+            this.update_overlay_layout_state();
+            div()
+                .size_full()
+                .relative()
+                .child(render_devices_panel(this, daw_cx))
+                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
+                .into_any_element()
+        })
+    }
+}
 
 /// Which timeline view receives `+` / `-` keyboard zoom commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,6 +736,27 @@ pub enum DragState {
         direction: f32,
         lane_h: f32,
     },
+    /// Dragging the virtualized vertical scrollbar thumb in Arrangement tracks.
+    ScrollArrY {
+        start_y: Pixels,
+        start_scroll_y: f32,
+        travel_px: f32,
+        max_scroll_y: f32,
+    },
+    /// Dragging the virtualized horizontal scrollbar thumb in Mixer tracks.
+    ScrollMixerX {
+        start_x: Pixels,
+        start_scroll_x: f32,
+        travel_px: f32,
+        max_scroll_x: f32,
+    },
+    /// Dragging the virtualized vertical scrollbar thumb in Piano Roll.
+    ScrollPianoY {
+        start_y: Pixels,
+        start_scroll_y: f32,
+        travel_px: f32,
+        max_scroll_y: f32,
+    },
 }
 
 pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
@@ -618,12 +805,25 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub active_panel: ActivePanel,
     pub arrangement_view: TimelineViewport,
     pub arrangement_tracks_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub arrangement_scroll_y_managed: f32,
     pub arrangement_grid: GridSettings,
     pub detail_view: TimelineViewport,
     pub detail_vscroll_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub detail_grid_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub mixer_hscroll: ScrollHandle,
+    pub piano_roll_scroll_y: f32,
+    pub mixer_scroll_x: f32,
+    pub mixer_viewport_w: Rc<Cell<f32>>,
     pub detail_grid: GridSettings,
+    pub hovered_arrangement_clip: Option<(TrackId, ClipId, ArrHoverZone)>,
+    overlay: Rc<RefCell<Option<LiveOverlay>>>,
+    pub overlay_layout: Rc<RefCell<OverlayLayout>>,
+    overlay_attach_attempted: bool,
+    overlay_ui_tick_spawned: bool,
+    panel_transport: Entity<TransportPanelView<H>>,
+    panel_arrangement: Entity<ArrangementPanelView<H>>,
+    panel_clip_detail: Entity<ClipDetailPanelView<H>>,
+    panel_mixer: Entity<MixerPanelView<H>>,
+    panel_devices: Entity<DevicesPanelView<H>>,
     /// Snap-inversion modifier (`Cmd` on macOS, `Ctrl` elsewhere) currently held.
     pub snap_bypass: bool,
     pub piano_roll_draw_mode: bool,
@@ -649,6 +849,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     last_playback_frame: Instant,
     last_window_title: String,
     _spacebar_monitor: Option<SpacebarMonitor>,
+    pub profile: Option<Box<ProfileState>>,
 }
 
 impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
@@ -795,6 +996,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             _subscriptions: vec![sub_out, sub_in, sub_sr, sub_buf],
         };
 
+        let daw_weak = cx.entity().downgrade();
+        let panel_transport = cx.new(|_| TransportPanelView {
+            daw: daw_weak.clone(),
+        });
+        let panel_arrangement = cx.new(|_| ArrangementPanelView {
+            daw: daw_weak.clone(),
+        });
+        let panel_clip_detail = cx.new(|_| ClipDetailPanelView {
+            daw: daw_weak.clone(),
+        });
+        let panel_mixer = cx.new(|_| MixerPanelView {
+            daw: daw_weak.clone(),
+        });
+        let panel_devices = cx.new(|_| DevicesPanelView { daw: daw_weak });
+
         let mut app = Self {
             focus_handle,
             project,
@@ -834,12 +1050,25 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             active_panel: ActivePanel::Arrangement,
             arrangement_view: TimelineViewport::new(36.0, 8.0, 320.0),
             arrangement_tracks_bounds: Rc::new(Cell::new(Bounds::default())),
+            arrangement_scroll_y_managed: 0.0,
             arrangement_grid: GridSettings::default(),
             detail_view: TimelineViewport::new(64.0, 16.0, 480.0),
             detail_vscroll_bounds: Rc::new(Cell::new(Bounds::default())),
             detail_grid_bounds: Rc::new(Cell::new(Bounds::default())),
-            mixer_hscroll: ScrollHandle::new(),
+            piano_roll_scroll_y: 0.0,
+            mixer_scroll_x: 0.0,
+            mixer_viewport_w: Rc::new(Cell::new(0.0)),
             detail_grid: GridSettings::default(),
+            hovered_arrangement_clip: None,
+            overlay: Rc::new(RefCell::new(None)),
+            overlay_layout: Rc::new(RefCell::new(OverlayLayout::default())),
+            overlay_attach_attempted: false,
+            overlay_ui_tick_spawned: false,
+            panel_transport,
+            panel_arrangement,
+            panel_clip_detail,
+            panel_mixer,
+            panel_devices,
             snap_bypass: false,
             piano_roll_draw_mode: false,
             selected_clips: BTreeSet::new(),
@@ -864,14 +1093,23 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             last_playback_frame: Instant::now(),
             last_window_title: String::new(),
             _spacebar_monitor: spacebar_monitor,
+            profile: ProfileState::from_env(),
         };
 
         // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
         // Started first so devices of a reopened arrangement are retried once it completes.
         app.rescan_plugins(cx);
 
-        // Optionally reopen the last arrangement if enabled in General settings.
-        if app.settings.general.load_last_arrangement {
+        if let Some(open_path) = profile::env_open_path() {
+            if let Ok(pf) = ProjectFile::load_from_path(&open_path) {
+                let loaded_proj = pf.into_project(load_audio_file);
+                app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
+                app.project_path = Some(open_path);
+                app.history.clear();
+                app.arrangement_view.scroll_x = 0.0;
+                app.detail_view.scroll_x = 0.0;
+            }
+        } else if app.settings.general.load_last_arrangement {
             if let Some(last_path) = app.settings.general.last_arrangement_path.clone() {
                 if last_path.exists() {
                     if let Ok(pf) = ProjectFile::load_from_path(&last_path) {
@@ -880,7 +1118,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         app.project_path = Some(last_path);
                         app.history.clear();
                         app.arrangement_view.scroll_x = 0.0;
+                        app.arrangement_scroll_y_managed = 0.0;
                         app.detail_view.scroll_x = 0.0;
+                        app.piano_roll_scroll_y = 0.0;
+                        app.mixer_scroll_x = 0.0;
+                        app.hovered_arrangement_clip = None;
                     }
                 }
             }
@@ -965,7 +1207,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.apply_restored_project(restore.project, &restore.device_states);
         self.reveal_focus_target(&restore.focus);
         self.status_message = Some(format!("Undid: {label}"));
-        cx.notify();
+        self.notify_all(cx);
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
@@ -976,7 +1218,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.apply_restored_project(restore.project, &restore.device_states);
         self.reveal_focus_target(&restore.focus);
         self.status_message = Some(format!("Redid: {label}"));
-        cx.notify();
+        self.notify_all(cx);
     }
 
     /// Replace `self.project`, reconcile live hosted plugin instances with the new
@@ -1151,9 +1393,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.scroll_arrangement_to_track(track_id);
                     self.scroll_mixer_to_track(track_id);
                 }
-                if let Some(clip) = self.project.clip(track_id, clip_id).cloned() {
+                if let Some((clip_start, clip_len)) = self
+                    .project
+                    .clip(track_id, clip_id)
+                    .map(|c| (c.start_beat, c.length_beats))
+                {
                     self.project.selected_clip = Some((track_id, clip_id));
-                    self.scroll_arrangement_to_beat(clip.start_beat, clip.length_beats);
+                    self.scroll_arrangement_to_beat(clip_start, clip_len);
                     if switched_clip {
                         self.detail_view.scroll_x = 0.0;
                         self.center_piano_roll_on_clip(track_id, clip_id);
@@ -1204,6 +1450,85 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    pub fn max_arrangement_scroll_y(&self) -> f32 {
+        let view_h =
+            f32::from(self.arrangement_tracks_bounds.get().size.height).max(TRACK_ROW_H * 2.0);
+        let content_h: f32 = self.project.tracks.iter().map(track_total_height).sum();
+        (content_h - view_h).max(0.0)
+    }
+
+    pub fn set_arrangement_scroll_y(&mut self, y: f32) -> bool {
+        let clamped = y.clamp(0.0, self.max_arrangement_scroll_y());
+        if (clamped - self.arrangement_scroll_y_managed).abs() > 0.25 {
+            self.arrangement_scroll_y_managed = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn mixer_strip_step_w(&self) -> f32 {
+        if self.show_mixer_io { 97.0 } else { 83.0 }
+    }
+
+    pub fn max_mixer_scroll_x(&self) -> f32 {
+        let view_w = self.mixer_viewport_w.get().max(160.0);
+        let total_w = (self.project.tracks.len() as f32) * self.mixer_strip_step_w();
+        (total_w - view_w).max(0.0)
+    }
+
+    pub fn set_mixer_scroll_x(&mut self, x: f32) -> bool {
+        let clamped = x.clamp(0.0, self.max_mixer_scroll_x());
+        if (clamped - self.mixer_scroll_x).abs() > 0.25 {
+            self.mixer_scroll_x = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn handle_mixer_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta = ev.delta.pixel_delta(px(20.0));
+        let raw_x = f32::from(delta.x);
+        let raw_y = f32::from(delta.y);
+        let dx = if ev.modifiers.shift {
+            -raw_y - raw_x
+        } else if raw_x.abs() >= raw_y.abs() && raw_x.abs() > 0.1 {
+            -raw_x
+        } else if raw_x.abs() < 0.1 && raw_y.abs() > 0.1 {
+            -raw_y
+        } else {
+            0.0
+        };
+        if dx.abs() > 0.01 && self.set_mixer_scroll_x(self.mixer_scroll_x + dx) {
+            cx.stop_propagation();
+            self.notify_mixer(cx);
+        }
+    }
+
+    pub fn max_piano_roll_scroll_y(&self) -> f32 {
+        let view_h =
+            f32::from(self.detail_vscroll_bounds.get().size.height).max(PIANO_ROW_H * 6.0);
+        (PIANO_CONTENT_H - view_h).max(0.0)
+    }
+
+    pub fn set_piano_roll_scroll_y(&mut self, y: f32) -> bool {
+        let clamped = y.clamp(0.0, self.max_piano_roll_scroll_y());
+        if (clamped - self.piano_roll_scroll_y).abs() > 0.25 {
+            self.piano_roll_scroll_y = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn detail_content_y(&self, window_y: Pixels) -> f32 {
+        let b = self.detail_grid_bounds.get();
+        (f32::from(window_y - b.origin.y) + self.piano_roll_scroll_y).max(0.0)
+    }
+
     fn scroll_arrangement_to_track(&mut self, track_id: TrackId) {
         let Some(idx) = self.project.tracks.iter().position(|t| t.id == track_id) else {
             return;
@@ -1216,15 +1541,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let row_bottom = row_top + row_h;
         let view_h =
             f32::from(self.arrangement_tracks_bounds.get().size.height).max(TRACK_ROW_H * 2.0);
-        // GPUI ScrollHandle offset.y is <= 0.0 (negative when scrolled down).
-        let current_top = -f32::from(self.arrangement_view.vscroll.offset().y);
+        let current_top = self.arrangement_scroll_y_managed;
         let current_bottom = current_top + view_h;
 
         if row_top < current_top || row_bottom > current_bottom {
             let target_top = (row_top - (view_h - row_h) * 0.5).max(0.0);
-            self.arrangement_view
-                .vscroll
-                .set_offset(point(px(0.0), px(-target_top)));
+            let _ = self.set_arrangement_scroll_y(target_top);
         }
     }
 
@@ -1246,8 +1568,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let row = (MAX_PITCH.saturating_sub(pitch.clamp(MIN_PITCH, MAX_PITCH))) as f32;
         let row_top = row * PIANO_ROW_H;
         let row_bottom = row_top + PIANO_ROW_H;
-        let view_h = f32::from(self.detail_vscroll_bounds.get().size.height).max(PIANO_ROW_H * 6.0);
-        let current_top = -f32::from(self.detail_view.vscroll.offset().y);
+        let view_h =
+            f32::from(self.detail_vscroll_bounds.get().size.height).max(PIANO_ROW_H * 6.0);
+        let current_top = self.piano_roll_scroll_y;
         let current_bottom = current_top + view_h;
 
         if force_center
@@ -1255,9 +1578,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             || row_bottom > current_bottom - PIANO_ROW_H
         {
             let target_y = (row_top - (view_h - PIANO_ROW_H) * 0.5).max(0.0);
-            self.detail_view
-                .vscroll
-                .set_offset(point(px(0.0), px(-target_y)));
+            let _ = self.set_piano_roll_scroll_y(target_y);
         }
 
         let ppb = self.detail_view.px_per_beat.max(1.0);
@@ -1274,9 +1595,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let Some(idx) = self.project.tracks.iter().position(|t| t.id == track_id) else {
             return;
         };
-        let strip_w = 83.0f32;
+        let strip_w = self.mixer_strip_step_w();
         let target_x = ((idx as f32) * strip_w - strip_w).max(0.0);
-        self.mixer_hscroll.set_offset(point(px(-target_x), px(0.0)));
+        let _ = self.set_mixer_scroll_x(target_x);
     }
 
     // -------------------------------------------------------------------------
@@ -1373,6 +1694,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     fn cleanup_before_exit(&mut self) {
         self.transport.is_playing = false;
+        self.profile = None;
+        if let Some(ref mut overlay) = *self.overlay.borrow_mut() {
+            overlay.shutdown();
+        }
+        *self.overlay.borrow_mut() = None;
         for (_, mut inst) in self.plugin_instances.drain() {
             inst.close_editor();
         }
@@ -1494,11 +1820,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.renaming_track = None;
         self.pending_rename = None;
         self.arrangement_view.scroll_x = 0.0;
+        self.arrangement_scroll_y_managed = 0.0;
         self.detail_view.scroll_x = 0.0;
+        self.piano_roll_scroll_y = 0.0;
+        self.mixer_scroll_x = 0.0;
+        self.hovered_arrangement_clip = None;
         self.transport.bpm = self.project.bpm;
         self.sync_engine();
         self.status_message = Some("Created new song".to_string());
-        cx.notify();
+        self.notify_all(cx);
     }
 
     fn open_song_dialog(&mut self, cx: &mut Context<Self>) {
@@ -1527,7 +1857,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         app.project_path = Some(path);
                         app.history.clear();
                         app.arrangement_view.scroll_x = 0.0;
+                        app.arrangement_scroll_y_managed = 0.0;
                         app.detail_view.scroll_x = 0.0;
+                        app.piano_roll_scroll_y = 0.0;
+                        app.mixer_scroll_x = 0.0;
+                        app.hovered_arrangement_clip = None;
                         app.status_message = if loaded_proj.warnings.is_empty() {
                             Some(format!("Opened {}", app.project.name))
                         } else {
@@ -2040,7 +2374,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
 
         self.status_message = Some("Recording...".to_string());
-        cx.notify();
+        self.wake_overlay();
+        self.notify_transport(cx);
+        self.notify_arrangement(cx);
+        self.notify_clip_detail(cx);
     }
 
     /// Drain lock-free recorded audio chunks and MIDI events from the RT thread into the active session.
@@ -2153,7 +2490,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     format!("{track_name} Rec"),
                     start_beat,
                     clip_len,
-                    ClipKind::Midi(MidiClip { notes }),
+                    ClipKind::Midi(MidiClip {
+                        notes: notes.into(),
+                    }),
                 )?;
                 Some((track_id, clip_id, start_beat))
             }
@@ -2234,7 +2573,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         } else {
             self.status_message = None;
         }
-        cx.notify();
+        self.wake_overlay();
+        self.notify_arrangement(cx);
+        self.notify_clip_detail(cx);
+        self.notify_transport(cx);
     }
 
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -2254,7 +2596,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
             self.meters = MeterSnapshot::default();
-            cx.notify();
+            self.wake_overlay();
+            self.notify_transport(cx);
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
+            self.notify_mixer(cx);
         } else {
             self.transport.is_playing = true;
             if let Some(ref mut eng) = self.engine {
@@ -2263,7 +2609,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.playhead_clock
                 .snap_to(self.transport.sample_position, now);
             self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
-            cx.notify();
+            self.wake_overlay();
+            self.notify_transport(cx);
+            if !self.overlay_active() {
+                self.notify_arrangement(cx);
+                self.notify_clip_detail(cx);
+                self.notify_mixer(cx);
+            }
         }
     }
 
@@ -2282,7 +2634,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
         self.meters = MeterSnapshot::default();
-        cx.notify();
+        self.wake_overlay();
+        self.notify_transport(cx);
+        self.notify_arrangement(cx);
+        self.notify_clip_detail(cx);
+        self.notify_mixer(cx);
     }
 
     pub fn seek_to_beat(&mut self, beat: f64, cx: &mut Context<Self>) {
@@ -2315,7 +2671,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.toggle_record(cx);
             return;
         }
-        cx.notify();
+        self.wake_overlay();
+        self.notify_transport(cx);
+        self.notify_arrangement(cx);
+        self.notify_clip_detail(cx);
     }
 
     /// Begin inline editing of a transport bar readout (BPM, MM:SS.mmm, or Bar.Beat.16th).
@@ -2527,7 +2886,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     /// Current vertical scroll distance (in positive pixels) of the Arrangement tracks viewport.
     #[inline]
     pub fn arrangement_scroll_y(&self) -> f32 {
-        (-f32::from(self.arrangement_view.vscroll.offset().y)).max(0.0)
+        self.arrangement_scroll_y_managed.max(0.0)
     }
 
     /// Begin a marquee selection drag in the Arrangement tracks panel.
@@ -2774,7 +3133,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         start_scroll_x,
                         current_x,
                     );
-                    cx.notify();
+                    self.notify_arrangement(cx);
                 }
             }
             DragState::MarqueeSelectClips {
@@ -2810,9 +3169,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 if sx_changed || sy_changed {
                     self.arrangement_view.scroll_x = new_sx;
                     if sy_changed {
-                        self.arrangement_view
-                            .vscroll
-                            .set_offset(point(px(0.0), px(-new_sy)));
+                        self.arrangement_scroll_y_managed = new_sy;
                     }
                     self.apply_marquee_select_clips(
                         start_content_x,
@@ -2821,7 +3178,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         current_window_y,
                         additive,
                     );
-                    cx.notify();
+                    self.notify_arrangement(cx);
+                    self.notify_clip_detail(cx);
                 }
             }
             _ => {}
@@ -2830,9 +3188,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     /// Auto-scroll the Clip Detail panel horizontally to follow the playhead
     /// during playback whenever the selected clip is wider than the viewport.
-    fn follow_clip_detail_playhead(&mut self) {
+    fn follow_clip_detail_playhead(&mut self) -> bool {
         if !self.transport.is_playing {
-            return;
+            return false;
         }
         if matches!(
             self.drag_state,
@@ -2841,13 +3199,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 ..
             })
         ) {
-            return;
+            return false;
         }
         let Some((tid, cid)) = self.project.selected_clip else {
-            return;
+            return false;
         };
         let Some(clip) = self.project.clip(tid, cid) else {
-            return;
+            return false;
         };
         let current_beat = self.current_playhead_beat();
         if current_beat >= clip.start_beat && current_beat <= clip.start_beat + clip.length_beats {
@@ -2875,8 +3233,44 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     (clip.length_beats as f32) * px_per_beat,
                 ),
             };
-            self.detail_view.follow_x(content_x, total_content_w);
+            self.detail_view.follow_x(content_x, total_content_w)
+        } else {
+            false
         }
+    }
+
+    fn detail_needs_follow_playhead(&self) -> bool {
+        if !self.transport.is_playing {
+            return false;
+        }
+        if matches!(
+            self.drag_state,
+            Some(DragState::PanViewport {
+                panel: ActivePanel::ClipDetail,
+                ..
+            })
+        ) {
+            return false;
+        }
+        let Some((tid, cid)) = self.project.selected_clip else {
+            return false;
+        };
+        let Some(clip) = self.project.clip(tid, cid) else {
+            return false;
+        };
+        let view_w = self.detail_view.width();
+        if view_w <= 1.0 {
+            return false;
+        }
+        let ppb = self.detail_view.px_per_beat;
+        let total_w = match &clip.kind {
+            ClipKind::Audio(audio) => {
+                let bpm = self.project.bpm.max(1.0);
+                ((audio.buffer.duration_secs() * bpm / 60.0) as f32) * ppb
+            }
+            ClipKind::Midi(_) => (clip.length_beats as f32) * ppb,
+        };
+        total_w > view_w + 1.0
     }
 
     pub fn set_bpm(&mut self, bpm: f64, cx: &mut Context<Self>) {
@@ -2905,7 +3299,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
             );
         }
-        cx.notify();
+        self.notify_transport(cx);
+        self.notify_arrangement(cx);
+        self.notify_clip_detail(cx);
     }
 
     /// Keep `detail_view.max_px_per_beat` matched to the currently selected clip kind:
@@ -3041,7 +3437,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .viewport_mut(panel)
             .zoom_around_beat(factor, anchor_beat);
         if changed {
-            cx.notify();
+            match panel {
+                ActivePanel::Arrangement => self.notify_arrangement(cx),
+                ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+            }
         }
     }
 
@@ -3118,13 +3517,38 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             ScrollResult::Zoomed => {
                 cx.stop_propagation();
                 self.active_panel = panel;
-                cx.notify();
+                match panel {
+                    ActivePanel::Arrangement => self.notify_arrangement(cx),
+                    ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+                }
             }
             ScrollResult::Scrolled => {
                 cx.stop_propagation();
-                cx.notify();
+                match panel {
+                    ActivePanel::Arrangement => self.notify_arrangement(cx),
+                    ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+                }
             }
-            ScrollResult::Ignored => {}
+            ScrollResult::Ignored => {
+                let dy: f32 = ev.delta.pixel_delta(px(24.0)).y.into();
+                if dy.abs() > 0.01 {
+                    let changed = match panel {
+                        ActivePanel::Arrangement => {
+                            self.set_arrangement_scroll_y(self.arrangement_scroll_y_managed - dy)
+                        }
+                        ActivePanel::ClipDetail => {
+                            self.set_piano_roll_scroll_y(self.piano_roll_scroll_y - dy)
+                        }
+                    };
+                    if changed {
+                        cx.stop_propagation();
+                        match panel {
+                            ActivePanel::Arrangement => self.notify_arrangement(cx),
+                            ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3136,12 +3560,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.active_panel = panel;
-        let pan = match panel {
+        let mut pan = match panel {
             ActivePanel::Arrangement => self.arrangement_view.begin_pan(pos, vertical),
             ActivePanel::ClipDetail => self.detail_view.begin_pan(pos, vertical),
         };
+        if vertical {
+            pan.orig_scroll_y = match panel {
+                ActivePanel::Arrangement => self.arrangement_scroll_y_managed,
+                ActivePanel::ClipDetail => self.piano_roll_scroll_y,
+            };
+        }
         self.drag_state = Some(DragState::PanViewport { panel, pan });
-        cx.notify();
+        match panel {
+            ActivePanel::Arrangement => self.notify_arrangement(cx),
+            ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+        }
     }
 
     /// Effective Arrangement grid division (beats) at the current zoom level.
@@ -3179,14 +3612,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     pub fn set_arrangement_grid(&mut self, grid: GridSettings, cx: &mut Context<Self>) {
         if self.arrangement_grid != grid {
             self.arrangement_grid = grid;
-            cx.notify();
+            self.notify_arrangement(cx);
         }
     }
 
     pub fn set_detail_grid(&mut self, grid: GridSettings, cx: &mut Context<Self>) {
         if self.detail_grid != grid {
             self.detail_grid = grid;
-            cx.notify();
+            self.notify_clip_detail(cx);
         }
     }
 
@@ -3207,26 +3640,26 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     pub fn toggle_snap_to_grid(&mut self, cx: &mut Context<Self>) {
         let grid = self.active_grid_mut();
         grid.snap = !grid.snap;
-        cx.notify();
+        self.notify_active_panel(cx);
     }
 
     /// Narrow the active panel's grid.
     pub fn narrow_grid(&mut self, cx: &mut Context<Self>) {
         let grid = self.active_grid_mut();
         *grid = grid.narrower();
-        cx.notify();
+        self.notify_active_panel(cx);
     }
 
     /// Widen the active panel's grid.
     pub fn widen_grid(&mut self, cx: &mut Context<Self>) {
         let grid = self.active_grid_mut();
         *grid = grid.wider();
-        cx.notify();
+        self.notify_active_panel(cx);
     }
 
     pub fn toggle_piano_roll_draw_mode(&mut self, cx: &mut Context<Self>) {
         self.piano_roll_draw_mode = !self.piano_roll_draw_mode;
-        cx.notify();
+        self.notify_clip_detail(cx);
     }
 
     pub fn select_clip(&mut self, track_id: TrackId, clip_id: ClipId, cx: &mut Context<Self>) {
@@ -3258,7 +3691,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.focus_detail_on_selected_clip(track_id, clip_id);
                 }
             }
-            cx.notify();
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
+            self.notify_mixer(cx);
+            self.notify_devices(cx);
             return;
         }
 
@@ -3270,7 +3706,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.selected_note_indices.clear();
             self.focus_detail_on_selected_clip(track_id, clip_id);
         }
-        cx.notify();
+        self.notify_arrangement(cx);
+        self.notify_clip_detail(cx);
+        self.notify_mixer(cx);
+        self.notify_devices(cx);
     }
 
     pub fn snapshot_selected_clips_for_drag(&mut self) {
@@ -3348,7 +3787,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             anchor_beat: snapped_beat,
             lane: None,
         });
-        cx.notify();
+        match panel {
+            ActivePanel::Arrangement => {
+                self.notify_arrangement(cx);
+                self.notify_clip_detail(cx);
+            }
+            ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+        }
     }
 
     /// Split clip(s) at the active thin highlight line (or at both endpoints of an active range selection).
@@ -3404,8 +3849,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 );
             }
             self.selected_note_indices.clear();
-            self.sync_engine();
-            cx.notify();
+            self.sync_track_clips_only(track_id);
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
         }
     }
 
@@ -3439,8 +3885,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            self.sync_engine();
-            cx.notify();
+            self.sync_track_clips_only(track_id);
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
         }
     }
 
@@ -3498,7 +3945,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
             );
             self.sync_engine();
-            cx.notify();
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
         }
     }
 
@@ -4043,8 +4491,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
             );
             self.status_message = None;
-            self.sync_engine();
-            cx.notify();
+            self.sync_tracks_clips_only(created.iter().map(|&(tid, _, _)| tid));
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
         }
     }
 
@@ -4119,8 +4568,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            self.sync_engine();
-            cx.notify();
+            self.sync_tracks_clips_only(origs.iter().map(|&(tid, _, _)| tid));
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
         }
     }
 
@@ -4242,8 +4692,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            self.sync_engine();
-            cx.notify();
+            self.sync_track_clips_only(track_id);
+            self.notify_clip_detail(cx);
+            self.notify_arrangement(cx);
         }
     }
 
@@ -4339,7 +4790,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
             );
             self.sync_engine();
-            cx.notify();
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
         }
     }
 
@@ -4427,7 +4879,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             additive,
             has_dragged: false,
         });
-        cx.notify();
+        self.notify_clip_detail(cx);
     }
 
     /// Send an immediate live MIDI event (NoteOn / NoteOff) to `track_id`'s instrument chain.
@@ -4452,7 +4904,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             track_id,
             active_pitch: pitch,
         });
-        cx.notify();
+        self.notify_clip_detail(cx);
     }
 
     /// Pitch currently being auditioned on the piano roll keyboard, if any.
@@ -4464,7 +4916,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    fn center_piano_roll_on_clip(&self, track_id: TrackId, clip_id: ClipId) {
+    fn center_piano_roll_on_clip(&mut self, track_id: TrackId, clip_id: ClipId) {
         let Some(clip) = self.project.clip(track_id, clip_id) else {
             return;
         };
@@ -4481,9 +4933,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         let row = (MAX_PITCH.saturating_sub(center_pitch)) as f32;
         let target_y = (row * PIANO_ROW_H - 65.0).max(0.0);
-        self.detail_view
-            .vscroll
-            .set_offset(point(px(0.0), px(-target_y)));
+        let _ = self.set_piano_roll_scroll_y(target_y);
     }
 
     #[allow(dead_code)]
@@ -4520,8 +4970,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            self.sync_engine();
-            cx.notify();
+            self.sync_track_clips_only(track_id);
+            self.notify_clip_detail(cx);
+            self.notify_arrangement(cx);
         }
     }
 
@@ -4610,8 +5061,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            self.sync_engine();
-            cx.notify();
+            self.sync_track_clips_only(track_id);
+            self.notify_clip_detail(cx);
+            self.notify_arrangement(cx);
         }
     }
 
@@ -4642,20 +5094,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     /// Schedule the next vsync-locked playback frame, capped to ~60 FPS on
     /// 120 Hz ProMotion displays (every vsync on 60 Hz displays).
     fn schedule_next_playback_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.next_frame_scheduled || !self.transport.is_playing {
+        if self.overlay_active() || self.next_frame_scheduled || !self.transport.is_playing {
             return;
         }
         self.next_frame_scheduled = true;
+        self.profile_mark_frame_demand();
         let entity = cx.entity().downgrade();
         window.on_next_frame(move |window, cx| {
             let _ = entity.update(cx, |this, cx| {
                 this.next_frame_scheduled = false;
-                if !this.transport.is_playing {
+                if !this.transport.is_playing || this.overlay_active() {
                     return;
                 }
                 if this.last_playback_frame.elapsed() >= Duration::from_millis(14) {
                     this.last_playback_frame = Instant::now();
-                    cx.notify();
+                    this.notify_transport(cx);
+                    this.notify_arrangement(cx);
+                    this.notify_clip_detail(cx);
+                    this.notify_mixer(cx);
                 } else {
                     this.schedule_next_playback_frame(window, cx);
                 }
@@ -4693,7 +5149,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             || cleared_time_sel
         {
             self.project.selected_track = track_id;
-            cx.notify();
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
+            self.notify_mixer(cx);
+            self.notify_devices(cx);
         }
     }
 
@@ -4711,7 +5170,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     pub fn clear_time_selection(&mut self, cx: &mut Context<Self>) {
         if self.time_selection.is_some() {
             self.time_selection = None;
-            cx.notify();
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
         }
     }
 
@@ -4862,7 +5322,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             HashMap::new(),
         );
         self.sync_engine();
-        cx.notify();
+        self.notify_all(cx);
     }
 
     pub fn delete_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
@@ -4912,7 +5372,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
             );
             self.sync_engine();
-            cx.notify();
+            self.notify_all(cx);
         }
     }
 
@@ -4942,7 +5402,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
             );
             self.sync_engine();
-            cx.notify();
+            self.notify_all(cx);
         }
     }
 
@@ -4956,7 +5416,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     volume: clamped,
                 });
             }
-            cx.notify();
+            self.notify_mixer(cx);
+            self.notify_arrangement(cx);
         }
     }
 
@@ -4990,7 +5451,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     pan: clamped,
                 });
             }
-            cx.notify();
+            self.notify_mixer(cx);
+            self.notify_arrangement(cx);
         }
     }
 
@@ -5031,7 +5493,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            cx.notify();
+            self.notify_mixer(cx);
+            self.notify_arrangement(cx);
         }
     }
 
@@ -5058,7 +5521,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             HashMap::new(),
             HashMap::new(),
         );
-        cx.notify();
+        self.notify_mixer(cx);
+        self.notify_arrangement(cx);
     }
 
     pub fn toggle_armed(&mut self, track_id: TrackId, additive: bool, cx: &mut Context<Self>) {
@@ -5077,6 +5541,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     track_id: tid,
                     armed,
                 });
+            }
+            if let Some(err) = eng.update_audio_inputs(&self.project) {
+                self.status_message = Some(format!("Audio input error: {err}"));
             }
         }
 
@@ -5125,7 +5592,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     eng.sync_project(&self.project);
                 }
             }
-            cx.notify();
+            self.sync_overlay_monitoring();
+            self.notify_mixer(cx);
+            self.notify_arrangement(cx);
             return;
         }
 
@@ -5141,7 +5610,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             HashMap::new(),
             HashMap::new(),
         );
-        cx.notify();
+        self.sync_overlay_monitoring();
+        self.notify_mixer(cx);
+        self.notify_arrangement(cx);
+        self.notify_transport(cx);
     }
 
     pub fn set_monitor_mode(
@@ -5158,6 +5630,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             track.routing.monitor = monitor;
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::SetMonitorMode { track_id, monitor });
+                if let Some(err) = eng.update_audio_inputs(&self.project) {
+                    self.status_message = Some(format!("Audio input error: {err}"));
+                }
             }
             let focus = FocusTarget::Track { track_id };
             self.record_undo(
@@ -5168,7 +5643,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            cx.notify();
+            self.sync_overlay_monitoring();
+            self.notify_mixer(cx);
+            self.notify_arrangement(cx);
+            self.notify_transport(cx);
         }
     }
 
@@ -5191,15 +5669,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         } else {
             None
         };
-        self.open_routing_menu = None;
+        let was_menu_open = self.open_routing_menu.take().is_some();
         if let Some(routing) = updated {
             if let Some(ref mut eng) = self.engine {
-                if let AudioInputSource::Device(ref dev_name) = routing.audio_in {
-                    if let Err(err) = eng.ensure_audio_input_device(dev_name) {
-                        self.status_message = Some(format!("Audio input error: {err}"));
-                    }
+                if let Some(err) = eng.update_audio_inputs(&self.project) {
+                    self.status_message = Some(format!("Audio input error: {err}"));
                 }
-                eng.prune_unused_audio_inputs(&self.project);
                 let audio_in_slot = eng.resolve_audio_in_slot(&routing.audio_in);
                 let midi_in_port = eng.resolve_midi_in_port(&routing.midi_in);
                 let midi_out_port = eng.resolve_midi_out_port(&routing.midi_out);
@@ -5221,7 +5696,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
             );
         }
-        cx.notify();
+        self.sync_overlay_monitoring();
+        if was_menu_open {
+            cx.notify();
+        } else {
+            self.notify_mixer(cx);
+            self.notify_transport(cx);
+        }
     }
 
     pub fn open_routing_dropdown(
@@ -5257,8 +5738,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     pub fn toggle_mixer_io(&mut self, cx: &mut Context<Self>) {
         self.show_mixer_io = !self.show_mixer_io;
-        self.open_routing_menu = None;
-        cx.notify();
+        let max_x = self.max_mixer_scroll_x();
+        self.mixer_scroll_x = self.mixer_scroll_x.clamp(0.0, max_x);
+        if self.open_routing_menu.take().is_some() {
+            cx.notify();
+        } else {
+            self.notify_mixer(cx);
+        }
     }
 
     pub fn set_send(
@@ -5280,7 +5766,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     amount: clamped,
                 });
             }
-            cx.notify();
+            self.notify_mixer(cx);
         }
     }
 
@@ -5407,7 +5893,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             "MIDI Clip (4 Bars)",
             start_beat,
             16.0,
-            ClipKind::Midi(MidiClip { notes }),
+            ClipKind::Midi(MidiClip {
+                        notes: notes.into(),
+                    }),
         ) {
             self.center_piano_roll_on_clip(track_id, cid);
             self.record_undo(
@@ -5424,7 +5912,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             );
         }
         self.sync_engine();
-        cx.notify();
+        self.notify_all(cx);
     }
 
     pub fn remove_clip(&mut self, track_id: TrackId, clip_id: ClipId, cx: &mut Context<Self>) {
@@ -5448,8 +5936,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            self.sync_engine();
-            cx.notify();
+            self.sync_track_clips_only(track_id);
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
         }
     }
 
@@ -5682,12 +6171,20 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .await;
             found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             let _ = this.update(cx, |app, cx| {
+                let had_unloaded = !app.unloaded_device_states.is_empty();
                 app.scanned_plugins = Arc::from(found);
                 app.scanning_plugins = false;
                 // Load project devices that couldn't be instantiated before the catalog
                 // was populated (e.g., the last arrangement reopened at launch).
                 app.instantiate_missing_devices(&HashMap::new());
-                cx.notify();
+                app.profile_mark_frame_demand();
+                if had_unloaded {
+                    app.notify_all(cx);
+                } else if app.settings_open && app.settings_tab == SettingsTab::Plugins {
+                    cx.notify();
+                } else {
+                    app.notify_devices(cx);
+                }
             });
         })
         .detach();
@@ -5931,6 +6428,226 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    fn sync_track_clips_only(&mut self, track_id: TrackId) {
+        let Some(clips) = self.project.track(track_id).map(|t| &t.clips) else {
+            return;
+        };
+        if let Some(ref mut eng) = self.engine {
+            eng.sync_track_clips(track_id, clips);
+            eng.drain_retired();
+        }
+    }
+
+    fn sync_tracks_clips_only(&mut self, track_ids: impl IntoIterator<Item = TrackId>) {
+        let mut seen = HashSet::new();
+        for tid in track_ids {
+            if seen.insert(tid) {
+                self.sync_track_clips_only(tid);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn notify_transport(&self, cx: &mut Context<Self>) {
+        self.profile_mark_frame_demand();
+        self.panel_transport.update(cx, |_, c| c.notify());
+    }
+
+    #[inline]
+    pub fn notify_arrangement(&self, cx: &mut Context<Self>) {
+        self.profile_mark_frame_demand();
+        self.panel_arrangement.update(cx, |_, c| c.notify());
+    }
+
+    #[inline]
+    pub fn notify_clip_detail(&self, cx: &mut Context<Self>) {
+        self.profile_mark_frame_demand();
+        self.panel_clip_detail.update(cx, |_, c| c.notify());
+    }
+
+    #[inline]
+    pub fn notify_mixer(&self, cx: &mut Context<Self>) {
+        self.profile_mark_frame_demand();
+        self.panel_mixer.update(cx, |_, c| c.notify());
+    }
+
+    #[inline]
+    pub fn notify_devices(&self, cx: &mut Context<Self>) {
+        self.profile_mark_frame_demand();
+        self.panel_devices.update(cx, |_, c| c.notify());
+    }
+
+    pub fn notify_active_panel(&self, cx: &mut Context<Self>) {
+        match self.active_panel {
+            ActivePanel::Arrangement => self.notify_arrangement(cx),
+            ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+        }
+    }
+
+    pub fn notify_all(&self, cx: &mut Context<Self>) {
+        self.profile_mark_frame_demand();
+        self.panel_transport.update(cx, |_, c| c.notify());
+        self.panel_arrangement.update(cx, |_, c| c.notify());
+        self.panel_clip_detail.update(cx, |_, c| c.notify());
+        self.panel_mixer.update(cx, |_, c| c.notify());
+        self.panel_devices.update(cx, |_, c| c.notify());
+        cx.notify();
+    }
+
+    #[inline]
+    pub fn overlay_active(&self) -> bool {
+        self.overlay
+            .borrow()
+            .as_ref()
+            .is_some_and(LiveOverlay::is_ready)
+    }
+
+    #[inline]
+    fn needs_ui_tick(&self) -> bool {
+        self.recording.is_some()
+            || self.detail_needs_follow_playhead()
+            || (self.transport.is_playing
+                && self
+                    .engine
+                    .as_ref()
+                    .is_some_and(AudioEngine::has_active_midi_out))
+    }
+
+    pub fn update_overlay_layout_state(&self) {
+        let mut layout = self.overlay_layout.borrow_mut();
+        layout.beats_per_bar = self.project.beats_per_bar;
+        layout.arr_px_per_beat = self.arrangement_view.px_per_beat;
+        layout.arr_scroll_x = self.arrangement_view.scroll_x;
+        if self.project.selected_clip.is_none() {
+            layout.detail_open = false;
+            layout.detail_clip = OverlayRect::default();
+        }
+        layout.occluded = self.settings_open
+            || self.pending_unsaved_action.is_some()
+            || self.open_routing_menu.is_some()
+            || self.open_automation_menu.is_some();
+        layout.needs_ui_tick = self.needs_ui_tick();
+        if self
+            .editing_transport
+            .as_ref()
+            .is_some_and(|e| e.field == TransportEditField::TimePosition)
+        {
+            layout.time_rect = OverlayRect::default();
+        }
+        if self
+            .editing_transport
+            .as_ref()
+            .is_some_and(|e| e.field == TransportEditField::BarsPosition)
+        {
+            layout.bars_rect = OverlayRect::default();
+        }
+    }
+
+    fn attach_overlay_if_needed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.overlay_attach_attempted {
+            return;
+        }
+        let Some(ref eng) = self.engine else {
+            return;
+        };
+        self.overlay_attach_attempted = true;
+        let (ticks, commits) = match self.profile.as_ref() {
+            Some(p) => (Arc::clone(&p.overlay_ticks), Arc::clone(&p.overlay_commits)),
+            None => (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))),
+        };
+        let (tx, rx) = async_channel::bounded::<()>(2);
+        let transport = eng.shared_transport();
+        let meters = eng.shared_meters();
+        if let Some(overlay) =
+            LiveOverlay::attach(window, transport, meters, ticks, commits, Some(tx))
+        {
+            overlay.set_monitoring_active(self.has_any_monitoring_track());
+            *self.overlay.borrow_mut() = Some(overlay);
+            if !self.overlay_ui_tick_spawned {
+                self.overlay_ui_tick_spawned = true;
+                cx.spawn(async move |this, cx| {
+                    while rx.recv().await.is_ok() {
+                        let _ = this.update(cx, |app, cx| {
+                            app.on_overlay_ui_tick(cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn wake_overlay(&self) {
+        self.update_overlay_layout_state();
+        if let Some(ref ov) = *self.overlay.borrow() {
+            ov.set_monitoring_active(self.has_any_monitoring_track());
+            ov.sync_layout(self.overlay_layout.borrow().clone());
+            ov.wake();
+        }
+    }
+
+    fn sync_overlay_monitoring(&self) {
+        if let Some(ref ov) = *self.overlay.borrow() {
+            ov.set_monitoring_active(self.has_any_monitoring_track());
+        }
+    }
+
+    fn on_overlay_ui_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.transport.is_playing && self.recording.is_none() {
+            return;
+        }
+        if let Some(ref mut eng) = self.engine {
+            eng.drain_retired();
+            let mut snap = eng.transport();
+            snap.is_playing = self.transport.is_playing;
+            snap.is_recording = self.recording.is_some();
+            self.transport = snap;
+            eng.flush_midi_out();
+        }
+        let mut notify_arr = false;
+        let mut notify_det = false;
+        if self.recording.is_some() {
+            self.drain_recording_buffers();
+            notify_arr = true;
+            notify_det = self.project.selected_clip.is_some();
+        }
+        self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
+        if self.follow_clip_detail_playhead() {
+            notify_det = true;
+        }
+        if notify_arr {
+            self.notify_arrangement(cx);
+        }
+        if notify_det {
+            self.notify_clip_detail(cx);
+        }
+    }
+
+    pub fn panel_sync_canvas(
+        app: &DawApp<H>,
+        is_root: bool,
+        _cx: &Context<DawApp<H>>,
+    ) -> AnyElement {
+        let overlay = Rc::clone(&app.overlay);
+        let layout_rc = Rc::clone(&app.overlay_layout);
+        let sink = app.profile.as_ref().map(|p| p.timing_sink());
+        canvas(
+            |_, _, _| {},
+            move |_bounds, _, _w, _cx| {
+                if let Some(ref ov) = *overlay.borrow() {
+                    let layout = layout_rc.borrow().clone();
+                    ov.sync_layout(layout);
+                }
+                if let Some(ref sink) = sink {
+                    sink.finish_paint(is_root);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
     // -------------------------------------------------------------------------
     // Root Pointer Drag Handling
     // -------------------------------------------------------------------------
@@ -6022,7 +6739,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     edge_autoscroll_velocity(lx, 0.0, self.arrangement_view.width(), 32.0).abs()
                         > 0.0;
                 if updated || near_edge {
-                    cx.notify();
+                    self.notify_arrangement(cx);
                 }
             }
             DragState::MarqueeSelectClips {
@@ -6058,7 +6775,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         ev.position.y,
                         additive,
                     );
-                    cx.notify();
+                    self.notify_arrangement(cx);
+                    self.notify_clip_detail(cx);
                 }
             }
             DragState::ResizeClipRight {
@@ -6077,7 +6795,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .project
                     .resize_clip(track_id, clip_id, orig_start_beat, snapped_len)
                 {
-                    cx.notify();
+                    self.notify_arrangement(cx);
                 }
             }
             DragState::ResizeClipLeft {
@@ -6123,7 +6841,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         new_end_secs,
                         true,
                     ) {
-                        cx.notify();
+                        self.notify_arrangement(cx);
                     }
                 } else {
                     let new_len = (orig_end - new_start).max(min_len);
@@ -6131,7 +6849,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         .project
                         .resize_clip(track_id, clip_id, new_start, new_len)
                     {
-                        cx.notify();
+                        self.notify_arrangement(cx);
                     }
                 }
             }
@@ -6203,7 +6921,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     }
                 }
                 if updated {
-                    cx.notify();
+                    self.notify_clip_detail(cx);
                 }
             }
             DragState::ResizeMidiNote {
@@ -6265,12 +6983,31 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     }
                 }
                 if updated {
-                    cx.notify();
+                    self.notify_clip_detail(cx);
                 }
             }
             DragState::PanViewport { panel, pan } => {
-                self.viewport_mut(panel).update_pan(pan, ev.position);
-                cx.notify();
+                let dx: f32 = (ev.position.x - pan.start_x).into();
+                let dy: f32 = (ev.position.y - pan.start_y).into();
+                {
+                    let vp = self.viewport_mut(panel);
+                    vp.scroll_x = (pan.orig_scroll_x - dx).max(0.0);
+                }
+                if pan.vertical {
+                    let target_y = pan.orig_scroll_y - dy;
+                    match panel {
+                        ActivePanel::Arrangement => {
+                            let _ = self.set_arrangement_scroll_y(target_y);
+                        }
+                        ActivePanel::ClipDetail => {
+                            let _ = self.set_piano_roll_scroll_y(target_y);
+                        }
+                    }
+                }
+                match panel {
+                    ActivePanel::Arrangement => self.notify_arrangement(cx),
+                    ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+                }
             }
             DragState::ScrubPlayhead {
                 panel,
@@ -6318,7 +7055,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     lane,
                     head_lane,
                 });
-                cx.notify();
+                match panel {
+                    ActivePanel::Arrangement => {
+                        self.notify_arrangement(cx);
+                        self.notify_clip_detail(cx);
+                    }
+                    ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+                }
             }
             DragState::DrawMidiNote {
                 track_id,
@@ -6340,7 +7083,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .project
                     .update_midi_note(track_id, clip_id, note_idx, pitch, start_beat, new_dur)
                 {
-                    cx.notify();
+                    self.notify_clip_detail(cx);
                 }
             }
             DragState::MarqueeSelectNotes {
@@ -6370,10 +7113,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     let b = self.detail_grid_bounds.get();
                     let ppb = self.detail_view.px_per_beat.max(1.0);
                     let scroll_x = self.detail_view.scroll_x;
+                    let scroll_y = self.piano_roll_scroll_y;
                     let lx0 = f32::from(start_x - b.origin.x) + scroll_x;
                     let lx1 = f32::from(ev.position.x - b.origin.x) + scroll_x;
-                    let ly0 = f32::from(start_y - b.origin.y);
-                    let ly1 = f32::from(ev.position.y - b.origin.y);
+                    let ly0 = f32::from(start_y - b.origin.y) + scroll_y;
+                    let ly1 = f32::from(ev.position.y - b.origin.y) + scroll_y;
 
                     let beat_min = (lx0.min(lx1) / ppb).max(0.0) as f64;
                     let beat_max = (lx0.max(lx1) / ppb).max(0.0) as f64;
@@ -6403,15 +7147,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             }
                         }
                     }
-                    cx.notify();
+                    self.notify_clip_detail(cx);
                 }
             }
             DragState::AuditionPianoKey {
                 track_id,
                 active_pitch,
             } => {
-                let b = self.detail_grid_bounds.get();
-                let ly = f32::from(ev.position.y - b.origin.y).max(0.0);
+                let ly = self.detail_content_y(ev.position.y);
                 let row_idx = (ly / PIANO_ROW_H).floor() as i32;
                 let new_pitch =
                     (MAX_PITCH as i32 - row_idx).clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
@@ -6436,7 +7179,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         track_id,
                         active_pitch: new_pitch,
                     });
-                    cx.notify();
+                    self.notify_clip_detail(cx);
                 }
             }
             DragState::DragAudioRegionStart {
@@ -6463,7 +7206,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     orig_end_secs,
                     sync_clip_length,
                 ) {
-                    cx.notify();
+                    self.notify_clip_detail(cx);
+                    self.notify_arrangement(cx);
                 }
             }
             DragState::DragAudioRegionEnd {
@@ -6491,7 +7235,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     new_end_secs,
                     sync_clip_length,
                 ) {
-                    cx.notify();
+                    self.notify_clip_detail(cx);
+                    self.notify_arrangement(cx);
                 }
             }
             DragState::DragAudioRegionSlide {
@@ -6530,11 +7275,60 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     new_end_secs,
                     sync_clip_length,
                 ) {
-                    cx.notify();
+                    self.notify_clip_detail(cx);
+                    self.notify_arrangement(cx);
                 }
             }
             // Handled by `handle_automation_drag_move` above.
             DragState::AutomationPoint { .. } | DragState::AutomationCurve { .. } => {}
+            DragState::ScrollArrY {
+                start_y,
+                start_scroll_y,
+                travel_px,
+                max_scroll_y,
+            } => {
+                let dy = f32::from(ev.position.y - start_y);
+                let delta = if travel_px > 1.0 {
+                    dy * (max_scroll_y / travel_px)
+                } else {
+                    0.0
+                };
+                if self.set_arrangement_scroll_y(start_scroll_y + delta) {
+                    self.notify_arrangement(cx);
+                }
+            }
+            DragState::ScrollMixerX {
+                start_x,
+                start_scroll_x,
+                travel_px,
+                max_scroll_x,
+            } => {
+                let dx = f32::from(ev.position.x - start_x);
+                let delta = if travel_px > 1.0 {
+                    dx * (max_scroll_x / travel_px)
+                } else {
+                    0.0
+                };
+                if self.set_mixer_scroll_x(start_scroll_x + delta) {
+                    self.notify_mixer(cx);
+                }
+            }
+            DragState::ScrollPianoY {
+                start_y,
+                start_scroll_y,
+                travel_px,
+                max_scroll_y,
+            } => {
+                let dy = f32::from(ev.position.y - start_y);
+                let delta = if travel_px > 1.0 {
+                    dy * (max_scroll_y / travel_px)
+                } else {
+                    0.0
+                };
+                if self.set_piano_roll_scroll_y(start_scroll_y + delta) {
+                    self.notify_clip_detail(cx);
+                }
+            }
         }
     }
 
@@ -6635,39 +7429,88 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     );
                 }
             }
+            let move_tracks: Vec<TrackId> = self.drag_orig_clips.iter().map(|&(tid, _, _)| tid).collect();
             self.drag_orig_notes.clear();
             self.drag_orig_clips.clear();
             self.drag_marquee_orig_notes.clear();
             self.drag_marquee_orig_clips.clear();
 
-            let needs_sync = match drag {
-                DragState::ResizeClipRight { .. }
-                | DragState::ResizeClipLeft { .. }
-                | DragState::DragAudioRegionStart { .. }
-                | DragState::DragAudioRegionEnd { .. }
-                | DragState::DragAudioRegionSlide { .. }
-                | DragState::DrawMidiNote { .. } => true,
-                DragState::MoveClip { has_dragged, .. }
-                | DragState::MoveMidiNote { has_dragged, .. }
-                | DragState::ResizeMidiNote { has_dragged, .. } => has_dragged,
-                _ => false,
-            };
-
-            if needs_sync {
-                self.sync_engine();
-                cx.notify();
-            } else if matches!(
-                drag,
-                DragState::PanViewport { .. }
-                    | DragState::ScrubPlayhead { .. }
-                    | DragState::SelectTimeRange { .. }
-                    | DragState::MarqueeSelectNotes { .. }
-                    | DragState::MarqueeSelectClips { .. }
-                    | DragState::AuditionPianoKey { .. }
-                    | DragState::AutomationPoint { .. }
-                    | DragState::AutomationCurve { .. }
-            ) {
-                cx.notify();
+            match drag {
+                DragState::ResizeClipRight { track_id, .. }
+                | DragState::ResizeClipLeft { track_id, .. }
+                | DragState::DragAudioRegionStart { track_id, .. }
+                | DragState::DragAudioRegionEnd { track_id, .. }
+                | DragState::DragAudioRegionSlide { track_id, .. }
+                | DragState::DrawMidiNote { track_id, .. } => {
+                    self.sync_track_clips_only(track_id);
+                    self.notify_arrangement(cx);
+                    self.notify_clip_detail(cx);
+                }
+                DragState::MoveMidiNote {
+                    track_id,
+                    has_dragged: true,
+                    ..
+                }
+                | DragState::ResizeMidiNote {
+                    track_id,
+                    has_dragged: true,
+                    ..
+                } => {
+                    self.sync_track_clips_only(track_id);
+                    self.notify_clip_detail(cx);
+                    self.notify_arrangement(cx);
+                }
+                DragState::MoveClip {
+                    track_id,
+                    has_dragged: true,
+                    ..
+                } => {
+                    let mut seen = HashSet::new();
+                    for tid in std::iter::once(track_id).chain(move_tracks) {
+                        if seen.insert(tid) {
+                            self.sync_track_clips_only(tid);
+                            self.sync_track_automation(tid);
+                        }
+                    }
+                    self.notify_arrangement(cx);
+                    self.notify_clip_detail(cx);
+                }
+                DragState::PanViewport { panel, .. } => match panel {
+                    ActivePanel::Arrangement => self.notify_arrangement(cx),
+                    ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+                },
+                DragState::ScrubPlayhead { .. } => {
+                    self.wake_overlay();
+                    self.notify_transport(cx);
+                    self.notify_arrangement(cx);
+                    self.notify_clip_detail(cx);
+                }
+                DragState::SelectTimeRange {
+                    panel: ActivePanel::Arrangement,
+                    ..
+                }
+                | DragState::MarqueeSelectClips { .. } => {
+                    self.notify_arrangement(cx);
+                    self.notify_clip_detail(cx);
+                }
+                DragState::SelectTimeRange {
+                    panel: ActivePanel::ClipDetail,
+                    ..
+                }
+                | DragState::MarqueeSelectNotes { .. }
+                | DragState::AuditionPianoKey { .. }
+                | DragState::ScrollPianoY { .. } => {
+                    self.notify_clip_detail(cx);
+                }
+                DragState::AutomationPoint { .. }
+                | DragState::AutomationCurve { .. }
+                | DragState::ScrollArrY { .. } => {
+                    self.notify_arrangement(cx);
+                }
+                DragState::ScrollMixerX { .. } => {
+                    self.notify_mixer(cx);
+                }
+                _ => {}
             }
         } else {
             self.drag_orig_notes.clear();
@@ -6856,7 +7699,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             | DragState::SelectTimeRange { .. }
             | DragState::MarqueeSelectNotes { .. }
             | DragState::MarqueeSelectClips { .. }
-            | DragState::AuditionPianoKey { .. } => (false, FocusTarget::Global),
+            | DragState::AuditionPianoKey { .. }
+            | DragState::ScrollArrY { .. }
+            | DragState::ScrollMixerX { .. }
+            | DragState::ScrollPianoY { .. } => (false, FocusTarget::Global),
         }
     }
 }
@@ -6869,7 +7715,10 @@ impl<H: PluginHost + Send + Sync + 'static> Focusable for DawApp<H> {
 
 impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.profile_begin_render(true, window, cx);
         self.sync_window_title(window);
+        self.attach_overlay_if_needed(window, cx);
+        self.update_overlay_layout_state();
 
         if let Some((track_id, location)) = self.pending_rename.take() {
             self.begin_rename_track(track_id, location, window, cx);
@@ -6881,23 +7730,25 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
         }
 
         if self.transport.is_playing {
-            if let Some(ref mut eng) = self.engine {
-                eng.drain_retired();
-                let mut snap = eng.transport();
-                // Keep UI playing/recording state authoritative while commands are in flight.
-                snap.is_playing = true;
-                snap.is_recording = self.recording.is_some();
-                self.transport = snap;
-                self.meters = eng.meters().clone();
-                eng.flush_midi_out();
+            if !self.overlay_active() {
+                if let Some(ref mut eng) = self.engine {
+                    eng.drain_retired();
+                    let mut snap = eng.transport();
+                    // Keep UI playing/recording state authoritative while commands are in flight.
+                    snap.is_playing = true;
+                    snap.is_recording = self.recording.is_some();
+                    self.transport = snap;
+                    self.meters = eng.meters().clone();
+                    eng.flush_midi_out();
+                }
+                if self.recording.is_some() {
+                    self.drain_recording_buffers();
+                }
+                self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
+                self.follow_clip_detail_playhead();
+                self.schedule_next_playback_frame(window, cx);
             }
-            if self.recording.is_some() {
-                self.drain_recording_buffers();
-            }
-            self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
-            self.follow_clip_detail_playhead();
-            self.schedule_next_playback_frame(window, cx);
-        } else if self.has_any_monitoring_track() {
+        } else if self.has_any_monitoring_track() && !self.overlay_active() {
             if let Some(ref mut eng) = self.engine {
                 eng.drain_retired();
                 self.meters = eng.meters().clone();
@@ -6926,7 +7777,6 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
 
         let settings_open = self.settings_open;
         let pending_unsaved = self.pending_unsaved_action;
-        let has_active_drag = self.drag_state.is_some();
         let drag_entity = cx.entity().downgrade();
 
         div()
@@ -6949,38 +7799,44 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _w, _cx| {
                 this.update_snap_bypass(&ev.modifiers);
             }))
-            // Window-level pointer capture while any drag is active (keeps playhead scrubbing,
-            // faders, marquee, and piano licks working even when cursor leaves the app window).
-            .when(has_active_drag, |el| {
-                el.child(
-                    canvas(
-                        |_bounds, _w, _cx| {},
-                        move |_bounds, _, window, _cx| {
-                            let move_entity = drag_entity.clone();
-                            window.on_mouse_event(
-                                move |ev: &MouseMoveEvent, phase, _window, cx| {
-                                    if phase == DispatchPhase::Bubble {
-                                        let _ = move_entity.update(cx, |this, cx| {
-                                            this.handle_mouse_move(ev, cx);
-                                        });
-                                    }
-                                },
-                            );
-                            let up_entity = drag_entity.clone();
-                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
-                                if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left
+            // Window-level pointer capture while any drag is active (mounted unconditionally so
+            // drags started inside cached panel sub-views always work across spliced frames).
+            .child(
+                canvas(
+                    |_bounds, _w, _cx| {},
+                    move |_bounds, _, window, _cx| {
+                        let move_entity = drag_entity.clone();
+                        window.on_mouse_event(
+                            move |ev: &MouseMoveEvent, phase, _window, cx| {
+                                if phase == DispatchPhase::Bubble
+                                    && move_entity
+                                        .upgrade()
+                                        .is_some_and(|ent| ent.read(cx).drag_state.is_some())
                                 {
-                                    let _ = up_entity.update(cx, |this, cx| {
-                                        this.handle_mouse_up(cx);
+                                    let _ = move_entity.update(cx, |this, cx| {
+                                        this.handle_mouse_move(ev, cx);
                                     });
                                 }
-                            });
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
+                            },
+                        );
+                        let up_entity = drag_entity.clone();
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && ev.button == MouseButton::Left
+                                && up_entity
+                                    .upgrade()
+                                    .is_some_and(|ent| ent.read(cx).drag_state.is_some())
+                            {
+                                let _ = up_entity.update(cx, |this, cx| {
+                                    this.handle_mouse_up(cx);
+                                });
+                            }
+                        });
+                    },
                 )
-            })
+                .absolute()
+                .inset_0(),
+            )
             // Escape cancels rename / closes modals / hides time selection; +/= and -: zoom active panel
             // (Space, Backspace/Delete, Cmd/Ctrl+C/V/E/J/R/Z/Y/Q/N/O/S/, are handled via actions.rs)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -7056,8 +7912,12 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     _ => {}
                 }
             }))
-            // Fixed 38px Top Transport Bar
-            .child(render_transport_bar(self, cx))
+            // Fixed 38px Top Transport Bar (cached sub-view)
+            .child(
+                self.panel_transport
+                    .clone()
+                    .cached(StyleRefinement::default().w_full().h(px(38.0)).flex_none()),
+            )
             // 4 Vertically Resizable Panels: Arrangement, Clip Detail, Mixer, Devices
             .child(
                 div().flex_1().w_full().overflow_hidden().child(
@@ -7066,7 +7926,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                         .child(
                             resizable_panel()
                                 .size_range(px(140.0)..Pixels::MAX)
-                                .child(render_arrangement_panel(self, cx)),
+                                .child(
+                                    self.panel_arrangement
+                                        .clone()
+                                        .cached(StyleRefinement::default().size_full()),
+                                ),
                         )
                         .child(
                             resizable_panel()
@@ -7074,7 +7938,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                                 .bg(rgb(StudioPalette::DARK.seam))
                                 .size(px(190.0))
                                 .size_range(px(110.0)..Pixels::MAX)
-                                .child(render_clip_detail_panel(self, cx)),
+                                .child(
+                                    self.panel_clip_detail
+                                        .clone()
+                                        .cached(StyleRefinement::default().size_full()),
+                                ),
                         )
                         .child(
                             resizable_panel()
@@ -7082,7 +7950,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                                 .bg(rgb(StudioPalette::DARK.seam))
                                 .size(px(310.0))
                                 .size_range(px(120.0)..Pixels::MAX)
-                                .child(render_mixer_panel(self, cx)),
+                                .child(
+                                    self.panel_mixer
+                                        .clone()
+                                        .cached(StyleRefinement::default().size_full()),
+                                ),
                         )
                         .child(
                             resizable_panel()
@@ -7090,7 +7962,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                                 .bg(rgb(StudioPalette::DARK.seam))
                                 .size(px(120.0))
                                 .size_range(px(96.0)..Pixels::MAX)
-                                .child(render_devices_panel(self, cx)),
+                                .child(
+                                    self.panel_devices
+                                        .clone()
+                                        .cached(StyleRefinement::default().size_full()),
+                                ),
                         ),
                 ),
             )
@@ -7110,5 +7986,6 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .when_some(pending_unsaved, |el, action| {
                 el.child(render_unsaved_changes_dialog(self, action, cx))
             })
+            .child(Self::panel_sync_canvas(self, true, cx))
     }
 }

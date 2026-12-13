@@ -7,14 +7,17 @@ mod clap_backend;
 mod editor;
 mod host;
 mod instance;
+pub mod overlay;
 pub mod platform;
+
+pub use overlay::{LiveOverlay, MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
 #[cfg(target_os = "macos")]
 mod processor;
 mod vst3_backend;
 
 pub use host::{HostError, RackPluginHost, run_scanner_cli};
 pub use instance::RackPluginInstance;
-pub use platform::{SpacebarMonitor, install_ctrl_c_handler};
+pub use platform::{DisplayDriver, SpacebarMonitor, install_ctrl_c_handler, request_window_display};
 #[cfg(target_os = "macos")]
 pub use processor::RackAudioProcessor;
 

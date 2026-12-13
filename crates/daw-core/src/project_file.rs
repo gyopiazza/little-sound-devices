@@ -474,7 +474,8 @@ mod tests {
                         velocity: 110,
                         start_beat: 0.0,
                         duration_beats: 1.0,
-                    }],
+                    }]
+                    .into(),
                 }),
             )
             .unwrap();

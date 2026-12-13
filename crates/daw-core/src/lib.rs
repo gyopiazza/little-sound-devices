@@ -30,9 +30,9 @@ pub use engine::{
 pub use history::{FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
-    DeviceSlot, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiOutputDest,
-    MonitorMode, Project, SendLevel, Track, TrackColor, TrackId, TrackKind, TrackRouting,
-    TrackTapPoint,
+    DeviceSlot, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiNoteStats,
+    MidiOutputDest, MonitorMode, Project, SendLevel, SharedNotes, Track, TrackColor, TrackId,
+    TrackKind, TrackRouting, TrackTapPoint,
 };
 pub use plugin::{
     PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginParamInfo,

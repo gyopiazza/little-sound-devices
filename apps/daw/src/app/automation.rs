@@ -305,7 +305,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let pick = self.automation_pick(track);
         let Some(target) = pick.target else {
             self.status_message = Some("Choose a parameter to automate first".to_string());
-            cx.notify();
+            self.notify_transport(cx);
             return;
         };
         if track.automation_lane(target).is_some() {
@@ -313,7 +313,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some(t) = self.project.track_mut(track_id) {
                 t.automation_expanded = true;
             }
-            cx.notify();
+            self.notify_arrangement(cx);
+            self.notify_transport(cx);
             return;
         }
         let Some(option) = self
@@ -339,7 +340,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            cx.notify();
+            self.notify_arrangement(cx);
         }
     }
 
@@ -361,7 +362,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 HashMap::new(),
                 HashMap::new(),
             );
-            cx.notify();
+            self.notify_arrangement(cx);
         }
     }
 
@@ -394,7 +395,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             HashMap::new(),
             HashMap::new(),
         );
-        cx.notify();
+        self.notify_arrangement(cx);
     }
 
     /// Push one track's envelopes to the audio thread (cheap; no full track sync).
@@ -475,7 +476,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .map(|h| (track_id, target, h.hover));
         if hover != self.automation_hover {
             self.automation_hover = hover;
-            cx.notify();
+            self.notify_arrangement(cx);
         }
     }
 
@@ -534,7 +535,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     start: ev.position,
                     has_dragged: false,
                 });
-                cx.notify();
+                self.notify_arrangement(cx);
             }
             (LaneHover::Curve, Some(seg_idx)) => {
                 self.time_selection = None;
@@ -550,7 +551,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     direction: if p1.value >= p0.value { -1.0 } else { 1.0 },
                     lane_h,
                 });
-                cx.notify();
+                self.notify_arrangement(cx);
             }
             (LaneHover::Line, _) if ev.click_count >= 2 => {}
             (hover, _) if hover == LaneHover::Line || ev.click_count >= 2 => {
@@ -584,7 +585,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     start: ev.position,
                     has_dragged: true,
                 });
-                cx.notify();
+                self.notify_arrangement(cx);
             }
             _ => self.start_lane_time_select(track_id, target, hit.raw_beat, cx),
         }
@@ -616,7 +617,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             anchor_beat: beat,
             lane: Some(target),
         });
-        cx.notify();
+        self.notify_arrangement(cx);
     }
 
     /// Re-place the envelope sections under clips that moved since `before` (automation
@@ -891,7 +892,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             HashMap::new(),
         );
         self.status_message = None;
-        cx.notify();
+        self.notify_arrangement(cx);
+        self.notify_transport(cx);
     }
 
     /// Root pointer-move handling for automation drags. Returns `true` if handled.
@@ -937,7 +939,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
                 if moved {
                     self.sync_track_automation(track_id);
-                    cx.notify();
+                    self.notify_arrangement(cx);
                 }
                 true
             }
@@ -959,7 +961,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .is_some_and(|l| l.set_curve(seg_idx, curve));
                 if changed {
                     self.sync_track_automation(track_id);
-                    cx.notify();
+                    self.notify_arrangement(cx);
                 }
                 true
             }

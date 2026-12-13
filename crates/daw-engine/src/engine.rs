@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use daw_core::{
-    AudioBackend, AudioConfig, AudioDeviceInfo, AudioInputSource, AutomationLane, EngineCommand,
-    MeterSnapshot,
-    MidiConfig, MidiInputSource, MidiOutputDest, Project, RecordedAudioChunk, RecordedMidiEvent,
-    Track, TrackRuntimeState, TransportSnapshot,
+    AudioBackend, AudioConfig, AudioDeviceInfo, AudioInputSource, AutomationLane, Clip, ClipKind,
+    EngineCommand, MeterSnapshot, MidiConfig, MidiInputSource, MidiOutputDest, MonitorMode,
+    Project, RecordedAudioChunk, RecordedMidiEvent, Track, TrackId, TrackKind, TrackRuntimeState,
+    TransportSnapshot,
 };
+use parking_lot::Mutex;
 
 use crate::backend::{CpalBackend, DEFAULT_MAX_BLOCK_SIZE};
 use crate::graph::{
@@ -28,6 +29,16 @@ struct ActiveAudioInput {
     channels: usize,
 }
 
+/// Result of [`AudioEngine::bench_project_offline`].
+#[derive(Debug, Clone, Copy)]
+pub struct AudioBenchResult {
+    pub audio_secs: f64,
+    pub wall_secs: f64,
+    pub cpu_percent: f64,
+    pub blocks: usize,
+    pub peak: f32,
+}
+
 /// UI-thread handle to the running audio engine.
 pub struct AudioEngine {
     _stream: Option<cpal::Stream>,
@@ -40,8 +51,10 @@ pub struct AudioEngine {
     drop_rx: rtrb::Consumer<RetiredResource>,
     rec_audio_rx: rtrb::Consumer<RecordedAudioChunk>,
     rec_midi_rx: rtrb::Consumer<RecordedMidiEvent>,
-    meter_rx: triple_buffer::Output<MeterSnapshot>,
+    meter_rx: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
+    meter_cache: MeterSnapshot,
     transport: Arc<SharedTransport>,
+    desired_audio_config: AudioConfig,
     sample_rate: u32,
     max_block_size: usize,
     buffer_size: Option<u32>,
@@ -133,18 +146,17 @@ impl AudioEngine {
         graph.set_midi_io(midi_in_rx, midi_out_tx);
         let midi_runtime = MidiRuntime::open(midi_cfg, midi_in_tx, midi_out_rx);
 
-        // Best-effort hardware audio input stream (never blocks output if unavailable/denied)
-        let (input_stream, input_channels, input_sample_rate, input_device_name, input_error) =
-            match backend.start_input_stream_with_config(
-                audio_cfg,
-                initial_sr,
-                EXT_AUDIO_IN_CAPACITY,
-            ) {
-                Ok((stream, ext_in_rx, ch, in_sr, name)) => {
-                    graph.set_audio_input(ext_in_rx, ch, in_sr);
-                    (Some(stream), ch, in_sr, Some(name), None)
-                }
-                Err(err) => (None, 0, 0, None, Some(err)),
+        // Probe default input metadata without opening a CoreAudio capture stream at startup;
+        // `reconcile_audio_inputs` opens streams lazily only while a track is armed or monitoring.
+        let (input_channels, input_sample_rate, input_device_name, input_error) =
+            match backend.probe_input_device(audio_cfg.input_device_name.as_deref()) {
+                Some((name, ch, in_sr)) => (ch as usize, in_sr, Some(name), None),
+                None => (
+                    0,
+                    0,
+                    None,
+                    Some("no audio input device detected".to_string()),
+                ),
             };
 
         let output_channels = backend
@@ -162,15 +174,8 @@ impl AudioEngine {
                 graph.process_block(data, channels);
             })?;
 
-        let mut input_slots: Vec<Option<ActiveAudioInput>> =
+        let input_slots: Vec<Option<ActiveAudioInput>> =
             (0..MAX_AUDIO_IN_SLOTS).map(|_| None).collect();
-        if let (Some(stream), Some(name)) = (input_stream, input_device_name.clone()) {
-            input_slots[0] = Some(ActiveAudioInput {
-                _stream: stream,
-                device_name: name,
-                channels: input_channels,
-            });
-        }
 
         Ok(Self {
             _stream: Some(stream),
@@ -181,8 +186,10 @@ impl AudioEngine {
             drop_rx,
             rec_audio_rx,
             rec_midi_rx,
-            meter_rx,
+            meter_rx: Arc::new(Mutex::new(meter_rx)),
+            meter_cache: MeterSnapshot::default(),
             transport,
+            desired_audio_config: audio_cfg.clone(),
             sample_rate: actual_sr,
             max_block_size,
             buffer_size: applied_buf,
@@ -217,8 +224,10 @@ impl AudioEngine {
             drop_rx,
             rec_audio_rx,
             rec_midi_rx,
-            meter_rx,
+            meter_rx: Arc::new(Mutex::new(meter_rx)),
+            meter_cache: MeterSnapshot::default(),
             transport,
+            desired_audio_config: AudioConfig::default(),
             sample_rate: sr,
             max_block_size: block,
             buffer_size: Some(block as u32),
@@ -254,10 +263,32 @@ impl AudioEngine {
         self.transport.snapshot()
     }
 
+    /// Share handle to the lock-free atomic transport state (for UI/overlay readers).
+    #[inline]
+    pub fn shared_transport(&self) -> Arc<SharedTransport> {
+        Arc::clone(&self.transport)
+    }
+
+    /// Share handle to the triple-buffered meter snapshot output (for UI/overlay readers).
+    #[inline]
+    pub fn shared_meters(&self) -> Arc<Mutex<triple_buffer::Output<MeterSnapshot>>> {
+        Arc::clone(&self.meter_rx)
+    }
+
+    /// Return `true` if any external MIDI output port is currently enabled and open.
+    #[inline]
+    pub fn has_active_midi_out(&self) -> bool {
+        self.midi_runtime
+            .as_ref()
+            .is_some_and(MidiRuntime::has_active_outputs)
+    }
+
     /// Read the latest peak meter snapshot via lock-free triple buffer.
     #[inline]
     pub fn meters(&mut self) -> &MeterSnapshot {
-        self.meter_rx.read()
+        let mut rx = self.meter_rx.lock();
+        self.meter_cache.clone_from(rx.read());
+        &self.meter_cache
     }
 
     #[inline]
@@ -459,15 +490,7 @@ impl AudioEngine {
 
     /// Push the full track/return/master layout, clips, mixer parameters, routing, and BPM of a [`Project`].
     pub fn sync_project(&mut self, project: &Project) {
-        // Ensure any per-track audio input devices referenced by the project are open.
-        if !self.is_offline() {
-            for track in &project.tracks {
-                if let AudioInputSource::Device(name) = &track.routing.audio_in {
-                    let _ = self.ensure_audio_input_device(name);
-                }
-            }
-            self.prune_unused_audio_inputs(project);
-        }
+        self.reconcile_audio_inputs(&project.tracks);
         self.send(EngineCommand::SetBpm(project.bpm));
         let tracks = project
             .tracks
@@ -487,10 +510,167 @@ impl AudioEngine {
         });
     }
 
+    /// Replace only a single track's clips on the audio thread without rebuilding
+    /// device chains, routing plans, or other tracks.
+    pub fn sync_track_clips(&mut self, track_id: TrackId, clips: &[Clip]) {
+        self.send(EngineCommand::SyncTrackClips {
+            track_id,
+            clips: clone_clips_with_stats(clips),
+        });
+    }
+
+    /// Open hardware audio input streams only when tracks actually need them
+    /// (armed or `MonitorMode::In` on an external audio input) and close them when idle.
+    pub fn update_audio_inputs(&mut self, project: &Project) -> Option<String> {
+        self.reconcile_audio_inputs(&project.tracks)
+    }
+
+    fn reconcile_audio_inputs(&mut self, tracks: &[Track]) -> Option<String> {
+        if self.is_offline() {
+            return None;
+        }
+        let mut first_err: Option<String> = None;
+
+        // Slot 0: global default `Ext. In`.
+        let need_default = tracks.iter().any(|t| {
+            track_needs_hw_audio_input(t) && matches!(t.routing.audio_in, AudioInputSource::ExtIn)
+        });
+        if need_default && self.input_slots[0].is_none() {
+            let cfg = self.desired_audio_config.clone();
+            match CpalBackend::new().start_input_stream_with_config(
+                &cfg,
+                self.sample_rate,
+                EXT_AUDIO_IN_CAPACITY,
+            ) {
+                Ok((stream, rx, channels, in_sr, name)) => {
+                    self.input_slots[0] = Some(ActiveAudioInput {
+                        _stream: stream,
+                        device_name: name.clone(),
+                        channels,
+                    });
+                    self.input_device_name = Some(name);
+                    self.input_channels = channels;
+                    self.input_sample_rate = in_sr;
+                    self.input_error = None;
+                    self.send(EngineCommand::SetAudioInputSlot {
+                        slot: 0,
+                        rx: Some(rx),
+                        channels,
+                        sample_rate: in_sr,
+                    });
+                }
+                Err(err) => {
+                    self.input_error = Some(err.clone());
+                    first_err = Some(err);
+                }
+            }
+        } else if !need_default && self.input_slots[0].is_some() {
+            self.send(EngineCommand::SetAudioInputSlot {
+                slot: 0,
+                rx: None,
+                channels: 0,
+                sample_rate: self.sample_rate,
+            });
+            self.input_slots[0] = None;
+        }
+
+        // Slots 1..N: per-track `Device(name)` inputs.
+        for slot in 1..self.input_slots.len() {
+            let Some(active) = self.input_slots[slot].as_ref() else {
+                continue;
+            };
+            let still_needed = tracks.iter().any(|t| {
+                track_needs_hw_audio_input(t)
+                    && matches!(&t.routing.audio_in, AudioInputSource::Device(n) if n == &active.device_name)
+            });
+            if !still_needed {
+                self.send(EngineCommand::SetAudioInputSlot {
+                    slot,
+                    rx: None,
+                    channels: 0,
+                    sample_rate: self.sample_rate,
+                });
+                self.input_slots[slot] = None;
+            }
+        }
+        for track in tracks {
+            if !track_needs_hw_audio_input(track) {
+                continue;
+            }
+            if let AudioInputSource::Device(dev_name) = &track.routing.audio_in {
+                let was_open = self.find_audio_input_slot_by_name(dev_name).is_some();
+                match self.ensure_audio_input_device(dev_name) {
+                    Ok(slot_idx) if !was_open => {
+                        let midi_in_port = self.resolve_midi_in_port(&track.routing.midi_in);
+                        let midi_out_port = self.resolve_midi_out_port(&track.routing.midi_out);
+                        self.send(EngineCommand::SetTrackRouting {
+                            track_id: track.id,
+                            routing: track.routing.clone(),
+                            audio_in_slot: Some(slot_idx),
+                            midi_in_port,
+                            midi_out_port,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        first_err
+    }
+
     /// Manually render a block when running in offline/headless mode.
     pub fn process_offline(&mut self, out_interleaved: &mut [f32], channels: usize) {
         if let Some(graph) = &mut self.offline_graph {
             graph.process_block(out_interleaved, channels);
+        }
+    }
+
+    /// Run a deterministic offline audio render benchmark for `seconds` of audio
+    /// at `block_size` frames per block.
+    pub fn bench_project_offline(
+        project: &Project,
+        seconds: f64,
+        block_size: usize,
+    ) -> AudioBenchResult {
+        let sr = project.sample_rate.max(44_100);
+        let block = block_size.max(64);
+        let mut engine = Self::start_offline(sr, block);
+        engine.sync_project(project);
+        engine.send(EngineCommand::Play);
+
+        let total_frames = ((seconds.max(0.1) * sr as f64).round() as usize).max(block);
+        let blocks = total_frames.div_ceil(block);
+        let mut out = vec![0.0f32; block * 2];
+        let mut peak = 0.0f32;
+
+        // Warm up command queue & routing plan on one block before timing.
+        engine.process_offline(&mut out, 2);
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..blocks {
+            engine.process_offline(&mut out, 2);
+            for &s in &out {
+                let a = s.abs();
+                if a > peak {
+                    peak = a;
+                }
+            }
+        }
+        let wall_secs = t0.elapsed().as_secs_f64();
+        let audio_secs = (blocks * block) as f64 / sr as f64;
+        let cpu_percent = (wall_secs / audio_secs.max(1e-9)) * 100.0;
+        AudioBenchResult {
+            audio_secs,
+            wall_secs,
+            cpu_percent,
+            blocks,
+            peak,
         }
     }
 
@@ -507,7 +687,7 @@ impl AudioEngine {
             audio_in_slot: self.resolve_audio_in_slot(&track.routing.audio_in),
             midi_in_port: self.resolve_midi_in_port(&track.routing.midi_in),
             midi_out_port: self.resolve_midi_out_port(&track.routing.midi_out),
-            clips: track.clips.clone(),
+            clips: clone_clips_with_stats(&track.clips),
             sends: track.sends.clone(),
             automation: active_automation_lanes(track),
         }
@@ -521,6 +701,27 @@ impl AudioEngine {
             lanes: active_automation_lanes(track),
         });
     }
+}
+
+/// Pre-populate `SharedNotes` sorted indices on the UI thread before sending clips to the RT thread.
+fn clone_clips_with_stats(clips: &[Clip]) -> Vec<Clip> {
+    let mut out = clips.to_vec();
+    for clip in &mut out {
+        if let ClipKind::Midi(m) = &clip.kind {
+            m.notes.ensure_stats();
+        }
+    }
+    out
+}
+
+#[inline]
+fn track_needs_hw_audio_input(track: &Track) -> bool {
+    track.kind == TrackKind::Audio
+        && (track.armed || track.routing.monitor == MonitorMode::In)
+        && matches!(
+            track.routing.audio_in,
+            AudioInputSource::ExtIn | AudioInputSource::Device(_)
+        )
 }
 
 /// Clone only the lanes that actually drive their parameter (at least one breakpoint).
@@ -565,7 +766,8 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.0,
                     duration_beats: 2.0,
-                }],
+                }]
+                .into(),
             }),
         );
 

@@ -6,7 +6,7 @@
 //!   right-click (or Delete/Backspace) to remove, snap grid, looped ghost repeats,
 //!   progressive zoom (`+`/`-` or `Ctrl/Cmd + scroll`), and pan (`Ctrl+Alt` / `Cmd+Option + drag`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -14,9 +14,10 @@ use daw_core::{
     AudioBuffer, AudioClip, Clip, ClipId, ClipKind, MidiClip, PluginHost, TrackColor, TrackId,
     format_mm_ss_mmm,
 };
+use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
-    GridSelect, GridSettings, TogglePill, is_pan_mod, paint_timeline_grid,
-    paint_region_marker_triangle, paint_waveform_segment, quantize_floor, track_rgb,
+    GridSelect, GridSettings, TogglePill, is_pan_mod, paint_region_marker_triangle,
+    paint_text_cached, paint_timeline_grid, paint_waveform_segment, quantize_floor, track_rgb,
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -29,19 +30,64 @@ pub const MIN_PITCH: u8 = 24; // C1
 pub const MAX_PITCH: u8 = 96; // C7
 const RULER_H: f32 = 20.0;
 const MARKER_LANE_H: f32 = 16.0;
+const MAX_GHOST_LOOP_ITERS: usize = 128;
 
 #[inline]
 fn is_black_key(pitch: u8) -> bool {
     matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
 }
 
-fn note_name(pitch: u8) -> String {
+fn note_name(pitch: u8) -> SharedString {
     const NAMES: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];
     let octave = (pitch as i32 / 12) - 1;
     let name = NAMES[(pitch % 12) as usize];
-    format!("{name}{octave}")
+    format!("{name}{octave}").into()
+}
+
+struct HitPianoNote {
+    idx: usize,
+    pitch: u8,
+    start_beat: f64,
+    duration_beats: f64,
+    is_resize_edge: bool,
+}
+
+fn hit_test_piano_roll_note(
+    midi: &MidiClip,
+    local_x: f32,
+    content_y: f32,
+    px_per_beat: f32,
+    scroll_x: f32,
+) -> Option<HitPianoNote> {
+    if content_y < 0.0 || px_per_beat <= 0.0 {
+        return None;
+    }
+    let hit_row = (content_y / PIANO_ROW_H).floor() as i32;
+    let hit_pitch_i = MAX_PITCH as i32 - hit_row;
+    if hit_pitch_i < MIN_PITCH as i32 || hit_pitch_i > MAX_PITCH as i32 {
+        return None;
+    }
+    let hit_pitch = hit_pitch_i as u8;
+    for (idx, note) in midi.notes.iter().enumerate().rev() {
+        if note.pitch != hit_pitch {
+            continue;
+        }
+        let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
+        let nw = ((note.duration_beats as f32) * px_per_beat).max(10.0);
+        if local_x >= nx && local_x <= nx + nw {
+            let is_resize_edge = local_x >= (nx + nw - 6.0).max(nx + nw * 0.55);
+            return Some(HitPianoNote {
+                idx,
+                pitch: note.pitch,
+                start_beat: note.start_beat,
+                duration_beats: note.duration_beats,
+                is_resize_edge,
+            });
+        }
+    }
+    None
 }
 
 pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
@@ -49,12 +95,20 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
     let p = PALETTE;
+    let overlay_active = app.overlay_active();
+    let overlay_layout = Rc::clone(&app.overlay_layout);
+
     let selected = app
         .project
         .selected_clip
-        .and_then(|(tid, cid)| app.project.clip(tid, cid).map(|c| (tid, c.clone())));
+        .and_then(|(tid, cid)| app.project.clip(tid, cid).map(|c| (tid, c)));
 
     let Some((track_id, clip)) = selected else {
+        {
+            let mut ov = overlay_layout.borrow_mut();
+            ov.detail_open = false;
+            ov.detail_clip = OverlayRect::default();
+        }
         return div()
             .id("daw-clip-detail-panel")
             .size_full()
@@ -189,22 +243,26 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
     };
 
     let header = render_detail_header(
-        &clip, is_midi, draw_mode, &loop_info, grid, grid_step, bpb, cx,
+        clip, is_midi, draw_mode, &loop_info, grid, grid_step, bpb, cx,
     );
 
     let body = match &clip.kind {
         ClipKind::Audio(audio) => {
             let buf_dur_beats = audio.buffer.duration_secs() * bpm / 60.0;
             let region_start_beat = (audio.offset_secs * bpm / 60.0).clamp(0.0, buf_dur_beats);
-            let audio_playhead_beat = rel_playhead_beat.map(|rel| {
-                let loop_b = clip.loop_length_beats.max(1e-4);
-                let in_loop = if clip.length_beats > loop_b + 1e-4 {
-                    rel % loop_b
-                } else {
-                    rel
-                };
-                (region_start_beat + in_loop).clamp(0.0, buf_dur_beats)
-            });
+            let audio_playhead_beat = if overlay_active {
+                None
+            } else {
+                rel_playhead_beat.map(|rel| {
+                    let loop_b = clip.loop_length_beats.max(1e-4);
+                    let in_loop = if clip.length_beats > loop_b + 1e-4 {
+                        rel % loop_b
+                    } else {
+                        rel
+                    };
+                    (region_start_beat + in_loop).clamp(0.0, buf_dur_beats)
+                })
+            };
             let audio_time_sel = clip_time_sel.map(|(s0, s1, is_range)| {
                 (
                     (region_start_beat + s0).clamp(0.0, buf_dur_beats),
@@ -212,9 +270,20 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                     is_range,
                 )
             });
+            {
+                let loop_b = clip.loop_length_beats.max(1e-4);
+                let mut ov = overlay_layout.borrow_mut();
+                ov.detail_open = true;
+                ov.detail_clip_start_beat = clip.start_beat;
+                ov.detail_clip_length_beats = clip.length_beats;
+                ov.detail_clip_loop_beats = loop_b;
+                ov.detail_wrap_loop = clip.length_beats > loop_b + 1e-4;
+                ov.detail_px_per_beat = px_per_beat;
+                ov.detail_scroll_x = scroll_x - (region_start_beat as f32) * px_per_beat;
+            }
             render_audio_waveform_detail(
                 track_id,
-                &clip,
+                clip,
                 audio,
                 bpm,
                 px_per_beat,
@@ -224,31 +293,45 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 audio_playhead_beat,
                 audio_time_sel,
                 view_bounds_cell,
+                Rc::clone(&overlay_layout),
                 cx,
             )
             .into_any_element()
         }
-        ClipKind::Midi(midi) => render_midi_piano_roll(
-            track_id,
-            &clip,
-            midi,
-            px_per_beat,
-            scroll_x,
-            view_w,
-            grid_lines,
-            draw_mode,
-            audition_pitch,
-            selected_note_indices,
-            rel_playhead_beat,
-            clip_time_sel,
-            marquee_rect,
-            &app.detail_view.vscroll,
-            view_bounds_cell,
-            app.detail_vscroll_bounds.clone(),
-            app.detail_grid_bounds.clone(),
-            cx,
-        )
-        .into_any_element(),
+        ClipKind::Midi(midi) => {
+            {
+                let mut ov = overlay_layout.borrow_mut();
+                ov.detail_open = true;
+                ov.detail_clip_start_beat = clip.start_beat;
+                ov.detail_clip_length_beats = clip.length_beats;
+                ov.detail_clip_loop_beats = clip.loop_length_beats.max(0.25);
+                ov.detail_wrap_loop = false;
+                ov.detail_px_per_beat = px_per_beat;
+                ov.detail_scroll_x = scroll_x;
+            }
+            render_midi_piano_roll(
+                track_id,
+                clip,
+                midi,
+                px_per_beat,
+                scroll_x,
+                app.piano_roll_scroll_y,
+                view_w,
+                grid_lines,
+                draw_mode,
+                audition_pitch,
+                selected_note_indices,
+                if overlay_active { None } else { rel_playhead_beat },
+                clip_time_sel,
+                marquee_rect,
+                view_bounds_cell,
+                app.detail_vscroll_bounds.clone(),
+                app.detail_grid_bounds.clone(),
+                Rc::clone(&overlay_layout),
+                cx,
+            )
+            .into_any_element()
+        }
     };
 
     div()
@@ -412,6 +495,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     buf_playhead_beat: Option<f64>,
     clip_time_sel: Option<(f64, f64, bool)>,
     view_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    overlay_layout: Rc<RefCell<OverlayLayout>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
@@ -434,15 +518,19 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     let playhead_x = buf_playhead_beat.map(|b| (b as f32) * px_per_beat - scroll_x);
     let buffer = std::sync::Arc::clone(&audio.buffer);
 
-    // Adaptive ruler ticks (beats/bars at normal zoom, sub-beats at high zoom,
-    // millisecond timestamps at deep zoom like Ableton Live).
-    let ruler_ticks = build_audio_ruler_ticks(px_per_beat, px_per_sec, scroll_x, view_w);
+    let ruler_ticks: Vec<(f32, bool, SharedString)> =
+        build_audio_ruler_ticks(px_per_beat, px_per_sec, scroll_x, view_w)
+            .into_iter()
+            .map(|(x, is_major, label)| (x, is_major, label.into()))
+            .collect();
     let brace_left = region_x0.max(0.0);
     let brace_right = region_x1.min(view_w + 40.0);
     let brace_w = (brace_right - brace_left).max(0.0);
+    let detail_bounds_layout = overlay_layout;
 
     div()
         .id("clip-detail-audio-view")
+        .relative()
         .flex_1()
         .w_full()
         .overflow_hidden()
@@ -459,7 +547,22 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                 }
             }),
         )
-        // Top beat/time ruler (click & drag to scrub playhead within clip)
+        .child(
+            canvas(
+                move |bounds, _w, _cx| {
+                    detail_bounds_layout.borrow_mut().detail_clip = OverlayRect {
+                        x: f32::from(bounds.origin.x),
+                        y: f32::from(bounds.origin.y),
+                        w: f32::from(bounds.size.width),
+                        h: f32::from(bounds.size.height),
+                    };
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        // Top beat/time ruler (single-canvas; click & drag to scrub playhead within clip)
         .child(
             div()
                 .id("clip-detail-audio-ruler")
@@ -490,43 +593,64 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                         );
                     }),
                 )
-                .children(ruler_ticks.into_iter().map(|(x, is_major, label)| {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(x))
-                        .pl(px(3.0))
-                        .border_l_1()
-                        .border_color(if is_major {
-                            rgb(p.border_strong)
-                        } else {
-                            rgb(0x2B2E35)
-                        })
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(9.0))
-                                .text_color(if is_major {
-                                    rgb(p.text_primary)
-                                } else {
-                                    rgb(p.text_muted)
-                                })
-                                .child(label),
-                        )
-                }))
-                .when_some(playhead_x.filter(|&x| x >= -4.0), |el, px_pos| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(px_pos))
-                            .w(px(2.0))
-                            .bg(rgb(p.accent)),
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let bw = f32::from(bounds.size.width);
+                            let bh = f32::from(bounds.size.height);
+                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                let major_line = rgb(p.border_strong);
+                                let minor_line = rgb(0x2B2E35);
+                                let pri_hsla: Hsla = rgb(p.text_primary).into();
+                                let mut_hsla: Hsla = rgb(p.text_muted).into();
+                                for (x, is_major, label) in &ruler_ticks {
+                                    if *x > bw + 90.0 {
+                                        break;
+                                    }
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(ox + *x), px(oy)),
+                                            size(px(1.0), px(bh)),
+                                        ),
+                                        if *is_major { major_line } else { minor_line },
+                                    ));
+                                    let (hex, hsla) = if *is_major {
+                                        (p.text_primary, pri_hsla)
+                                    } else {
+                                        (p.text_muted, mut_hsla)
+                                    };
+                                    paint_text_cached(
+                                        window,
+                                        cx,
+                                        label,
+                                        9.0,
+                                        hex,
+                                        hsla,
+                                        point(px(ox + *x + 3.0), px(oy + (bh - 11.0) * 0.5)),
+                                        11.0,
+                                        TextAlign::Left,
+                                        None,
+                                    );
+                                }
+                                if let Some(px_pos) = playhead_x {
+                                    if px_pos >= -4.0 && px_pos <= bw + 4.0 {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(px(ox + px_pos), px(oy)),
+                                                size(px(2.0), px(bh)),
+                                            ),
+                                            rgb(p.accent),
+                                        ));
+                                    }
+                                }
+                            });
+                        },
                     )
-                }),
+                    .size_full(),
+                ),
         )
         // Full-buffer waveform canvas + top draggable region marker lane
         .child(
@@ -1036,6 +1160,13 @@ fn paint_time_selection_overlay(
     }
 }
 
+struct PianoPaintNote {
+    x: f32,
+    y: f32,
+    w: f32,
+    label: Option<SharedString>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
@@ -1043,6 +1174,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     midi: &MidiClip,
     px_per_beat: f32,
     scroll_x: f32,
+    scroll_y: f32,
     view_w: f32,
     grid_lines: (f64, u32),
     draw_mode: bool,
@@ -1051,13 +1183,13 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     rel_playhead_beat: Option<f64>,
     clip_time_sel: Option<(f64, f64, bool)>,
     marquee_rect: Option<(f32, f32, f32, f32)>,
-    vscroll_handle: &ScrollHandle,
     view_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     vscroll_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     grid_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    overlay_layout: Rc<RefCell<OverlayLayout>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let _p = PALETTE;
     let clip_id = clip.id;
     let clip_color = clip.color;
     let length_beats = clip.length_beats.max(0.25);
@@ -1067,261 +1199,134 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     let loop_w = ((loop_beats as f32) * px_per_beat).max(16.0);
     let playhead_x = rel_playhead_beat.map(|b| (b as f32) * px_per_beat - scroll_x);
 
-    // Track exact painted bounds of the piano roll grid so click-to-add, marquee,
-    // piano glissando, and zoom coordinates remain 100% accurate under any scroll offset.
+    let raw_view_h = f32::from(vscroll_bounds_cell.get().size.height);
+    let eff_view_h = if raw_view_h > 1.0 { raw_view_h } else { total_h };
+    let max_scroll_y = if raw_view_h > 1.0 {
+        (total_h - raw_view_h).max(0.0)
+    } else {
+        total_h
+    };
+    let clamped_scroll_y = scroll_y.clamp(0.0, max_scroll_y);
+
+    let first_row = ((clamped_scroll_y / PIANO_ROW_H).floor().max(0.0) as usize)
+        .saturating_sub(1)
+        .min(total_rows);
+    let last_row = (((clamped_scroll_y + eff_view_h) / PIANO_ROW_H).ceil().max(0.0) as usize + 1)
+        .min(total_rows);
+
     let grid_bounds_paint = grid_bounds_cell.clone();
     let grid_bounds_click = grid_bounds_cell;
 
-    // Left vertical piano keys (high pitch -> low pitch; click & drag auditions MIDI notes)
-    let key_rows: Vec<_> = (MIN_PITCH..=MAX_PITCH)
-        .rev()
-        .map(|pitch| {
-            let black = is_black_key(pitch);
-            let is_c = pitch % 12 == 0;
-            let is_pressed = audition_pitch == Some(pitch);
-            div()
-                .id(("pr-key", pitch as u64))
-                .flex_none()
-                .w(px(PIANO_KEY_W))
-                .h(px(PIANO_ROW_H))
-                .px(px(4.0))
-                .cursor_pointer()
-                .bg(if is_pressed {
-                    rgb(p.accent)
-                } else if black {
-                    rgb(0x181A1F)
-                } else {
-                    rgb(0x2F333C)
-                })
-                .border_b_1()
-                .border_color(if is_c { rgb(0x4A505C) } else { rgb(0x22252C) })
-                .border_r_1()
-                .flex()
-                .items_center()
-                .justify_end()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                        if is_pan_mod(&ev.modifiers) {
-                            this.start_pan(ActivePanel::ClipDetail, ev.position, true, cx);
-                            return;
-                        }
-                        this.start_piano_audition(track_id, pitch, cx);
-                    }),
-                )
-                .when(is_c, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_pressed {
-                                rgb(p.bg_dark)
-                            } else {
-                                rgb(p.text_primary)
-                            })
-                            .child(note_name(pitch)),
-                    )
-                })
-        })
-        .collect();
+    let eff_view_w = if view_w > 1.0 { view_w } else { 1600.0 };
+    let vis_start_beat = (scroll_x / px_per_beat).max(0.0) as f64;
+    let vis_end_beat = ((scroll_x + eff_view_w + 48.0) / px_per_beat).max(0.0) as f64;
 
-    // Primary editable notes (in [0..loop_beats))
-    let mut note_els = Vec::with_capacity(midi.notes.len());
-    for (idx, note) in midi.notes.iter().copied().enumerate() {
+    // O(log N) horizontally + vertically culled primary notes
+    let stats = midi.notes.stats();
+    let max_dur = stats.max_duration_beats.max(0.0);
+    let rel_lo = (vis_start_beat - max_dur).max(0.0);
+    let p_start = stats.sorted.partition_point(|n| n.start_beat < rel_lo);
+    let mut primary_notes: Vec<PianoPaintNote> = Vec::new();
+    for note in &stats.sorted[p_start..] {
+        if note.start_beat >= vis_end_beat {
+            break;
+        }
         if note.pitch < MIN_PITCH || note.pitch > MAX_PITCH {
             continue;
         }
-        let is_sel = selected_note_indices.contains(&idx);
+        let row = (MAX_PITCH - note.pitch) as usize;
+        if row < first_row || row >= last_row {
+            continue;
+        }
+        let end_b = note.start_beat + note.duration_beats;
+        if end_b < vis_start_beat {
+            continue;
+        }
         let x = (note.start_beat as f32) * px_per_beat - scroll_x;
         let w = ((note.duration_beats as f32) * px_per_beat).max(10.0);
-        if x + w < -20.0 || x > view_w + 40.0 {
-            continue;
-        }
-        let row = (MAX_PITCH - note.pitch) as f32;
-        let y = row * PIANO_ROW_H + 1.0;
-
-        note_els.push(
-            div()
-                .id(("pr-note", clip_id.0 * 10_000 + idx as u64))
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(PIANO_ROW_H - 2.0))
-                .rounded(px(2.0))
-                .bg(track_rgb(clip_color))
-                .when(is_sel, |el| el.border_2().border_color(rgb(0xFFFFFF)))
-                .when(!is_sel, |el| el.border_1().border_color(rgb(0x141619)))
-                .cursor_grab()
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .pl(px(3.0))
-                // Left-click selects (Shift+Click toggles multi-select); drag moves selected notes
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                        this.active_panel = ActivePanel::ClipDetail;
-                        if is_pan_mod(&ev.modifiers) {
-                            this.start_pan(ActivePanel::ClipDetail, ev.position, true, cx);
-                            return;
-                        }
-                        if ev.modifiers.shift {
-                            if this.selected_note_indices.contains(&idx) {
-                                this.selected_note_indices.remove(&idx);
-                            } else {
-                                this.selected_note_indices.insert(idx);
-                            }
-                            cx.notify();
-                            return;
-                        }
-                        if !this.selected_note_indices.contains(&idx) {
-                            this.selected_note_indices.clear();
-                            this.selected_note_indices.insert(idx);
-                        }
-                        this.snapshot_selected_notes_for_drag(track_id, clip_id);
-                        let sel_indices: Vec<usize> =
-                            this.selected_note_indices.iter().copied().collect();
-                        let label = if sel_indices.len() > 1 {
-                            "Move MIDI Notes"
-                        } else {
-                            "Move MIDI Note"
-                        };
-                        this.begin_drag_undo(
-                            label,
-                            daw_core::FocusTarget::MidiNote {
-                                track_id,
-                                clip_id,
-                                pitch: note.pitch,
-                                start_beat: note.start_beat,
-                                note_indices: sel_indices,
-                            },
-                        );
-                        this.drag_state = Some(DragState::MoveMidiNote {
-                            track_id,
-                            clip_id,
-                            note_idx: idx,
-                            orig_pitch: note.pitch,
-                            orig_start_beat: note.start_beat,
-                            orig_duration_beats: note.duration_beats,
-                            start_x: ev.position.x,
-                            start_y: ev.position.y,
-                            has_dragged: false,
-                        });
-                        cx.notify();
-                    }),
-                )
-                // Right-click deletes note immediately
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                        this.active_panel = ActivePanel::ClipDetail;
-                        this.delete_midi_note(track_id, clip_id, idx, cx);
-                    }),
-                )
-                .when(w >= 26.0, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(8.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.bg_dark))
-                            .child(note_name(note.pitch)),
-                    )
-                })
-                // Right-edge duration resize handle
-                .child(
-                    div()
-                        .id(("pr-note-resize", clip_id.0 * 10_000 + idx as u64))
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right_0()
-                        .w(px(6.0))
-                        .cursor_ew_resize()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                cx.stop_propagation();
-                                this.active_panel = ActivePanel::ClipDetail;
-                                if is_pan_mod(&ev.modifiers) {
-                                    this.start_pan(ActivePanel::ClipDetail, ev.position, true, cx);
-                                    return;
-                                }
-                                if !this.selected_note_indices.contains(&idx) {
-                                    this.selected_note_indices.clear();
-                                    this.selected_note_indices.insert(idx);
-                                }
-                                this.snapshot_selected_notes_for_drag(track_id, clip_id);
-                                let sel_indices: Vec<usize> =
-                                    this.selected_note_indices.iter().copied().collect();
-                                let label = if sel_indices.len() > 1 {
-                                    "Resize MIDI Notes"
-                                } else {
-                                    "Resize MIDI Note"
-                                };
-                                this.begin_drag_undo(
-                                    label,
-                                    daw_core::FocusTarget::MidiNote {
-                                        track_id,
-                                        clip_id,
-                                        pitch: note.pitch,
-                                        start_beat: note.start_beat,
-                                        note_indices: sel_indices,
-                                    },
-                                );
-                                this.drag_state = Some(DragState::ResizeMidiNote {
-                                    track_id,
-                                    clip_id,
-                                    note_idx: idx,
-                                    orig_pitch: note.pitch,
-                                    orig_start_beat: note.start_beat,
-                                    orig_duration_beats: note.duration_beats,
-                                    start_x: ev.position.x,
-                                    has_dragged: false,
-                                });
-                                cx.notify();
-                            }),
-                        ),
-                ),
-        );
+        let y = (row as f32) * PIANO_ROW_H - clamped_scroll_y + 1.0;
+        let label = if w >= 26.0 {
+            Some(note_name(note.pitch))
+        } else {
+            None
+        };
+        primary_notes.push(PianoPaintNote { x, y, w, label });
     }
 
-    // Dimmed ghost copies for looped repetitions (tile_idx >= 1)
-    let repeat_count = ((length_beats / loop_beats).ceil() as usize).clamp(1, 32);
-    let mut ghost_els = Vec::new();
-    for tile_idx in 1..repeat_count {
-        let tile_left = (tile_idx as f32) * loop_w - scroll_x;
-        if tile_left > view_w + 40.0 {
-            break;
-        }
-        if tile_left + loop_w < -20.0 {
+    // Selected note highlights in O(|selected|) directly by index on `midi.notes`
+    let mut selected_notes: Vec<(f32, f32, f32)> = Vec::new();
+    for &idx in selected_note_indices {
+        let Some(note) = midi.notes.get(idx) else {
+            continue;
+        };
+        if note.pitch < MIN_PITCH || note.pitch > MAX_PITCH {
             continue;
         }
-        for note in &midi.notes {
-            if note.pitch < MIN_PITCH || note.pitch > MAX_PITCH || note.start_beat >= loop_beats {
+        let row = (MAX_PITCH - note.pitch) as usize;
+        if row < first_row || row >= last_row {
+            continue;
+        }
+        let end_b = note.start_beat + note.duration_beats;
+        if end_b < vis_start_beat || note.start_beat >= vis_end_beat {
+            continue;
+        }
+        let x = (note.start_beat as f32) * px_per_beat - scroll_x;
+        let w = ((note.duration_beats as f32) * px_per_beat).max(10.0);
+        let y = (row as f32) * PIANO_ROW_H - clamped_scroll_y + 1.0;
+        selected_notes.push((x, y, w));
+    }
+
+    // O(log N) dimmed ghost copies for looped repetitions (tile_idx >= 1)
+    let repeat_count = ((length_beats / loop_beats).ceil() as usize).clamp(1, 100_000);
+    let first_ghost = ((vis_start_beat / loop_beats).floor().max(1.0)) as usize;
+    let last_ghost = repeat_count.min(first_ghost + MAX_GHOST_LOOP_ITERS);
+    let mut ghost_rects: Vec<(f32, f32, f32)> = Vec::new();
+    for tile_idx in first_ghost..last_ghost {
+        let tile_start = (tile_idx as f64) * loop_beats;
+        if tile_start >= vis_end_beat {
+            break;
+        }
+        let iter_lo = (vis_start_beat - tile_start - max_dur).max(0.0);
+        let iter_hi = (vis_end_beat - tile_start).min(loop_beats);
+        let gi = stats.sorted.partition_point(|n| n.start_beat < iter_lo);
+        for note in &stats.sorted[gi..] {
+            if note.start_beat >= loop_beats || note.start_beat >= iter_hi {
+                break;
+            }
+            if note.pitch < MIN_PITCH || note.pitch > MAX_PITCH {
+                continue;
+            }
+            let row = (MAX_PITCH - note.pitch) as usize;
+            if row < first_row || row >= last_row {
                 continue;
             }
             let end_b = (note.start_beat + note.duration_beats).min(loop_beats);
-            let x = tile_left + (note.start_beat as f32) * px_per_beat;
+            if tile_start + end_b < vis_start_beat {
+                continue;
+            }
+            let x = ((tile_start + note.start_beat) as f32) * px_per_beat - scroll_x;
             let w = (((end_b - note.start_beat) as f32) * px_per_beat).max(6.0);
-            let row = (MAX_PITCH - note.pitch) as f32;
-            let y = row * PIANO_ROW_H + 1.0;
-            ghost_els.push(
-                div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(w))
-                    .h(px(PIANO_ROW_H - 2.0))
-                    .rounded(px(2.0))
-                    .bg(track_rgb(clip_color))
-                    .opacity(0.38),
-            );
+            let y = (row as f32) * PIANO_ROW_H - clamped_scroll_y + 1.0;
+            ghost_rects.push((x, y, w));
         }
     }
+
+    let show_vscroll = raw_view_h > 1.0 && total_h > raw_view_h + 0.5;
+    let vscroll_geom = if show_vscroll {
+        let rail_h = raw_view_h.max(24.0);
+        let thumb_h = ((raw_view_h / total_h) * rail_h).clamp(24.0, rail_h);
+        let travel = (rail_h - thumb_h).max(0.0);
+        let thumb_y = if max_scroll_y > 0.0 {
+            (clamped_scroll_y / max_scroll_y) * travel
+        } else {
+            0.0
+        };
+        Some((thumb_h, thumb_y, travel))
+    } else {
+        None
+    };
+
+    let overlay_detail_clip = overlay_layout;
 
     div()
         .relative()
@@ -1341,220 +1346,569 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
         .child(
             div()
                 .id("clip-detail-piano-roll-vscroll")
-                .track_scroll(vscroll_handle)
+                .relative()
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_hidden()
                 .bg(rgb(0x181A1F))
+                .flex()
+                .flex_row()
+                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                    this.handle_viewport_scroll(ActivePanel::ClipDetail, ev, cx);
+                }))
+                // Left single-canvas piano keys column (virtualized visible rows)
                 .child(
                     div()
-                        .w_full()
-                        .h(px(total_h))
-                        .flex()
-                        .flex_row()
-                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
-                            this.handle_viewport_scroll(ActivePanel::ClipDetail, ev, cx);
-                        }))
-                        // Left piano keys column
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(PIANO_KEY_W))
-                                .h(px(total_h))
-                                .flex()
-                                .flex_col()
-                                .children(key_rows),
+                        .id("pr-keys-col")
+                        .flex_none()
+                        .w(px(PIANO_KEY_W))
+                        .h_full()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                if is_pan_mod(&ev.modifiers) {
+                                    this.start_pan(
+                                        ActivePanel::ClipDetail,
+                                        ev.position,
+                                        true,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                let ly = this.detail_content_y(ev.position.y);
+                                let row_idx = (ly / PIANO_ROW_H).floor() as i32;
+                                let pitch = (MAX_PITCH as i32 - row_idx)
+                                    .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
+                                    as u8;
+                                this.start_piano_audition(track_id, pitch, cx);
+                            }),
                         )
-                        // Right viewport-clipped note grid (scrolled horizontally via `detail_scroll_x`)
                         .child(
-                            div()
-                                .id("clip-detail-piano-roll-grid")
-                                .relative()
-                                .flex_1()
-                                .h(px(total_h))
-                                .overflow_hidden()
-                                .when(draw_mode, |el| el.cursor_crosshair())
-                                // Default: marquee select (or click to place highlight line).
-                                // Write mode (or Alt/Opt inversion): draw note and drag to stretch its length.
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                        this.active_panel = ActivePanel::ClipDetail;
-                                        if is_pan_mod(&ev.modifiers) {
-                                            cx.stop_propagation();
-                                            this.start_pan(
-                                                ActivePanel::ClipDetail,
-                                                ev.position,
-                                                true,
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        let effective_write =
-                                            this.piano_roll_draw_mode ^ ev.modifiers.alt;
-                                        if effective_write {
-                                            let b = grid_bounds_click.get();
-                                            let lx = f32::from(ev.position.x - b.origin.x).max(0.0)
-                                                + this.detail_view.scroll_x;
-                                            let ly = f32::from(ev.position.y - b.origin.y).max(0.0);
-                                            let raw_beat = (lx / px_per_beat.max(1.0)) as f64;
-                                            let mut snapped_beat =
-                                                quantize_floor(raw_beat, this.detail_snap_beats());
-                                            if snapped_beat >= loop_beats {
-                                                snapped_beat %= loop_beats;
-                                            }
-                                            let row_idx = (ly / PIANO_ROW_H).floor() as i32;
-                                            let pitch = (MAX_PITCH as i32 - row_idx)
-                                                .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
-                                                as u8;
-                                            this.start_draw_midi_note(
-                                                track_id,
-                                                clip_id,
-                                                pitch,
-                                                snapped_beat,
-                                                ev.position.x,
-                                                cx,
-                                            );
-                                        } else {
-                                            this.start_marquee_select_notes(
-                                                track_id,
-                                                clip_id,
-                                                ev.position,
-                                                ev.modifiers.shift,
-                                                cx,
-                                            );
-                                        }
-                                    }),
-                                )
-                                // Background grid canvas (rows, beat lines, loop lines, highlight line, playhead)
-                                .child(
-                                    canvas(
-                                        move |bounds, _window, _cx| {
-                                            view_bounds_cell.set(bounds);
-                                            grid_bounds_paint.set(bounds);
-                                            bounds
-                                        },
-                                        move |bounds, _prepaint, window, _cx| {
-                                            paint_piano_roll_grid(
-                                                bounds,
-                                                px_per_beat,
-                                                scroll_x,
-                                                grid_lines,
-                                                loop_w,
-                                                length_beats,
-                                                playhead_x,
-                                                clip_time_sel,
-                                                window,
-                                            );
-                                        },
-                                    )
-                                    .absolute()
-                                    .inset_0(),
-                                )
-                                // Looped ghost notes
-                                .children(ghost_els)
-                                // Primary editable notes
-                                .children(note_els)
-                                // Active marquee selection rectangle
-                                .when_some(marquee_rect, |el, (mx, my, mw, mh)| {
-                                    el.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(mx))
-                                            .top(px(my))
-                                            .w(px(mw))
-                                            .h(px(mh))
-                                            .bg(rgba(0x7CB8FF33))
-                                            .border_1()
-                                            .border_color(rgb(0x7CB8FF)),
-                                    )
-                                }),
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    paint_piano_keys_canvas(
+                                        bounds,
+                                        first_row,
+                                        last_row,
+                                        clamped_scroll_y,
+                                        audition_pitch,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )
+                            .size_full(),
                         ),
-                ),
+                )
+                // Right stationary viewport-clipped piano roll canvas (vertical & horizontal virtualization)
+                .child(
+                    div()
+                        .id("clip-detail-piano-roll-grid")
+                        .relative()
+                        .flex_1()
+                        .h_full()
+                        .overflow_hidden()
+                        .when(draw_mode, |el| el.cursor_crosshair())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.active_panel = ActivePanel::ClipDetail;
+                                if is_pan_mod(&ev.modifiers) {
+                                    this.start_pan(
+                                        ActivePanel::ClipDetail,
+                                        ev.position,
+                                        true,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                let b = grid_bounds_click.get();
+                                let lx_vis = f32::from(ev.position.x - b.origin.x);
+                                let content_y = this.detail_content_y(ev.position.y);
+                                let hit = this
+                                    .project
+                                    .clip(track_id, clip_id)
+                                    .and_then(|c| match &c.kind {
+                                        ClipKind::Midi(m) => hit_test_piano_roll_note(
+                                            m,
+                                            lx_vis,
+                                            content_y,
+                                            this.detail_view.px_per_beat,
+                                            this.detail_view.scroll_x,
+                                        ),
+                                        _ => None,
+                                    });
+
+                                if let Some(hit) = hit {
+                                    let idx = hit.idx;
+                                    if hit.is_resize_edge {
+                                        if !this.selected_note_indices.contains(&idx) {
+                                            this.selected_note_indices.clear();
+                                            this.selected_note_indices.insert(idx);
+                                        }
+                                        this.snapshot_selected_notes_for_drag(track_id, clip_id);
+                                        let sel_indices: Vec<usize> =
+                                            this.selected_note_indices.iter().copied().collect();
+                                        let label = if sel_indices.len() > 1 {
+                                            "Resize MIDI Notes"
+                                        } else {
+                                            "Resize MIDI Note"
+                                        };
+                                        this.begin_drag_undo(
+                                            label,
+                                            daw_core::FocusTarget::MidiNote {
+                                                track_id,
+                                                clip_id,
+                                                pitch: hit.pitch,
+                                                start_beat: hit.start_beat,
+                                                note_indices: sel_indices,
+                                            },
+                                        );
+                                        this.drag_state = Some(DragState::ResizeMidiNote {
+                                            track_id,
+                                            clip_id,
+                                            note_idx: idx,
+                                            orig_pitch: hit.pitch,
+                                            orig_start_beat: hit.start_beat,
+                                            orig_duration_beats: hit.duration_beats,
+                                            start_x: ev.position.x,
+                                            has_dragged: false,
+                                        });
+                                        this.notify_clip_detail(cx);
+                                        return;
+                                    }
+
+                                    if ev.modifiers.shift {
+                                        if this.selected_note_indices.contains(&idx) {
+                                            this.selected_note_indices.remove(&idx);
+                                        } else {
+                                            this.selected_note_indices.insert(idx);
+                                        }
+                                        this.notify_clip_detail(cx);
+                                        return;
+                                    }
+                                    if !this.selected_note_indices.contains(&idx) {
+                                        this.selected_note_indices.clear();
+                                        this.selected_note_indices.insert(idx);
+                                    }
+                                    this.snapshot_selected_notes_for_drag(track_id, clip_id);
+                                    let sel_indices: Vec<usize> =
+                                        this.selected_note_indices.iter().copied().collect();
+                                    let label = if sel_indices.len() > 1 {
+                                        "Move MIDI Notes"
+                                    } else {
+                                        "Move MIDI Note"
+                                    };
+                                    this.begin_drag_undo(
+                                        label,
+                                        daw_core::FocusTarget::MidiNote {
+                                            track_id,
+                                            clip_id,
+                                            pitch: hit.pitch,
+                                            start_beat: hit.start_beat,
+                                            note_indices: sel_indices,
+                                        },
+                                    );
+                                    this.drag_state = Some(DragState::MoveMidiNote {
+                                        track_id,
+                                        clip_id,
+                                        note_idx: idx,
+                                        orig_pitch: hit.pitch,
+                                        orig_start_beat: hit.start_beat,
+                                        orig_duration_beats: hit.duration_beats,
+                                        start_x: ev.position.x,
+                                        start_y: ev.position.y,
+                                        has_dragged: false,
+                                    });
+                                    this.notify_clip_detail(cx);
+                                    return;
+                                }
+
+                                let effective_write = this.piano_roll_draw_mode ^ ev.modifiers.alt;
+                                if effective_write {
+                                    let lx = lx_vis.max(0.0) + this.detail_view.scroll_x;
+                                    let raw_beat = (lx / px_per_beat.max(1.0)) as f64;
+                                    let mut snapped_beat =
+                                        quantize_floor(raw_beat, this.detail_snap_beats());
+                                    if snapped_beat >= loop_beats {
+                                        snapped_beat %= loop_beats;
+                                    }
+                                    let row_idx = (content_y / PIANO_ROW_H).floor() as i32;
+                                    let pitch = (MAX_PITCH as i32 - row_idx)
+                                        .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
+                                        as u8;
+                                    this.start_draw_midi_note(
+                                        track_id,
+                                        clip_id,
+                                        pitch,
+                                        snapped_beat,
+                                        ev.position.x,
+                                        cx,
+                                    );
+                                } else {
+                                    this.start_marquee_select_notes(
+                                        track_id,
+                                        clip_id,
+                                        ev.position,
+                                        ev.modifiers.shift,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.active_panel = ActivePanel::ClipDetail;
+                                let b = grid_bounds_click_r(&this.detail_grid_bounds);
+                                let lx_vis = f32::from(ev.position.x - b.origin.x);
+                                let content_y = this.detail_content_y(ev.position.y);
+                                let hit = this
+                                    .project
+                                    .clip(track_id, clip_id)
+                                    .and_then(|c| match &c.kind {
+                                        ClipKind::Midi(m) => hit_test_piano_roll_note(
+                                            m,
+                                            lx_vis,
+                                            content_y,
+                                            this.detail_view.px_per_beat,
+                                            this.detail_view.scroll_x,
+                                        ),
+                                        _ => None,
+                                    });
+                                if let Some(hit) = hit {
+                                    this.delete_midi_note(track_id, clip_id, hit.idx, cx);
+                                }
+                            }),
+                        )
+                        // Single unified Piano Roll canvas (rows + grid + loop lines + ghost & primary notes + marquee + time sel + playhead)
+                        .child(
+                            canvas(
+                                move |bounds, _window, _cx| {
+                                    view_bounds_cell.set(bounds);
+                                    grid_bounds_paint.set(bounds);
+                                    overlay_detail_clip.borrow_mut().detail_clip = OverlayRect {
+                                        x: f32::from(bounds.origin.x),
+                                        y: f32::from(bounds.origin.y),
+                                        w: f32::from(bounds.size.width),
+                                        h: f32::from(bounds.size.height),
+                                    };
+                                },
+                                move |bounds, _, window, cx| {
+                                    paint_piano_roll_canvas(
+                                        bounds,
+                                        first_row,
+                                        last_row,
+                                        clamped_scroll_y,
+                                        px_per_beat,
+                                        scroll_x,
+                                        grid_lines,
+                                        loop_w,
+                                        length_beats,
+                                        clip_color,
+                                        &primary_notes,
+                                        &selected_notes,
+                                        &ghost_rects,
+                                        marquee_rect,
+                                        playhead_x,
+                                        clip_time_sel,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                )
+                .when_some(vscroll_geom, |el, (thumb_h, thumb_y, travel)| {
+                    el.child(
+                        div()
+                            .id("pr-vscroll-rail")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(px(7.0))
+                            .bg(rgba(0x0D0F12AA))
+                            .child(
+                                div()
+                                    .id("pr-vscroll-thumb")
+                                    .absolute()
+                                    .left(px(1.0))
+                                    .right(px(1.0))
+                                    .top(px(thumb_y))
+                                    .h(px(thumb_h))
+                                    .rounded(px(3.0))
+                                    .bg(rgba(0x8B949E88))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.drag_state = Some(DragState::ScrollPianoY {
+                                                start_y: ev.position.y,
+                                                start_scroll_y: this.piano_roll_scroll_y,
+                                                travel_px: travel.max(1.0),
+                                                max_scroll_y,
+                                            });
+                                        }),
+                                    ),
+                            ),
+                    )
+                }),
         )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_piano_roll_grid(
+#[inline]
+fn grid_bounds_click_r(cell: &Rc<Cell<Bounds<Pixels>>>) -> Bounds<Pixels> {
+    cell.get()
+}
+
+fn paint_piano_keys_canvas(
     bounds: Bounds<Pixels>,
+    first_row: usize,
+    last_row: usize,
+    scroll_y: f32,
+    audition_pitch: Option<u8>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let p = PALETTE;
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width).max(1.0);
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        let dark_pri: Hsla = rgb(p.bg_dark).into();
+        let light_pri: Hsla = rgb(p.text_primary).into();
+        for row_idx in first_row..last_row {
+            let pitch = MAX_PITCH.saturating_sub(row_idx as u8);
+            let ry = oy + (row_idx as f32) * PIANO_ROW_H - scroll_y;
+            let black = is_black_key(pitch);
+            let is_c = pitch % 12 == 0;
+            let is_pressed = audition_pitch == Some(pitch);
+            let bg = if is_pressed {
+                rgb(p.accent)
+            } else if black {
+                rgb(0x181A1F)
+            } else {
+                rgb(0x2F333C)
+            };
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox), px(ry)), size(px(w), px(PIANO_ROW_H))),
+                bg,
+            ));
+            let sep = if is_c { rgb(0x4A505C) } else { rgb(0x22252C) };
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(ox), px(ry + PIANO_ROW_H - 1.0)),
+                    size(px(w), px(1.0)),
+                ),
+                sep,
+            ));
+            if is_c {
+                let label = note_name(pitch);
+                let (hex, hsla) = if is_pressed {
+                    (p.bg_dark, dark_pri)
+                } else {
+                    (p.text_primary, light_pri)
+                };
+                paint_text_cached(
+                    window,
+                    cx,
+                    &label,
+                    8.5,
+                    hex,
+                    hsla,
+                    point(px(ox), px(ry + 1.5)),
+                    PIANO_ROW_H - 2.0,
+                    TextAlign::Right,
+                    Some(px((w - 4.0).max(1.0))),
+                );
+            }
+        }
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(ox + w - 1.0), px(oy)),
+                size(px(1.0), bounds.size.height),
+            ),
+            rgb(0x22252C),
+        ));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_piano_roll_canvas(
+    bounds: Bounds<Pixels>,
+    first_row: usize,
+    last_row: usize,
+    scroll_y: f32,
     px_per_beat: f32,
     scroll_x: f32,
     grid_lines: (f64, u32),
     loop_w: f32,
     length_beats: f64,
+    clip_color: TrackColor,
+    primary_notes: &[PianoPaintNote],
+    selected_notes: &[(f32, f32, f32)],
+    ghost_rects: &[(f32, f32, f32)],
+    marquee_rect: Option<(f32, f32, f32, f32)>,
     playhead_x: Option<f32>,
     clip_time_sel: Option<(f64, f64, bool)>,
     window: &mut Window,
+    cx: &mut App,
 ) {
     let w = f32::from(bounds.size.width).max(1.0);
     let h = f32::from(bounds.size.height).max(1.0);
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
 
-    // Horizontal pitch row bands
-    for (row_idx, pitch) in (MIN_PITCH..=MAX_PITCH).rev().enumerate() {
-        let ry = oy + (row_idx as f32) * PIANO_ROW_H;
-        // White-key rows use the shared lane base; black-key rows sit a step darker.
-        let row_bg = if is_black_key(pitch) {
-            rgb(0x202328)
-        } else {
-            rgb(PALETTE.bg_lane)
-        };
-        window.paint_quad(fill(
-            Bounds::new(point(px(ox), px(ry)), size(px(w), px(PIANO_ROW_H))),
-            row_bg,
-        ));
-        let sep_color = if pitch % 12 == 0 {
-            rgb(0x363B46)
-        } else {
-            rgb(0x262A32)
-        };
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(ox), px(ry + PIANO_ROW_H - 1.0)),
-                size(px(w), px(1.0)),
-            ),
-            sep_color,
-        ));
-    }
-
-    // Zebra bar columns + grid lines (shared timeline painter), over the key rows
-    let (step_beats, bpb) = grid_lines;
-    paint_timeline_grid(
-        window, bounds, None, px_per_beat, bpb, scroll_x, step_beats, &PALETTE,
-    );
-
-    // Vertical loop repeat divider lines
-    let clip_px = (length_beats as f32) * px_per_beat;
-    let first_k = ((scroll_x / loop_w).floor().max(1.0)) as usize;
-    let mut k = first_k;
-    loop {
-        let tx = (k as f32) * loop_w;
-        if tx >= clip_px - 1.0 {
-            break;
-        }
-        let sx = tx - scroll_x;
-        if sx > w {
-            break;
-        }
-        if sx >= 0.0 {
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // 1. Virtualized visible pitch row bands
+        for row_idx in first_row..last_row {
+            let pitch = MAX_PITCH.saturating_sub(row_idx as u8);
+            let ry = oy + (row_idx as f32) * PIANO_ROW_H - scroll_y;
+            let row_bg = if is_black_key(pitch) {
+                rgb(0x202328)
+            } else {
+                rgb(PALETTE.bg_lane)
+            };
             window.paint_quad(fill(
-                Bounds::new(point(px(ox + sx), px(oy)), size(px(1.5), px(h))),
-                rgba(0xFFFFFF99),
+                Bounds::new(point(px(ox), px(ry)), size(px(w), px(PIANO_ROW_H))),
+                row_bg,
+            ));
+            let sep_color = if pitch % 12 == 0 {
+                rgb(0x363B46)
+            } else {
+                rgb(0x262A32)
+            };
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(ox), px(ry + PIANO_ROW_H - 1.0)),
+                    size(px(w), px(1.0)),
+                ),
+                sep_color,
             ));
         }
-        k += 1;
-    }
 
-    // Active thin snapped highlight line / time selection
-    paint_time_selection_overlay(ox, oy, w, h, px_per_beat, scroll_x, clip_time_sel, window);
+        // 2. Zebra bar columns + grid lines
+        let (step_beats, bpb) = grid_lines;
+        paint_timeline_grid(
+            window, bounds, None, px_per_beat, bpb, scroll_x, step_beats, &PALETTE,
+        );
 
-    // Live playhead
-    if let Some(px_pos) = playhead_x {
-        if px_pos >= 0.0 && px_pos <= w {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox + px_pos), px(oy)), size(px(1.5), px(h))),
-                rgb(PALETTE.accent),
-            ));
+        // 3. Vertical loop repeat divider lines
+        let clip_px = (length_beats as f32) * px_per_beat;
+        let first_k = ((scroll_x / loop_w).floor().max(1.0)) as usize;
+        let mut k = first_k;
+        loop {
+            let tx = (k as f32) * loop_w;
+            if tx >= clip_px - 1.0 {
+                break;
+            }
+            let sx = tx - scroll_x;
+            if sx > w {
+                break;
+            }
+            if sx >= 0.0 {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + sx), px(oy)), size(px(1.5), px(h))),
+                    rgba(0xFFFFFF99),
+                ));
+            }
+            k += 1;
         }
-    }
+
+        // 4. Looped ghost notes
+        let mut ghost_bg: Hsla = track_rgb(clip_color).into();
+        ghost_bg.a *= 0.38;
+        let note_h = (PIANO_ROW_H - 2.0).max(2.0);
+        for &(gx, gy, gw) in ghost_rects {
+            let mut q = fill(
+                Bounds::new(point(px(ox + gx), px(oy + gy)), size(px(gw), px(note_h))),
+                ghost_bg,
+            );
+            q.corner_radii = Corners::all(px(2.0));
+            window.paint_quad(q);
+        }
+
+        // 5. Primary editable notes
+        let note_bg = track_rgb(clip_color);
+        let note_border: Hsla = rgb(0x141619).into();
+        let text_hsla: Hsla = rgb(PALETTE.bg_dark).into();
+        for note in primary_notes {
+            let mut q = fill(
+                Bounds::new(
+                    point(px(ox + note.x), px(oy + note.y)),
+                    size(px(note.w), px(note_h)),
+                ),
+                note_bg,
+            );
+            q.corner_radii = Corners::all(px(2.0));
+            q.border_widths = Edges::all(px(1.0));
+            q.border_color = note_border;
+            window.paint_quad(q);
+            if let Some(ref label) = note.label {
+                let left = (ox + note.x + 3.0).max(ox);
+                let right = (ox + note.x + note.w - 2.0).min(ox + w);
+                if right > left + 6.0 {
+                    paint_text_cached(
+                        window,
+                        cx,
+                        label,
+                        8.5,
+                        PALETTE.bg_dark,
+                        text_hsla,
+                        point(px(ox + note.x + 3.0), px(oy + note.y + 1.0)),
+                        note_h,
+                        TextAlign::Left,
+                        None,
+                    );
+                }
+            }
+        }
+
+        // 6. Selected note borders drawn cleanly on top in O(|selected|)
+        let sel_border: Hsla = rgb(0xFFFFFF).into();
+        for &(sx, sy, sw) in selected_notes {
+            let mut q = fill(
+                Bounds::new(
+                    point(px(ox + sx), px(oy + sy)),
+                    size(px(sw), px(note_h)),
+                ),
+                rgba(0x00000000),
+            );
+            q.corner_radii = Corners::all(px(2.0));
+            q.border_widths = Edges::all(px(2.0));
+            q.border_color = sel_border;
+            window.paint_quad(q);
+        }
+
+        // 7. Active thin snapped highlight line / time selection
+        paint_time_selection_overlay(ox, oy, w, h, px_per_beat, scroll_x, clip_time_sel, window);
+
+        // 8. Active marquee selection rectangle
+        if let Some((mx, my, mw, mh)) = marquee_rect {
+            let mut mq = fill(
+                Bounds::new(point(px(ox + mx), px(oy + my)), size(px(mw), px(mh))),
+                rgba(0x7CB8FF33),
+            );
+            mq.border_widths = Edges::all(px(1.0));
+            mq.border_color = rgb(0x7CB8FF).into();
+            window.paint_quad(mq);
+        }
+
+        // 9. GPUI Playhead fallback (when LiveOverlay is inactive)
+        if let Some(px_pos) = playhead_x {
+            if px_pos >= 0.0 && px_pos <= w {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + px_pos), px(oy)), size(px(1.5), px(h))),
+                    rgb(PALETTE.accent),
+                ));
+            }
+        }
+    });
 }

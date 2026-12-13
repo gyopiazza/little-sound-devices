@@ -216,7 +216,15 @@ mod tests {
         let mut p1 = p0.clone();
         let tid = p1.tracks[0].id;
         let cid1 = p1
-            .add_clip(tid, "Clip 1", 0.0, 4.0, ClipKind::Midi(MidiClip { notes: vec![] }))
+            .add_clip(
+                tid,
+                "Clip 1",
+                0.0,
+                4.0,
+                ClipKind::Midi(MidiClip {
+                    notes: Default::default(),
+                }),
+            )
             .unwrap();
         history.push(
             "Add Clip 1",
@@ -237,7 +245,15 @@ mod tests {
         let mut p2 = p1.clone();
         let tid2 = p2.add_track(TrackKind::Midi, Some("3 MIDI".into()));
         let cid2 = p2
-            .add_clip(tid2, "Clip 2", 8.0, 4.0, ClipKind::Midi(MidiClip { notes: vec![] }))
+            .add_clip(
+                tid2,
+                "Clip 2",
+                8.0,
+                4.0,
+                ClipKind::Midi(MidiClip {
+                    notes: Default::default(),
+                }),
+            )
             .unwrap();
         history.push(
             "Add Clip 2",

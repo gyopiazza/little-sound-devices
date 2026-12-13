@@ -26,8 +26,8 @@ const VECTOR_ENVELOPE_MAX_FPP: f64 = 8.0;
 
 /// Columns per cached waveform tile (256 cols × 8 bytes = 2 KB per tile).
 const TILE_COLS: usize = 256;
-/// Maximum cached tiles across the UI (~1 MB RAM cap).
-const MAX_CACHED_TILES: usize = 512;
+/// Maximum cached tiles across the UI (~8 MB RAM cap).
+const MAX_CACHED_TILES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TileKey {
@@ -262,6 +262,20 @@ fn paint_waveform_quad_envelope(
 
     let first_tile = (first_col as usize) / TILE_COLS;
     let last_tile = ((last_col - 1) as usize) / TILE_COLS;
+    let mut silent_span: Option<(f32, f32)> = None;
+    let flush_silent = |span: &mut Option<(f32, f32)>, window: &mut Window| {
+        if let Some((sx0, sx1)) = span.take() {
+            if sx1 - sx0 > 0.01 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(ox + sx0), px(mid_y - 0.5)),
+                        size(px(sx1 - sx0), px(1.0)),
+                    ),
+                    color,
+                ));
+            }
+        }
+    };
 
     for tile_idx in first_tile..=last_tile {
         let tile = WAVEFORM_TILE_CACHE.with(|cache| {
@@ -282,6 +296,20 @@ fn paint_waveform_quad_envelope(
                 continue;
             }
             let (draw_min, draw_max) = tile[c];
+            if draw_min.abs().max(draw_max.abs()) < 1e-4 {
+                match silent_span {
+                    Some((_, ref mut sx1)) if (local_x0 - *sx1).abs() <= 0.5 => {
+                        *sx1 = local_x1;
+                    }
+                    _ => {
+                        flush_silent(&mut silent_span, window);
+                        silent_span = Some((local_x0, local_x1));
+                    }
+                }
+                continue;
+            }
+            flush_silent(&mut silent_span, window);
+
             let top_y = mid_y - draw_max * half_h;
             let bot_y = mid_y - draw_min * half_h;
             let bar_h = (bot_y - top_y).max(1.0);
@@ -295,6 +323,7 @@ fn paint_waveform_quad_envelope(
             ));
         }
     }
+    flush_silent(&mut silent_span, window);
 }
 
 /// Smooth antialiased vector envelope polygon for cycle-level zoom (`1.5..=8.0` frames/px).

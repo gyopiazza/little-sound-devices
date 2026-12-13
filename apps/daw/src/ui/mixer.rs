@@ -1,6 +1,8 @@
 //! Middle resizable Mixer Panel: horizontally scrollable vertical channel strips
 //! for Audio & MIDI tracks on the left, plus right-anchored Return, Master, and I-O toggle strips.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use daw_core::{
@@ -8,6 +10,7 @@ use daw_core::{
     MidiInputSource, MidiOutputDest, MonitorMode, PluginDescriptor, PluginHost, Track, TrackId,
     TrackKind, TrackTapPoint,
 };
+use daw_host::{MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
 use daw_ui::{PeakMeter, TogglePill, format_db, track_rgb};
 use gpui_kit::{
     component::{
@@ -18,7 +21,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::{DawApp, RenameLocation, RoutingMenuKind, RoutingMenuState};
+use crate::app::{DawApp, DragState, RenameLocation, RoutingMenuKind, RoutingMenuState};
 use crate::ui::widgets::{
     PALETTE, append_track_plugin_submenus, inline_rename_input, pan_h_slider, send_h_slider,
     volume_v_fader,
@@ -49,8 +52,31 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         .filter(|r| r.location == RenameLocation::Mixer)
         .map(|r| (r.track_id, r.input.clone()));
 
-    let mut track_strips = Vec::with_capacity(app.project.tracks.len());
-    for (idx, track) in app.project.tracks.iter().enumerate() {
+    let overlay_active = app.overlay_active();
+    let overlay_layout = Rc::clone(&app.overlay_layout);
+    let step_w = app.mixer_strip_step_w();
+    let total_tracks = app.project.tracks.len();
+    let total_w = (total_tracks as f32) * step_w;
+    let raw_view_w = app.mixer_viewport_w.get();
+    let eff_view_w = if raw_view_w > 1.0 { raw_view_w } else { 1400.0 };
+    let max_scroll_x = if raw_view_w > 1.0 {
+        (total_w - raw_view_w).max(0.0)
+    } else {
+        total_w
+    };
+    let scroll_x = app.mixer_scroll_x.clamp(0.0, max_scroll_x);
+
+    let first_idx = ((scroll_x / step_w).floor() as usize)
+        .saturating_sub(1)
+        .min(total_tracks);
+    let vis_count = (eff_view_w / step_w).ceil() as usize + 3;
+    let last_idx = (first_idx + vis_count).min(total_tracks);
+    let left_spacer_w = (first_idx as f32) * step_w;
+    let right_spacer_w = (total_tracks.saturating_sub(last_idx) as f32) * step_w;
+
+    let mut track_strips = Vec::with_capacity(last_idx.saturating_sub(first_idx));
+    for (idx, track) in app.project.tracks[first_idx..last_idx].iter().enumerate() {
+        let abs_idx = first_idx + idx;
         let meter = app.meter_for(track.id);
         let rename_input = renaming_mixer
             .as_ref()
@@ -59,13 +85,15 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         track_strips.push(render_channel_strip(
             app,
             track,
-            Some(idx + 1),
+            Some(abs_idx + 1),
             selected_id,
             show_io,
             meter,
             &return_labels,
             rename_input,
             plugins,
+            overlay_active,
+            &overlay_layout,
             cx,
         ));
     }
@@ -87,6 +115,8 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
             &[],
             rename_input,
             plugins,
+            overlay_active,
+            &overlay_layout,
             cx,
         ));
     }
@@ -102,8 +132,31 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         &[],
         None,
         plugins,
+        overlay_active,
+        &overlay_layout,
         cx,
     );
+
+    let viewport_w_cell = Rc::clone(&app.mixer_viewport_w);
+    let layout_reset_prepaint = Rc::clone(&overlay_layout);
+    let layout_reset_paint = Rc::clone(&overlay_layout);
+    let layout_scroll_clip = Rc::clone(&overlay_layout);
+    let layout_pinned_clip = Rc::clone(&overlay_layout);
+
+    let show_hscroll = raw_view_w > 1.0 && total_w > raw_view_w + 0.5;
+    let hscroll_geom = if show_hscroll {
+        let rail_w = raw_view_w.max(32.0);
+        let thumb_w = ((raw_view_w / total_w) * rail_w).clamp(24.0, rail_w);
+        let travel = (rail_w - thumb_w).max(0.0);
+        let thumb_x = if max_scroll_x > 0.0 {
+            (scroll_x / max_scroll_x) * travel
+        } else {
+            0.0
+        };
+        Some((rail_w, thumb_w, thumb_x, travel))
+    } else {
+        None
+    };
 
     div()
         .id("daw-mixer-panel")
@@ -118,24 +171,118 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
                 this.clear_time_selection(cx);
             }),
         )
-        // Left scrollable user track channel strips
+        // Clear meter slot list before child strips register their PeakMeter bounds.
+        .child(
+            canvas(
+                move |_, _, _| {
+                    layout_reset_prepaint.borrow_mut().meter_slots.clear();
+                },
+                move |_, _, _, _| {
+                    layout_reset_paint.borrow_mut().meter_slots.clear();
+                },
+            )
+            .size(px(0.0)),
+        )
+        // Left horizontally virtualized user track channel strips
         .child(
             div()
                 .id("mixer-tracks-scroll")
-                .track_scroll(&app.mixer_hscroll)
+                .relative()
                 .flex_1()
                 .h_full()
-                .overflow_x_scroll()
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .gap(px(1.0))
+                .overflow_hidden()
                 .bg(rgb(p.bg_dark))
-                .children(track_strips),
+                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
+                    this.handle_mixer_scroll(ev, cx);
+                }))
+                .child(
+                    canvas(
+                        move |bounds, _w, _cx| {
+                            viewport_w_cell.set(f32::from(bounds.size.width));
+                            layout_scroll_clip.borrow_mut().mixer_scroll_clip = OverlayRect {
+                                x: f32::from(bounds.origin.x),
+                                y: f32::from(bounds.origin.y),
+                                w: f32::from(bounds.size.width),
+                                h: f32::from(bounds.size.height),
+                            };
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    div()
+                        .h_full()
+                        .ml(px(-scroll_x))
+                        .flex()
+                        .flex_row()
+                        .items_stretch()
+                        .when(left_spacer_w > 0.0, |el| {
+                            el.child(div().flex_none().w(px(left_spacer_w)).h_full())
+                        })
+                        .children(track_strips)
+                        .when(right_spacer_w > 0.0, |el| {
+                            el.child(div().flex_none().w(px(right_spacer_w)).h_full())
+                        }),
+                )
+                .when_some(hscroll_geom, |el, (rail_w, thumb_w, thumb_x, travel)| {
+                    el.child(
+                        div()
+                            .id("mixer-hscroll-rail")
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(7.0))
+                            .bg(rgba(0x0D0F12AA))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    let thumb_rel = (f32::from(ev.position.x)
+                                        - thumb_x.clamp(0.0, rail_w))
+                                    .abs();
+                                    let _ = thumb_rel;
+                                    this.drag_state = Some(DragState::ScrollMixerX {
+                                        start_x: ev.position.x,
+                                        start_scroll_x: this.mixer_scroll_x,
+                                        travel_px: travel.max(1.0),
+                                        max_scroll_x,
+                                    });
+                                    this.notify_mixer(cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("mixer-hscroll-thumb")
+                                    .absolute()
+                                    .top(px(1.0))
+                                    .bottom(px(1.0))
+                                    .left(px(thumb_x))
+                                    .w(px(thumb_w))
+                                    .rounded(px(3.0))
+                                    .bg(rgba(0x8B949E88))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.drag_state = Some(DragState::ScrollMixerX {
+                                                start_x: ev.position.x,
+                                                start_scroll_x: this.mixer_scroll_x,
+                                                travel_px: travel.max(1.0),
+                                                max_scroll_x,
+                                            });
+                                        }),
+                                    ),
+                            ),
+                    )
+                }),
         )
         // Right-anchored Returns + Master + I-O toggle pinned section
         .child(
             div()
+                .relative()
                 .flex_none()
                 .h_full()
                 .border_l_2()
@@ -145,6 +292,21 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
                 .flex_row()
                 .items_stretch()
                 .gap(px(1.0))
+                .child(
+                    canvas(
+                        move |bounds, _w, _cx| {
+                            layout_pinned_clip.borrow_mut().mixer_pinned_clip = OverlayRect {
+                                x: f32::from(bounds.origin.x),
+                                y: f32::from(bounds.origin.y),
+                                w: f32::from(bounds.size.width),
+                                h: f32::from(bounds.size.height),
+                            };
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .children(return_strips)
                 .child(master_strip)
                 // Ableton-style slim right rail with I-O section toggle
@@ -186,6 +348,8 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
     return_labels: &[(TrackId, String)],
     rename_input: Option<&Entity<InputState>>,
     plugins: &Arc<[PluginDescriptor]>,
+    overlay_active: bool,
+    overlay_layout: &Rc<RefCell<OverlayLayout>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
@@ -193,6 +357,13 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
     let is_selected = track_id == selected_id;
     let is_master = track.kind == TrackKind::Master;
     let is_return = track.kind == TrackKind::Return;
+    let slot_kind = match track.kind {
+        TrackKind::Master => MeterSlotKind::Master,
+        TrackKind::Return => MeterSlotKind::Return,
+        _ => MeterSlotKind::Track,
+    };
+    let clipped_to_scroll = !is_master && !is_return;
+    let meter_layout_rc = Rc::clone(overlay_layout);
     let strip_w = if show_io {
         if is_master { 98.0 } else { 96.0 }
     } else if is_master {
@@ -207,6 +378,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
         .id(("mixer-strip", track_id.0))
         .flex_none()
         .w(px(strip_w))
+        .when(clipped_to_scroll, |el| el.mr(px(1.0)))
         .h_full()
         .relative()
         .bg(if is_selected {
@@ -442,7 +614,36 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                             track.volume,
                             cx,
                         ))
-                        .child(PeakMeter::new(meter).fill_height().channel_width(5.0)),
+                        .child(
+                            PeakMeter::new(meter)
+                                .fill_height()
+                                .channel_width(5.0)
+                                .overlay_active(overlay_active)
+                                .on_bounds(Rc::new(move |bounds| {
+                                    let rect = OverlayRect {
+                                        x: f32::from(bounds.origin.x),
+                                        y: f32::from(bounds.origin.y),
+                                        w: f32::from(bounds.size.width),
+                                        h: f32::from(bounds.size.height),
+                                    };
+                                    let mut guard = meter_layout_rc.borrow_mut();
+                                    if let Some(existing) = guard
+                                        .meter_slots
+                                        .iter_mut()
+                                        .find(|s| s.id == track_id && s.kind == slot_kind)
+                                    {
+                                        existing.bounds = rect;
+                                        existing.clipped_to_scroll = clipped_to_scroll;
+                                    } else {
+                                        guard.meter_slots.push(MeterSlot {
+                                            id: track_id,
+                                            kind: slot_kind,
+                                            bounds: rect,
+                                            clipped_to_scroll,
+                                        });
+                                    }
+                                })),
+                        ),
                 )
                 .child(
                     div()

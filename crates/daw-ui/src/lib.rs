@@ -11,6 +11,7 @@ pub mod grid;
 pub mod input;
 pub mod menu;
 pub mod meter;
+pub mod midi_preview;
 pub mod slider;
 pub mod theme;
 pub mod viewport;
@@ -30,8 +31,11 @@ pub use grid::{
 pub use input::{EditableReadout, InlineTextInput};
 pub use menu::append_plugin_submenus;
 pub use meter::PeakMeter;
+pub use midi_preview::paint_midi_clip_preview;
 pub use slider::{HorizontalSlider, VerticalFader};
-pub use theme::{StudioPalette, format_db, format_pan, track_rgb};
+pub use theme::{
+    StudioPalette, format_db, format_pan, paint_text_cached, shape_line_cached, track_rgb,
+};
 pub use viewport::{
     PanSession, PlayheadClock, ScrollResult, TimelineViewport, edge_autoscroll_velocity,
     is_pan_mod, is_primary_mod, wheel_zoom_factor,
