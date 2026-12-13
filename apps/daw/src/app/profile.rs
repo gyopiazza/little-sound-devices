@@ -330,7 +330,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     fn profile_run_bench_step(&mut self, cx: &mut Context<Self>) {
-        const TOTAL_STEPS: usize = 120;
+        let total_steps: usize = std::env::var("DAW_BENCH_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120);
         let Some(p) = self.profile.as_mut() else {
             return;
         };
@@ -339,7 +342,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return;
         };
 
-        if p.bench_step >= TOTAL_STEPS {
+        if p.bench_step >= total_steps {
             let mut samples = std::mem::take(&mut *p.bench_samples_ms.borrow_mut());
             samples.sort_by(|a, b| a.total_cmp(b));
             let n = samples.len().max(1);

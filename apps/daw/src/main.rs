@@ -49,7 +49,16 @@ fn main() {
             setup_menus_and_keybindings(cx);
 
             let host = Arc::new(RackPluginHost::with_current_exe());
-            let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
+            // `DAW_WINDOW_SIZE=WxH` (profiling only) overrides the default window size so
+            // large-display rendering cost can be benchmarked reproducibly.
+            let (win_w, win_h) = std::env::var("DAW_WINDOW_SIZE")
+                .ok()
+                .and_then(|s| {
+                    let (w, h) = s.split_once('x')?;
+                    Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
+                })
+                .unwrap_or((1360.0, 840.0));
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.0), px(560.0))),

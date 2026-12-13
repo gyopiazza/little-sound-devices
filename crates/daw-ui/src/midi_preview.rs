@@ -1,64 +1,86 @@
-//! Fast, viewport-culled, density-LOD MIDI clip preview renderer for GPUI canvases.
+//! Fast, viewport-culled MIDI clip preview renderer for GPUI canvases.
 //!
-//! Queries [`SharedNotes::sorted`] in `O(log N)` using `partition_point` to isolate
-//! visible notes per visible loop iteration, and automatically switches to binned
-//! 2px vertical pitch-contour LOD bars when note density would exceed 1 quad per 2px
-//! (keeping render time sub-millisecond even for 500k+ looped note arrangements).
+//! Always draws the real note bars (never an approximation), anchored to absolute
+//! clip coordinates so the preview is identical at every scroll position. Cost is
+//! bounded by merging, per pitch row, notes that touch or overlap at the current
+//! pixel resolution:
+//!
+//! 1. One loop iteration's notes are folded into per-pitch beat-space runs
+//!    (gaps under ~0.75 px merge), computed once per paint in `O(notes)`.
+//! 2. Runs are stamped for each visible loop iteration in pitch-major order and
+//!    merged again across iterations, so the emitted quad count is bounded by
+//!    `pitch rows × visible pixel width` regardless of note or loop count.
 
-use daw_core::SharedNotes;
+use std::cell::RefCell;
+
+use daw_core::{MidiNote, SharedNotes};
 use gpui_kit::{Bounds, Hsla, Pixels, Window, fill, point, px, size};
 
-const DENSE_NOTE_QUAD_BUDGET: f64 = 450.0;
-const DENSE_ITER_BUDGET: u64 = 64;
-const MAX_LOD_BINS: usize = 240;
+/// Minimum painted note width (logical px).
+const MIN_NOTE_PX: f32 = 1.5;
+/// Gaps narrower than this (logical px) between same-pitch notes merge into one bar.
+const MERGE_GAP_PX: f32 = 0.75;
+/// Below this loop width (px) every pitch present repeats faster than the eye can
+/// resolve, so each pitch is drawn as a single continuous bar across the visible span.
+const CONTINUOUS_LOOP_PX: f32 = 3.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreviewStrategy {
-    DirectNotes { first_iter: u64, last_iter: u64 },
-    DensityLod { bin_count: usize },
+/// A merged same-pitch bar inside one loop iteration, in loop-relative beats.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NoteRun {
+    pub pitch: u8,
+    pub start: f64,
+    pub end: f64,
 }
 
-pub(crate) fn select_preview_strategy(
-    note_count: usize,
-    clip_start_beat: f64,
-    clip_length_beats: f64,
-    loop_length_beats: f64,
-    px_per_beat: f32,
-    vis_start_beat: f64,
-    vis_end_beat: f64,
-) -> Option<(PreviewStrategy, f64, f64)> {
-    if note_count == 0 || clip_length_beats <= 0.0 || px_per_beat <= 0.0 {
-        return None;
-    }
-    let clip_end_beat = clip_start_beat + clip_length_beats;
-    let draw_start = vis_start_beat.max(clip_start_beat);
-    let draw_end = vis_end_beat.min(clip_end_beat);
-    if draw_end <= draw_start {
-        return None;
-    }
+thread_local! {
+    static RUN_SCRATCH: RefCell<Vec<NoteRun>> = const { RefCell::new(Vec::new()) };
+}
 
-    let loop_len = loop_length_beats.max(0.25);
-    let first_iter = ((draw_start - clip_start_beat).max(0.0) / loop_len).floor() as u64;
-    let last_iter = ((draw_end - clip_start_beat).max(0.0) / loop_len).floor() as u64;
-    let visible_iters = last_iter.saturating_sub(first_iter) + 1;
-    let vis_beats = draw_end - draw_start;
-    let est_notes = (note_count as f64) * (vis_beats / loop_len).max(1.0);
-    let loop_px = (loop_len as f32) * px_per_beat;
-
-    if loop_px >= 6.0 && visible_iters <= DENSE_ITER_BUDGET && est_notes <= DENSE_NOTE_QUAD_BUDGET {
-        Some((
-            PreviewStrategy::DirectNotes {
-                first_iter,
-                last_iter,
-            },
-            draw_start,
-            draw_end,
-        ))
-    } else {
-        let vis_px = (vis_beats as f32) * px_per_beat;
-        let bin_count = ((vis_px / 2.0).ceil() as usize).clamp(1, MAX_LOD_BINS);
-        Some((PreviewStrategy::DensityLod { bin_count }, draw_start, draw_end))
+/// Fold start-sorted notes of one loop iteration (`[0, loop_len)`) into per-pitch runs,
+/// merging same-pitch notes separated by less than `merge_gap_beats`. Output is grouped
+/// by pitch (ascending) and start-sorted within each pitch.
+pub(crate) fn build_loop_runs(
+    sorted: &[MidiNote],
+    loop_len: f64,
+    merge_gap_beats: f64,
+    out: &mut Vec<NoteRun>,
+) {
+    out.clear();
+    let mut open: [Option<(f64, f64)>; 128] = [None; 128];
+    for note in sorted {
+        if note.start_beat >= loop_len {
+            break;
+        }
+        let s = note.start_beat.max(0.0);
+        let e = (note.start_beat + note.duration_beats).min(loop_len).max(s);
+        let p = (note.pitch & 0x7F) as usize;
+        match &mut open[p] {
+            Some((_, oe)) if s <= *oe + merge_gap_beats => {
+                *oe = oe.max(e);
+            }
+            slot => {
+                if let Some((os, oe)) = slot.take() {
+                    out.push(NoteRun {
+                        pitch: p as u8,
+                        start: os,
+                        end: oe,
+                    });
+                }
+                *slot = Some((s, e));
+            }
+        }
     }
+    for (p, slot) in open.iter().enumerate() {
+        if let Some((os, oe)) = *slot {
+            out.push(NoteRun {
+                pitch: p as u8,
+                start: os,
+                end: oe,
+            });
+        }
+    }
+    // Stable: keeps start order within each pitch.
+    out.sort_by_key(|r| r.pitch);
 }
 
 /// Paint MIDI clip note bars inside `clip_bounds` (where `clip_bounds.origin.x` corresponds
@@ -76,17 +98,15 @@ pub fn paint_midi_clip_preview(
     color: Hsla,
     window: &mut Window,
 ) {
-    let Some((strategy, draw_start, draw_end)) = select_preview_strategy(
-        notes.len(),
-        clip_start_beat,
-        clip_length_beats,
-        loop_length_beats,
-        px_per_beat,
-        vis_start_beat,
-        vis_end_beat,
-    ) else {
+    if notes.is_empty() || clip_length_beats <= 0.0 || px_per_beat <= 0.0 {
         return;
-    };
+    }
+    let clip_end_beat = clip_start_beat + clip_length_beats;
+    let draw_start = vis_start_beat.max(clip_start_beat);
+    let draw_end = vis_end_beat.min(clip_end_beat);
+    if draw_end <= draw_start {
+        return;
+    }
 
     let clip_h = f32::from(clip_bounds.size.height);
     if clip_h <= 2.0 {
@@ -115,133 +135,143 @@ pub fn paint_midi_clip_preview(
         let rel = (pitch.saturating_sub(min_p) as f32 + pitch_offset) / eff_span;
         clip_oy + pad_y + y_travel * (1.0 - rel.clamp(0.0, 1.0))
     };
+    let beat_to_x = |beat: f64| -> f32 { clip_ox + ((beat - clip_start_beat) as f32) * px_per_beat };
 
-    let sorted = &stats.sorted;
-    let max_dur = stats.max_duration_beats.max(0.0);
     let loop_len = loop_length_beats.max(0.25);
-    let clip_end_beat = clip_start_beat + clip_length_beats;
+    let loop_px = (loop_len as f32) * px_per_beat;
+    let merge_gap_beats = (MERGE_GAP_PX / px_per_beat) as f64;
+    let first_iter = ((draw_start - clip_start_beat).max(0.0) / loop_len).floor() as u64;
+    let last_iter = ((draw_end - clip_start_beat).max(0.0) / loop_len).floor() as u64;
 
-    match strategy {
-        PreviewStrategy::DirectNotes {
-            first_iter,
-            last_iter,
-        } => {
+    RUN_SCRATCH.with(|scratch| {
+        let mut runs = scratch.borrow_mut();
+        build_loop_runs(&stats.sorted, loop_len, merge_gap_beats, &mut runs);
+        if runs.is_empty() {
+            return;
+        }
+
+        let vis_x0 = beat_to_x(draw_start).max(clip_ox);
+        let vis_x1 = beat_to_x(draw_end).min(clip_max_x);
+        let paint_bar = |pitch: u8, x0: f32, x1: f32, window: &mut Window| {
+            let cx0 = x0.max(vis_x0);
+            let cx1 = x1.min(vis_x1);
+            if cx1 - cx0 <= 0.1 {
+                return;
+            }
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(cx0), px(pitch_to_y(pitch))),
+                    size(px(cx1 - cx0), px(note_h)),
+                ),
+                color,
+            ));
+        };
+
+        // Very short loops at low zoom: every present pitch recurs every few pixels.
+        if loop_px < CONTINUOUS_LOOP_PX && last_iter > first_iter {
+            let mut last_pitch: Option<u8> = None;
+            for run in runs.iter() {
+                if last_pitch != Some(run.pitch) {
+                    last_pitch = Some(run.pitch);
+                    paint_bar(run.pitch, vis_x0, vis_x1, window);
+                }
+            }
+            return;
+        }
+
+        let mut group_start = 0usize;
+        while group_start < runs.len() {
+            let pitch = runs[group_start].pitch;
+            let mut group_end = group_start + 1;
+            while group_end < runs.len() && runs[group_end].pitch == pitch {
+                group_end += 1;
+            }
+            let group = &runs[group_start..group_end];
+            group_start = group_end;
+
+            let mut open: Option<(f32, f32)> = None;
             for iter in first_iter..=last_iter {
                 let iter_start = clip_start_beat + (iter as f64) * loop_len;
                 if iter_start >= draw_end {
                     break;
                 }
                 let iter_end = (iter_start + loop_len).min(clip_end_beat);
-                let rel_lo = (draw_start - iter_start - max_dur).max(0.0);
-                let rel_hi = (draw_end - iter_start).min(loop_len);
-                let start_idx = sorted.partition_point(|n| n.start_beat < rel_lo);
-
-                for note in &sorted[start_idx..] {
-                    if note.start_beat >= loop_len || note.start_beat >= rel_hi {
+                for run in group {
+                    let rs = iter_start + run.start;
+                    if rs >= draw_end || rs >= iter_end {
                         break;
                     }
-                    let ns = (iter_start + note.start_beat).max(draw_start);
-                    let ne = (iter_start + note.start_beat + note.duration_beats)
-                        .min(iter_end)
-                        .min(draw_end);
-                    if ne <= ns {
+                    let re = (iter_start + run.end).min(iter_end);
+                    let x0 = beat_to_x(rs);
+                    let x1 = beat_to_x(re).max(x0 + MIN_NOTE_PX);
+                    if x1 <= vis_x0 {
                         continue;
                     }
-                    let x0 = (clip_ox + ((ns - clip_start_beat) as f32) * px_per_beat).max(clip_ox);
-                    let w = (((ne - ns) as f32) * px_per_beat).max(1.5);
-                    let w_clamped = w.min((clip_max_x - x0).max(0.0));
-                    if w_clamped <= 0.1 {
-                        continue;
-                    }
-                    let y = pitch_to_y(note.pitch);
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(x0), px(y)), size(px(w_clamped), px(note_h))),
-                        color,
-                    ));
-                }
-            }
-        }
-        PreviewStrategy::DensityLod { bin_count } => {
-            let vis_beats = draw_end - draw_start;
-            let bin_beats = vis_beats / bin_count as f64;
-            let bin_w = ((bin_beats as f32) * px_per_beat).max(1.5);
-
-            for b in 0..bin_count {
-                let b0 = draw_start + (b as f64) * bin_beats;
-                let b1 = (b0 + bin_beats).min(draw_end);
-                let (mut lo_p, mut hi_p) = (127u8, 0u8);
-
-                if bin_beats >= loop_len {
-                    lo_p = min_p;
-                    hi_p = max_p;
-                } else {
-                    let i0 = ((b0 - clip_start_beat).max(0.0) / loop_len).floor() as u64;
-                    let i1 = ((b1 - clip_start_beat).max(0.0) / loop_len).floor() as u64;
-                    for iter in i0..=i1 {
-                        let iter_start = clip_start_beat + (iter as f64) * loop_len;
-                        let rel_lo = (b0 - iter_start - max_dur).max(0.0);
-                        let rel_hi = (b1 - iter_start).min(loop_len);
-                        let idx_lo = sorted.partition_point(|n| n.start_beat < rel_lo);
-                        // Binary-search upper bound and stride sample so cost is strictly O(log N).
-                        let idx_hi = sorted.partition_point(|n| n.start_beat < rel_hi);
-                        let slice = &sorted[idx_lo..idx_hi];
-                        let stride = (slice.len() / 8).max(1);
-                        let mut k = 0usize;
-                        while k < slice.len() {
-                            let n = &slice[k];
-                            if n.start_beat < loop_len && (n.start_beat + n.duration_beats) > (b0 - iter_start) {
-                                lo_p = lo_p.min(n.pitch);
-                                hi_p = hi_p.max(n.pitch);
+                    match &mut open {
+                        Some((_, ox1)) if x0 <= *ox1 + MERGE_GAP_PX => {
+                            *ox1 = ox1.max(x1);
+                        }
+                        slot => {
+                            if let Some((ox0, ox1)) = slot.take() {
+                                paint_bar(pitch, ox0, ox1, window);
                             }
-                            k += stride;
+                            *slot = Some((x0, x1));
                         }
                     }
                 }
-
-                if lo_p > hi_p {
-                    continue;
-                }
-                let x0 = (clip_ox + ((b0 - clip_start_beat) as f32) * px_per_beat).max(clip_ox);
-                let w = bin_w.min((clip_max_x - x0).max(0.0));
-                if w <= 0.1 {
-                    continue;
-                }
-                let y_top = pitch_to_y(hi_p);
-                let y_bot = pitch_to_y(lo_p) + note_h;
-                let bar_h = (y_bot - y_top).max(note_h);
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x0), px(y_top)), size(px(w), px(bar_h))),
-                    color,
-                ));
+            }
+            if let Some((ox0, ox1)) = open {
+                paint_bar(pitch, ox0, ox1, window);
             }
         }
-    }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn note(pitch: u8, start: f64, dur: f64) -> MidiNote {
+        MidiNote {
+            pitch,
+            start_beat: start,
+            duration_beats: dur,
+            velocity: 100,
+        }
+    }
+
     #[test]
-    fn midi_preview_culls_visible_iterations_and_switches_to_lod_for_dense_clips() {
-        // Sparse clip zoomed in -> DirectNotes with only visible loop range
-        let strat = select_preview_strategy(16, 0.0, 128.0, 4.0, 24.0, 16.0, 40.0).unwrap();
+    fn loop_runs_merge_touching_same_pitch_notes_and_clip_to_loop() {
+        let sorted = vec![
+            note(60, 0.0, 0.5),
+            note(64, 0.25, 0.25),
+            note(60, 0.5, 0.5),  // touches previous 60 -> merges
+            note(60, 2.0, 0.5),  // separate run
+            note(64, 3.5, 2.0),  // clipped to loop end (4.0)
+            note(67, 4.0, 1.0),  // outside loop -> ignored
+        ];
+        let mut runs = Vec::new();
+        build_loop_runs(&sorted, 4.0, 0.01, &mut runs);
         assert_eq!(
-            strat.0,
-            PreviewStrategy::DirectNotes {
-                first_iter: 4,
-                last_iter: 10
-            }
+            runs,
+            vec![
+                NoteRun { pitch: 60, start: 0.0, end: 1.0 },
+                NoteRun { pitch: 60, start: 2.0, end: 2.5 },
+                NoteRun { pitch: 64, start: 0.25, end: 0.5 },
+                NoteRun { pitch: 64, start: 3.5, end: 4.0 },
+            ]
         );
+    }
 
-        // Dense mega-stress clip (195 notes * 32 loops across screen) -> DensityLod capped at <= MAX_LOD_BINS
-        let dense = select_preview_strategy(200, 0.0, 128.0, 4.0, 4.0, 0.0, 128.0).unwrap();
-        assert!(matches!(
-            dense.0,
-            PreviewStrategy::DensityLod { bin_count } if bin_count <= MAX_LOD_BINS
-        ));
-
-        // Completely offscreen -> None
-        assert!(select_preview_strategy(200, 128.0, 32.0, 4.0, 16.0, 0.0, 64.0).is_none());
+    #[test]
+    fn loop_runs_merge_sub_pixel_gaps_only() {
+        let sorted = vec![note(60, 0.0, 1.0), note(60, 1.05, 1.0)];
+        let mut runs = Vec::new();
+        // 0.05-beat gap: merged at coarse zoom (gap threshold 0.1 beat) ...
+        build_loop_runs(&sorted, 8.0, 0.1, &mut runs);
+        assert_eq!(runs.len(), 1);
+        // ... but kept distinct when zoomed in (gap threshold 0.01 beat).
+        build_loop_runs(&sorted, 8.0, 0.01, &mut runs);
+        assert_eq!(runs.len(), 2);
     }
 }

@@ -8,3 +8,5 @@ license.workspace = true
 [dependencies]
 daw-core.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
+smallvec.workspace = true

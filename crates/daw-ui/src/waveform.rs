@@ -16,7 +16,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use daw_core::AudioBuffer;
-use gpui_kit::{Bounds, Hsla, PathBuilder, Window, fill, point, px, size};
+use gpui_kit::{
+    Bounds, Corners, Hsla, PathBuilder, RenderImage, Rgba, Window, fill, point, px, size,
+};
+use image::{Frame, RgbaImage};
+use smallvec::SmallVec;
 
 /// Zoom threshold (frames per pixel) below which we render a vector sample curve.
 const SAMPLE_CURVE_MAX_FPP: f64 = 1.5;
@@ -26,8 +30,10 @@ const VECTOR_ENVELOPE_MAX_FPP: f64 = 8.0;
 
 /// Columns per cached waveform tile (256 cols × 8 bytes = 2 KB per tile).
 const TILE_COLS: usize = 256;
-/// Maximum cached tiles across the UI (~8 MB RAM cap).
+/// Maximum cached peak tiles across the UI (~8 MB RAM cap).
 const MAX_CACHED_TILES: usize = 4096;
+/// Maximum GPU-uploaded `RenderImage` waveform tiles across the UI (~25–40 MB VRAM cap).
+const MAX_IMAGE_TILES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TileKey {
@@ -145,8 +151,170 @@ impl WaveformTileCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ImageTileKey {
+    buffer_id: u64,
+    /// `px_per_sec` quantized to 0.01 px/s so float jitter never busts the cache.
+    px_per_sec_q: u64,
+    tile_idx: u32,
+    /// Tile height in device pixels.
+    tex_h: u16,
+    /// Logical-to-device vertical scale quantized to 0.01.
+    scale_q: u16,
+    /// Straight-alpha BGRA8 waveform color.
+    color_bgra: [u8; 4],
+}
+
+/// Bounded cache of GPU-atlas-backed 256px `RenderImage` waveform tiles.
+///
+/// Replaces up to 256 per-column GPUI `Quad`s with a single `PolychromeSprite` per
+/// tile, slashing scene primitive counts by ~256× on large/4K displays while sharing
+/// one atlas entry across all looped repeats and duplicated clips.
+struct WaveformImageCache {
+    map: HashMap<ImageTileKey, Arc<RenderImage>>,
+    order: VecDeque<ImageTileKey>,
+}
+
+impl WaveformImageCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(128),
+            order: VecDeque::with_capacity(MAX_IMAGE_TILES),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_build(
+        &mut self,
+        buffer: &AudioBuffer,
+        px_per_sec: f64,
+        tile_idx: u32,
+        logical_h: f32,
+        scale_factor: f32,
+        color: Hsla,
+        evicted: &mut Vec<Arc<RenderImage>>,
+    ) -> Arc<RenderImage> {
+        let px_per_sec_q = (px_per_sec * 100.0).round().max(1.0) as u64;
+        let tex_h = (logical_h * scale_factor).round().clamp(4.0, 512.0) as u16;
+        let scale_y = (tex_h as f32) / logical_h.max(1.0);
+        let scale_q = (scale_y * 100.0).round().clamp(1.0, 65535.0) as u16;
+        let color_bgra = hsla_to_bgra8(color);
+        let key = ImageTileKey {
+            buffer_id: buffer.id,
+            px_per_sec_q,
+            tile_idx,
+            tex_h,
+            scale_q,
+            color_bgra,
+        };
+        if let Some(img) = self.map.get(&key) {
+            return Arc::clone(img);
+        }
+
+        let peaks = WAVEFORM_TILE_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .get_or_build(buffer, px_per_sec, tile_idx)
+        });
+        let max_buf_col = (buffer.duration_secs() * px_per_sec).ceil().max(0.0) as usize;
+        let img = rasterize_waveform_tile(
+            &peaks,
+            (tile_idx as usize) * TILE_COLS,
+            max_buf_col,
+            logical_h,
+            tex_h as usize,
+            color_bgra,
+        );
+
+        if self.map.len() >= MAX_IMAGE_TILES {
+            let evict_count = MAX_IMAGE_TILES / 4;
+            for _ in 0..evict_count {
+                if let Some(old_key) = self.order.pop_front() {
+                    if let Some(old_img) = self.map.remove(&old_key) {
+                        evicted.push(old_img);
+                    }
+                }
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, Arc::clone(&img));
+        img
+    }
+}
+
+#[inline]
+fn hsla_to_bgra8(color: Hsla) -> [u8; 4] {
+    let rgba: Rgba = color.into();
+    [
+        (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+/// Rasterize one 256-column waveform peak tile into a straight-alpha BGRA8 `RenderImage`.
+///
+/// Transparent pixels retain `[b, g, r, 0]` so bilinear texture filtering in Metal
+/// never introduces dark edge halos.
+fn rasterize_waveform_tile(
+    peaks: &[(f32, f32)],
+    tile_base_col: usize,
+    max_buf_col: usize,
+    logical_h: f32,
+    tex_h: usize,
+    color_bgra: [u8; 4],
+) -> Arc<RenderImage> {
+    let w = TILE_COLS;
+    let h = tex_h.max(1);
+    let mut bytes = vec![0u8; w * h * 4];
+    let clear_px = [color_bgra[0], color_bgra[1], color_bgra[2], 0];
+    for px_bytes in bytes.chunks_exact_mut(4) {
+        px_bytes.copy_from_slice(&clear_px);
+    }
+
+    let h_f = h as f32;
+    let scale_y = h_f / logical_h.max(1.0);
+    let mid_y = h_f * 0.5;
+    let pad = (logical_h * 0.08).clamp(2.0, 6.0) * scale_y;
+    let half_h = (h_f * 0.5 - pad).max(1.0);
+    let min_bar = scale_y.max(1.0);
+    let base_a = color_bgra[3] as f32;
+
+    for (c, &(draw_min, draw_max)) in peaks.iter().enumerate().take(w) {
+        if tile_base_col + c >= max_buf_col {
+            continue;
+        }
+        let (top_y, bot_y) = if draw_min.abs().max(draw_max.abs()) < 1e-4 {
+            let half_line = (0.5 * scale_y).max(0.5);
+            ((mid_y - half_line).clamp(0.0, h_f), (mid_y + half_line).clamp(0.0, h_f))
+        } else {
+            let mut ty = mid_y - draw_max * half_h;
+            let mut by = mid_y - draw_min * half_h;
+            if by - ty < min_bar {
+                let cy = 0.5 * (ty + by);
+                ty = cy - 0.5 * min_bar;
+                by = cy + 0.5 * min_bar;
+            }
+            (ty.clamp(0.0, h_f), by.clamp(0.0, h_f))
+        };
+
+        let y0 = (top_y.floor() as isize).clamp(0, h as isize - 1) as usize;
+        let y1 = (bot_y.ceil() as isize).clamp(y0 as isize + 1, h as isize) as usize;
+        for y in y0..y1 {
+            let cov = ((y as f32 + 1.0).min(bot_y) - (y as f32).max(top_y)).clamp(0.0, 1.0);
+            bytes[(y * w + c) * 4 + 3] = (base_a * cov).round() as u8;
+        }
+    }
+
+    let img = RgbaImage::from_raw(w as u32, h as u32, bytes)
+        .expect("waveform tile dimensions match byte buffer");
+    Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(img), 1)))
+}
+
 thread_local! {
     static WAVEFORM_TILE_CACHE: RefCell<WaveformTileCache> = RefCell::new(WaveformTileCache::new());
+    static WAVEFORM_IMAGE_CACHE: RefCell<WaveformImageCache> = RefCell::new(WaveformImageCache::new());
 }
 
 /// Paint a continuous, viewport-culled bipolar waveform for `[draw_x0, draw_x1]`
@@ -182,14 +350,12 @@ pub fn paint_waveform_segment(
     let frames_per_px = sr / px_per_sec;
 
     if frames_per_px > VECTOR_ENVELOPE_MAX_FPP {
-        paint_waveform_quad_envelope(
+        paint_waveform_tiled_envelope(
             buffer,
-            total_frames,
-            sr,
             buf_dur,
             ox,
-            mid_y,
-            half_h,
+            oy,
+            h,
             draw_x0,
             draw_x1,
             start_secs,
@@ -232,14 +398,12 @@ pub fn paint_waveform_segment(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_waveform_quad_envelope(
+fn paint_waveform_tiled_envelope(
     buffer: &AudioBuffer,
-    _total_frames: usize,
-    _sr: f64,
     buf_dur: f64,
     ox: f32,
-    mid_y: f32,
-    half_h: f32,
+    oy: f32,
+    h: f32,
     draw_x0: f32,
     draw_x1: f32,
     start_secs: f64,
@@ -248,7 +412,7 @@ fn paint_waveform_quad_envelope(
     window: &mut Window,
 ) {
     let max_buf_col = (buf_dur * px_per_sec).ceil().max(0.0) as i64;
-    if max_buf_col <= 0 {
+    if max_buf_col <= 0 || h <= 1.0 {
         return;
     }
 
@@ -262,68 +426,54 @@ fn paint_waveform_quad_envelope(
 
     let first_tile = (first_col as usize) / TILE_COLS;
     let last_tile = ((last_col - 1) as usize) / TILE_COLS;
-    let mut silent_span: Option<(f32, f32)> = None;
-    let flush_silent = |span: &mut Option<(f32, f32)>, window: &mut Window| {
-        if let Some((sx0, sx1)) = span.take() {
-            if sx1 - sx0 > 0.01 {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(ox + sx0), px(mid_y - 0.5)),
-                        size(px(sx1 - sx0), px(1.0)),
-                    ),
-                    color,
-                ));
-            }
-        }
-    };
-
-    for tile_idx in first_tile..=last_tile {
-        let tile = WAVEFORM_TILE_CACHE.with(|cache| {
-            cache
-                .borrow_mut()
-                .get_or_build(buffer, px_per_sec, tile_idx as u32)
-        });
-        let tile_base_col = tile_idx * TILE_COLS;
-        let c_start = (first_col as usize).saturating_sub(tile_base_col);
-        let c_end = ((last_col as usize).saturating_sub(tile_base_col)).min(TILE_COLS);
-
-        for c in c_start..c_end {
-            let gcol = (tile_base_col + c) as f64;
-            let local_x0 = ((gcol - buf_x_at_zero) as f32).max(draw_x0);
-            let local_x1 = ((gcol + 1.0 - buf_x_at_zero) as f32).min(draw_x1);
-            let col_w = local_x1 - local_x0;
-            if col_w <= 0.01 {
-                continue;
-            }
-            let (draw_min, draw_max) = tile[c];
-            if draw_min.abs().max(draw_max.abs()) < 1e-4 {
-                match silent_span {
-                    Some((_, ref mut sx1)) if (local_x0 - *sx1).abs() <= 0.5 => {
-                        *sx1 = local_x1;
-                    }
-                    _ => {
-                        flush_silent(&mut silent_span, window);
-                        silent_span = Some((local_x0, local_x1));
-                    }
-                }
-                continue;
-            }
-            flush_silent(&mut silent_span, window);
-
-            let top_y = mid_y - draw_max * half_h;
-            let bot_y = mid_y - draw_min * half_h;
-            let bar_h = (bot_y - top_y).max(1.0);
-
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(ox + local_x0), px(top_y)),
-                    size(px(col_w), px(bar_h)),
-                ),
-                color,
-            ));
-        }
+    let scale_factor = window.scale_factor();
+    let max_local_x = (max_buf_col as f64 - buf_x_at_zero) as f32;
+    let clamped_draw_x1 = draw_x1.min(max_local_x);
+    if clamped_draw_x1 <= draw_x0 {
+        return;
     }
-    flush_silent(&mut silent_span, window);
+
+    let mut evicted: Vec<Arc<RenderImage>> = Vec::new();
+    for tile_idx in first_tile..=last_tile {
+        let tile_base_col = tile_idx * TILE_COLS;
+        let tile_x0 = (tile_base_col as f64 - buf_x_at_zero) as f32;
+        let tile_w = TILE_COLS as f32;
+        let vis_x0 = tile_x0.max(draw_x0);
+        let vis_x1 = (tile_x0 + tile_w).min(clamped_draw_x1);
+        if vis_x1 - vis_x0 <= 0.1 {
+            continue;
+        }
+
+        let img = WAVEFORM_IMAGE_CACHE.with(|cache| {
+            cache.borrow_mut().get_or_build(
+                buffer,
+                px_per_sec,
+                tile_idx as u32,
+                h,
+                scale_factor,
+                color,
+                &mut evicted,
+            )
+        });
+
+        let image_bounds = Bounds::new(point(px(ox + tile_x0), px(oy)), size(px(tile_w), px(h)));
+        let clip_bounds = Bounds::new(
+            point(px(ox + vis_x0), px(oy)),
+            size(px(vis_x1 - vis_x0), px(h)),
+        );
+        let _ = window.paint_image(
+            clip_bounds,
+            image_bounds,
+            Corners::default(),
+            img,
+            0,
+            false,
+        );
+    }
+
+    for old_img in evicted {
+        let _ = window.drop_image(old_img);
+    }
 }
 
 /// Smooth antialiased vector envelope polygon for cycle-level zoom (`1.5..=8.0` frames/px).
@@ -544,5 +694,37 @@ mod tests {
             let _ = cache.get_or_build(&buf, 50.0 + i as f64, 0);
         }
         assert!(cache.map.len() <= MAX_CACHED_TILES);
+    }
+
+    #[test]
+    fn image_tile_cache_rasterizes_bgra_and_evicts_cleanly() {
+        let buf = AudioBuffer::from_stereo(48_000, vec![0.5; 48_000 * 2], vec![0.5; 48_000 * 2]);
+        let mut cache = WaveformImageCache::new();
+        let mut evicted = Vec::new();
+        let color: Hsla = gpui_kit::rgb(0xE8A85A).into();
+
+        let img1 = cache.get_or_build(&buf, 128.0, 0, 40.0, 2.0, color, &mut evicted);
+        let img2 = cache.get_or_build(&buf, 128.0, 0, 40.0, 2.0, color, &mut evicted);
+        assert!(Arc::ptr_eq(&img1, &img2));
+        assert!(evicted.is_empty());
+
+        let sz = img1.size(0);
+        assert_eq!(sz.width.0, TILE_COLS as i32);
+        assert_eq!(sz.height.0, 80);
+
+        let bytes = img1.as_bytes(0).expect("tile pixels present");
+        // Top row (y = 0, inside vertical padding) must stay transparent with edge-safe RGB.
+        assert_eq!(bytes[3], 0);
+        assert_eq!(&bytes[0..3], &hsla_to_bgra8(color)[0..3]);
+        // Active waveform pixel above center (positive peak +0.5) must be opaque.
+        let sample_y = 30usize;
+        assert_eq!(bytes[(sample_y * TILE_COLS + 10) * 4 + 3], 255);
+
+        // Eviction returns dropped images so callers can release GPU atlas slots.
+        for i in 0..(MAX_IMAGE_TILES + 16) {
+            let _ = cache.get_or_build(&buf, 60.0 + i as f64, 0, 40.0, 2.0, color, &mut evicted);
+        }
+        assert!(cache.map.len() <= MAX_IMAGE_TILES);
+        assert!(!evicted.is_empty());
     }
 }

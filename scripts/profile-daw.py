@@ -123,6 +123,8 @@ def main():
     parser.add_argument("--bench-seconds", type=float, default=10.0)
     parser.add_argument("--bench-interaction", choices=["scroll_arr", "zoom_arr", "drag_clip", "scroll_mixer", "piano_roll"], default=None)
     parser.add_argument("--no-stats", action="store_true")
+    parser.add_argument("--window-size", default=None, help="Window size WxH in points, e.g. 2560x1400")
+    parser.add_argument("--bench-steps", type=int, default=None, help="Interaction benchmark step count (default 120)")
     args = parser.parse_args()
 
     song = os.path.expanduser(args.song) if args.song else None
@@ -146,6 +148,10 @@ def main():
     if song:
         env["DAW_OPEN"] = song
     env["DAW_READY"] = ready_path
+    if args.window_size:
+        env["DAW_WINDOW_SIZE"] = args.window_size
+    if args.bench_steps:
+        env["DAW_BENCH_STEPS"] = str(args.bench_steps)
     if not args.no_stats:
         env["DAW_STATS"] = stats_path
     if args.bench_interaction:
@@ -168,7 +174,17 @@ def main():
     try:
         if args.bench_interaction:
             deadline = time.monotonic() + 90.0
+            sampled = False
             while proc.poll() is None:
+                if args.sample > 0 and not sampled and os.path.exists(ready_path):
+                    sampled = True
+                    sample_out = os.path.join(tmpdir, "sample.txt")
+                    subprocess.run(
+                        ["sample", str(pid), str(args.sample), "-file", sample_out, "-mayDie"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    print(f"SAMPLE_FILE {sample_out}")
                 if time.monotonic() > deadline:
                     print("Timed out waiting for interaction benchmark", file=sys.stderr)
                     proc.kill()
