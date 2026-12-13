@@ -41,6 +41,7 @@ impl RenderOnce for SectionHeader {
         let p = self.palette;
         div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_row()
             .items_center()
@@ -48,12 +49,16 @@ impl RenderOnce for SectionHeader {
             .gap(px(8.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.text_primary))
                     .child(self.title),
             )
-            .when_some(self.trailing, |el, trailing| el.child(trailing))
+            .when_some(self.trailing, |el, trailing| {
+                el.child(div().flex_none().child(trailing))
+            })
     }
 }
 
@@ -102,6 +107,7 @@ impl RenderOnce for StatusBanner {
         let p = self.palette;
         div()
             .w_full()
+            .min_w_0()
             .p(px(12.0))
             .rounded(px(5.0))
             .bg(rgb(p.bg_dark))
@@ -114,7 +120,7 @@ impl RenderOnce for StatusBanner {
             .gap(px(12.0))
             .child(
                 div()
-                    .flex_1()
+                    .flex_auto()
                     .min_w_0()
                     .flex()
                     .flex_col()
@@ -147,7 +153,9 @@ impl RenderOnce for StatusBanner {
                         )
                     }),
             )
-            .when_some(self.trailing, |el, trailing| el.child(trailing))
+            .when_some(self.trailing, |el, trailing| {
+                el.child(div().flex_none().child(trailing))
+            })
     }
 }
 
@@ -199,6 +207,7 @@ impl RenderOnce for SettingRow {
         let p = self.palette;
         div()
             .w_full()
+            .min_w_0()
             .px(px(12.0))
             .py(px(9.0))
             .rounded(px(4.0))
@@ -212,13 +221,15 @@ impl RenderOnce for SettingRow {
             .gap(px(12.0))
             .child(
                 div()
-                    .flex_1()
+                    .flex_auto()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
@@ -232,13 +243,18 @@ impl RenderOnce for SettingRow {
                     .when_some(self.description, |el, desc| {
                         el.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_size(px(10.0))
                                 .text_color(rgb(p.text_muted))
                                 .child(desc),
                         )
                     }),
             )
-            .when_some(self.control, |el, ctrl| el.child(ctrl))
+            .when_some(self.control, |el, ctrl| {
+                el.child(div().flex_none().child(ctrl))
+            })
     }
 }
 
@@ -267,11 +283,14 @@ impl RenderOnce for EmptyStateCard {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
         div()
+            .w_full()
+            .min_w_0()
             .p(px(10.0))
             .rounded(px(4.0))
             .bg(rgb(p.bg_panel))
             .border_1()
             .border_color(rgb(p.border))
+            .whitespace_normal()
             .text_size(px(11.0))
             .text_color(rgb(p.text_muted))
             .child(self.message)

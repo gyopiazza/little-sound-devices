@@ -532,6 +532,7 @@ fn lane_hash(target: AutomationTarget) -> u64 {
 pub fn render_automation_menu_overlay<H: PluginHost + Send + Sync + 'static>(
     app: &DawApp<H>,
     menu: AutomationMenuState,
+    viewport_size: Size<Pixels>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
     let p = PALETTE;
@@ -595,6 +596,19 @@ pub fn render_automation_menu_overlay<H: PluginHost + Send + Sync + 'static>(
             }
         }
     }
+
+    let items_count = entries.len().max(1);
+    let est_h = (16.0 + items_count as f32 * 25.0).min(320.0);
+    let vp_w = f32::from(viewport_size.width).max(MENU_WIDTH + 16.0);
+    let vp_h = f32::from(viewport_size.height).max(80.0);
+    let ax = f32::from(menu.anchor.x);
+    let ay = f32::from(menu.anchor.y);
+    let menu_left = ax.clamp(8.0, (vp_w - MENU_WIDTH - 8.0).max(8.0));
+    let menu_top = if ay + 10.0 + est_h > vp_h - 8.0 {
+        (ay - est_h - 6.0).max(8.0)
+    } else {
+        (ay + 10.0).max(8.0)
+    };
 
     let items: Vec<AnyElement> = entries
         .into_iter()
@@ -683,8 +697,8 @@ pub fn render_automation_menu_overlay<H: PluginHost + Send + Sync + 'static>(
             div()
                 .id("automation-dropdown-card")
                 .absolute()
-                .left(menu.anchor.x)
-                .top(menu.anchor.y + px(10.0))
+                .left(px(menu_left))
+                .top(px(menu_top))
                 .w(px(MENU_WIDTH))
                 .max_h(px(320.0))
                 .overflow_y_scroll()

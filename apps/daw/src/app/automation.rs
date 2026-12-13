@@ -12,7 +12,7 @@ use daw_core::{
 use daw_ui::{envelope_value_to_y, envelope_y_to_value, hit_test_envelope_point};
 use gpui_kit::*;
 
-use crate::ui::arrangement::{AUTOMATION_LANE_H, track_main_height, track_total_height};
+use crate::ui::arrangement::{AUTOMATION_LANE_H, arrangement_track_y_range};
 
 use super::{ActivePanel, AutomationSection, DawApp, DawClipboard, DragState, TimeSelection};
 
@@ -133,11 +133,16 @@ pub fn automation_fallback_value(track: &Track, lane: &AutomationLane) -> f32 {
 impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     /// Fold / unfold a track's automation lanes (view state only, no undo entry).
     pub fn toggle_track_automation_expanded(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
-        if let Some(track) = self.project.track_mut(track_id) {
-            track.automation_expanded = !track.automation_expanded;
-            self.open_automation_menu = None;
-            cx.notify();
+        let Some(track) = self.project.track_mut(track_id) else {
+            return;
+        };
+        track.automation_expanded = !track.automation_expanded;
+        let expanded = track.automation_expanded;
+        self.open_automation_menu = None;
+        if expanded {
+            self.ensure_arrangement_track_visible(track_id, true);
         }
+        cx.notify();
     }
 
     /// The track's chooser selection, falling back to Mixer/Volume when the chosen device
@@ -313,6 +318,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some(t) = self.project.track_mut(track_id) {
                 t.automation_expanded = true;
             }
+            self.ensure_arrangement_track_visible(track_id, true);
             self.notify_arrangement(cx);
             self.notify_transport(cx);
             return;
@@ -331,6 +337,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some(t) = self.project.track_mut(track_id) {
                 t.automation_expanded = true;
             }
+            self.ensure_arrangement_track_visible(track_id, true);
             let focus = FocusTarget::Track { track_id };
             self.record_undo(
                 "Add Automation Lane",
@@ -495,6 +502,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     ) {
         self.update_snap_bypass(&ev.modifiers);
         self.open_automation_menu = None;
+        self.track_selection_active = false;
         self.project.selected_track = track_id;
         if std::mem::take(&mut self.automation_point_just_deleted) && ev.click_count >= 2 {
             return;
@@ -703,25 +711,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     /// Lane of `track_id` under window `y` (clamped to its first / last lane), used to
-    /// extend a lane time selection vertically.
+    /// extend a lane time selection vertically (works for User, Return, and Master tracks).
     pub(super) fn lane_at_window_y(&self, track_id: TrackId, y: Pixels) -> Option<AutomationTarget> {
         let tracks_b = self.arrangement_tracks_bounds.get();
+        let view_h = f32::from(tracks_b.size.height);
         let content_y = f32::from(y - tracks_b.origin.y) + self.arrangement_scroll_y();
-        let mut top = 0.0f32;
-        for track in &self.project.tracks {
-            if track.id == track_id {
-                if !track.automation_expanded || track.automation.is_empty() {
-                    return None;
-                }
-                let rel = content_y - top - track_main_height(track);
-                let idx = (rel / AUTOMATION_LANE_H)
-                    .floor()
-                    .clamp(0.0, (track.automation.len() - 1) as f32) as usize;
-                return Some(track.automation[idx].target);
-            }
-            top += track_total_height(track);
+        let track = self.project.track(track_id)?;
+        if !track.automation_expanded || track.automation.is_empty() {
+            return None;
         }
-        None
+        let (top, main_h, _) = arrangement_track_y_range(&self.project, track_id, view_h)?;
+        let rel = content_y - top - main_h;
+        let idx = (rel / AUTOMATION_LANE_H)
+            .floor()
+            .clamp(0.0, (track.automation.len() - 1) as f32) as usize;
+        Some(track.automation[idx].target)
     }
 
     /// Copy the envelopes inside a lane time selection (one or more lanes).

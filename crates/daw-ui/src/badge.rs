@@ -126,6 +126,7 @@ impl RenderOnce for TogglePill {
 
         div()
             .id(self.id)
+            .flex_none()
             .h(px(self.height))
             .when_some(self.width, |el, w| el.w(px(w)))
             .when(self.width.is_none(), |el| el.px(px(6.0)))

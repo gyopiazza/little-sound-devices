@@ -50,7 +50,10 @@ pub use automation::{
 use profile::ProfileState;
 
 use crate::ui::{
-    arrangement::{ArrHoverZone, TRACK_ROW_H, render_arrangement_panel, track_main_height, track_total_height},
+    arrangement::{
+        ArrHoverZone, TRACK_ROW_H, arrangement_natural_content_height, arrangement_track_y_range,
+        render_arrangement_panel, track_main_height, track_total_height,
+    },
     automation::render_automation_menu_overlay,
     clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H, render_clip_detail_panel},
     devices::render_devices_panel,
@@ -854,16 +857,45 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
 
 impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     pub fn new(host: Arc<H>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_inner(host, window, true, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_headless_for_test(
+        host: Arc<H>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(host, window, false, cx)
+    }
+
+    fn new_inner(
+        host: Arc<H>,
+        window: &mut Window,
+        enable_hardware: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let settings = DawSettings::load_default();
-        let audio_devices = AudioEngine::list_output_devices();
-        let audio_input_devices = AudioEngine::list_input_devices();
-        let midi_input_ports = AudioEngine::list_midi_input_ports();
-        let midi_output_ports = AudioEngine::list_midi_output_ports();
+        let settings = if enable_hardware {
+            DawSettings::load_default()
+        } else {
+            DawSettings::default()
+        };
+        let (audio_devices, audio_input_devices, midi_input_ports, midi_output_ports) =
+            if enable_hardware {
+                (
+                    AudioEngine::list_output_devices(),
+                    AudioEngine::list_input_devices(),
+                    AudioEngine::list_midi_input_ports(),
+                    AudioEngine::list_midi_output_ports(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
 
-        let (mut engine, sample_rate, device_name, status_message) =
+        let (mut engine, sample_rate, device_name, status_message) = if enable_hardware {
             match AudioEngine::start_with_configs(&settings.audio, &settings.midi)
                 .or_else(|_| AudioEngine::start(settings.audio.sample_rate))
             {
@@ -878,7 +910,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     "No Audio Device".to_string(),
                     Some(format!("Audio init failed: {err}")),
                 ),
-            };
+            }
+        } else {
+            (None, 48_000, "Headless Test".to_string(), None)
+        };
 
         let project = Project::new_default(sample_rate);
         if let Some(ref mut eng) = engine {
@@ -893,19 +928,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             bpm: project.bpm,
         };
 
-        // Event-driven macOS Spacebar monitor for hosted plugin editor windows (0% idle CPU).
-        let (space_tx, space_rx) = async_channel::bounded::<()>(4);
-        let spacebar_monitor = Some(SpacebarMonitor::attach(move || {
-            let _ = space_tx.try_send(());
-        }));
-        cx.spawn(async move |this, cx| {
-            while space_rx.recv().await.is_ok() {
-                let _ = this.update(cx, |app, cx| {
-                    app.toggle_play(cx);
-                });
-            }
-        })
-        .detach();
+        let spacebar_monitor = if enable_hardware {
+            // Event-driven macOS Spacebar monitor for hosted plugin editor windows (0% idle CPU).
+            let (space_tx, space_rx) = async_channel::bounded::<()>(4);
+            let mon = Some(SpacebarMonitor::attach(move || {
+                let _ = space_tx.try_send(());
+            }));
+            cx.spawn(async move |this, cx| {
+                while space_rx.recv().await.is_ok() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.toggle_play(cx);
+                    });
+                }
+            })
+            .detach();
+            mon
+        } else {
+            None
+        };
 
         let output_device_select = cx.new(|cx| {
             SelectState::new(
@@ -1096,33 +1136,38 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             profile: ProfileState::from_env(),
         };
 
-        // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
-        // Started first so devices of a reopened arrangement are retried once it completes.
-        app.rescan_plugins(cx);
+        if enable_hardware {
+            // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
+            // Started first so devices of a reopened arrangement are retried once it completes.
+            app.rescan_plugins(cx);
 
-        if let Some(open_path) = profile::env_open_path() {
-            if let Ok(pf) = ProjectFile::load_from_path(&open_path) {
-                let loaded_proj = pf.into_project(load_audio_file);
-                app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
-                app.project_path = Some(open_path);
-                app.history.clear();
-                app.arrangement_view.scroll_x = 0.0;
-                app.detail_view.scroll_x = 0.0;
-            }
-        } else if app.settings.general.load_last_arrangement {
-            if let Some(last_path) = app.settings.general.last_arrangement_path.clone() {
-                if last_path.exists() {
-                    if let Ok(pf) = ProjectFile::load_from_path(&last_path) {
-                        let loaded_proj = pf.into_project(load_audio_file);
-                        app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
-                        app.project_path = Some(last_path);
-                        app.history.clear();
-                        app.arrangement_view.scroll_x = 0.0;
-                        app.arrangement_scroll_y_managed = 0.0;
-                        app.detail_view.scroll_x = 0.0;
-                        app.piano_roll_scroll_y = 0.0;
-                        app.mixer_scroll_x = 0.0;
-                        app.hovered_arrangement_clip = None;
+            if let Some(open_path) = profile::env_open_path() {
+                if let Ok(pf) = ProjectFile::load_from_path(&open_path) {
+                    let loaded_proj = pf.into_project(load_audio_file);
+                    app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
+                    app.project_path = Some(open_path);
+                    app.history.clear();
+                    app.arrangement_view.scroll_x = 0.0;
+                    app.detail_view.scroll_x = 0.0;
+                }
+            } else if app.settings.general.load_last_arrangement {
+                if let Some(last_path) = app.settings.general.last_arrangement_path.clone() {
+                    if last_path.exists() {
+                        if let Ok(pf) = ProjectFile::load_from_path(&last_path) {
+                            let loaded_proj = pf.into_project(load_audio_file);
+                            app.apply_restored_project(
+                                loaded_proj.project,
+                                &loaded_proj.device_states,
+                            );
+                            app.project_path = Some(last_path);
+                            app.history.clear();
+                            app.arrangement_view.scroll_x = 0.0;
+                            app.arrangement_scroll_y_managed = 0.0;
+                            app.detail_view.scroll_x = 0.0;
+                            app.piano_roll_scroll_y = 0.0;
+                            app.mixer_scroll_x = 0.0;
+                            app.hovered_arrangement_clip = None;
+                        }
                     }
                 }
             }
@@ -1269,6 +1314,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 track.automation_expanded = cur.automation_expanded;
             }
         }
+        for ret in new_project.returns.iter_mut() {
+            if let Some(cur) = self.project.returns.iter().find(|r| r.id == ret.id) {
+                ret.automation_expanded = cur.automation_expanded;
+            }
+        }
+        new_project.master.automation_expanded = self.project.master.automation_expanded;
         self.project = new_project;
         self.open_automation_menu = None;
         self.transport.bpm = self.project.bpm;
@@ -1453,7 +1504,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     pub fn max_arrangement_scroll_y(&self) -> f32 {
         let view_h =
             f32::from(self.arrangement_tracks_bounds.get().size.height).max(TRACK_ROW_H * 2.0);
-        let content_h: f32 = self.project.tracks.iter().map(track_total_height).sum();
+        let content_h = arrangement_natural_content_height(&self.project);
         (content_h - view_h).max(0.0)
     }
 
@@ -1529,25 +1580,38 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         (f32::from(window_y - b.origin.y) + self.piano_roll_scroll_y).max(0.0)
     }
 
-    fn scroll_arrangement_to_track(&mut self, track_id: TrackId) {
-        let Some(idx) = self.project.tracks.iter().position(|t| t.id == track_id) else {
+    pub(super) fn ensure_arrangement_track_visible(
+        &mut self,
+        track_id: TrackId,
+        include_lanes: bool,
+    ) {
+        let raw_view_h = f32::from(self.arrangement_tracks_bounds.get().size.height);
+        let Some((row_top, main_h, total_h)) =
+            arrangement_track_y_range(&self.project, track_id, raw_view_h)
+        else {
             return;
         };
-        let row_top: f32 = self.project.tracks[..idx]
-            .iter()
-            .map(track_total_height)
-            .sum();
-        let row_h = track_main_height(&self.project.tracks[idx]);
-        let row_bottom = row_top + row_h;
-        let view_h =
-            f32::from(self.arrangement_tracks_bounds.get().size.height).max(TRACK_ROW_H * 2.0);
+        let view_h = raw_view_h.max(TRACK_ROW_H * 2.0);
+        let block_h = if include_lanes { total_h } else { main_h };
+        let row_bottom = row_top + block_h;
         let current_top = self.arrangement_scroll_y_managed;
         let current_bottom = current_top + view_h;
 
-        if row_top < current_top || row_bottom > current_bottom {
-            let target_top = (row_top - (view_h - row_h) * 0.5).max(0.0);
+        if include_lanes {
+            if row_top < current_top {
+                let _ = self.set_arrangement_scroll_y(row_top);
+            } else if row_bottom > current_bottom {
+                let target_top = (row_bottom - view_h).min(row_top).max(0.0);
+                let _ = self.set_arrangement_scroll_y(target_top);
+            }
+        } else if row_top < current_top || row_bottom > current_bottom {
+            let target_top = (row_top - (view_h - main_h) * 0.5).max(0.0);
             let _ = self.set_arrangement_scroll_y(target_top);
         }
+    }
+
+    fn scroll_arrangement_to_track(&mut self, track_id: TrackId) {
+        self.ensure_arrangement_track_visible(track_id, false);
     }
 
     fn scroll_arrangement_to_beat(&mut self, start_beat: f64, length_beats: f64) {
@@ -3070,7 +3134,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
         let tracks_b = self.arrangement_tracks_bounds.get();
         let view_h = f32::from(tracks_b.size.height);
-        let content_h: f32 = self.project.tracks.iter().map(track_total_height).sum();
+        let content_h = arrangement_natural_content_height(&self.project);
         let max_scroll_y = (content_h - view_h).max(0.0);
         let cur_scroll_y = self.arrangement_scroll_y();
         let vy = if allow_vertical && view_h > 1.0 && max_scroll_y > 0.0 {
@@ -3153,7 +3217,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
                 let tracks_b = self.arrangement_tracks_bounds.get();
                 let view_h = f32::from(tracks_b.size.height);
-                let content_h: f32 = self.project.tracks.iter().map(track_total_height).sum();
+                let content_h = arrangement_natural_content_height(&self.project);
                 let max_scroll_y = (content_h - view_h).max(0.0);
                 let old_sy = self.arrangement_scroll_y();
                 let vy = if view_h > 1.0 && max_scroll_y > 0.0 {
@@ -3742,6 +3806,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.active_panel = panel;
+        self.track_selection_active = false;
         self.project.selected_track = track_id;
         let snapped_beat = match panel {
             ActivePanel::Arrangement => {
@@ -4376,6 +4441,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.project.selected_clip = None;
         self.time_selection = None;
         self.selected_note_indices.clear();
+        self.track_selection_active = true;
+        self.active_panel = ActivePanel::Arrangement;
         self.scroll_arrangement_to_track(new_track_id);
         self.scroll_mixer_to_track(new_track_id);
 
@@ -4743,7 +4810,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
         if !self.selected_clips.is_empty() || self.project.selected_clip.is_some() {
+            if self.track_selection_active {
+                self.delete_track(self.project.selected_track, cx);
+                return;
+            }
             self.delete_selected_clips(cx);
+        } else if self.track_selection_active {
+            self.delete_track(self.project.selected_track, cx);
         } else if !self.selected_note_indices.is_empty() {
             self.delete_selected_midi_note(cx);
         }
@@ -5125,6 +5198,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     pub fn select_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
         self.track_selection_active = true;
+        let left_clip_detail = self.active_panel != ActivePanel::Arrangement;
+        self.active_panel = ActivePanel::Arrangement;
+        let had_notes = !self.selected_note_indices.is_empty();
+        self.selected_note_indices.clear();
+
         let prev_clip_count = self.selected_clips.len();
         self.selected_clips.retain(|(tid, _)| *tid == track_id);
         let cleared_other_clips = self.selected_clips.len() != prev_clip_count;
@@ -5135,7 +5213,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .is_some_and(|(tid, _)| tid != track_id)
         {
             self.project.selected_clip = None;
-            self.selected_note_indices.clear();
             true
         } else {
             false
@@ -5147,6 +5224,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             || cleared_other_clips
             || cleared_detail_clip
             || cleared_time_sel
+            || left_clip_detail
+            || had_notes
         {
             self.project.selected_track = track_id;
             self.notify_arrangement(cx);
@@ -5311,6 +5390,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let before = self.project.clone();
         let prev_track = self.project.selected_track;
         let new_id = self.project.add_track(kind, None);
+        self.selected_clips.clear();
+        self.project.selected_clip = None;
+        self.time_selection = None;
+        self.selected_note_indices.clear();
+        self.track_selection_active = new_id != Project::MASTER_ID;
+        self.active_panel = ActivePanel::Arrangement;
         self.record_undo(
             "Add Track",
             before,
@@ -5360,7 +5445,31 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.unloaded_device_states.remove(dev_id);
         }
         if self.project.remove_track(track_id) {
+            self.selected_clips.retain(|&(tid, _)| tid != track_id);
+            if self.time_selection.is_some_and(|s| s.track_id == track_id) {
+                self.time_selection = None;
+            }
+            if self.project.selected_clip.is_some_and(|(tid, _)| tid == track_id) {
+                self.project.selected_clip = None;
+            }
+            self.selected_note_indices.clear();
+            if self
+                .open_automation_menu
+                .as_ref()
+                .is_some_and(|m| m.track_id == track_id)
+            {
+                self.open_automation_menu = None;
+            }
+            if self
+                .open_routing_menu
+                .as_ref()
+                .is_some_and(|m| m.track_id == track_id)
+            {
+                self.open_routing_menu = None;
+            }
+            self.automation_picks.remove(&track_id);
             let next_track = self.project.selected_track;
+            self.track_selection_active = next_track != Project::MASTER_ID;
             self.record_undo(
                 "Delete Track",
                 before,
@@ -7401,6 +7510,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } = drag
             {
                 if !additive {
+                    self.track_selection_active = false;
                     self.selected_clips.clear();
                     self.project.selected_clip = None;
                     self.selected_note_indices.clear();
@@ -7976,7 +8086,12 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             })
             // Automation device/parameter chooser overlay
             .when_some(self.open_automation_menu, |el, menu| {
-                el.child(render_automation_menu_overlay(self, menu, cx))
+                el.child(render_automation_menu_overlay(
+                    self,
+                    menu,
+                    window.viewport_size(),
+                    cx,
+                ))
             })
             // Settings Modal Overlay
             .when(settings_open, |el| {
@@ -7987,5 +8102,229 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                 el.child(render_unsaved_changes_dialog(self, action, cx))
             })
             .child(Self::panel_sync_canvas(self, true, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActivePanel, DawApp, DawShell, TimeSelection};
+    use crate::actions::{DeleteSelection, setup_menus_and_keybindings};
+    use daw_core::{
+        AudioProcessor, ClipKind, MidiClip, PluginDescriptor, PluginHost, PluginInstance, Project,
+        SharedNotes, TrackKind,
+    };
+    use gpui_kit::{
+        AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions,
+        component::{Theme, ThemeMode},
+        px, size,
+        test::TestWindowExt as _,
+    };
+    use std::sync::Arc;
+
+    struct DummyPluginInstance;
+
+    impl PluginInstance for DummyPluginInstance {
+        fn descriptor(&self) -> &PluginDescriptor {
+            unreachable!("DummyPluginInstance is never instantiated")
+        }
+
+        fn open_editor(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close_editor(&mut self) {}
+
+        fn is_editor_open(&self) -> bool {
+            false
+        }
+
+        fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
+            None
+        }
+    }
+
+    struct DummyPluginHost;
+
+    impl PluginHost for DummyPluginHost {
+        type Instance = DummyPluginInstance;
+        type Error = String;
+
+        fn scan_plugins(&self) -> Vec<PluginDescriptor> {
+            Vec::new()
+        }
+
+        fn instantiate(
+            &self,
+            _descriptor: &PluginDescriptor,
+            _sample_rate: f64,
+            _max_block_size: usize,
+        ) -> Result<Self::Instance, Self::Error> {
+            Err("unsupported".into())
+        }
+    }
+
+    fn open_test_daw(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::AnyWindowHandle,
+        gpui_kit::Entity<DawApp<DummyPluginHost>>,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
+        cx.update(setup_menus_and_keybindings);
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(1360.0), px(840.0)),
+            ))),
+            ..Default::default()
+        };
+        let host = Arc::new(DummyPluginHost);
+        let mut app_holder = None;
+        let handle = cx
+            .update(|cx| {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    let app_entity =
+                        cx.new(|cx| DawApp::new_headless_for_test(host, window, cx));
+                    app_holder = Some(app_entity.clone());
+                    let weak = app_entity.downgrade();
+                    cx.on_action(move |_: &DeleteSelection, cx| {
+                        let _ = weak.update(cx, |app, cx| app.delete_selection(cx));
+                    });
+                    cx.new(|_| DawShell { app: app_entity })
+                })
+            })
+            .unwrap()
+            .0;
+        let app_entity = app_holder.unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        (handle, app_entity)
+    }
+
+    #[gpui_kit::test]
+    fn backspace_and_delete_keys_remove_selected_tracks_and_respect_clip_priority(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, app) = open_test_daw(cx);
+
+        // Default project: [MIDI, Audio], Returns [A Reverb, B Delay], Master.
+        let (t_midi, t_audio, r0) = app.read_with(cx, |a, _| {
+            (a.project.tracks[0].id, a.project.tracks[1].id, a.project.returns[0].id)
+        });
+
+        // 1. Select MIDI track and press Backspace -> deletes MIDI track.
+        app.update(cx, |a, cx| {
+            a.select_track(t_midi, cx);
+            assert!(a.track_selection_active);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.press("backspace", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!(a.project.track(t_midi).is_none());
+            assert_eq!(a.project.tracks.len(), 1);
+            assert_eq!(a.project.selected_track, t_audio);
+            assert!(a.track_selection_active);
+        });
+
+        // Undo restores MIDI track cleanly.
+        app.update(cx, |a, cx| a.undo(cx));
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.project.tracks.len(), 2);
+            assert!(a.project.track(t_midi).is_some());
+        });
+
+        // 2. Select Audio track and press forward-delete (`delete` = European `Canc`) -> deletes Audio track.
+        app.update(cx, |a, cx| {
+            a.select_track(t_audio, cx);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.press("delete", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!(a.project.track(t_audio).is_none());
+            assert_eq!(a.project.tracks.len(), 1);
+        });
+
+        // 3. Select a Return track and press Backspace -> deletes Return track.
+        app.update(cx, |a, cx| {
+            a.select_track(r0, cx);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.press("backspace", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!(a.project.track(r0).is_none());
+            assert_eq!(a.project.returns.len(), 1);
+        });
+
+        // 4. Master cannot be deleted even when selected + Backspace pressed.
+        app.update(cx, |a, cx| {
+            a.select_track(Project::MASTER_ID, cx);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.press("backspace", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.project.master.id, Project::MASTER_ID);
+        });
+
+        // 5. Clip selection clears `track_selection_active`: Backspace deletes only the clip, not the track.
+        let (extra_tid, clip_id) = app.update(cx, |a, cx| {
+            a.add_track(TrackKind::Midi, cx);
+            let tid = a.project.selected_track;
+            let cid = a
+                .project
+                .add_clip(
+                    tid,
+                    "Clip",
+                    0.0,
+                    4.0,
+                    ClipKind::Midi(MidiClip {
+                        notes: SharedNotes::default(),
+                    }),
+                )
+                .unwrap();
+            a.select_track(tid, cx);
+            // Suppose user had selected MIDI notes earlier; clicking track header must clear that.
+            a.active_panel = ActivePanel::ClipDetail;
+            a.selected_note_indices.insert(0);
+            a.select_track(tid, cx);
+            assert_eq!(a.active_panel, ActivePanel::Arrangement);
+            assert!(a.selected_note_indices.is_empty());
+
+            // Now select the clip -> deletes clip instead of track!
+            a.select_clip(tid, cid, cx);
+            assert!(!a.track_selection_active);
+            (tid, cid)
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.press("backspace", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!(a.project.track(extra_tid).is_some(), "clip delete must not remove track");
+            assert!(a.project.clip(extra_tid, clip_id).is_none(), "clip should be deleted");
+        });
+
+        // 6. Selecting track then clicking lane (`start_time_range_select`) clears track selection.
+        app.update(cx, |a, cx| {
+            a.select_track(extra_tid, cx);
+            assert!(a.track_selection_active);
+            a.start_time_range_select(ActivePanel::Arrangement, extra_tid, 0.0, px(120.0), cx);
+            a.drag_state = None;
+            assert!(!a.track_selection_active);
+            a.time_selection = Some(TimeSelection::point(extra_tid, 2.0));
+            a.delete_selection(cx);
+            assert!(a.project.track(extra_tid).is_some());
+        });
     }
 }

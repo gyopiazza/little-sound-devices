@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use daw_core::{
-    AudioBuffer, ClipId, ClipKind, PEAK_BLOCK_SIZE, PluginDescriptor, PluginHost, SharedNotes,
-    Track, TrackColor, TrackId, TrackKind, format_mm_ss_mmm,
+    AudioBuffer, ClipId, ClipKind, PEAK_BLOCK_SIZE, PluginDescriptor, PluginHost, Project,
+    SharedNotes, Track, TrackColor, TrackId, TrackKind, format_mm_ss_mmm, return_track_letter,
 };
 use daw_host::OverlayRect;
 use daw_ui::{
@@ -45,27 +45,50 @@ const HEADER_CONTROLS_GAP: f32 = TRACK_ROW_H - 10.0 - 18.0 - 16.0;
 /// Height of one automation lane below an unfolded track.
 pub const AUTOMATION_LANE_H: f32 = 64.0;
 
-/// Height of a user track's main (clip) row.
+pub const RETURN_ROW_H: f32 = 40.0;
+pub const EXPANDED_RETURN_ROW_H: f32 = 92.0;
+pub const MASTER_ROW_H: f32 = 44.0;
+pub const EXPANDED_MASTER_ROW_H: f32 = 96.0;
+pub const BUS_DIVIDER_H: f32 = 2.0;
+
+/// Height of a track's main row (User, Return, or Master).
 #[inline]
 pub fn track_main_height(track: &Track) -> f32 {
-    if track.automation_expanded {
-        EXPANDED_TRACK_ROW_H
-    } else {
-        TRACK_ROW_H
+    match track.kind {
+        TrackKind::Return => {
+            if track.automation_expanded {
+                EXPANDED_RETURN_ROW_H
+            } else {
+                RETURN_ROW_H
+            }
+        }
+        TrackKind::Master => {
+            if track.automation_expanded {
+                EXPANDED_MASTER_ROW_H
+            } else {
+                MASTER_ROW_H
+            }
+        }
+        TrackKind::Audio | TrackKind::Midi => {
+            if track.automation_expanded {
+                EXPANDED_TRACK_ROW_H
+            } else {
+                TRACK_ROW_H
+            }
+        }
     }
 }
 
-/// Total vertical space of a user track: main row plus visible automation lanes.
+/// Total vertical space of a track: main row plus visible automation lanes.
 #[inline]
 pub fn track_total_height(track: &Track) -> f32 {
+    let main = track_main_height(track);
     if track.automation_expanded {
-        EXPANDED_TRACK_ROW_H + track.automation.len() as f32 * AUTOMATION_LANE_H
+        main + track.automation.len() as f32 * AUTOMATION_LANE_H
     } else {
-        TRACK_ROW_H
+        main
     }
 }
-const RETURN_ROW_H: f32 = 40.0;
-const MASTER_ROW_H: f32 = 44.0;
 const RULER_H: f32 = 24.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,15 +401,123 @@ fn hit_test_track_lane(
     None
 }
 
-enum ArrRowKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrRowKind {
     Track(usize),
-    Automation { track_idx: usize, lane_idx: usize },
+    BusGap,
+    BusDivider,
+    Return(usize),
+    Master,
+    Automation { track_id: TrackId, lane_idx: usize },
 }
 
-struct ArrRowSpec {
-    top: f32,
-    height: f32,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArrRowSpec {
+    pub top: f32,
+    pub height: f32,
+    pub kind: ArrRowKind,
+}
+
+/// Natural stacked height of all Arrangement rows (user tracks, bus divider, returns,
+/// master, and any unfolded automation lanes), excluding the bottom-alignment gap.
+pub fn arrangement_natural_content_height(project: &Project) -> f32 {
+    let tracks_h: f32 = project.tracks.iter().map(track_total_height).sum();
+    let returns_h: f32 = project.returns.iter().map(track_total_height).sum();
+    tracks_h + BUS_DIVIDER_H + returns_h + track_total_height(&project.master)
+}
+
+fn push_track_and_lanes(
+    rows: &mut Vec<ArrRowSpec>,
+    y: &mut f32,
     kind: ArrRowKind,
+    track: &Track,
+) {
+    let mh = track_main_height(track);
+    rows.push(ArrRowSpec {
+        top: *y,
+        height: mh,
+        kind,
+    });
+    *y += mh;
+    if track.automation_expanded {
+        for lane_idx in 0..track.automation.len() {
+            rows.push(ArrRowSpec {
+                top: *y,
+                height: AUTOMATION_LANE_H,
+                kind: ArrRowKind::Automation {
+                    track_id: track.id,
+                    lane_idx,
+                },
+            });
+            *y += AUTOMATION_LANE_H;
+        }
+    }
+}
+
+/// Build the unified Arrangement vertical row table, inserting a flexible gap before
+/// Return/Master when natural content fits within `view_h` so buses stay bottom-anchored
+/// on short projects and scroll seamlessly once the list overflows or buses unfold.
+/// Returns `(rows, total_content_h, natural_content_h)`.
+pub fn build_arrangement_rows(project: &Project, view_h: f32) -> (Vec<ArrRowSpec>, f32, f32) {
+    let est = (project.tracks.len() + project.returns.len() + 1) * 2 + 2;
+    let mut row_specs = Vec::with_capacity(est);
+    let mut y = 0.0f32;
+
+    for (idx, track) in project.tracks.iter().enumerate() {
+        push_track_and_lanes(&mut row_specs, &mut y, ArrRowKind::Track(idx), track);
+    }
+
+    let natural_content_h = arrangement_natural_content_height(project);
+    let gap_h = if view_h > 1.0 {
+        (view_h - natural_content_h).max(0.0)
+    } else {
+        0.0
+    };
+    if gap_h > 0.5 {
+        row_specs.push(ArrRowSpec {
+            top: y,
+            height: gap_h,
+            kind: ArrRowKind::BusGap,
+        });
+        y += gap_h;
+    }
+
+    row_specs.push(ArrRowSpec {
+        top: y,
+        height: BUS_DIVIDER_H,
+        kind: ArrRowKind::BusDivider,
+    });
+    y += BUS_DIVIDER_H;
+
+    for (ret_idx, ret) in project.returns.iter().enumerate() {
+        push_track_and_lanes(&mut row_specs, &mut y, ArrRowKind::Return(ret_idx), ret);
+    }
+    push_track_and_lanes(&mut row_specs, &mut y, ArrRowKind::Master, &project.master);
+
+    (row_specs, y, natural_content_h)
+}
+
+/// Locate `(top, main_height, total_height_with_lanes)` for any User, Return, or Master track.
+pub fn arrangement_track_y_range(
+    project: &Project,
+    track_id: TrackId,
+    view_h: f32,
+) -> Option<(f32, f32, f32)> {
+    let (rows, _, _) = build_arrangement_rows(project, view_h);
+    for spec in rows {
+        let track = match spec.kind {
+            ArrRowKind::Track(idx) => project.tracks.get(idx),
+            ArrRowKind::Return(idx) => project.returns.get(idx),
+            ArrRowKind::Master => Some(&project.master),
+            ArrRowKind::BusGap | ArrRowKind::BusDivider | ArrRowKind::Automation { .. } => None,
+        };
+        if let Some(track) = track
+            && track.id == track_id
+        {
+            return Some((spec.top, spec.height, track_total_height(track)));
+        }
+    }
+    None
 }
 
 /// Drag payload for GPUI drag-and-drop vertical track reordering.
@@ -478,38 +609,16 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         current_beat,
     };
 
-    // Vertical virtualization: build lightweight row geometry table and slice only visible rows.
-    let mut row_specs = Vec::with_capacity(app.project.tracks.len() * 2);
-    let mut total_content_h = 0.0f32;
-    for (track_idx, track) in app.project.tracks.iter().enumerate() {
-        let mh = track_main_height(track);
-        row_specs.push(ArrRowSpec {
-            top: total_content_h,
-            height: mh,
-            kind: ArrRowKind::Track(track_idx),
-        });
-        total_content_h += mh;
-        if track.automation_expanded {
-            for lane_idx in 0..track.automation.len() {
-                row_specs.push(ArrRowSpec {
-                    top: total_content_h,
-                    height: AUTOMATION_LANE_H,
-                    kind: ArrRowKind::Automation {
-                        track_idx,
-                        lane_idx,
-                    },
-                });
-                total_content_h += AUTOMATION_LANE_H;
-            }
-        }
-    }
-
+    // Vertical virtualization: build lightweight unified row geometry table (user tracks,
+    // bottom-alignment gap, bus divider, Return tracks, Master, and unfolded automation lanes).
     let raw_view_h = f32::from(app.arrangement_tracks_bounds.get().size.height);
+    let (row_specs, total_content_h, natural_content_h) =
+        build_arrangement_rows(&app.project, raw_view_h);
     let eff_view_h = if raw_view_h > 1.0 { raw_view_h } else { 900.0 };
     let max_scroll_y = if raw_view_h > 1.0 {
-        (total_content_h - raw_view_h).max(0.0)
+        (natural_content_h - raw_view_h).max(0.0)
     } else {
-        total_content_h
+        natural_content_h
     };
     let scroll_y = app.arrangement_scroll_y_managed.clamp(0.0, max_scroll_y);
 
@@ -579,22 +688,65 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     .into_any_element(),
                 );
             }
-            ArrRowKind::Automation {
-                track_idx,
-                lane_idx,
-            } => {
-                let track = &app.project.tracks[track_idx];
-                if let Some(lane) = track.automation.get(lane_idx) {
+            ArrRowKind::BusGap => {
+                track_rows.push(div().flex_none().w_full().h(px(spec.height)).into_any_element());
+            }
+            ArrRowKind::BusDivider => {
+                track_rows.push(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .h(px(BUS_DIVIDER_H))
+                        .bg(rgb(p.border_strong))
+                        .into_any_element(),
+                );
+            }
+            ArrRowKind::Return(ret_idx) => {
+                let ret = &app.project.returns[ret_idx];
+                let rename_input = renaming_arr
+                    .as_ref()
+                    .filter(|(id, _)| *id == ret.id)
+                    .map(|(_, input)| input);
+                let choosers = ret
+                    .automation_expanded
+                    .then(|| render_track_automation_choosers(app, ret, cx));
+                track_rows.push(
+                    render_bus_track_row(
+                        ret,
+                        Some(ret_idx),
+                        selected_id,
+                        rename_input,
+                        plugins,
+                        choosers,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+            ArrRowKind::Master => {
+                let master = &app.project.master;
+                let choosers = master
+                    .automation_expanded
+                    .then(|| render_track_automation_choosers(app, master, cx));
+                track_rows.push(
+                    render_bus_track_row(master, None, selected_id, None, plugins, choosers, cx)
+                        .into_any_element(),
+                );
+            }
+            ArrRowKind::Automation { track_id, lane_idx } => {
+                if let Some(track) = app.project.track(track_id)
+                    && let Some(lane) = track.automation.get(lane_idx)
+                {
                     track_rows.push(render_automation_lane(app, track, lane, lane_view, cx));
                 }
             }
         }
     }
 
-    let show_vscroll = raw_view_h > 1.0 && total_content_h > raw_view_h + 0.5;
+    let show_vscroll = raw_view_h > 1.0 && natural_content_h > raw_view_h + 0.5;
     let vscroll_geom = if show_vscroll {
         let rail_h = raw_view_h.max(24.0);
-        let thumb_h = ((raw_view_h / total_content_h) * rail_h).clamp(24.0, rail_h);
+        let thumb_h = ((raw_view_h / natural_content_h) * rail_h).clamp(24.0, rail_h);
         let travel = (rail_h - thumb_h).max(0.0);
         let thumb_y = if max_scroll_y > 0.0 {
             (scroll_y / max_scroll_y) * travel
@@ -605,31 +757,6 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
     } else {
         None
     };
-
-    let mut return_rows = Vec::with_capacity(app.project.returns.len());
-    for ret in &app.project.returns {
-        let rename_input = renaming_arr
-            .as_ref()
-            .filter(|(id, _)| *id == ret.id)
-            .map(|(_, input)| input);
-        return_rows.push(render_bus_track_row(
-            ret,
-            RETURN_ROW_H,
-            selected_id,
-            rename_input,
-            plugins,
-            cx,
-        ));
-    }
-
-    let master_row = render_bus_track_row(
-        &app.project.master,
-        MASTER_ROW_H,
-        selected_id,
-        None,
-        plugins,
-        cx,
-    );
 
     let is_panning = matches!(
         app.drag_state,
@@ -864,20 +991,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                             )
                         }),
                 )
-                // 3. Bottom-Anchored Returns + Master Section (pinned, never scrolled out)
-                .child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .border_t_2()
-                        .border_color(rgb(p.border_strong))
-                        .bg(rgb(p.bg_dark))
-                        .flex()
-                        .flex_col()
-                        .children(return_rows)
-                        .child(master_row),
-                )
-                // 4. GPUI Playhead fallback only when native Core Animation LiveOverlay is unavailable
+                // 3. GPUI Playhead fallback only when native Core Animation LiveOverlay is unavailable
                 .when(!overlay_active && playhead_x >= -2.0, |el| {
                     el.child(
                         div()
@@ -1894,6 +2008,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                 .mt(px(HEADER_CONTROLS_GAP))
                                 .child(
                                     div()
+                                        .flex_none()
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -1944,7 +2059,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                                 "●",
                                                 track.armed,
                                             )
-                                            .active_bg(0xE03E3E)
+                                            .active_bg(p.meter_red)
                                             .inactive_bg(p.mute_off)
                                             .width(18.0)
                                             .height(16.0)
@@ -1979,17 +2094,21 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-/// Bottom-anchored Return or Master track row.
+/// Return or Master track row rendered inside the unified Arrangement scroll stack.
 fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
     track: &Track,
-    row_height: f32,
+    return_index: Option<usize>,
     selected_id: TrackId,
     rename_input: Option<&Entity<InputState>>,
     plugins: &Arc<[PluginDescriptor]>,
+    automation_choosers: Option<AnyElement>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
     let track_id = track.id;
+    let row_height = track_main_height(track);
+    let expanded = track.automation_expanded;
+    let has_lanes = !track.automation.is_empty();
     let is_selected = track_id == selected_id;
     let is_master = track.kind == TrackKind::Master;
     let plugins_hdr = Arc::clone(plugins);
@@ -2001,9 +2120,11 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
         .flex_none()
         .h(px(row_height))
         .w_full()
-        // Master is the panel's last row: no bottom rule, so it can't be
-        // mistaken for the panel edge / resize divider.
-        .when(!is_master, |el| el.border_b_1().border_color(rgb(p.border)))
+        // Master is the panel's last row when collapsed: no bottom rule unless unfolded with lanes
+        // beneath it, so its bottom edge isn't mistaken for the resize divider.
+        .when(!is_master || (expanded && has_lanes), |el| {
+            el.border_b_1().border_color(rgb(p.border))
+        })
         .flex()
         .flex_row()
         // Dimmed left lane (overlaid by the panel's single continuous playhead line)
@@ -2167,7 +2288,7 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                         .py(px(3.0))
                         .flex()
                         .flex_col()
-                        .justify_between()
+                        .justify_start()
                         .overflow_hidden()
                         .child(
                             div()
@@ -2176,6 +2297,34 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                                 .items_center()
                                 .justify_between()
                                 .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id(("arr-fold", track_id.0))
+                                        .flex_none()
+                                        .size(px(14.0))
+                                        .rounded(px(2.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(p.bg_elevated)))
+                                        .text_size(px(9.0))
+                                        .text_color(if has_lanes {
+                                            rgb(0xFF5A5A)
+                                        } else {
+                                            rgb(p.text_muted)
+                                        })
+                                        .child(if expanded { "▼" } else { "▶" })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_track_automation_expanded(
+                                                    track_id, cx,
+                                                );
+                                            }),
+                                        ),
+                                )
                                 .child(if let Some(input) = rename_input {
                                     inline_rename_input(
                                         ("arr-bus-rename-input", track_id.0),
@@ -2225,20 +2374,24 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                                         .into_any_element()
                                 })
                                 .when(!is_master, |el| {
+                                    let ret_label = return_index
+                                        .map(return_track_letter)
+                                        .unwrap_or_else(|| "R".to_string());
                                     el.child(
                                         div()
+                                            .flex_none()
                                             .flex()
                                             .flex_row()
                                             .gap(px(3.0))
                                             .child(
                                                 TogglePill::new(
                                                     ("arr-ret-mute", track_id.0),
-                                                    "M",
+                                                    ret_label,
                                                     !track.muted,
                                                 )
                                                 .active_bg(p.mute_active)
                                                 .inactive_bg(p.mute_off)
-                                                .width(18.0)
+                                                .width(20.0)
                                                 .height(14.0)
                                                 .on_click(cx.listener(move |this, _, _w, cx| {
                                                     cx.stop_propagation();
@@ -2269,13 +2422,21 @@ fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
                                     )
                                 }),
                         )
-                        .child(volume_h_slider(
-                            ("arr-bus-vol", track_id.0),
-                            track_id,
-                            track.volume,
-                            196.0,
-                            cx,
-                        )),
+                        .child(
+                            div()
+                                .flex_none()
+                                .mt(px(if is_master { 6.0 } else { 2.0 }))
+                                .child(volume_h_slider(
+                                    ("arr-bus-vol", track_id.0),
+                                    track_id,
+                                    track.volume,
+                                    196.0,
+                                    cx,
+                                )),
+                        )
+                        .when_some(automation_choosers, |el, choosers| {
+                            el.child(div().mt(px(6.0)).child(choosers))
+                        }),
                 ),
         )
 }
@@ -2428,4 +2589,119 @@ fn render_live_recording_clip(
             .child(div().flex_1().w_full().overflow_hidden().child(body))
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use daw_core::{AutomationLane, AutomationTarget, MixerParam, Project};
+
+    use super::{
+        AUTOMATION_LANE_H, ArrRowKind, BUS_DIVIDER_H, EXPANDED_MASTER_ROW_H,
+        EXPANDED_RETURN_ROW_H, MASTER_ROW_H, RETURN_ROW_H, TRACK_ROW_H,
+        arrangement_natural_content_height, arrangement_track_y_range, build_arrangement_rows,
+    };
+
+    #[::core::prelude::v1::test]
+    fn build_arrangement_rows_inserts_bus_gap_when_short_and_omits_when_overflowing() {
+        let project = Project::new_default(48_000);
+        let natural = project.tracks.len() as f32 * TRACK_ROW_H
+            + BUS_DIVIDER_H
+            + project.returns.len() as f32 * RETURN_ROW_H
+            + MASTER_ROW_H;
+        assert!((arrangement_natural_content_height(&project) - natural).abs() < 1e-4);
+
+        let view_h = natural + 140.0;
+        let (rows_short, total_short, nat_short) = build_arrangement_rows(&project, view_h);
+        assert!((nat_short - natural).abs() < 1e-4);
+        assert!((total_short - view_h).abs() < 1e-4);
+        let gap = rows_short
+            .iter()
+            .find(|r| r.kind == ArrRowKind::BusGap)
+            .expect("short project should insert bottom-alignment BusGap");
+        assert!((gap.height - 140.0).abs() < 1e-4);
+        assert_eq!(rows_short.last().unwrap().kind, ArrRowKind::Master);
+
+        let tight_view_h = natural - 40.0;
+        let (rows_tall, total_tall, _) = build_arrangement_rows(&project, tight_view_h);
+        assert!((total_tall - natural).abs() < 1e-4);
+        assert!(
+            !rows_tall.iter().any(|r| r.kind == ArrRowKind::BusGap),
+            "overflowing project must omit BusGap"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn arrangement_track_y_range_tracks_collapsed_and_expanded_buses() {
+        let mut project = Project::new_default(48_000);
+        let user_id = project.tracks[0].id;
+        let ret_id = project.returns[0].id;
+        let master_id = project.master.id;
+
+        let view_h = 600.0;
+        let natural_collapsed = arrangement_natural_content_height(&project);
+        let gap = view_h - natural_collapsed;
+        let expected_ret_top =
+            project.tracks.len() as f32 * TRACK_ROW_H + gap + BUS_DIVIDER_H;
+
+        assert_eq!(
+            arrangement_track_y_range(&project, user_id, view_h),
+            Some((0.0, TRACK_ROW_H, TRACK_ROW_H))
+        );
+        assert_eq!(
+            arrangement_track_y_range(&project, ret_id, view_h),
+            Some((expected_ret_top, RETURN_ROW_H, RETURN_ROW_H))
+        );
+        assert_eq!(
+            arrangement_track_y_range(&project, master_id, view_h),
+            Some((
+                expected_ret_top + project.returns.len() as f32 * RETURN_ROW_H,
+                MASTER_ROW_H,
+                MASTER_ROW_H
+            ))
+        );
+
+        // Expand Return + Master with automation lanes and verify height & coordinates.
+        assert!(project.add_automation_lane(
+            ret_id,
+            AutomationLane::new(
+                AutomationTarget::Mixer(MixerParam::Volume),
+                "Volume",
+                daw_core::AutomationValueKind::Continuous,
+                0.85,
+            ),
+        ));
+        project.track_mut(ret_id).unwrap().automation_expanded = true;
+
+        assert!(project.add_automation_lane(
+            master_id,
+            AutomationLane::new(
+                AutomationTarget::Mixer(MixerParam::Pan),
+                "Pan",
+                daw_core::AutomationValueKind::Continuous,
+                0.5,
+            ),
+        ));
+        project.track_mut(master_id).unwrap().automation_expanded = true;
+
+        let natural_expanded = arrangement_natural_content_height(&project);
+        let gap_expanded = (view_h - natural_expanded).max(0.0);
+        let tracks_h = project.tracks.len() as f32 * TRACK_ROW_H;
+        let ret_top = tracks_h + gap_expanded + BUS_DIVIDER_H;
+        let ret_total = EXPANDED_RETURN_ROW_H + AUTOMATION_LANE_H;
+        let other_returns_h = (project.returns.len() - 1) as f32 * RETURN_ROW_H;
+        let master_total = EXPANDED_MASTER_ROW_H + AUTOMATION_LANE_H;
+
+        assert_eq!(
+            arrangement_track_y_range(&project, ret_id, view_h),
+            Some((ret_top, EXPANDED_RETURN_ROW_H, ret_total))
+        );
+        assert_eq!(
+            arrangement_track_y_range(&project, master_id, view_h),
+            Some((
+                ret_top + ret_total + other_returns_h,
+                EXPANDED_MASTER_ROW_H,
+                master_total
+            ))
+        );
+    }
 }

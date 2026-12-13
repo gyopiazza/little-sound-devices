@@ -555,6 +555,19 @@ impl TrackRouting {
     }
 }
 
+/// Convert a zero-based Return track index into its letter label (`0 -> "A"`, `25 -> "Z"`, `26 -> "AA"`).
+pub fn return_track_letter(mut index: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (index % 26) as u8) as char);
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
 /// A track (Audio, MIDI, Return, or Master).
 #[derive(Debug, Clone)]
 pub struct Track {
@@ -719,7 +732,7 @@ impl Project {
     /// Add a new Return track and append a send slot to every existing Audio/MIDI track.
     pub fn add_return(&mut self, name: Option<String>) -> TrackId {
         let id = TrackId(self.alloc_id());
-        let letter = (b'A' + (self.returns.len() % 26) as u8) as char;
+        let letter = return_track_letter(self.returns.len());
         let label = name.unwrap_or_else(|| format!("{letter} Return"));
         let ret = Track::new(id, label, TrackKind::Return, TrackColor::RETURN);
         self.returns.push(ret);
@@ -2361,5 +2374,15 @@ mod tests {
         assert!(json.starts_with('['));
         let decoded: SharedNotes = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, a);
+    }
+
+    #[test]
+    fn return_track_letter_maps_single_and_multi_letter_indices() {
+        assert_eq!(return_track_letter(0), "A");
+        assert_eq!(return_track_letter(3), "D");
+        assert_eq!(return_track_letter(4), "E");
+        assert_eq!(return_track_letter(25), "Z");
+        assert_eq!(return_track_letter(26), "AA");
+        assert_eq!(return_track_letter(27), "AB");
     }
 }

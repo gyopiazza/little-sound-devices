@@ -86,14 +86,23 @@ mod macos {
     use daw_core::{MeterLevel, MeterSnapshot, TrackId, samples_to_beats};
     use daw_engine::SharedTransport;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSView, NSWindow};
-    use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2_app_kit::{
+        NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightSemibold, NSView, NSWindow,
+    };
+    use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextCreateImage, CGColor, CGColorSpace, CGContext,
-        CGImage, CGImageAlphaInfo, CGLineCap, CGLineJoin,
+        CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
     };
-    use objc2_foundation::{MainThreadMarker, NSRunLoop, NSRunLoopCommonModes, NSTimer};
-    use objc2_quartz_core::{CALayer, CATransaction};
+    use objc2_foundation::{
+        MainThreadMarker, NSDictionary, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
+        ns_string,
+    };
+    use objc2_quartz_core::{
+        CAAction, CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATextLayer,
+        CATransaction, kCAAlignmentCenter, kCAMediaTimingFunctionLinear,
+    };
     use parking_lot::Mutex;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -101,7 +110,7 @@ mod macos {
 
     const OVERLAY_TICK_SECS: f64 = 1.0 / 8.0;
     const TIME_SLOTS: usize = 9; // MM:SS.mmm
-    const BARS_SLOTS: usize = 10; // BBBB.BB.SS (right-aligned or left-aligned up to 10 chars)
+    const BARS_SLOTS: usize = 10; // BBBB.BB.SS (centered up to 10 chars)
 
     #[derive(Debug, Default, Clone)]
     struct CachedLayerState {
@@ -113,21 +122,88 @@ mod macos {
 
     struct DigitAtlas {
         scale: f64,
-        slot_w: f64,
-        slot_h: f64,
-        /// Glyphs 0..=9 (digits), 10 (':'), 11 ('.')
+        advances: [f32; 12],
+        render_w: [f32; 12],
+        slot_h: f32,
+        /// Glyphs 0..=9 (tabular digits), 10 (':'), 11 ('.')
         glyphs: [Option<CFRetained<CGImage>>; 12],
     }
 
     impl DigitAtlas {
-        fn new(scale: f64, slot_w: f64, slot_h: f64) -> Self {
-            let mut glyphs: [Option<CFRetained<CGImage>>; 12] = Default::default();
-            for idx in 0..12u8 {
-                glyphs[idx as usize] = render_glyph_image(idx, scale, slot_w, slot_h);
+        fn new(scale: f64, font_size: f64, weight: NSFontWeight, color_hex: u32) -> Self {
+            const GLYPH_STRS: [&str; 12] =
+                ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", "."];
+
+            let font = NSFont::monospacedDigitSystemFontOfSize_weight(font_size, weight);
+            let font_cf: &CFType = unsafe { &*(&*font as *const NSFont as *const CFType) };
+            let r = ((color_hex >> 16) & 0xFF) as f64 / 255.0;
+            let g = ((color_hex >> 8) & 0xFF) as f64 / 255.0;
+            let b = (color_hex & 0xFF) as f64 / 255.0;
+            let cg_color = CGColor::new_srgb(r, g, b, 1.0);
+
+            let snap_up = |v: f64| (v * scale).ceil() / scale;
+            let measure_str = |probe: &CATextLayer, text: &str| -> CGSize {
+                let s = NSString::from_str(text);
+                let obj: &AnyObject = s.as_ref();
+                unsafe { probe.setString(Some(obj)) };
+                probe.preferredFrameSize()
+            };
+
+            let probe = CATextLayer::layer();
+            unsafe { probe.setFont(Some(font_cf)) };
+            probe.setFontSize(font_size);
+            probe.setContentsScale(scale);
+            probe.setAlignmentMode(unsafe { kCAAlignmentCenter });
+
+            let mut single_w = [0.0f64; 12];
+            let mut raw_adv = [0.0f64; 12];
+            let mut max_h = font_size * 1.15;
+            for (idx, ch) in GLYPH_STRS.iter().enumerate() {
+                let s1 = measure_str(&probe, ch);
+                let s10 = measure_str(&probe, &ch.repeat(10));
+                single_w[idx] = s1.width;
+                raw_adv[idx] = ((s10.width - s1.width) / 9.0).max(0.0);
+                if s1.height > max_h {
+                    max_h = s1.height;
+                }
             }
+
+            let digit_adv = raw_adv[..10]
+                .iter()
+                .copied()
+                .fold(0.0f64, f64::max)
+                .max(font_size * 0.45) as f32;
+            let colon_adv = raw_adv[10].max(2.0) as f32;
+            let dot_adv = raw_adv[11].max(2.0) as f32;
+            let mut advances = [digit_adv; 12];
+            advances[10] = colon_adv;
+            advances[11] = dot_adv;
+
+            let max_digit_single_w = single_w[..10].iter().copied().fold(0.0f64, f64::max);
+            let digit_render_w =
+                snap_up(max_digit_single_w.max(digit_adv as f64) + 1.0) as f32;
+            let mut render_w = [digit_render_w; 12];
+            render_w[10] = snap_up(single_w[10].max(colon_adv as f64) + 1.0) as f32;
+            render_w[11] = snap_up(single_w[11].max(dot_adv as f64) + 1.0) as f32;
+            let slot_h = snap_up(max_h) as f32;
+
+            let mut glyphs: [Option<CFRetained<CGImage>>; 12] = Default::default();
+            for (idx, ch) in GLYPH_STRS.iter().enumerate() {
+                glyphs[idx] = render_glyph_image(
+                    ch,
+                    font_cf,
+                    font_size,
+                    &cg_color,
+                    scale,
+                    render_w[idx] as f64,
+                    slot_h as f64,
+                );
+            }
+
             Self {
                 scale,
-                slot_w,
+                advances,
+                render_w,
                 slot_h,
                 glyphs,
             }
@@ -145,6 +221,7 @@ mod macos {
     }
 
     struct MeterPairLayers {
+        bound_slot: Option<(TrackId, MeterSlotKind, OverlayRect)>,
         left: Retained<CALayer>,
         left_cache: CachedLayerState,
         right: Retained<CALayer>,
@@ -168,7 +245,11 @@ mod macos {
             }
         }
 
-        fn current_beat(&mut self, transport: &SharedTransport, now: Instant) -> (bool, bool, f64, f64) {
+        fn current_beat(
+            &mut self,
+            transport: &SharedTransport,
+            now: Instant,
+        ) -> (bool, bool, f64, f64, f64) {
             let snap = transport.snapshot();
             let sr = snap.sample_rate.max(1) as f64;
             let bpm = snap.bpm.max(1.0);
@@ -192,12 +273,12 @@ mod macos {
                 self.last_sample = snap.sample_position;
                 let adv = self.anchor_sample as f64
                     + now.duration_since(self.anchor_time).as_secs_f64() * sr;
-                adv.clamp(snap_f, snap_f + sr * 0.04)
+                adv.clamp(snap_f, snap_f + sr * 0.06)
             };
 
             let beat = samples_to_beats(effective_sample.max(0.0).round() as u64, sr, bpm);
             let secs = effective_sample / sr;
-            (snap.is_playing, snap.is_recording, beat, secs)
+            (snap.is_playing, snap.is_recording, beat, secs, bpm)
         }
     }
 
@@ -292,9 +373,14 @@ mod macos {
         mixer_pinned_clip_cache: CachedLayerState,
         pinned_meter_pool: Vec<MeterPairLayers>,
 
-        atlas: DigitAtlas,
+        linear: Retained<CAMediaTimingFunction>,
+        time_atlas: DigitAtlas,
+        bars_atlas: DigitAtlas,
         colors: PaletteColors,
         tracker: PlayheadTracker,
+        was_playing: bool,
+        last_arr_geom: (f32, f32, f32),
+        last_detail_geom: (f32, f32, f32, f64),
         meter_cache: MeterSnapshot,
         meters_active: bool,
         monitoring_active: bool,
@@ -354,7 +440,12 @@ mod macos {
             let scale = ns_window.backingScaleFactor().max(1.0);
 
             let colors = PaletteColors::new();
-            let atlas = DigitAtlas::new(scale, 7.5, 15.0);
+            let linear =
+                CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionLinear });
+            let time_atlas =
+                DigitAtlas::new(scale, 13.0, unsafe { NSFontWeightSemibold }, 0xE2E5EA);
+            let bars_atlas =
+                DigitAtlas::new(scale, 12.0, unsafe { NSFontWeightMedium }, 0xE8A85A);
             let geom_flipped = !parent_layer.isGeometryFlipped();
 
             let root = CALayer::new();
@@ -371,13 +462,16 @@ mod macos {
             let arr_clip = make_clip_layer(true);
             root.addSublayer(&arr_clip);
             let arr_line = make_solid_layer(Some(&colors.accent), true);
+            install_glides(&arr_line, &["position"], &linear);
             arr_clip.addSublayer(&arr_line);
             let arr_cap = make_solid_layer(Some(&colors.accent), true);
+            install_glides(&arr_cap, &["position"], &linear);
             arr_clip.addSublayer(&arr_cap);
 
             let detail_clip = make_clip_layer(true);
             root.addSublayer(&detail_clip);
             let detail_line = make_solid_layer(Some(&colors.accent), true);
+            install_glides(&detail_line, &["position"], &linear);
             detail_clip.addSublayer(&detail_line);
 
             let time_container = make_clip_layer(false);
@@ -455,9 +549,14 @@ mod macos {
                     ..Default::default()
                 },
                 pinned_meter_pool: Vec::new(),
-                atlas,
+                linear,
+                time_atlas,
+                bars_atlas,
                 colors,
                 tracker: PlayheadTracker::new(),
+                was_playing: false,
+                last_arr_geom: (0.0, 0.0, 0.0),
+                last_detail_geom: (0.0, 0.0, 0.0, 0.0),
                 meter_cache: MeterSnapshot::default(),
                 meters_active: false,
                 monitoring_active: false,
@@ -601,7 +700,8 @@ mod macos {
                 return;
             }
             let now = Instant::now();
-            let (is_playing, is_recording, beat, secs) = self.tracker.current_beat(&self.transport, now);
+            let (is_playing, is_recording, beat, secs, bpm) =
+                self.tracker.current_beat(&self.transport, now);
             let in_grace = self.wake_grace_until.is_some_and(|until| now < until);
             if is_playing || is_recording || !in_grace {
                 self.wake_grace_until = None;
@@ -650,65 +750,194 @@ mod macos {
 
             self.ticks.fetch_add(1, Ordering::Relaxed);
 
-            let scale = self.atlas.scale;
+            let scale = self.time_atlas.scale;
+            let linear = &self.linear;
             let mut tx_open = false;
 
             if let Some(bounds) = new_root_bounds {
                 if self.root_frame != Some(bounds) {
-                    begin_tx(&mut tx_open);
+                    begin_tx(&mut tx_open, linear);
+                    CATransaction::setDisableActions(true);
                     self.root.setFrame(bounds);
+                    CATransaction::setDisableActions(false);
                     self.root_frame = Some(bounds);
                 }
             }
 
             if self.layout.occluded {
                 if self.root_hidden != Some(true) {
-                    begin_tx(&mut tx_open);
+                    begin_tx(&mut tx_open, linear);
+                    CATransaction::setDisableActions(true);
                     self.root.setHidden(true);
+                    CATransaction::setDisableActions(false);
                     self.root_hidden = Some(true);
                 }
                 if tx_open {
                     CATransaction::commit();
                     self.commits.fetch_add(1, Ordering::Relaxed);
                 }
+                self.was_playing = is_playing;
                 self.layout_dirty = false;
                 return;
             }
 
             if self.root_hidden != Some(false) {
-                begin_tx(&mut tx_open);
+                begin_tx(&mut tx_open, linear);
+                CATransaction::setDisableActions(true);
                 self.root.setHidden(false);
+                CATransaction::setDisableActions(false);
                 self.root_hidden = Some(false);
             }
 
+            let snap_keys_pos: [&NSString; 1] = [ns_string!("position")];
+            let stop_just_happened = self.was_playing && !is_playing;
+
             // 1. Arrangement Playhead
             let arr = self.layout.arr_clip;
+            let arr_geom = (self.layout.arr_px_per_beat, self.layout.arr_scroll_x, arr.h);
+            let arr_geom_changed = arr_geom != self.last_arr_geom;
             if arr.is_empty() || self.layout.arr_px_per_beat <= 0.0 {
-                set_hidden_cached(&self.arr_clip, &mut self.arr_clip_cache, true, &mut tx_open);
+                set_hidden_cached(
+                    &self.arr_clip,
+                    &mut self.arr_clip_cache,
+                    true,
+                    linear,
+                    &mut tx_open,
+                );
             } else {
-                set_hidden_cached(&self.arr_clip, &mut self.arr_clip_cache, false, &mut tx_open);
+                set_hidden_cached(
+                    &self.arr_clip,
+                    &mut self.arr_clip_cache,
+                    false,
+                    linear,
+                    &mut tx_open,
+                );
                 let clip_rect = snap_rect(arr.x, arr.y, arr.w, arr.h, scale);
-                set_frame_cached(&self.arr_clip, &mut self.arr_clip_cache, clip_rect, &mut tx_open);
+                set_frame_cached(
+                    &self.arr_clip,
+                    &mut self.arr_clip_cache,
+                    clip_rect,
+                    linear,
+                    &mut tx_open,
+                );
 
                 let local_x =
                     (beat as f32 * self.layout.arr_px_per_beat) - self.layout.arr_scroll_x;
                 if local_x < -4.0 || local_x > arr.w + 4.0 {
-                    set_hidden_cached(&self.arr_line, &mut self.arr_line_cache, true, &mut tx_open);
-                    set_hidden_cached(&self.arr_cap, &mut self.arr_cap_cache, true, &mut tx_open);
+                    set_hidden_cached(
+                        &self.arr_line,
+                        &mut self.arr_line_cache,
+                        true,
+                        linear,
+                        &mut tx_open,
+                    );
+                    set_hidden_cached(
+                        &self.arr_cap,
+                        &mut self.arr_cap_cache,
+                        true,
+                        linear,
+                        &mut tx_open,
+                    );
                 } else {
-                    set_hidden_cached(&self.arr_line, &mut self.arr_line_cache, false, &mut tx_open);
-                    set_hidden_cached(&self.arr_cap, &mut self.arr_cap_cache, false, &mut tx_open);
-                    let line_rect = snap_rect(local_x - 0.75, 0.0, 1.5, arr.h, scale);
-                    set_frame_cached(&self.arr_line, &mut self.arr_line_cache, line_rect, &mut tx_open);
-                    let cap_rect = snap_rect(local_x - 4.0, 0.0, 8.0, 6.0, scale);
-                    set_frame_cached(&self.arr_cap, &mut self.arr_cap_cache, cap_rect, &mut tx_open);
+                    let was_hidden = self.arr_line_cache.hidden != Some(false);
+                    set_hidden_cached(
+                        &self.arr_line,
+                        &mut self.arr_line_cache,
+                        false,
+                        linear,
+                        &mut tx_open,
+                    );
+                    set_hidden_cached(
+                        &self.arr_cap,
+                        &mut self.arr_cap_cache,
+                        false,
+                        linear,
+                        &mut tx_open,
+                    );
+                    let target_line_x = local_x - 0.75;
+                    let target_cap_x = local_x - 4.0;
+                    let max_step = ((bpm / 60.0)
+                        * OVERLAY_TICK_SECS
+                        * 2.5
+                        * self.layout.arr_px_per_beat as f64)
+                        .max(12.0) as f32;
+                    let prev_x = self.arr_line_cache.frame.map(|f| f.origin.x as f32);
+                    let is_jump = prev_x
+                        .is_none_or(|px| {
+                            let dx = target_line_x - px;
+                            dx < -0.5 || dx > max_step
+                        });
+                    if !is_playing
+                        || !self.was_playing
+                        || arr_geom_changed
+                        || was_hidden
+                        || is_jump
+                    {
+                        let line_rect = snap_rect(target_line_x, 0.0, 1.5, arr.h, scale);
+                        let cap_rect = snap_rect(target_cap_x, 0.0, 8.0, 6.0, scale);
+                        set_frame_snapped(
+                            &self.arr_line,
+                            &mut self.arr_line_cache,
+                            line_rect,
+                            &snap_keys_pos,
+                            stop_just_happened,
+                            linear,
+                            &mut tx_open,
+                        );
+                        set_frame_snapped(
+                            &self.arr_cap,
+                            &mut self.arr_cap_cache,
+                            cap_rect,
+                            &snap_keys_pos,
+                            stop_just_happened,
+                            linear,
+                            &mut tx_open,
+                        );
+                    } else if !from_layout {
+                        let line_rect = CGRect::new(
+                            CGPoint::new(target_line_x as f64, 0.0),
+                            CGSize::new(1.5, snap_val(arr.h, scale)),
+                        );
+                        let cap_rect = CGRect::new(
+                            CGPoint::new(target_cap_x as f64, 0.0),
+                            CGSize::new(8.0, 6.0),
+                        );
+                        set_frame_glided(
+                            &self.arr_line,
+                            &mut self.arr_line_cache,
+                            line_rect,
+                            linear,
+                            &mut tx_open,
+                        );
+                        set_frame_glided(
+                            &self.arr_cap,
+                            &mut self.arr_cap_cache,
+                            cap_rect,
+                            linear,
+                            &mut tx_open,
+                        );
+                    }
                 }
             }
+            self.last_arr_geom = arr_geom;
 
             // 2. Clip Detail Playhead (piano roll or audio clip detail)
             let det = self.layout.detail_clip;
+            let detail_geom = (
+                self.layout.detail_px_per_beat,
+                self.layout.detail_scroll_x,
+                det.h,
+                self.layout.detail_clip_start_beat,
+            );
+            let detail_geom_changed = detail_geom != self.last_detail_geom;
             if !self.layout.detail_open || det.is_empty() || self.layout.detail_px_per_beat <= 0.0 {
-                set_hidden_cached(&self.detail_clip, &mut self.detail_clip_cache, true, &mut tx_open);
+                set_hidden_cached(
+                    &self.detail_clip,
+                    &mut self.detail_clip_cache,
+                    true,
+                    linear,
+                    &mut tx_open,
+                );
             } else {
                 let clip_s = self.layout.detail_clip_start_beat;
                 let clip_e = clip_s + self.layout.detail_clip_length_beats;
@@ -716,31 +945,103 @@ mod macos {
                     let mut rel_beat = (beat - clip_s).max(0.0);
                     let loop_len = self.layout.detail_clip_loop_beats.max(0.25);
                     if self.layout.detail_wrap_loop && rel_beat > 0.0 {
-                        rel_beat = rel_beat % loop_len;
+                        rel_beat %= loop_len;
                     }
                     let local_x =
                         (rel_beat as f32 * self.layout.detail_px_per_beat) - self.layout.detail_scroll_x;
                     if local_x >= -4.0 && local_x <= det.w + 4.0 {
-                        set_hidden_cached(&self.detail_clip, &mut self.detail_clip_cache, false, &mut tx_open);
+                        let was_hidden = self.detail_clip_cache.hidden != Some(false)
+                            || self.detail_line_cache.hidden != Some(false);
+                        set_hidden_cached(
+                            &self.detail_clip,
+                            &mut self.detail_clip_cache,
+                            false,
+                            linear,
+                            &mut tx_open,
+                        );
                         let det_rect = snap_rect(det.x, det.y, det.w, det.h, scale);
-                        set_frame_cached(&self.detail_clip, &mut self.detail_clip_cache, det_rect, &mut tx_open);
-                        set_hidden_cached(&self.detail_line, &mut self.detail_line_cache, false, &mut tx_open);
-                        let line_rect = snap_rect(local_x - 0.75, 0.0, 1.5, det.h, scale);
-                        set_frame_cached(&self.detail_line, &mut self.detail_line_cache, line_rect, &mut tx_open);
+                        set_frame_cached(
+                            &self.detail_clip,
+                            &mut self.detail_clip_cache,
+                            det_rect,
+                            linear,
+                            &mut tx_open,
+                        );
+                        set_hidden_cached(
+                            &self.detail_line,
+                            &mut self.detail_line_cache,
+                            false,
+                            linear,
+                            &mut tx_open,
+                        );
+                        let target_line_x = local_x - 0.75;
+                        let max_step = ((bpm / 60.0)
+                            * OVERLAY_TICK_SECS
+                            * 2.5
+                            * self.layout.detail_px_per_beat as f64)
+                            .max(12.0) as f32;
+                        let prev_x = self.detail_line_cache.frame.map(|f| f.origin.x as f32);
+                        let is_jump = prev_x.is_none_or(|px| {
+                            let dx = target_line_x - px;
+                            dx < -0.5 || dx > max_step
+                        });
+                        if !is_playing
+                            || !self.was_playing
+                            || detail_geom_changed
+                            || was_hidden
+                            || is_jump
+                        {
+                            let line_rect = snap_rect(target_line_x, 0.0, 1.5, det.h, scale);
+                            set_frame_snapped(
+                                &self.detail_line,
+                                &mut self.detail_line_cache,
+                                line_rect,
+                                &snap_keys_pos,
+                                stop_just_happened,
+                                linear,
+                                &mut tx_open,
+                            );
+                        } else if !from_layout {
+                            let line_rect = CGRect::new(
+                                CGPoint::new(target_line_x as f64, 0.0),
+                                CGSize::new(1.5, snap_val(det.h, scale)),
+                            );
+                            set_frame_glided(
+                                &self.detail_line,
+                                &mut self.detail_line_cache,
+                                line_rect,
+                                linear,
+                                &mut tx_open,
+                            );
+                        }
                     } else {
-                        set_hidden_cached(&self.detail_clip, &mut self.detail_clip_cache, true, &mut tx_open);
+                        set_hidden_cached(
+                            &self.detail_clip,
+                            &mut self.detail_clip_cache,
+                            true,
+                            linear,
+                            &mut tx_open,
+                        );
                     }
                 } else {
-                    set_hidden_cached(&self.detail_clip, &mut self.detail_clip_cache, true, &mut tx_open);
+                    set_hidden_cached(
+                        &self.detail_clip,
+                        &mut self.detail_clip_cache,
+                        true,
+                        linear,
+                        &mut tx_open,
+                    );
                 }
             }
+            self.last_detail_geom = detail_geom;
 
-            // 3. Transport Digital Readouts (MM:SS.mmm and Bar.Beat.16th via CGImage atlas)
+            // 3. Transport Digital Readouts (MM:SS.mmm and Bar.Beat.16th via system-font CGImage atlas)
             if self.layout.time_rect.is_empty() {
                 set_hidden_cached(
                     &self.time_container,
                     &mut self.time_container_cache,
                     true,
+                    linear,
                     &mut tx_open,
                 );
             } else {
@@ -752,8 +1053,9 @@ mod macos {
                     &mut self.time_slots,
                     self.layout.time_rect,
                     &codes,
-                    &self.atlas,
+                    &self.time_atlas,
                     scale,
+                    linear,
                     &mut tx_open,
                 );
             }
@@ -763,6 +1065,7 @@ mod macos {
                     &self.bars_container,
                     &mut self.bars_container_cache,
                     true,
+                    linear,
                     &mut tx_open,
                 );
             } else {
@@ -774,8 +1077,9 @@ mod macos {
                     &mut self.bars_slots,
                     self.layout.bars_rect,
                     &codes[..used],
-                    &self.atlas,
+                    &self.bars_atlas,
                     scale,
+                    linear,
                     &mut tx_open,
                 );
             }
@@ -794,13 +1098,18 @@ mod macos {
                     &self.mixer_scroll_clip,
                     &mut self.mixer_scroll_clip_cache,
                     true,
+                    linear,
                     &mut tx_open,
                 );
+                for pair in &mut self.scroll_meter_pool {
+                    pair.bound_slot = None;
+                }
             } else {
                 set_hidden_cached(
                     &self.mixer_scroll_clip,
                     &mut self.mixer_scroll_clip_cache,
                     false,
+                    linear,
                     &mut tx_open,
                 );
                 let r = snap_rect(
@@ -814,6 +1123,7 @@ mod macos {
                     &self.mixer_scroll_clip,
                     &mut self.mixer_scroll_clip_cache,
                     r,
+                    linear,
                     &mut tx_open,
                 );
                 sync_meter_pool(
@@ -827,6 +1137,8 @@ mod macos {
                     &self.meter_cache,
                     &self.colors,
                     scale,
+                    from_layout,
+                    linear,
                     &mut tx_open,
                 );
             }
@@ -836,13 +1148,18 @@ mod macos {
                     &self.mixer_pinned_clip,
                     &mut self.mixer_pinned_clip_cache,
                     true,
+                    linear,
                     &mut tx_open,
                 );
+                for pair in &mut self.pinned_meter_pool {
+                    pair.bound_slot = None;
+                }
             } else {
                 set_hidden_cached(
                     &self.mixer_pinned_clip,
                     &mut self.mixer_pinned_clip_cache,
                     false,
+                    linear,
                     &mut tx_open,
                 );
                 let r = snap_rect(
@@ -856,6 +1173,7 @@ mod macos {
                     &self.mixer_pinned_clip,
                     &mut self.mixer_pinned_clip_cache,
                     r,
+                    linear,
                     &mut tx_open,
                 );
                 sync_meter_pool(
@@ -869,6 +1187,8 @@ mod macos {
                     &self.meter_cache,
                     &self.colors,
                     scale,
+                    from_layout,
+                    linear,
                     &mut tx_open,
                 );
             }
@@ -877,6 +1197,7 @@ mod macos {
                 CATransaction::commit();
                 self.commits.fetch_add(1, Ordering::Relaxed);
             }
+            self.was_playing = is_playing;
             self.layout_dirty = false;
 
             if !from_layout && self.layout.needs_ui_tick && (is_playing || is_recording) {
@@ -887,11 +1208,33 @@ mod macos {
         }
     }
 
+    fn install_glides(layer: &CALayer, paths: &[&str], linear: &CAMediaTimingFunction) {
+        let animations: Vec<Retained<CABasicAnimation>> = paths
+            .iter()
+            .map(|path| {
+                let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(path)));
+                anim.setDuration(OVERLAY_TICK_SECS);
+                anim.setTimingFunction(Some(linear));
+                anim
+            })
+            .collect();
+        let keys: Vec<Retained<NSString>> = paths.iter().map(|p| NSString::from_str(p)).collect();
+        let key_refs: Vec<&NSString> = keys.iter().map(|k| k.as_ref()).collect();
+        let action_refs: Vec<&ProtocolObject<dyn CAAction>> = animations
+            .iter()
+            .map(|a| ProtocolObject::from_ref(&**a))
+            .collect();
+        let actions = NSDictionary::from_slices::<NSString>(&key_refs, &action_refs);
+        layer.setActions(Some(&actions));
+    }
+
     #[inline]
-    fn begin_tx(tx_open: &mut bool) {
+    fn begin_tx(tx_open: &mut bool, linear: &CAMediaTimingFunction) {
         if !*tx_open {
             CATransaction::begin();
-            CATransaction::setDisableActions(true);
+            CATransaction::setDisableActions(false);
+            CATransaction::setAnimationDuration(OVERLAY_TICK_SECS);
+            CATransaction::setAnimationTimingFunction(Some(linear));
             *tx_open = true;
         }
     }
@@ -915,11 +1258,14 @@ mod macos {
         layer: &CALayer,
         cache: &mut CachedLayerState,
         hidden: bool,
+        linear: &CAMediaTimingFunction,
         tx_open: &mut bool,
     ) {
         if cache.hidden != Some(hidden) {
-            begin_tx(tx_open);
+            begin_tx(tx_open, linear);
+            CATransaction::setDisableActions(true);
             layer.setHidden(hidden);
+            CATransaction::setDisableActions(false);
             cache.hidden = Some(hidden);
         }
     }
@@ -929,10 +1275,55 @@ mod macos {
         layer: &CALayer,
         cache: &mut CachedLayerState,
         frame: CGRect,
+        linear: &CAMediaTimingFunction,
         tx_open: &mut bool,
     ) {
         if cache.frame != Some(frame) {
-            begin_tx(tx_open);
+            begin_tx(tx_open, linear);
+            CATransaction::setDisableActions(true);
+            layer.setFrame(frame);
+            CATransaction::setDisableActions(false);
+            cache.frame = Some(frame);
+        }
+    }
+
+    #[inline]
+    fn set_frame_snapped(
+        layer: &CALayer,
+        cache: &mut CachedLayerState,
+        frame: CGRect,
+        remove_keys: &[&NSString],
+        force_cancel: bool,
+        linear: &CAMediaTimingFunction,
+        tx_open: &mut bool,
+    ) {
+        let changed = cache.frame != Some(frame);
+        if !changed && !force_cancel {
+            return;
+        }
+        begin_tx(tx_open, linear);
+        CATransaction::setDisableActions(true);
+        for key in remove_keys {
+            layer.removeAnimationForKey(key);
+        }
+        if changed {
+            layer.setFrame(frame);
+            cache.frame = Some(frame);
+        }
+        CATransaction::setDisableActions(false);
+    }
+
+    #[inline]
+    fn set_frame_glided(
+        layer: &CALayer,
+        cache: &mut CachedLayerState,
+        frame: CGRect,
+        linear: &CAMediaTimingFunction,
+        tx_open: &mut bool,
+    ) {
+        if cache.frame != Some(frame) {
+            begin_tx(tx_open, linear);
+            CATransaction::setDisableActions(false);
             layer.setFrame(frame);
             cache.frame = Some(frame);
         }
@@ -943,12 +1334,15 @@ mod macos {
         cache: &mut CachedLayerState,
         tag: u8,
         colors: &PaletteColors,
+        linear: &CAMediaTimingFunction,
         tx_open: &mut bool,
     ) {
         if cache.color_tag != tag {
             if let Some(col) = colors.color_for_tag(tag) {
-                begin_tx(tx_open);
+                begin_tx(tx_open, linear);
+                CATransaction::setDisableActions(true);
                 layer.setBackgroundColor(Some(col));
+                CATransaction::setDisableActions(false);
                 cache.color_tag = tag;
             }
         }
@@ -987,6 +1381,7 @@ mod macos {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_digit_readout(
         container: &CALayer,
         container_cache: &mut CachedLayerState,
@@ -995,43 +1390,57 @@ mod macos {
         codes: &[u8],
         atlas: &DigitAtlas,
         scale: f64,
+        linear: &CAMediaTimingFunction,
         tx_open: &mut bool,
     ) {
-        set_hidden_cached(container, container_cache, false, tx_open);
+        set_hidden_cached(container, container_cache, false, linear, tx_open);
         let c_rect = snap_rect(rect.x, rect.y, rect.w, rect.h, scale);
-        set_frame_cached(container, container_cache, c_rect, tx_open);
+        set_frame_cached(container, container_cache, c_rect, linear, tx_open);
 
-        let slot_w = atlas.slot_w as f32;
-        let slot_h = (atlas.slot_h as f32).min(rect.h);
+        let slot_h = atlas.slot_h.min(rect.h);
         let top_y = ((rect.h - slot_h) * 0.5).max(0.0);
-        let total_w = (codes.len() as f32) * slot_w;
+        let total_w: f32 = codes
+            .iter()
+            .copied()
+            .filter(|&c| c < 12)
+            .map(|c| atlas.advances[c as usize])
+            .sum();
         let start_x = ((rect.w - total_w) * 0.5).max(0.0);
+        let mut cur_x = start_x;
 
         for (i, slot) in slots.iter_mut().enumerate() {
             let Some(&code) = codes.get(i) else {
-                set_hidden_cached(&slot.layer, &mut slot.cache, true, tx_open);
+                set_hidden_cached(&slot.layer, &mut slot.cache, true, linear, tx_open);
                 continue;
             };
             if code >= 12 {
-                set_hidden_cached(&slot.layer, &mut slot.cache, true, tx_open);
+                set_hidden_cached(&slot.layer, &mut slot.cache, true, linear, tx_open);
                 continue;
             }
-            set_hidden_cached(&slot.layer, &mut slot.cache, false, tx_open);
-            let f = snap_rect(start_x + (i as f32) * slot_w, top_y, slot_w, slot_h, scale);
-            set_frame_cached(&slot.layer, &mut slot.cache, f, tx_open);
+            let adv = atlas.advances[code as usize];
+            let rw = atlas.render_w[code as usize];
+            let slot_x = cur_x - (rw - adv) * 0.5;
+            set_hidden_cached(&slot.layer, &mut slot.cache, false, linear, tx_open);
+            let f = snap_rect(slot_x, top_y, rw, slot_h, scale);
+            cur_x += adv;
+            set_frame_cached(&slot.layer, &mut slot.cache, f, linear, tx_open);
             if slot.cache.glyph != code {
-                begin_tx(tx_open);
+                begin_tx(tx_open, linear);
+                CATransaction::setDisableActions(true);
                 if let Some(img) = atlas.get(code) {
-                    let obj: &objc2::runtime::AnyObject = unsafe { &*(img as *const CGImage as *const _) };
+                    let obj: &objc2::runtime::AnyObject =
+                        unsafe { &*(img as *const CGImage as *const _) };
                     unsafe { slot.layer.setContents(Some(obj)) };
                 } else {
                     unsafe { slot.layer.setContents(None) };
                 }
+                CATransaction::setDisableActions(false);
                 slot.cache.glyph = code;
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_meter_pool<'a>(
         clip_layer: &CALayer,
         pool: &mut Vec<MeterPairLayers>,
@@ -1040,6 +1449,8 @@ mod macos {
         meter_snapshot: &MeterSnapshot,
         colors: &PaletteColors,
         scale: f64,
+        from_layout: bool,
+        linear: &CAMediaTimingFunction,
         tx_open: &mut bool,
     ) {
         let mut idx = 0usize;
@@ -1047,9 +1458,12 @@ mod macos {
             if idx >= pool.len() {
                 let left = make_solid_layer(Some(&colors.green), true);
                 let right = make_solid_layer(Some(&colors.green), true);
+                install_glides(&left, &["position", "bounds"], linear);
+                install_glides(&right, &["position", "bounds"], linear);
                 clip_layer.addSublayer(&left);
                 clip_layer.addSublayer(&right);
                 pool.push(MeterPairLayers {
+                    bound_slot: None,
                     left,
                     left_cache: CachedLayerState {
                         hidden: Some(true),
@@ -1068,12 +1482,25 @@ mod macos {
             let pair = &mut pool[idx];
             idx += 1;
 
-            let level = lookup_meter(meter_snapshot, slot.kind, slot.id);
             let lx = slot.bounds.x - clip_rect.x;
             let ly = slot.bounds.y - clip_rect.y;
             let sw = slot.bounds.w;
             let sh = slot.bounds.h;
-            let gap = 1.0f32;
+            let local_rect = OverlayRect {
+                x: lx,
+                y: ly,
+                w: sw,
+                h: sh,
+            };
+            let key = (slot.id, slot.kind, local_rect);
+            let slot_changed = pair.bound_slot != Some(key);
+            if from_layout && !slot_changed && pair.left_cache.frame.is_some() {
+                continue;
+            }
+            pair.bound_slot = Some(key);
+
+            let level = lookup_meter(meter_snapshot, slot.kind, slot.id);
+            let gap = 1.5f32;
             let bar_w = ((sw - gap) * 0.5).max(1.0);
 
             update_single_meter_bar(
@@ -1086,6 +1513,8 @@ mod macos {
                 level.left,
                 colors,
                 scale,
+                slot_changed,
+                linear,
                 tx_open,
             );
             update_single_meter_bar(
@@ -1098,17 +1527,27 @@ mod macos {
                 level.right,
                 colors,
                 scale,
+                slot_changed,
+                linear,
                 tx_open,
             );
         }
 
         for unused in &mut pool[idx..] {
-            set_hidden_cached(&unused.left, &mut unused.left_cache, true, tx_open);
-            set_hidden_cached(&unused.right, &mut unused.right_cache, true, tx_open);
+            unused.bound_slot = None;
+            set_hidden_cached(&unused.left, &mut unused.left_cache, true, linear, tx_open);
+            set_hidden_cached(
+                &unused.right,
+                &mut unused.right_cache,
+                true,
+                linear,
+                tx_open,
+            );
         }
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn update_single_meter_bar(
         layer: &CALayer,
         cache: &mut CachedLayerState,
@@ -1119,15 +1558,27 @@ mod macos {
         level: f32,
         colors: &PaletteColors,
         scale: f64,
+        snap: bool,
+        linear: &CAMediaTimingFunction,
         tx_open: &mut bool,
     ) {
         let clamped = level.clamp(0.0, 1.0);
-        let fill_h = (clamped * total_h) as f32;
+        let fill_h = clamped * total_h;
         if fill_h < (1.0 / scale as f32) || total_h <= 0.0 {
-            set_hidden_cached(layer, cache, true, tx_open);
+            if !snap
+                && cache.hidden == Some(false)
+                && total_h > 0.0
+                && cache.frame.is_some_and(|f| f.size.height > 0.0)
+            {
+                let zero_r = snap_rect(x, y + total_h, w, 0.0, scale);
+                set_frame_glided(layer, cache, zero_r, linear, tx_open);
+            } else {
+                set_hidden_cached(layer, cache, true, linear, tx_open);
+            }
             return;
         }
-        set_hidden_cached(layer, cache, false, tx_open);
+        let was_hidden = cache.hidden != Some(false);
+        set_hidden_cached(layer, cache, false, linear, tx_open);
         let tag = if clamped > 0.95 {
             3u8
         } else if clamped > 0.72 {
@@ -1135,9 +1586,14 @@ mod macos {
         } else {
             1u8
         };
-        set_color_cached(layer, cache, tag, colors, tx_open);
+        set_color_cached(layer, cache, tag, colors, linear, tx_open);
         let r = snap_rect(x, y + (total_h - fill_h), w, fill_h, scale);
-        set_frame_cached(layer, cache, r, tx_open);
+        if snap || was_hidden {
+            let keys: [&NSString; 2] = [ns_string!("position"), ns_string!("bounds")];
+            set_frame_snapped(layer, cache, r, &keys, false, linear, tx_open);
+        } else {
+            set_frame_glided(layer, cache, r, linear, tx_open);
+        }
     }
 
     #[inline]
@@ -1230,129 +1686,154 @@ mod macos {
         len
     }
 
-    /// Render a single crisp tabular geometric glyph into a `CGImage` at display `scale`.
+    /// Pre-rasterize a single system-font glyph (`NSFont::monospacedDigitSystemFontOfSize_weight`)
+    /// via `CATextLayer` into a Retina `CGImage` bitmap.
     fn render_glyph_image(
-        code: u8,
+        ch: &str,
+        font: &CFType,
+        font_size: f64,
+        color: &CGColor,
         scale: f64,
         slot_w: f64,
         slot_h: f64,
     ) -> Option<CFRetained<CGImage>> {
+        let text = CATextLayer::layer();
+        unsafe { text.setFont(Some(font)) };
+        text.setFontSize(font_size);
+        text.setAlignmentMode(unsafe { kCAAlignmentCenter });
+        text.setForegroundColor(Some(color));
+        text.setContentsScale(scale);
+        text.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(slot_w, slot_h)));
+        let s = NSString::from_str(ch);
+        let obj: &AnyObject = s.as_ref();
+        unsafe { text.setString(Some(obj)) };
+
         let px_w = ((slot_w * scale).ceil() as usize).max(1);
         let px_h = ((slot_h * scale).ceil() as usize).max(1);
         let cs = CGColorSpace::new_device_rgb()?;
+        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
         let ctx = unsafe {
             CGBitmapContextCreate(
                 std::ptr::null_mut(),
                 px_w,
                 px_h,
                 8,
-                px_w * 4,
+                0,
                 Some(&cs),
-                CGImageAlphaInfo::PremultipliedLast.0,
+                info,
             )
         }?;
-
-        CGContext::clear_rect(Some(&ctx), CGRect::new(CGPoint::ZERO, CGSize::new(px_w as f64, px_h as f64)));
-        CGContext::set_allows_antialiasing(Some(&ctx), true);
-        CGContext::set_should_antialias(Some(&ctx), true);
         CGContext::scale_ctm(Some(&ctx), scale, scale);
-
-        // #E6EDF3
-        let r = 0xE6 as f64 / 255.0;
-        let g = 0xED as f64 / 255.0;
-        let b = 0xF3 as f64 / 255.0;
-        CGContext::set_rgb_stroke_color(Some(&ctx), r, g, b, 1.0);
-        CGContext::set_rgb_fill_color(Some(&ctx), r, g, b, 1.0);
-        CGContext::set_line_width(Some(&ctx), 1.35);
-        CGContext::set_line_cap(Some(&ctx), CGLineCap::Round);
-        CGContext::set_line_join(Some(&ctx), CGLineJoin::Round);
-
-        // Note: in `CGBitmapContext`, y=0 is bottom of image, y=slot_h is top of image.
-        let x0 = 1.4;
-        let x1 = slot_w - 1.4;
-        let xm = (x0 + x1) * 0.5;
-        let yb = 2.6;
-        let yt = slot_h - 2.6;
-        let ym = (yb + yt) * 0.5;
-
-        match code {
-            0..=9 => {
-                // Crisp 7-segment geometric vector numerals
-                let segs: u8 = match code {
-                    0 => 0b111_0111, // top, tl, tr, bl, br, bot
-                    1 => 0b010_0100, // tr, br
-                    2 => 0b110_1011, // top, tr, mid, bl, bot
-                    3 => 0b110_1101, // top, tr, mid, br, bot
-                    4 => 0b011_1100, // tl, tr, mid, br
-                    5 => 0b101_1101, // top, tl, mid, br, bot
-                    6 => 0b101_1111, // top, tl, mid, bl, br, bot
-                    7 => 0b110_0100, // top, tr, br
-                    8 => 0b111_1111,
-                    9 => 0b111_1101, // top, tl, tr, mid, br, bot
-                    _ => 0,
-                };
-                if segs & 0b100_0000 != 0 {
-                    CGContext::move_to_point(Some(&ctx), x0 + 0.3, yt);
-                    CGContext::add_line_to_point(Some(&ctx), x1 - 0.3, yt);
-                }
-                if segs & 0b010_0000 != 0 {
-                    CGContext::move_to_point(Some(&ctx), x1, yt - 0.3);
-                    CGContext::add_line_to_point(Some(&ctx), x1, ym + 0.3);
-                }
-                if segs & 0b001_0000 != 0 {
-                    CGContext::move_to_point(Some(&ctx), x0, yt - 0.3);
-                    CGContext::add_line_to_point(Some(&ctx), x0, ym + 0.3);
-                }
-                if segs & 0b000_1000 != 0 {
-                    CGContext::move_to_point(Some(&ctx), x0 + 0.3, ym);
-                    CGContext::add_line_to_point(Some(&ctx), x1 - 0.3, ym);
-                }
-                if segs & 0b000_0100 != 0 {
-                    CGContext::move_to_point(Some(&ctx), x1, ym - 0.3);
-                    CGContext::add_line_to_point(Some(&ctx), x1, yb + 0.3);
-                }
-                if segs & 0b000_0010 != 0 {
-                    CGContext::move_to_point(Some(&ctx), x0, ym - 0.3);
-                    CGContext::add_line_to_point(Some(&ctx), x0, yb + 0.3);
-                }
-                if segs & 0b000_0001 != 0 {
-                    CGContext::move_to_point(Some(&ctx), x0 + 0.3, yb);
-                    CGContext::add_line_to_point(Some(&ctx), x1 - 0.3, yb);
-                }
-                CGContext::stroke_path(Some(&ctx));
-            }
-            10 => {
-                // ':'
-                let rad = 1.05;
-                let rect_hi = CGRect::new(
-                    CGPoint::new(xm - rad, ym + 2.3 - rad),
-                    CGSize::new(rad * 2.0, rad * 2.0),
-                );
-                let rect_lo = CGRect::new(
-                    CGPoint::new(xm - rad, ym - 2.3 - rad),
-                    CGSize::new(rad * 2.0, rad * 2.0),
-                );
-                CGContext::fill_ellipse_in_rect(Some(&ctx), rect_hi);
-                CGContext::fill_ellipse_in_rect(Some(&ctx), rect_lo);
-            }
-            11 => {
-                // '.'
-                let rad = 1.05;
-                let rect = CGRect::new(
-                    CGPoint::new(xm - rad, yb + 0.2),
-                    CGSize::new(rad * 2.0, rad * 2.0),
-                );
-                CGContext::fill_ellipse_in_rect(Some(&ctx), rect);
-            }
-            _ => {}
-        }
-
+        text.renderInContext(&ctx);
         CGBitmapContextCreateImage(Some(&ctx))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn inspect_cg_image_bgra(img: &CGImage) -> (usize, usize, Vec<u8>) {
+            let w = CGImage::width(Some(img));
+            let h = CGImage::height(Some(img));
+            let mut buf = vec![0u8; w * h * 4];
+            let cs = CGColorSpace::new_device_rgb().unwrap();
+            let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+            let ctx = unsafe {
+                CGBitmapContextCreate(
+                    buf.as_mut_ptr().cast(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&cs),
+                    info,
+                )
+            }
+            .unwrap();
+            CGContext::draw_image(
+                Some(&ctx),
+                CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
+                Some(img),
+            );
+            (w, h, buf)
+        }
+
+        fn check_atlas(atlas: &DigitAtlas, expected_rgb: (u8, u8, u8), label: &str) {
+            let d0 = atlas.advances[0];
+            for code in 0..10usize {
+                assert!(
+                    (atlas.advances[code] - d0).abs() < 1e-4,
+                    "{label}: digits must have uniform advance width (got {} vs {d0})",
+                    atlas.advances[code]
+                );
+            }
+            assert!(
+                atlas.advances[10] < d0 && atlas.advances[11] < d0,
+                "{label}: ':' ({}) and '.' ({}) should be narrower than digits ({d0})",
+                atlas.advances[10],
+                atlas.advances[11]
+            );
+            for code in 0..12usize {
+                assert!(
+                    atlas.render_w[code] >= atlas.advances[code],
+                    "{label}: render_w ({}) must cover advance ({}) for code {code}",
+                    atlas.render_w[code],
+                    atlas.advances[code]
+                );
+            }
+
+            for code in 0..12u8 {
+                let img = atlas
+                    .get(code)
+                    .unwrap_or_else(|| panic!("{label}: missing CGImage for code {code}"));
+                let (w, h, buf) = inspect_cg_image_bgra(img);
+                let mut opaque_count = 0usize;
+                let mut sum_a = 0f64;
+                let mut weighted_row = 0f64;
+                let mut max_rgb_dist = 0i32;
+
+                for row in 0..h {
+                    for col in 0..w {
+                        let i = (row * w + col) * 4;
+                        let b = buf[i] as f64;
+                        let g = buf[i + 1] as f64;
+                        let r = buf[i + 2] as f64;
+                        let a = buf[i + 3] as f64;
+                        if a > 0.0 {
+                            sum_a += a;
+                            weighted_row += (row as f64) * a;
+                        }
+                        if buf[i + 3] >= 220 {
+                            opaque_count += 1;
+                            let unmul = 255.0 / a;
+                            let dr = ((r * unmul).round() as i32 - expected_rgb.0 as i32).abs();
+                            let dg = ((g * unmul).round() as i32 - expected_rgb.1 as i32).abs();
+                            let db = ((b * unmul).round() as i32 - expected_rgb.2 as i32).abs();
+                            max_rgb_dist = max_rgb_dist.max(dr).max(dg).max(db);
+                        }
+                    }
+                }
+
+                assert!(
+                    sum_a > 10.0,
+                    "{label}: code {code} rendered near-blank pixels (sum_a={sum_a})"
+                );
+                if opaque_count > 0 {
+                    assert!(
+                        max_rgb_dist <= 28,
+                        "{label}: code {code} color drifted by {max_rgb_dist} from {:?}",
+                        expected_rgb
+                    );
+                }
+                if code == 11 {
+                    let mean_row = weighted_row / sum_a;
+                    assert!(
+                        mean_row > (h as f64) * 0.55,
+                        "{label}: period '.' should sit in bottom half (mean_row={mean_row}, h={h})"
+                    );
+                }
+            }
+        }
 
         #[test]
         fn overlay_digit_formatting_and_atlas_render_cleanly() {
@@ -1364,10 +1845,27 @@ mod macos {
             let used = format_bars_codes(9.5, 4, &mut bars_codes);
             assert_eq!(&bars_codes[..used], &[3, 11, 2, 11, 3]); // 3.2.3
 
-            let atlas = DigitAtlas::new(2.0, 7.5, 15.0);
-            for code in 0..12u8 {
-                assert!(atlas.get(code).is_some(), "missing CGImage for code {code}");
-            }
+            let time_atlas =
+                DigitAtlas::new(2.0, 13.0, unsafe { NSFontWeightSemibold }, 0xE2E5EA);
+            let bars_atlas =
+                DigitAtlas::new(2.0, 12.0, unsafe { NSFontWeightMedium }, 0xE8A85A);
+
+            check_atlas(&time_atlas, (0xE2, 0xE5, 0xEA), "time_atlas");
+            check_atlas(&bars_atlas, (0xE8, 0xA8, 0x5A), "bars_atlas");
+
+            let time_w: f32 = time_codes.iter().map(|&c| time_atlas.advances[c as usize]).sum();
+            assert!(
+                time_w <= 78.0,
+                "00:00.000 width ({time_w}) must fit inside 78.0pt container"
+            );
+
+            // Check widest normal bar.beat.16th string ("999.4.4" = 5 digits + 2 dots) fits in 62pt.
+            let wide_bars = [9u8, 9, 9, 11, 4, 11, 4];
+            let bars_w: f32 = wide_bars.iter().map(|&c| bars_atlas.advances[c as usize]).sum();
+            assert!(
+                bars_w <= 62.0,
+                "999.4.4 width ({bars_w}) must fit inside 62.0pt container"
+            );
         }
     }
 }

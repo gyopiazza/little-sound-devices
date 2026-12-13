@@ -32,7 +32,7 @@ pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
     DeviceSlot, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiNoteStats,
     MidiOutputDest, MonitorMode, Project, SendLevel, SharedNotes, Track, TrackColor, TrackId,
-    TrackKind, TrackRouting, TrackTapPoint,
+    TrackKind, TrackRouting, TrackTapPoint, return_track_letter,
 };
 pub use plugin::{
     PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginParamInfo,

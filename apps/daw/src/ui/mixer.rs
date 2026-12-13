@@ -8,7 +8,7 @@ use std::sync::Arc;
 use daw_core::{
     AudioChannel, AudioInputSource, AudioOutputDest, MeterLevel, MidiChannelFilter,
     MidiInputSource, MidiOutputDest, MonitorMode, PluginDescriptor, PluginHost, Track, TrackId,
-    TrackKind, TrackTapPoint,
+    TrackKind, TrackTapPoint, return_track_letter,
 };
 use daw_host::{MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
 use daw_ui::{PeakMeter, TogglePill, format_db, track_rgb};
@@ -40,10 +40,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         .returns
         .iter()
         .enumerate()
-        .map(|(i, r)| {
-            let letter = (b'A' + (i % 26) as u8) as char;
-            (r.id, format!("{letter}"))
-        })
+        .map(|(i, r)| (r.id, return_track_letter(i)))
         .collect();
 
     let renaming_mixer = app
@@ -85,7 +82,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         track_strips.push(render_channel_strip(
             app,
             track,
-            Some(abs_idx + 1),
+            Some((abs_idx + 1).to_string()),
             selected_id,
             show_io,
             meter,
@@ -99,7 +96,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
     }
 
     let mut return_strips = Vec::with_capacity(app.project.returns.len());
-    for ret in &app.project.returns {
+    for (ret_idx, ret) in app.project.returns.iter().enumerate() {
         let meter = app.meter_for(ret.id);
         let rename_input = renaming_mixer
             .as_ref()
@@ -108,7 +105,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         return_strips.push(render_channel_strip(
             app,
             ret,
-            None,
+            Some(return_track_letter(ret_idx)),
             selected_id,
             show_io,
             meter,
@@ -341,7 +338,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
 fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
     app: &DawApp<H>,
     track: &Track,
-    track_index: Option<usize>,
+    activator_label: Option<String>,
     selected_id: TrackId,
     show_io: bool,
     meter: MeterLevel,
@@ -536,8 +533,8 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
         .when(
             !is_master && !is_return && !return_labels.is_empty(),
             |el| {
-                let mut send_els = Vec::new();
-                for (ret_id, label) in return_labels.iter().take(4) {
+                let mut send_els = Vec::with_capacity(return_labels.len());
+                for (ret_id, label) in return_labels {
                     let amt = track
                         .sends
                         .iter()
@@ -545,7 +542,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                         .map(|s| s.amount)
                         .unwrap_or(0.0);
                     send_els.push(send_h_slider(
-                        ("send", track_id.0 * 1000 + ret_id.0),
+                        ("send", (track_id.0 << 32) ^ ret_id.0),
                         label,
                         track_id,
                         *ret_id,
@@ -553,10 +550,18 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                         cx,
                     ));
                 }
+                let max_sends_h = if show_io { 72.0 } else { 124.0 };
+                let sends_overflow = (return_labels.len() as f32 * 16.0 + 6.0) > max_sends_h;
                 el.child(
                     div()
+                        .id(("mixer-sends-scroll", track_id.0))
                         .flex_none()
                         .w_full()
+                        .when(sends_overflow, |s| {
+                            s.max_h(px(max_sends_h))
+                                .overflow_y_scroll()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                        })
                         .px(px(4.0))
                         .py(px(3.0))
                         .border_b_1()
@@ -666,9 +671,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                 .justify_center()
                 .gap(px(3.0))
                 .when(!is_master, |el| {
-                    let mute_label = track_index
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| "M".to_string());
+                    let mute_label = activator_label.unwrap_or_else(|| "M".to_string());
                     el.child(
                         TogglePill::new(("mixer-mute", track_id.0), mute_label, !track.muted)
                             .active_bg(p.mute_active)
