@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use actions::{
     CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid, NewSong,
-    OpenSettings, OpenSong, PasteSelection, PasteWithoutAutomation, Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs,
+    OpenSettings, OpenSong, OptimizeTrackHeights, PasteSelection, ToggleCollapseAllTracks, PasteWithoutAutomation, Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs,
     SplitClip, StopAndRewind, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
     setup_menus_and_keybindings,
 };
@@ -118,6 +118,12 @@ fn main() {
             bind_app_action!(ToggleSnapToGrid, |app, cx| app.toggle_snap_to_grid(cx));
             bind_app_action!(NarrowGrid, |app, cx| app.narrow_grid(cx));
             bind_app_action!(WidenGrid, |app, cx| app.widen_grid(cx));
+            bind_app_action!(OptimizeTrackHeights, |app, cx| {
+                app.toggle_optimize_track_heights(cx)
+            });
+            bind_app_action!(ToggleCollapseAllTracks, |app, cx| {
+                app.toggle_collapse_all_tracks(cx)
+            });
 
             // Bring app to foreground on macOS so menus and keyboard shortcuts are active immediately.
             cx.activate(true);

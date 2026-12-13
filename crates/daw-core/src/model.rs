@@ -590,6 +590,10 @@ pub struct Track {
     pub automation: Vec<AutomationLane>,
     /// Whether the track is unfolded in the Arrangement to show its automation lanes.
     pub automation_expanded: bool,
+    /// User-resized Arrangement main-row height in logical pixels (`None` = default height).
+    pub height: Option<f32>,
+    /// Whether the track is collapsed to a thin strip in the Arrangement.
+    pub collapsed: bool,
 }
 
 impl Track {
@@ -610,7 +614,15 @@ impl Track {
             devices: Vec::new(),
             automation: Vec::new(),
             automation_expanded: false,
+            height: None,
+            collapsed: false,
         }
+    }
+
+    /// Whether the track's automation lanes are shown below it in the Arrangement.
+    #[inline]
+    pub fn automation_lanes_visible(&self) -> bool {
+        self.automation_expanded && !self.collapsed
     }
 
     /// Automation lane for `target`, if one exists on this track.

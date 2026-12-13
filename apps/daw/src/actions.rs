@@ -27,6 +27,8 @@ actions!(
         ToggleSnapToGrid,
         NarrowGrid,
         WidenGrid,
+        OptimizeTrackHeights,
+        ToggleCollapseAllTracks,
     ]
 );
 
@@ -53,6 +55,8 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("delete", DeleteSelection, Some("!Input")),
         KeyBinding::new("space", TogglePlay, Some("!Input")),
         KeyBinding::new("f9", ToggleRecord, Some("!Input")),
+        KeyBinding::new("h", OptimizeTrackHeights, Some("!Input")),
+        KeyBinding::new("alt-u", ToggleCollapseAllTracks, Some("!Input")),
     ];
 
     #[cfg(not(target_os = "macos"))]
@@ -77,6 +81,8 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("delete", DeleteSelection, Some("!Input")),
         KeyBinding::new("space", TogglePlay, Some("!Input")),
         KeyBinding::new("f9", ToggleRecord, Some("!Input")),
+        KeyBinding::new("h", OptimizeTrackHeights, Some("!Input")),
+        KeyBinding::new("alt-u", ToggleCollapseAllTracks, Some("!Input")),
     ];
 
     cx.bind_keys(bindings);
@@ -140,6 +146,9 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action("Narrow Grid", NarrowGrid),
                 MenuItem::action("Widen Grid", WidenGrid),
+                MenuItem::separator(),
+                MenuItem::action("Optimize Track Heights", OptimizeTrackHeights),
+                MenuItem::action("Collapse / Expand All Tracks", ToggleCollapseAllTracks),
             ],
         },
         Menu {

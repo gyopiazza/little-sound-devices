@@ -16,7 +16,7 @@ use daw_core::{
 };
 use daw_host::OverlayRect;
 use daw_ui::{
-    GridSelect, GridSettings, TogglePill, is_pan_mod, paint_midi_clip_preview, paint_text_cached,
+    GridSelect, GridSettings, TogglePill, is_pan_mod, is_primary_mod, paint_midi_clip_preview, paint_text_cached,
     paint_timeline_grid, paint_waveform_segment, shape_line_cached, track_rgb,
 };
 use gpui_kit::{
@@ -42,6 +42,12 @@ pub const EXPANDED_TRACK_ROW_H: f32 = 108.0;
 /// Space between the name row (18px) and the controls row (16px) inside the 58px header,
 /// placing the controls at the bottom of a collapsed row and keeping them fixed when unfolded.
 const HEADER_CONTROLS_GAP: f32 = TRACK_ROW_H - 10.0 - 18.0 - 16.0;
+/// Main row height of a collapsed track (name only, clips drawn as a thin strip).
+pub const COLLAPSED_TRACK_ROW_H: f32 = 24.0;
+/// Upper bound for a user-resized track row.
+pub const MAX_TRACK_ROW_H: f32 = 360.0;
+/// Grab height of the resize handle on a track header's bottom border.
+const TRACK_RESIZE_HANDLE_H: f32 = 5.0;
 /// Height of one automation lane below an unfolded track.
 pub const AUTOMATION_LANE_H: f32 = 64.0;
 
@@ -70,20 +76,67 @@ pub fn track_main_height(track: &Track) -> f32 {
             }
         }
         TrackKind::Audio | TrackKind::Midi => {
+            if track.collapsed {
+                return COLLAPSED_TRACK_ROW_H;
+            }
+            let h = clamp_track_row_height(track.height.unwrap_or(TRACK_ROW_H));
             if track.automation_expanded {
-                EXPANDED_TRACK_ROW_H
+                h.max(EXPANDED_TRACK_ROW_H)
             } else {
-                TRACK_ROW_H
+                h
             }
         }
     }
 }
 
+/// Clamp a user-resized (uncollapsed) Audio / MIDI row height to its allowed range.
+#[inline]
+pub fn clamp_track_row_height(h: f32) -> f32 {
+    h.clamp(TRACK_ROW_H, MAX_TRACK_ROW_H)
+}
+
+/// Resize an Audio / MIDI track's main row to `target_h`. With `allow_collapse`, a target
+/// below the midpoint between the collapsed and default heights collapses the track;
+/// otherwise it uncollapses and takes the clamped height. Returns whether anything changed.
+pub fn apply_track_row_height(track: &mut Track, target_h: f32, allow_collapse: bool) -> bool {
+    let (collapsed, height) =
+        if allow_collapse && target_h < (COLLAPSED_TRACK_ROW_H + TRACK_ROW_H) * 0.5 {
+            (true, track.height)
+        } else {
+            (false, Some(clamp_track_row_height(target_h)))
+        };
+    let changed = collapsed != track.collapsed || height != track.height;
+    track.collapsed = collapsed;
+    track.height = height;
+    changed
+}
+
+/// Uniform Audio / MIDI row height that fits every user track (uncollapsed, with their
+/// unfolded automation lanes) plus Returns and Master into `view_h`.
+pub fn optimized_track_row_height(project: &Project, view_h: f32) -> Option<f32> {
+    if project.tracks.is_empty() || view_h <= 1.0 {
+        return None;
+    }
+    let lanes_h: f32 = project
+        .tracks
+        .iter()
+        .filter(|t| t.automation_expanded)
+        .map(|t| t.automation.len() as f32 * AUTOMATION_LANE_H)
+        .sum();
+    let buses_h: f32 = project.returns.iter().map(track_total_height).sum::<f32>()
+        + track_total_height(&project.master);
+    let free_h = view_h - BUS_DIVIDER_H - buses_h - lanes_h;
+    Some(clamp_track_row_height(
+        (free_h / project.tracks.len() as f32).floor(),
+    ))
+}
+
+
 /// Total vertical space of a track: main row plus visible automation lanes.
 #[inline]
 pub fn track_total_height(track: &Track) -> f32 {
     let main = track_main_height(track);
-    if track.automation_expanded {
+    if track.automation_lanes_visible() {
         main + track.automation.len() as f32 * AUTOMATION_LANE_H
     } else {
         main
@@ -439,7 +492,7 @@ fn push_track_and_lanes(
         kind,
     });
     *y += mh;
-    if track.automation_expanded {
+    if track.automation_lanes_visible() {
         for lane_idx in 0..track.automation.len() {
             rows.push(ArrRowSpec {
                 top: *y,
@@ -656,7 +709,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     .map(|(_, input)| input);
                 let active_rec = app.recording.as_ref().and_then(|s| s.tracks.get(&track.id));
                 let choosers = track
-                    .automation_expanded
+                    .automation_lanes_visible()
                     .then(|| render_track_automation_choosers(app, track, cx));
                 let hovered_zone = app
                     .hovered_arrangement_clip
@@ -772,6 +825,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             ..
         })
     );
+    let is_resizing_track = matches!(app.drag_state, Some(DragState::ResizeTrackHeight { .. }));
     let lane_bounds_cell = app.arrangement_view.bounds.clone();
     let tracks_bounds_cell = app.arrangement_tracks_bounds.clone();
     let marquee_rect = match app.drag_state {
@@ -816,6 +870,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         .overflow_hidden()
         .when(is_panning, |el| el.cursor_grabbing())
         .when(is_scrubbing, |el| el.cursor_ew_resize())
+        .when(is_resizing_track, |el| el.cursor(CursorStyle::ResizeUpDown))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
@@ -1257,7 +1312,8 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     let track_id = track.id;
     let track_kind = track.kind;
     let row_h = track_main_height(track);
-    let expanded = track.automation_expanded;
+    let expanded = track.automation_lanes_visible();
+    let collapsed = track.collapsed;
     let has_lanes = !track.automation.is_empty();
     let is_selected = track_id == selected_id;
     let plugins_hdr = Arc::clone(plugins);
@@ -1309,6 +1365,12 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
         .border_color(rgb(p.border))
         .flex()
         .flex_row()
+        .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _w, cx| {
+            if ev.modifiers.alt && !is_primary_mod(&ev.modifiers) {
+                cx.stop_propagation();
+                this.resize_track_by_scroll(track_id, ev, cx);
+            }
+        }))
         // Left Arrangement Lane (all clips painted directly in one canvas + direct hit testing)
         .child(
             div()
@@ -1774,6 +1836,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
         .child(
             div()
                 .id(("arr-header", track_id.0))
+                .relative()
                 .flex_none()
                 .w(px(HEADER_WIDTH))
                 .h_full()
@@ -1895,12 +1958,13 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                         .h_full()
                         .bg(track_rgb(track.color)),
                 )
-                // Header body: top row (name + kind badge), bottom row (M / S + horizontal volume slider)
+                // Header body: top row (name + kind badge), bottom row (M / S + horizontal volume
+                // slider, hidden while collapsed)
                 .child(
                     div()
                         .flex_1()
                         .px(px(7.0))
-                        .py(px(5.0))
+                        .py(px(if collapsed { 3.0 } else { 5.0 }))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -1997,7 +2061,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                         }),
                                 ),
                         )
-                        .child(
+                        .when(!collapsed, |el| el.child(
                             div()
                                 .flex()
                                 .flex_row()
@@ -2085,11 +2149,30 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                     124.0,
                                     cx,
                                 )),
-                        )
+                        ))
                         // Unfolded: automation device / parameter choosers + add-lane button
                         .when_some(automation_choosers, |el, choosers| {
                             el.child(div().mt(px(8.0)).child(choosers))
                         }),
+                )
+                // Bottom-border handle: drag to resize the row (drag up past the minimum to collapse)
+                .child(
+                    div()
+                        .id(("arr-track-resize", track_id.0))
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(TRACK_RESIZE_HANDLE_H))
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.active_panel = ActivePanel::Arrangement;
+                                this.begin_track_height_drag(track_id, ev.position.y, cx);
+                            }),
+                        ),
                 ),
         )
 }
@@ -2596,10 +2679,78 @@ mod tests {
     use daw_core::{AutomationLane, AutomationTarget, MixerParam, Project};
 
     use super::{
-        AUTOMATION_LANE_H, ArrRowKind, BUS_DIVIDER_H, EXPANDED_MASTER_ROW_H,
-        EXPANDED_RETURN_ROW_H, MASTER_ROW_H, RETURN_ROW_H, TRACK_ROW_H,
+        AUTOMATION_LANE_H, ArrRowKind, BUS_DIVIDER_H, COLLAPSED_TRACK_ROW_H,
+        EXPANDED_MASTER_ROW_H, EXPANDED_RETURN_ROW_H, EXPANDED_TRACK_ROW_H, MASTER_ROW_H,
+        MAX_TRACK_ROW_H, RETURN_ROW_H, TRACK_ROW_H, apply_track_row_height,
         arrangement_natural_content_height, arrangement_track_y_range, build_arrangement_rows,
+        optimized_track_row_height, track_main_height, track_total_height,
     };
+
+    #[::core::prelude::v1::test]
+    fn track_row_height_resizes_clamps_and_collapses() {
+        let mut project = Project::new_default(48_000);
+        let track = &mut project.tracks[0];
+        assert_eq!(track_main_height(track), TRACK_ROW_H);
+
+        assert!(apply_track_row_height(track, 150.0, false));
+        assert_eq!(track_main_height(track), 150.0);
+        assert!(apply_track_row_height(track, 10_000.0, false));
+        assert_eq!(track_main_height(track), MAX_TRACK_ROW_H);
+
+        // Scrolling never collapses; it stops at the default minimum.
+        assert!(apply_track_row_height(track, 0.0, false));
+        assert_eq!(track_main_height(track), TRACK_ROW_H);
+        assert!(!track.collapsed);
+
+        // Dragging well below the minimum collapses, keeping the resized height for later.
+        track.height = Some(120.0);
+        assert!(apply_track_row_height(track, 30.0, true));
+        assert!(track.collapsed);
+        assert_eq!(track_main_height(track), COLLAPSED_TRACK_ROW_H);
+        assert!(!apply_track_row_height(track, 25.0, true));
+        assert!(apply_track_row_height(track, 90.0, true));
+        assert!(!track.collapsed);
+        assert_eq!(track_main_height(track), 90.0);
+
+        // Unfolded automation keeps room for the choosers and collapsing hides its lanes.
+        let target = AutomationTarget::Mixer(MixerParam::Volume);
+        track.automation.push(AutomationLane::new(
+            target,
+            "Volume",
+            MixerParam::Volume.value_kind(),
+            0.5,
+        ));
+        track.automation_expanded = true;
+        assert_eq!(track_main_height(track), EXPANDED_TRACK_ROW_H);
+        assert_eq!(
+            track_total_height(track),
+            EXPANDED_TRACK_ROW_H + AUTOMATION_LANE_H
+        );
+        track.collapsed = true;
+        assert_eq!(track_total_height(track), COLLAPSED_TRACK_ROW_H);
+    }
+
+    #[::core::prelude::v1::test]
+    fn optimized_track_row_height_fills_view_within_bounds() {
+        let mut project = Project::new_default(48_000);
+        let buses = project.returns.len() as f32 * RETURN_ROW_H + MASTER_ROW_H + BUS_DIVIDER_H;
+        let view_h = buses + 2.0 * 200.0;
+        let fit = optimized_track_row_height(&project, view_h).unwrap();
+        assert_eq!(fit, 200.0);
+        for t in &mut project.tracks {
+            t.height = Some(fit);
+        }
+        let (_, total, _) = build_arrangement_rows(&project, view_h);
+        assert!((total - view_h).abs() < 1e-3);
+
+        assert_eq!(optimized_track_row_height(&project, 100.0), Some(TRACK_ROW_H));
+        assert_eq!(
+            optimized_track_row_height(&project, 100_000.0),
+            Some(MAX_TRACK_ROW_H)
+        );
+        project.tracks.clear();
+        assert_eq!(optimized_track_row_height(&project, view_h), None);
+    }
 
     #[::core::prelude::v1::test]
     fn build_arrangement_rows_inserts_bus_gap_when_short_and_omits_when_overflowing() {

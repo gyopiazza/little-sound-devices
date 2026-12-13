@@ -136,8 +136,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let Some(track) = self.project.track_mut(track_id) else {
             return;
         };
-        track.automation_expanded = !track.automation_expanded;
+        track.automation_expanded = !track.automation_lanes_visible();
         let expanded = track.automation_expanded;
+        if expanded {
+            track.collapsed = false;
+        }
         self.open_automation_menu = None;
         if expanded {
             self.ensure_arrangement_track_visible(track_id, true);
@@ -317,6 +320,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.status_message = Some("This parameter already has an automation lane".into());
             if let Some(t) = self.project.track_mut(track_id) {
                 t.automation_expanded = true;
+                t.collapsed = false;
             }
             self.ensure_arrangement_track_visible(track_id, true);
             self.notify_arrangement(cx);
@@ -336,6 +340,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if self.project.add_automation_lane(track_id, lane) {
             if let Some(t) = self.project.track_mut(track_id) {
                 t.automation_expanded = true;
+                t.collapsed = false;
             }
             self.ensure_arrangement_track_visible(track_id, true);
             let focus = FocusTarget::Track { track_id };
@@ -717,7 +722,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let view_h = f32::from(tracks_b.size.height);
         let content_y = f32::from(y - tracks_b.origin.y) + self.arrangement_scroll_y();
         let track = self.project.track(track_id)?;
-        if !track.automation_expanded || track.automation.is_empty() {
+        if !track.automation_lanes_visible() || track.automation.is_empty() {
             return None;
         }
         let (top, main_h, _) = arrangement_track_y_range(&self.project, track_id, view_h)?;

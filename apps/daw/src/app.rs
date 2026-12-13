@@ -42,6 +42,7 @@ use gpui_kit::{
 
 mod automation;
 mod profile;
+mod track_height;
 
 pub use automation::{
     AutomationDevice, AutomationMenuKind, AutomationMenuState,
@@ -739,6 +740,12 @@ pub enum DragState {
         direction: f32,
         lane_h: f32,
     },
+    /// Dragging a track header's bottom border to resize its Arrangement row.
+    ResizeTrackHeight {
+        track_id: TrackId,
+        start_y: Pixels,
+        start_h: f32,
+    },
     /// Dragging the virtualized vertical scrollbar thumb in Arrangement tracks.
     ScrollArrY {
         start_y: Pixels,
@@ -1307,11 +1314,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
 
-        // Folded/unfolded automation is view state: keep it across undo/redo snapshots.
+        // Folded/unfolded automation, row height, and collapse are view state: keep them
+        // across undo/redo snapshots.
         let mut new_project = new_project;
         for track in new_project.tracks.iter_mut() {
             if let Some(cur) = self.project.tracks.iter().find(|t| t.id == track.id) {
                 track.automation_expanded = cur.automation_expanded;
+                track.height = cur.height;
+                track.collapsed = cur.collapsed;
             }
         }
         for ret in new_project.returns.iter_mut() {
@@ -7390,6 +7400,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             // Handled by `handle_automation_drag_move` above.
             DragState::AutomationPoint { .. } | DragState::AutomationCurve { .. } => {}
+            DragState::ResizeTrackHeight {
+                track_id,
+                start_y,
+                start_h,
+            } => {
+                self.drag_track_height(track_id, start_y, start_h, ev.position.y, cx);
+            }
             DragState::ScrollArrY {
                 start_y,
                 start_scroll_y,
@@ -7614,6 +7631,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
                 DragState::AutomationPoint { .. }
                 | DragState::AutomationCurve { .. }
+                | DragState::ResizeTrackHeight { .. }
                 | DragState::ScrollArrY { .. } => {
                     self.notify_arrangement(cx);
                 }
@@ -7810,6 +7828,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             | DragState::MarqueeSelectNotes { .. }
             | DragState::MarqueeSelectClips { .. }
             | DragState::AuditionPianoKey { .. }
+            | DragState::ResizeTrackHeight { .. }
             | DragState::ScrollArrY { .. }
             | DragState::ScrollMixerX { .. }
             | DragState::ScrollPianoY { .. } => (false, FocusTarget::Global),

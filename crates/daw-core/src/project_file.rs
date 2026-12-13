@@ -60,6 +60,10 @@ pub struct SavedTrack {
     pub automation: Vec<AutomationLane>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automation_expanded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +263,8 @@ impl SavedTrack {
                 .collect(),
             automation: track.automation.clone(),
             automation_expanded: track.automation_expanded,
+            height: track.height,
+            collapsed: track.collapsed,
         }
     }
 
@@ -322,6 +328,8 @@ impl SavedTrack {
             devices,
             automation: self.automation,
             automation_expanded: self.automation_expanded,
+            height: self.height,
+            collapsed: self.collapsed,
         }
     }
 }
@@ -448,6 +456,22 @@ mod tests {
         assert_eq!(t.automation_lane(target), Some(&lane));
         // Tracks without automation keep the file compact.
         assert!(!json.contains("\"automation\":[]"));
+    }
+
+    #[test]
+    fn project_file_roundtrip_preserves_track_height_and_collapse() {
+        let mut p = Project::new_default(48_000);
+        let (resized, collapsed) = (p.tracks[0].id, p.tracks[1].id);
+        p.track_mut(resized).unwrap().height = Some(132.0);
+        p.track_mut(collapsed).unwrap().collapsed = true;
+
+        let json = serde_json::to_string(&ProjectFile::from_project(&p, &HashMap::new())).unwrap();
+        let parsed: ProjectFile = serde_json::from_str(&json).unwrap();
+        let loaded = parsed.into_project(|_| Err("unused".into())).project;
+        assert_eq!(loaded.track(resized).unwrap().height, Some(132.0));
+        assert!(!loaded.track(resized).unwrap().collapsed);
+        assert_eq!(loaded.track(collapsed).unwrap().height, None);
+        assert!(loaded.track(collapsed).unwrap().collapsed);
     }
 
     #[test]
