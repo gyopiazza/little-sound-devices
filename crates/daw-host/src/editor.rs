@@ -12,7 +12,7 @@ mod imp {
 
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
+    use objc2_app_kit::{NSBackingStoreType, NSFloatingWindowLevel, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     const DEFAULT_WIDTH: u32 = 800;
@@ -76,6 +76,10 @@ mod imp {
                     false,
                 );
                 win.setReleasedWhenClosed(false);
+                // Float above the main DAW window, but hide while the app is
+                // inactive so editors never cover other applications.
+                win.setLevel(NSFloatingWindowLevel);
+                win.setHidesOnDeactivate(true);
                 win
             };
 
