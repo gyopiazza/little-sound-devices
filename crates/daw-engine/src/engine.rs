@@ -492,6 +492,11 @@ impl AudioEngine {
     pub fn sync_project(&mut self, project: &Project) {
         self.reconcile_audio_inputs(&project.tracks);
         self.send(EngineCommand::SetBpm(project.bpm));
+        self.set_loop(
+            project.loop_enabled,
+            project.loop_start_beat,
+            project.loop_end_beat(),
+        );
         let tracks = project
             .tracks
             .iter()
@@ -507,6 +512,15 @@ impl AudioEngine {
             tracks,
             returns,
             master,
+        });
+    }
+
+    /// Update the arrangement loop enable flag and beat boundaries on the audio thread.
+    pub fn set_loop(&mut self, enabled: bool, start_beat: f64, end_beat: f64) {
+        self.send(EngineCommand::SetLoop {
+            enabled,
+            start_beat,
+            end_beat,
         });
     }
 

@@ -23,6 +23,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
     let bars_beats = format_bars_beats(beats, app.project.beats_per_bar);
     let is_playing = app.transport.is_playing;
     let is_recording = app.is_recording();
+    let is_looping = app.project.loop_enabled;
     let bpm = app.project.bpm;
     let overlay_active = app.overlay_active();
     let overlay_layout = Rc::clone(&app.overlay_layout);
@@ -115,6 +116,17 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                         .height(24.0)
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.toggle_record(cx);
+                        })),
+                )
+                // Arrangement Loop toggle button (Cmd/Ctrl+L)
+                .child(
+                    TogglePill::new("btn-loop", "Loop", is_looping)
+                        .active_bg(p.accent)
+                        .inactive_bg(p.bg_surface)
+                        .width(44.0)
+                        .height(24.0)
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.toggle_loop(cx);
                         })),
                 )
                 // Separator

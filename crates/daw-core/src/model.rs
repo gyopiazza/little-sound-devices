@@ -650,6 +650,12 @@ pub struct Project {
     pub bpm: f64,
     pub beats_per_bar: u32,
     pub sample_rate: u32,
+    /// Whether arrangement transport looping is enabled.
+    pub loop_enabled: bool,
+    /// Start position of the arrangement loop region in beats (`>= 0.0`).
+    pub loop_start_beat: f64,
+    /// Length of the arrangement loop region in beats (`>= MIN_LOOP_LENGTH_BEATS`).
+    pub loop_length_beats: f64,
     /// Ordered Audio and MIDI tracks (stacked vertically in Arrangement, left-to-right in Mixer).
     pub tracks: Vec<Track>,
     /// Ordered Return tracks (anchored at bottom of Arrangement, right of Mixer before Master).
@@ -664,6 +670,8 @@ pub struct Project {
 
 impl Project {
     pub const MASTER_ID: TrackId = TrackId(1);
+    pub const MIN_LOOP_LENGTH_BEATS: f64 = 0.0625;
+    pub const DEFAULT_LOOP_LENGTH_BEATS: f64 = 16.0;
 
     pub fn new_default(sample_rate: u32) -> Self {
         let mut project = Self {
@@ -671,6 +679,9 @@ impl Project {
             bpm: 120.0,
             beats_per_bar: 4,
             sample_rate,
+            loop_enabled: false,
+            loop_start_beat: 0.0,
+            loop_length_beats: Self::DEFAULT_LOOP_LENGTH_BEATS,
             tracks: Vec::new(),
             returns: Vec::new(),
             master: Track::new(Self::MASTER_ID, "Master", TrackKind::Master, TrackColor::MASTER),
@@ -697,6 +708,41 @@ impl Project {
     #[inline]
     pub fn set_next_id(&mut self, next_id: u64) {
         self.next_id = next_id.max(2);
+    }
+
+    /// End position of the arrangement loop region in beats.
+    #[inline]
+    pub fn loop_end_beat(&self) -> f64 {
+        self.loop_start_beat + self.loop_length_beats.max(Self::MIN_LOOP_LENGTH_BEATS)
+    }
+
+    /// Update the arrangement loop region by `(start_beat, length_beats)`.
+    /// Returns `true` if either value changed.
+    pub fn set_loop_region(&mut self, start_beat: f64, length_beats: f64) -> bool {
+        if !start_beat.is_finite() || !length_beats.is_finite() {
+            return false;
+        }
+        let next_start = start_beat.max(0.0);
+        let next_len = length_beats.max(Self::MIN_LOOP_LENGTH_BEATS);
+        if (next_start - self.loop_start_beat).abs() < 1e-9
+            && (next_len - self.loop_length_beats).abs() < 1e-9
+        {
+            return false;
+        }
+        self.loop_start_beat = next_start;
+        self.loop_length_beats = next_len;
+        true
+    }
+
+    /// Update the arrangement loop region by `[start_beat, end_beat]`.
+    /// Returns `true` if either value changed.
+    pub fn set_loop_bounds(&mut self, start_beat: f64, end_beat: f64) -> bool {
+        if !start_beat.is_finite() || !end_beat.is_finite() {
+            return false;
+        }
+        let next_start = start_beat.max(0.0);
+        let next_len = (end_beat - next_start).max(Self::MIN_LOOP_LENGTH_BEATS);
+        self.set_loop_region(next_start, next_len)
     }
 
     #[inline]

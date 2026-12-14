@@ -7,7 +7,7 @@ use std::sync::Arc;
 use actions::{
     CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid, NewSong,
     OpenSettings, OpenSong, OptimizeTrackHeights, PasteSelection, ToggleCollapseAllTracks, PasteWithoutAutomation, Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs,
-    SplitClip, StopAndRewind, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
+    SplitClip, StopAndRewind, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
     setup_menus_and_keybindings,
 };
 use app::{DawApp, DawShell};
@@ -114,6 +114,7 @@ fn main() {
             bind_app_action!(RenameTrack, |app, cx| app.request_rename_selected_track(cx));
             bind_app_action!(TogglePlay, |app, cx| app.toggle_play(cx));
             bind_app_action!(ToggleRecord, |app, cx| app.toggle_record(cx));
+            bind_app_action!(ToggleLoop, |app, cx| app.toggle_loop(cx));
             bind_app_action!(StopAndRewind, |app, cx| app.stop_and_rewind(cx));
             bind_app_action!(ToggleSnapToGrid, |app, cx| app.toggle_snap_to_grid(cx));
             bind_app_action!(NarrowGrid, |app, cx| app.narrow_grid(cx));

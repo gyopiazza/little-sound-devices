@@ -24,6 +24,10 @@ pub const PROJECT_FORMAT_VERSION: u32 = 1;
 /// File extension used for DAW songs.
 pub const PROJECT_FILE_EXTENSION: &str = "daw";
 
+fn default_loop_length_beats() -> f64 {
+    Project::DEFAULT_LOOP_LENGTH_BEATS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectFile {
     pub format_version: u32,
@@ -31,6 +35,12 @@ pub struct ProjectFile {
     pub bpm: f64,
     pub beats_per_bar: u32,
     pub sample_rate: u32,
+    #[serde(default)]
+    pub loop_enabled: bool,
+    #[serde(default)]
+    pub loop_start_beat: f64,
+    #[serde(default = "default_loop_length_beats")]
+    pub loop_length_beats: f64,
     pub next_id: u64,
     pub selected_track: TrackId,
     pub selected_clip: Option<(TrackId, ClipId)>,
@@ -118,6 +128,9 @@ impl ProjectFile {
             bpm: project.bpm,
             beats_per_bar: project.beats_per_bar,
             sample_rate: project.sample_rate,
+            loop_enabled: project.loop_enabled,
+            loop_start_beat: project.loop_start_beat,
+            loop_length_beats: project.loop_length_beats,
             next_id: project.next_id_value(),
             selected_track: project.selected_track,
             selected_clip: project.selected_clip,
@@ -207,6 +220,8 @@ impl ProjectFile {
         project.bpm = self.bpm.clamp(30.0, 300.0);
         project.beats_per_bar = self.beats_per_bar.max(1);
         project.sample_rate = fallback_sr;
+        project.loop_enabled = self.loop_enabled;
+        project.set_loop_region(self.loop_start_beat, self.loop_length_beats);
         project.tracks = tracks;
         project.returns = returns;
         project.master = master;
@@ -586,6 +601,43 @@ mod tests {
         assert!(
             Arc::ptr_eq(&a1.buffer, &a2.buffer),
             "split clips loaded from disk must share one Arc<AudioBuffer>"
+        );
+    }
+
+    #[test]
+    fn project_file_roundtrips_arrangement_loop_and_defaults_legacy_files() {
+        let mut p = Project::new_default(48_000);
+        assert!(!p.loop_enabled);
+        assert!((p.loop_start_beat - 0.0).abs() < 1e-9);
+        assert!((p.loop_length_beats - Project::DEFAULT_LOOP_LENGTH_BEATS).abs() < 1e-9);
+
+        p.loop_enabled = true;
+        assert!(p.set_loop_bounds(8.0, 24.0));
+        assert!((p.loop_start_beat - 8.0).abs() < 1e-9);
+        assert!((p.loop_length_beats - 16.0).abs() < 1e-9);
+        assert!((p.loop_end_beat() - 24.0).abs() < 1e-9);
+
+        let pf = ProjectFile::from_project(&p, &HashMap::new());
+        let json = serde_json::to_string_pretty(&pf).unwrap();
+        let parsed: ProjectFile = serde_json::from_str(&json).unwrap();
+        let loaded = parsed.into_project(|_| Err("unused".into()));
+        assert!(loaded.project.loop_enabled);
+        assert!((loaded.project.loop_start_beat - 8.0).abs() < 1e-9);
+        assert!((loaded.project.loop_length_beats - 16.0).abs() < 1e-9);
+
+        // Legacy JSON missing loop_* fields must deserialize with safe defaults.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("loop_enabled");
+        obj.remove("loop_start_beat");
+        obj.remove("loop_length_beats");
+        let legacy: ProjectFile = serde_json::from_value(value).unwrap();
+        let legacy_loaded = legacy.into_project(|_| Err("unused".into()));
+        assert!(!legacy_loaded.project.loop_enabled);
+        assert!((legacy_loaded.project.loop_start_beat - 0.0).abs() < 1e-9);
+        assert!(
+            (legacy_loaded.project.loop_length_beats - Project::DEFAULT_LOOP_LENGTH_BEATS).abs()
+                < 1e-9
         );
     }
 }

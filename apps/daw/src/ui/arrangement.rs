@@ -16,8 +16,9 @@ use daw_core::{
 };
 use daw_host::OverlayRect;
 use daw_ui::{
-    GridSelect, GridSettings, TogglePill, is_pan_mod, is_primary_mod, paint_midi_clip_preview, paint_text_cached,
-    paint_timeline_grid, paint_waveform_segment, shape_line_cached, track_rgb,
+    GridSelect, GridSettings, TogglePill, is_pan_mod, is_primary_mod, paint_midi_clip_preview,
+    paint_region_marker_triangle, paint_text_cached, paint_timeline_grid, paint_waveform_segment,
+    shape_line_cached, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -131,7 +132,6 @@ pub fn optimized_track_row_height(project: &Project, view_h: f32) -> Option<f32>
     ))
 }
 
-
 /// Total vertical space of a track: main row plus visible automation lanes.
 #[inline]
 pub fn track_total_height(track: &Track) -> f32 {
@@ -143,6 +143,7 @@ pub fn track_total_height(track: &Track) -> f32 {
     }
 }
 const RULER_H: f32 = 24.0;
+const LOOP_LANE_H: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrHoverZone {
@@ -825,7 +826,18 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
             ..
         })
     );
+    let is_dragging_loop_edge = matches!(
+        app.drag_state,
+        Some(DragState::DragLoopStart { .. } | DragState::DragLoopEnd { .. })
+    );
+    let is_sliding_loop = matches!(app.drag_state, Some(DragState::DragLoopSlide { .. }));
     let is_resizing_track = matches!(app.drag_state, Some(DragState::ResizeTrackHeight { .. }));
+    let loop_enabled = app.project.loop_enabled;
+    let loop_start_beat = app.project.loop_start_beat;
+    let loop_end_beat = app.project.loop_end_beat();
+    let loop_selected = app.loop_region_selected;
+    let loop_x0 = app.arrangement_view.beat_to_local_x(loop_start_beat);
+    let loop_x1 = app.arrangement_view.beat_to_local_x(loop_end_beat);
     let lane_bounds_cell = app.arrangement_view.bounds.clone();
     let tracks_bounds_cell = app.arrangement_tracks_bounds.clone();
     let marquee_rect = match app.drag_state {
@@ -868,8 +880,10 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .when(is_panning, |el| el.cursor_grabbing())
-        .when(is_scrubbing, |el| el.cursor_ew_resize())
+        .when(is_panning || is_sliding_loop, |el| el.cursor_grabbing())
+        .when(is_scrubbing || is_dragging_loop_edge, |el| {
+            el.cursor_ew_resize()
+        })
         .when(is_resizing_track, |el| el.cursor(CursorStyle::ResizeUpDown))
         .on_mouse_down(
             MouseButton::Left,
@@ -886,7 +900,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
         }))
         // 0. Arrangement Toolbar (reusable Snap Grid selector)
         .child(render_arrangement_toolbar(grid, grid_step, bpb, cx))
-        // 1–3. Time Ruler + Virtualized Tracks + Returns & Master, overlaid with one continuous playhead line
+        // 1–3. Time Ruler + Loop Region Row + Virtualized Tracks + Returns & Master, overlaid with one continuous playhead line
         .child(
             div()
                 .relative()
@@ -920,6 +934,20 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     view_w,
                     is_scrubbing,
                     lane_bounds_cell,
+                    cx,
+                ))
+                // 1.5. Arrangement Loop Region Row (below time bar, directly above tracks)
+                .child(render_loop_region_row(
+                    bpb,
+                    px_per_beat,
+                    scroll_x,
+                    view_w,
+                    loop_enabled,
+                    loop_selected,
+                    loop_x0,
+                    loop_x1,
+                    is_dragging_loop_edge,
+                    is_sliding_loop,
                     cx,
                 ))
                 // 2. Vertically Virtualized User Tracks (Audio & MIDI) + Marquee Selection + Scrollbar
@@ -1046,6 +1074,69 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                             )
                         }),
                 )
+                // 2.5. Arrangement Loop Region vertical boundary lines across tracks
+                .when(loop_enabled || loop_selected, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(RULER_H + LOOP_LANE_H))
+                            .bottom_0()
+                            .left_0()
+                            .right(px(HEADER_WIDTH))
+                            .overflow_hidden()
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _cx| {
+                                        let ox = f32::from(bounds.origin.x);
+                                        let oy = f32::from(bounds.origin.y);
+                                        let bw = f32::from(bounds.size.width);
+                                        let bh = f32::from(bounds.size.height);
+                                        if bw <= 1.0 || bh <= 1.0 {
+                                            return;
+                                        }
+                                        let line_color = if loop_enabled {
+                                            rgba(0xE8ECF288)
+                                        } else {
+                                            rgba(0x8B949E44)
+                                        };
+                                        if loop_enabled {
+                                            let vis_l = loop_x0.clamp(0.0, bw);
+                                            let vis_r = loop_x1.clamp(vis_l, bw);
+                                            if vis_r > vis_l {
+                                                window.paint_quad(fill(
+                                                    Bounds::new(
+                                                        point(px(ox + vis_l), px(oy)),
+                                                        size(px(vis_r - vis_l), px(bh)),
+                                                    ),
+                                                    rgba(0x7CB8FF0C),
+                                                ));
+                                            }
+                                        }
+                                        if loop_x0 >= 0.0 && loop_x0 <= bw {
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(px(ox + loop_x0), px(oy)),
+                                                    size(px(1.5), px(bh)),
+                                                ),
+                                                line_color,
+                                            ));
+                                        }
+                                        if loop_x1 >= 0.0 && loop_x1 <= bw {
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(px(ox + loop_x1 - 1.5), px(oy)),
+                                                    size(px(1.5), px(bh)),
+                                                ),
+                                                line_color,
+                                            ));
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                    )
+                })
                 // 3. GPUI Playhead fallback only when native Core Animation LiveOverlay is unavailable
                 .when(!overlay_active && playhead_x >= -2.0, |el| {
                     el.child(
@@ -1106,6 +1197,272 @@ fn render_arrangement_toolbar<H: PluginHost + Send + Sync + 'static>(
                     });
                 },
             ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_loop_region_row<H: PluginHost + Send + Sync + 'static>(
+    beats_per_bar: u32,
+    px_per_beat: f32,
+    scroll_x: f32,
+    view_w: f32,
+    loop_enabled: bool,
+    loop_selected: bool,
+    loop_x0: f32,
+    loop_x1: f32,
+    is_dragging_edge: bool,
+    is_sliding: bool,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let bpb = beats_per_bar.max(1) as f32;
+    let px_per_bar = (px_per_beat * bpb).max(1.0);
+    let mut bar_step = 1usize;
+    while (bar_step as f32) * px_per_bar < 40.0 {
+        bar_step *= 2;
+    }
+    let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
+    let visible_bars = ((view_w + 160.0) / px_per_bar).ceil() as usize + bar_step;
+    let end_bar = first_bar + visible_bars;
+    let mut bar_ticks: Vec<f32> = Vec::new();
+    let mut bar = first_bar;
+    while bar <= end_bar {
+        let beat = (bar * beats_per_bar as usize) as f32;
+        bar_ticks.push(beat * px_per_beat - scroll_x);
+        bar += bar_step;
+    }
+
+    let brace_left = loop_x0.max(0.0);
+    let brace_right = loop_x1.min(view_w + 40.0);
+    let brace_w = (brace_right - brace_left).max(0.0);
+
+    div()
+        .id("arrangement-loop-row")
+        .flex_none()
+        .h(px(LOOP_LANE_H))
+        .w_full()
+        .bg(rgb(p.bg_dark))
+        .border_b_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .flex_row()
+        // Left timeline-aligned loop brace lane
+        .child(
+            div()
+                .id("arrangement-loop-lane")
+                .relative()
+                .flex_1()
+                .h_full()
+                .overflow_hidden()
+                .when(is_dragging_edge, |el| el.cursor_ew_resize())
+                .when(is_sliding, |el| el.cursor_grabbing())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            cx.stop_propagation();
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                        }
+                    }),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _cx| {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let bw = f32::from(bounds.size.width);
+                            let bh = f32::from(bounds.size.height);
+                            if bw <= 1.0 || bh <= 1.0 {
+                                return;
+                            }
+                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                let tick_color = rgb(0x252830);
+                                for &tx in &bar_ticks {
+                                    if tx > bw + 4.0 {
+                                        break;
+                                    }
+                                    if tx >= -1.0 {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(px(ox + tx), px(oy)),
+                                                size(px(1.0), px(bh)),
+                                            ),
+                                            tick_color,
+                                        ));
+                                    }
+                                }
+
+                                let vis_l = loop_x0.clamp(0.0, bw);
+                                let vis_r = loop_x1.clamp(vis_l, bw);
+                                if vis_r > vis_l {
+                                    let bar_bg = if loop_enabled {
+                                        rgb(p.bg_selected)
+                                    } else {
+                                        rgb(0x262932)
+                                    };
+                                    let border_col = if loop_selected {
+                                        rgb(0xE8ECF2)
+                                    } else if loop_enabled {
+                                        rgb(0x9AA4B4)
+                                    } else {
+                                        rgb(p.border_strong)
+                                    };
+                                    let mut q = fill(
+                                        Bounds::new(
+                                            point(px(ox + vis_l), px(oy + 1.0)),
+                                            size(px(vis_r - vis_l), px((bh - 2.0).max(2.0))),
+                                        ),
+                                        bar_bg,
+                                    );
+                                    q.border_widths = Edges::all(px(1.0));
+                                    q.border_color = border_col.into();
+                                    window.paint_quad(q);
+                                }
+
+                                let marker_color: Hsla = if loop_enabled || loop_selected {
+                                    rgb(0xE8ECF2).into()
+                                } else {
+                                    rgb(0x8B949E).into()
+                                };
+                                if loop_x0 >= -12.0 && loop_x0 <= bw + 12.0 {
+                                    paint_region_marker_triangle(
+                                        ox + loop_x0 + 1.0,
+                                        oy + 3.0,
+                                        9.0,
+                                        (bh - 6.0).max(4.0),
+                                        true,
+                                        marker_color,
+                                        window,
+                                    );
+                                }
+                                if loop_x1 >= -12.0 && loop_x1 <= bw + 12.0 {
+                                    paint_region_marker_triangle(
+                                        ox + loop_x1 - 1.0,
+                                        oy + 3.0,
+                                        9.0,
+                                        (bh - 6.0).max(4.0),
+                                        false,
+                                        marker_color,
+                                        window,
+                                    );
+                                }
+                            });
+                        },
+                    )
+                    .size_full(),
+                )
+                // Draggable loop region body (slides without changing length; double-click toggles loop)
+                .when(brace_w > 6.0, |el| {
+                    el.child(
+                        div()
+                            .id("arr-loop-region-slide")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(brace_left))
+                            .w(px(brace_w))
+                            .cursor_grab()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    if is_pan_mod(&ev.modifiers) {
+                                        this.start_pan(
+                                            ActivePanel::Arrangement,
+                                            ev.position,
+                                            true,
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    if ev.click_count >= 2 {
+                                        this.loop_region_selected = true;
+                                        this.toggle_loop(cx);
+                                        return;
+                                    }
+                                    this.start_drag_loop_region(2, ev.position.x, cx);
+                                }),
+                            ),
+                    )
+                })
+                // Draggable Start edge handle (▶)
+                .when(loop_x0 >= -18.0 && loop_x0 <= view_w + 18.0, |el| {
+                    el.child(
+                        div()
+                            .id("arr-loop-region-start")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(loop_x0 - 4.0))
+                            .w(px(14.0))
+                            .cursor_ew_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.start_drag_loop_region(0, ev.position.x, cx);
+                                }),
+                            ),
+                    )
+                })
+                // Draggable End edge handle (◀)
+                .when(loop_x1 >= -18.0 && loop_x1 <= view_w + 18.0, |el| {
+                    el.child(
+                        div()
+                            .id("arr-loop-region-end")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(loop_x1 - 10.0))
+                            .w(px(14.0))
+                            .cursor_ew_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.start_drag_loop_region(1, ev.position.x, cx);
+                                }),
+                            ),
+                    )
+                }),
+        )
+        // Right header-column cap aligned with Track Headers
+        .child(
+            div()
+                .id("arrangement-loop-header-cap")
+                .flex_none()
+                .w(px(HEADER_WIDTH))
+                .h_full()
+                .px(px(8.0))
+                .bg(rgb(p.bg_dark))
+                .border_l_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.active_panel = ActivePanel::Arrangement;
+                        this.toggle_loop(cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if loop_enabled {
+                            rgb(p.text_primary)
+                        } else {
+                            rgb(p.text_muted)
+                        })
+                        .child("LOOP"),
+                ),
         )
 }
 

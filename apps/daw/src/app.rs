@@ -715,6 +715,21 @@ pub enum DragState {
         sync_clip_length: bool,
         start_x: Pixels,
     },
+    DragLoopStart {
+        orig_start_beat: f64,
+        orig_end_beat: f64,
+        start_x: Pixels,
+    },
+    DragLoopEnd {
+        orig_start_beat: f64,
+        orig_end_beat: f64,
+        start_x: Pixels,
+    },
+    DragLoopSlide {
+        orig_start_beat: f64,
+        orig_length_beats: f64,
+        start_x: Pixels,
+    },
     /// Dragging (or just-added) automation breakpoint on an Arrangement lane.
     AutomationPoint {
         track_id: TrackId,
@@ -842,6 +857,8 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub drag_orig_clips: Vec<(TrackId, ClipId, f64)>,
     pub drag_marquee_orig_clips: BTreeSet<(TrackId, ClipId)>,
     pub time_selection: Option<TimeSelection>,
+    /// True when the Arrangement loop brace is focused/selected for keyboard editing.
+    pub loop_region_selected: bool,
     pub clipboard: Option<DawClipboard>,
     pub selected_note_indices: BTreeSet<usize>,
     pub drag_orig_notes: Vec<(usize, MidiNote)>,
@@ -1123,6 +1140,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             drag_orig_clips: Vec::new(),
             drag_marquee_orig_clips: BTreeSet::new(),
             time_selection: None,
+            loop_region_selected: false,
             clipboard: None,
             selected_note_indices: BTreeSet::new(),
             drag_orig_notes: Vec::new(),
@@ -2693,6 +2711,170 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    pub fn sync_loop_to_engine(&mut self) {
+        if let Some(ref mut eng) = self.engine {
+            eng.set_loop(
+                self.project.loop_enabled,
+                self.project.loop_start_beat,
+                self.project.loop_end_beat(),
+            );
+        }
+    }
+
+    pub fn toggle_loop(&mut self, cx: &mut Context<Self>) {
+        let before = self.project.clone();
+        let mut region_changed = false;
+        if !self.project.loop_enabled {
+            if let Some(sel) = self.time_selection {
+                let s0 = sel.anchor_beat.min(sel.head_beat);
+                let s1 = sel.anchor_beat.max(sel.head_beat);
+                if s1 > s0 + 1e-6 {
+                    region_changed = self.project.set_loop_bounds(s0, s1);
+                }
+            }
+            self.project.loop_enabled = true;
+        } else {
+            self.project.loop_enabled = false;
+        }
+        if region_changed {
+            self.record_undo(
+                "Set Loop Region",
+                before,
+                FocusTarget::Global,
+                FocusTarget::Global,
+                HashMap::new(),
+                HashMap::new(),
+            );
+        }
+        self.sync_loop_to_engine();
+        self.notify_transport(cx);
+        self.notify_arrangement(cx);
+    }
+
+    /// Begin dragging the Arrangement loop region (`mode`: 0 = start edge, 1 = end edge, 2 = slide).
+    pub fn start_drag_loop_region(&mut self, mode: u8, start_x: Pixels, cx: &mut Context<Self>) {
+        self.active_panel = ActivePanel::Arrangement;
+        self.loop_region_selected = true;
+        self.begin_drag_undo("Edit Loop Region", FocusTarget::Global);
+        let orig_start_beat = self.project.loop_start_beat;
+        let orig_length_beats = self.project.loop_length_beats.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let orig_end_beat = orig_start_beat + orig_length_beats;
+        self.drag_state = Some(match mode {
+            0 => DragState::DragLoopStart {
+                orig_start_beat,
+                orig_end_beat,
+                start_x,
+            },
+            1 => DragState::DragLoopEnd {
+                orig_start_beat,
+                orig_end_beat,
+                start_x,
+            },
+            _ => DragState::DragLoopSlide {
+                orig_start_beat,
+                orig_length_beats,
+                start_x,
+            },
+        });
+        self.notify_arrangement(cx);
+    }
+
+    /// Nudge the Arrangement loop region left (`direction < 0`) or right (`direction > 0`)
+    /// by one Arrangement grid step while preserving its length.
+    pub fn nudge_loop_region(&mut self, direction: i32, cx: &mut Context<Self>) {
+        if direction == 0 {
+            return;
+        }
+        let grid = self.arrangement_grid_step();
+        let target_start = nudge_beat_snapped(self.project.loop_start_beat, grid, direction);
+        let len = self.project.loop_length_beats.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let before = self.project.clone();
+        if self.project.set_loop_region(target_start, len) {
+            self.record_undo(
+                "Move Loop Region",
+                before,
+                FocusTarget::Global,
+                FocusTarget::Global,
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_loop_to_engine();
+            self.notify_arrangement(cx);
+        }
+    }
+
+    /// Shift the Arrangement loop region left (`direction < 0`) or right (`direction > 0`)
+    /// in steps equal to the loop region's own length.
+    pub fn shift_loop_region_by_length(&mut self, direction: i32, cx: &mut Context<Self>) {
+        if direction == 0 {
+            return;
+        }
+        let len = self.project.loop_length_beats.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let target_start = (self.project.loop_start_beat + (direction as f64) * len).max(0.0);
+        let before = self.project.clone();
+        if self.project.set_loop_region(target_start, len) {
+            self.record_undo(
+                "Move Loop Region",
+                before,
+                FocusTarget::Global,
+                FocusTarget::Global,
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_loop_to_engine();
+            self.notify_arrangement(cx);
+        }
+    }
+
+    /// Shorten (`direction < 0`) or lengthen (`direction > 0`) the Arrangement loop region
+    /// by one Arrangement grid step.
+    pub fn resize_loop_region_by_grid(&mut self, direction: i32, cx: &mut Context<Self>) {
+        if direction == 0 {
+            return;
+        }
+        let grid = self.arrangement_grid_step();
+        let cur_end = self.project.loop_end_beat();
+        let target_end = nudge_beat_snapped(cur_end, grid, direction);
+        let min_len = grid.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let next_len = (target_end - self.project.loop_start_beat).max(min_len);
+        let before = self.project.clone();
+        if self.project.set_loop_region(self.project.loop_start_beat, next_len) {
+            self.record_undo(
+                "Resize Loop Region",
+                before,
+                FocusTarget::Global,
+                FocusTarget::Global,
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_loop_to_engine();
+            self.notify_arrangement(cx);
+        }
+    }
+
+    /// Double (`double == true`) or halve (`double == false`) the Arrangement loop region length.
+    pub fn scale_loop_region_length(&mut self, double: bool, cx: &mut Context<Self>) {
+        let cur_len = self.project.loop_length_beats.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let next_len = if double {
+            (cur_len * 2.0).min(16_384.0)
+        } else {
+            (cur_len * 0.5).max(Project::MIN_LOOP_LENGTH_BEATS)
+        };
+        let before = self.project.clone();
+        if self.project.set_loop_region(self.project.loop_start_beat, next_len) {
+            self.record_undo(
+                "Resize Loop Region",
+                before,
+                FocusTarget::Global,
+                FocusTarget::Global,
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_loop_to_engine();
+            self.notify_arrangement(cx);
+        }
+    }
+
     pub fn stop_and_rewind(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         if self.recording.is_some() {
@@ -2972,6 +3154,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.active_panel = ActivePanel::Arrangement;
+        self.loop_region_selected = false;
         if additive {
             self.drag_marquee_orig_clips = self.selected_clips.clone();
         } else {
@@ -3748,6 +3931,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.track_selection_active = false;
+        self.loop_region_selected = false;
         self.project.selected_track = track_id;
         let key = (track_id, clip_id);
         if shift {
@@ -3817,6 +4001,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     ) {
         self.active_panel = panel;
         self.track_selection_active = false;
+        self.loop_region_selected = false;
         self.project.selected_track = track_id;
         let snapped_beat = match panel {
             ActivePanel::Arrangement => {
@@ -7398,6 +7583,70 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.notify_arrangement(cx);
                 }
             }
+            DragState::DragLoopStart {
+                orig_start_beat,
+                orig_end_beat,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let ppb = self.arrangement_view.px_per_beat.max(1.0);
+                let snap = self.arrangement_snap_beats();
+                let min_len = if snap > 0.0 {
+                    snap.max(Project::MIN_LOOP_LENGTH_BEATS)
+                } else {
+                    Project::MIN_LOOP_LENGTH_BEATS
+                };
+                let max_start = (orig_end_beat - min_len).max(0.0);
+                let mut new_start =
+                    (orig_start_beat + (dx as f64) / (ppb as f64)).clamp(0.0, max_start);
+                if snap > 0.0 {
+                    new_start = Self::snap_beat(new_start, snap).clamp(0.0, max_start);
+                }
+                if self.project.set_loop_bounds(new_start, orig_end_beat) {
+                    self.sync_loop_to_engine();
+                    self.notify_arrangement(cx);
+                }
+            }
+            DragState::DragLoopEnd {
+                orig_start_beat,
+                orig_end_beat,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let ppb = self.arrangement_view.px_per_beat.max(1.0);
+                let snap = self.arrangement_snap_beats();
+                let min_len = if snap > 0.0 {
+                    snap.max(Project::MIN_LOOP_LENGTH_BEATS)
+                } else {
+                    Project::MIN_LOOP_LENGTH_BEATS
+                };
+                let min_end = orig_start_beat + min_len;
+                let mut new_end = (orig_end_beat + (dx as f64) / (ppb as f64)).max(min_end);
+                if snap > 0.0 {
+                    new_end = Self::snap_beat(new_end, snap).max(min_end);
+                }
+                if self.project.set_loop_bounds(orig_start_beat, new_end) {
+                    self.sync_loop_to_engine();
+                    self.notify_arrangement(cx);
+                }
+            }
+            DragState::DragLoopSlide {
+                orig_start_beat,
+                orig_length_beats,
+                start_x,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let ppb = self.arrangement_view.px_per_beat.max(1.0);
+                let snap = self.arrangement_snap_beats();
+                let mut new_start = (orig_start_beat + (dx as f64) / (ppb as f64)).max(0.0);
+                if snap > 0.0 {
+                    new_start = Self::snap_beat(new_start, snap).max(0.0);
+                }
+                if self.project.set_loop_region(new_start, orig_length_beats) {
+                    self.sync_loop_to_engine();
+                    self.notify_arrangement(cx);
+                }
+            }
             // Handled by `handle_automation_drag_move` above.
             DragState::AutomationPoint { .. } | DragState::AutomationCurve { .. } => {}
             DragState::ResizeTrackHeight {
@@ -7635,6 +7884,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 | DragState::ScrollArrY { .. } => {
                     self.notify_arrangement(cx);
                 }
+                DragState::DragLoopStart { .. }
+                | DragState::DragLoopEnd { .. }
+                | DragState::DragLoopSlide { .. } => {
+                    self.sync_loop_to_engine();
+                    self.notify_arrangement(cx);
+                }
                 DragState::ScrollMixerX { .. } => {
                     self.notify_mixer(cx);
                 }
@@ -7688,6 +7943,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             DragState::Bpm { .. } => (
                 (before.bpm - self.project.bpm).abs() > 1e-4,
+                FocusTarget::Global,
+            ),
+            DragState::DragLoopStart { .. }
+            | DragState::DragLoopEnd { .. }
+            | DragState::DragLoopSlide { .. } => (
+                (before.loop_start_beat - self.project.loop_start_beat).abs() > 1e-6
+                    || (before.loop_length_beats - self.project.loop_length_beats).abs() > 1e-6,
                 FocusTarget::Global,
             ),
             DragState::MoveClip {
@@ -7985,6 +8247,9 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                             this.close_settings(cx);
                         } else if this.time_selection.is_some() {
                             this.clear_time_selection(cx);
+                        } else if this.loop_region_selected {
+                            this.loop_region_selected = false;
+                            this.notify_arrangement(cx);
                         }
                     }
                     "+" | "="
@@ -8009,18 +8274,28 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none()
                             && this.open_routing_menu.is_none()
-                            && !ev.keystroke.modifiers.platform
-                            && !ev.keystroke.modifiers.control
                             && !ev.keystroke.modifiers.alt =>
                     {
                         let dir = if ev.keystroke.key == "left" { -1 } else { 1 };
+                        let primary = is_primary_mod(&ev.keystroke.modifiers);
                         match this.active_panel {
                             ActivePanel::Arrangement => {
-                                this.nudge_selected_clips(dir, cx);
+                                if primary {
+                                    this.resize_loop_region_by_grid(dir, cx);
+                                } else if this.loop_region_selected {
+                                    this.nudge_loop_region(dir, cx);
+                                } else if !this.selected_clips.is_empty()
+                                    || this.project.selected_clip.is_some()
+                                {
+                                    this.nudge_selected_clips(dir, cx);
+                                } else if this.project.loop_enabled {
+                                    this.nudge_loop_region(dir, cx);
+                                }
                             }
-                            ActivePanel::ClipDetail => {
+                            ActivePanel::ClipDetail if !primary => {
                                 this.nudge_selected_midi_notes(dir, 0, cx);
                             }
+                            _ => {}
                         }
                     }
                     "up" | "down"
@@ -8029,14 +8304,26 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none()
                             && this.open_routing_menu.is_none()
-                            && !ev.keystroke.modifiers.platform
-                            && !ev.keystroke.modifiers.control
-                            && !ev.keystroke.modifiers.alt
-                            && this.active_panel == ActivePanel::ClipDetail =>
+                            && !ev.keystroke.modifiers.alt =>
                     {
-                        let mag = if ev.keystroke.modifiers.shift { 12 } else { 1 };
-                        let delta_pitch = if ev.keystroke.key == "up" { mag } else { -mag };
-                        this.nudge_selected_midi_notes(0, delta_pitch, cx);
+                        let primary = is_primary_mod(&ev.keystroke.modifiers);
+                        match this.active_panel {
+                            ActivePanel::Arrangement => {
+                                if primary {
+                                    this.scale_loop_region_length(ev.keystroke.key == "up", cx);
+                                } else if this.loop_region_selected || this.project.loop_enabled {
+                                    let dir = if ev.keystroke.key == "up" { -1 } else { 1 };
+                                    this.shift_loop_region_by_length(dir, cx);
+                                }
+                            }
+                            ActivePanel::ClipDetail if !primary => {
+                                let mag = if ev.keystroke.modifiers.shift { 12 } else { 1 };
+                                let delta_pitch =
+                                    if ev.keystroke.key == "up" { mag } else { -mag };
+                                this.nudge_selected_midi_notes(0, delta_pitch, cx);
+                            }
+                            _ => {}
+                        }
                     }
                     _ => {}
                 }
@@ -8211,6 +8498,10 @@ mod tests {
                     cx.on_action(move |_: &DeleteSelection, cx| {
                         let _ = weak.update(cx, |app, cx| app.delete_selection(cx));
                     });
+                    let weak_loop = app_entity.downgrade();
+                    cx.on_action(move |_: &crate::actions::ToggleLoop, cx| {
+                        let _ = weak_loop.update(cx, |app, cx| app.toggle_loop(cx));
+                    });
                     cx.new(|_| DawShell { app: app_entity })
                 })
             })
@@ -8344,6 +8635,121 @@ mod tests {
             a.time_selection = Some(TimeSelection::point(extra_tid, 2.0));
             a.delete_selection(cx);
             assert!(a.project.track(extra_tid).is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn loop_region_keyboard_shortcuts_and_toggle_work(cx: &mut TestAppContext) {
+        let (handle, app) = open_test_daw(cx);
+
+        // Set fixed 1-beat grid and initial loop region [4.0, 8.0] (length 4.0).
+        app.update(cx, |a, cx| {
+            a.arrangement_grid = daw_ui::GridSettings {
+                mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+                snap: true,
+            };
+            a.project.set_loop_region(4.0, 4.0);
+            a.loop_region_selected = true;
+            a.active_panel = ActivePanel::Arrangement;
+            a.notify_arrangement(cx);
+        });
+
+        #[cfg(target_os = "macos")]
+        let toggle_key = "cmd-l";
+        #[cfg(not(target_os = "macos"))]
+        let toggle_key = "ctrl-l";
+        #[cfg(target_os = "macos")]
+        let mod_prefix = "cmd-";
+        #[cfg(not(target_os = "macos"))]
+        let mod_prefix = "ctrl-";
+
+        // 1. Cmd/Ctrl+L toggles loop on and off.
+        cx.update_window(handle, |_, window, cx| {
+            window.press(toggle_key, cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!(a.project.loop_enabled);
+        });
+
+        // 2. Right / Left arrow nudges loop region by current grid (1 beat).
+        cx.update_window(handle, |_, window, cx| {
+            window.press("right", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!((a.project.loop_start_beat - 5.0).abs() < 1e-6);
+            assert!((a.project.loop_length_beats - 4.0).abs() < 1e-6);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.press("left", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!((a.project.loop_start_beat - 4.0).abs() < 1e-6);
+        });
+
+        // 3. Down / Up arrow shifts loop region right / left by its length (4 beats).
+        cx.update_window(handle, |_, window, cx| {
+            window.press("down", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!((a.project.loop_start_beat - 8.0).abs() < 1e-6);
+            assert!((a.project.loop_length_beats - 4.0).abs() < 1e-6);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.press("up", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!((a.project.loop_start_beat - 4.0).abs() < 1e-6);
+        });
+
+        // 4. Cmd/Ctrl + Right / Left lengthens / shortens loop by grid (1 beat).
+        let mod_right = format!("{mod_prefix}right");
+        let mod_left = format!("{mod_prefix}left");
+        cx.update_window(handle, |_, window, cx| {
+            window.press(&mod_right, cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!((a.project.loop_start_beat - 4.0).abs() < 1e-6);
+            assert!((a.project.loop_length_beats - 5.0).abs() < 1e-6);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.press(&mod_left, cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!((a.project.loop_length_beats - 4.0).abs() < 1e-6);
+        });
+
+        // 5. Cmd/Ctrl + Up / Down doubles / halves loop length.
+        let mod_up = format!("{mod_prefix}up");
+        let mod_down = format!("{mod_prefix}down");
+        cx.update_window(handle, |_, window, cx| {
+            window.press(&mod_up, cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!((a.project.loop_length_beats - 8.0).abs() < 1e-6);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.press(&mod_down, cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!((a.project.loop_length_beats - 4.0).abs() < 1e-6);
+        });
+
+        // 6. Cmd/Ctrl+L toggles loop off.
+        cx.update_window(handle, |_, window, cx| {
+            window.press(toggle_key, cx);
+        })
+        .unwrap();
+        app.read_with(cx, |a, _| {
+            assert!(!a.project.loop_enabled);
         });
     }
 }

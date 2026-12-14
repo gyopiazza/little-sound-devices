@@ -23,6 +23,7 @@ actions!(
         RenameTrack,
         TogglePlay,
         ToggleRecord,
+        ToggleLoop,
         StopAndRewind,
         ToggleSnapToGrid,
         NarrowGrid,
@@ -55,6 +56,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("delete", DeleteSelection, Some("!Input")),
         KeyBinding::new("space", TogglePlay, Some("!Input")),
         KeyBinding::new("f9", ToggleRecord, Some("!Input")),
+        KeyBinding::new("cmd-l", ToggleLoop, Some("!Input")),
         KeyBinding::new("h", OptimizeTrackHeights, Some("!Input")),
         KeyBinding::new("alt-u", ToggleCollapseAllTracks, Some("!Input")),
     ];
@@ -81,6 +83,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("delete", DeleteSelection, Some("!Input")),
         KeyBinding::new("space", TogglePlay, Some("!Input")),
         KeyBinding::new("f9", ToggleRecord, Some("!Input")),
+        KeyBinding::new("ctrl-l", ToggleLoop, Some("!Input")),
         KeyBinding::new("h", OptimizeTrackHeights, Some("!Input")),
         KeyBinding::new("alt-u", ToggleCollapseAllTracks, Some("!Input")),
     ];
@@ -157,6 +160,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
             items: vec![
                 MenuItem::action("Play / Pause", TogglePlay),
                 MenuItem::action("Record", ToggleRecord),
+                MenuItem::action("Loop", ToggleLoop),
                 MenuItem::action("Stop & Rewind", StopAndRewind),
             ],
         },

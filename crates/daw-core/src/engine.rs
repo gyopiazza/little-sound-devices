@@ -65,6 +65,11 @@ pub enum EngineCommand {
     SetRecording(bool),
     SeekSamples(u64),
     SetBpm(f64),
+    SetLoop {
+        enabled: bool,
+        start_beat: f64,
+        end_beat: f64,
+    },
     /// Replace track/return/master layout & clips (built on UI thread, swapped on RT thread;
     /// old buffers are pushed back to the drop queue so the RT thread never deallocates).
     SyncTracks {

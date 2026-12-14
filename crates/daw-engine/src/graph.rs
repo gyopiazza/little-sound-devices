@@ -713,6 +713,9 @@ pub struct AudioGraph {
     is_playing: bool,
     is_recording: bool,
     sample_position: u64,
+    loop_enabled: bool,
+    loop_start_beat: f64,
+    loop_end_beat: f64,
 
     tracks: Vec<TrackNode>,
     returns: Vec<TrackNode>,
@@ -808,6 +811,9 @@ impl AudioGraph {
             is_playing: false,
             is_recording: false,
             sample_position: 0,
+            loop_enabled: false,
+            loop_start_beat: 0.0,
+            loop_end_beat: Project::DEFAULT_LOOP_LENGTH_BEATS,
             tracks: Vec::with_capacity(MAX_TRACKS),
             returns: Vec::with_capacity(MAX_RETURNS),
             master: TrackNode::new(master_state),
@@ -1208,6 +1214,19 @@ impl AudioGraph {
                         self.bpm = bpm.clamp(20.0, 999.0);
                     }
                 }
+                EngineCommand::SetLoop {
+                    enabled,
+                    start_beat,
+                    end_beat,
+                } => {
+                    self.loop_enabled = enabled;
+                    if start_beat.is_finite() && end_beat.is_finite() {
+                        let start = start_beat.max(0.0);
+                        let end = end_beat.max(start);
+                        self.loop_start_beat = start;
+                        self.loop_end_beat = end;
+                    }
+                }
                 EngineCommand::SyncTracks {
                     tracks,
                     returns,
@@ -1424,12 +1443,45 @@ impl AudioGraph {
         let total_frames = out_interleaved.len() / channels;
         let mut frame_offset = 0;
 
+        let loop_bounds = if self.is_playing
+            && self.loop_enabled
+            && self.loop_end_beat > self.loop_start_beat
+        {
+            let sr = self.sample_rate as f64;
+            let start = beats_to_samples(self.loop_start_beat, sr, self.bpm);
+            let end = beats_to_samples(self.loop_end_beat, sr, self.bpm);
+            (end > start).then_some((start, end))
+        } else {
+            None
+        };
+
         while frame_offset < total_frames {
-            let frames = (total_frames - frame_offset).min(self.max_block_size);
+            let mut frames = (total_frames - frame_offset).min(self.max_block_size);
+            let mut wrap_to_loop_start: Option<u64> = None;
+
+            if let Some((loop_start, loop_end)) = loop_bounds {
+                if self.sample_position == loop_end {
+                    self.sample_position = loop_start;
+                    self.mark_all_midi_notes_off();
+                }
+                if self.sample_position < loop_end {
+                    let to_end = (loop_end - self.sample_position) as usize;
+                    if to_end <= frames {
+                        frames = to_end;
+                        wrap_to_loop_start = Some(loop_start);
+                    }
+                }
+            }
+
             let slice_start = frame_offset * channels;
             let slice_end = (frame_offset + frames) * channels;
             self.process_chunk(&mut out_interleaved[slice_start..slice_end], frames, channels);
             frame_offset += frames;
+
+            if let Some(loop_start) = wrap_to_loop_start {
+                self.sample_position = loop_start;
+                self.mark_all_midi_notes_off();
+            }
         }
 
         self.transport.store(
@@ -4526,5 +4578,97 @@ mod tests {
         graph.process_block(&mut out, 2);
         assert!(graph.master.auto_volume.is_none());
         assert!(graph.master.auto_pan.is_none());
+    }
+
+    #[test]
+    fn arrangement_loop_wraps_sample_accurately_mid_block() {
+        // 48 kHz, 120 BPM => 24,000 samples/beat.
+        // Loop region: [0.01, 0.02] beats => [240, 480] samples (240-sample loop).
+        let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::new(32);
+        let (drop_tx, _drop_rx) = rtrb::RingBuffer::new(32);
+        let (meter_tx, _meter_rx) = create_meter_triple_buffer();
+        let transport = Arc::new(SharedTransport::new(48_000, 120.0));
+        let mut graph = AudioGraph::new(48_000, 512, cmd_rx, drop_tx, meter_tx, transport.clone());
+
+        // Audio clip from beat 0.0 to 1.0 whose sample value encodes its timeline sample index % 1000.
+        let mut ramp = Vec::with_capacity(48_000);
+        for i in 0..48_000 {
+            ramp.push(((i % 1000) as f32) * 0.001);
+        }
+        let buf = Arc::new(AudioBuffer::from_stereo(48_000, ramp.clone(), ramp));
+        let track = TrackRuntimeState {
+            id: TrackId(10),
+            kind: TrackKind::Audio,
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            soloed: false,
+            armed: false,
+            routing: TrackRouting::default_for(TrackKind::Audio),
+            audio_in_slot: None,
+            midi_in_port: None,
+            midi_out_port: None,
+            clips: vec![Clip {
+                id: ClipId(1),
+                name: "Ramp".into(),
+                start_beat: 0.0,
+                length_beats: 1.0,
+                loop_length_beats: 1.0,
+                color: TrackColor::PALETTE[0],
+                kind: ClipKind::Audio(AudioClip {
+                    buffer: buf,
+                    file_name: "ramp.wav".into(),
+                    source_path: None,
+                    offset_secs: 0.0,
+                }),
+            }],
+            sends: Vec::new(),
+            automation: Vec::new(),
+        };
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![track],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::SetLoop {
+                enabled: true,
+                start_beat: 0.01,
+                end_beat: 0.02,
+            })
+            .unwrap();
+        // Start at sample 300 (inside [240, 480]) and process 256 frames:
+        // 180 frames [300..480) + wrap to 240 + 76 frames [240..316) => ends at sample 316.
+        cmd_tx.push(EngineCommand::SeekSamples(300)).unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let mut out = vec![0.0f32; 256 * 2];
+        graph.process_block(&mut out, 2);
+
+        assert_eq!(transport.snapshot().sample_position, 316);
+        // Frame 179 should be sample 479 (0.479), frame 180 should wrap to sample 240 (0.240).
+        assert!(
+            (out[179 * 2] - 0.479).abs() < 1e-3,
+            "expected pre-wrap sample 0.479, got {}",
+            out[179 * 2]
+        );
+        assert!(
+            (out[180 * 2] - 0.240).abs() < 1e-3,
+            "expected post-wrap sample 0.240, got {}",
+            out[180 * 2]
+        );
+
+        // Disabling loop lets playback advance past loop_end without wrapping.
+        cmd_tx
+            .push(EngineCommand::SetLoop {
+                enabled: false,
+                start_beat: 0.01,
+                end_beat: 0.02,
+            })
+            .unwrap();
+        graph.process_block(&mut out, 2);
+        assert_eq!(transport.snapshot().sample_position, 316 + 256);
     }
 }
