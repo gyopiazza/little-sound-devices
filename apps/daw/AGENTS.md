@@ -19,6 +19,13 @@ Run from the workspace root:
 - macOS `proc_pidinfo` CPU, memory, and frame profiler (idle/playback/interactions): `python3 scripts/profile-daw.py --bin target/release/daw --song <song.daw> [--mode idle|playing] [--force-display] [--window-size WxH] [--bench-interaction scroll_arr|zoom_arr|drag_clip|scroll_mixer|piano_roll] [--bench-steps N] [--sample SECS]`
 - Synthetic 64-track / 512-clip stress-song generator (`/tmp/daw-mega-stress/`): `python3 scripts/gen-stress-song.py`
 
+## Driving the App (Agent Rules)
+
+When launching, automating, or profiling the DAW desktop app:
+
+- **Do not take OS focus**: Never activate or foreground the DAW window (or send OS-level focus-stealing events), so the user's concurrent keyboard/mouse actions on the computer are neither disrupted nor inadvertently captured by the app.
+- **Do not emit audible sound while keeping full processing active**: Keep all tracks, routing, plugins, and DSP actively processing as normal, but avoid sending audible signal to the user's speakers/headphones (e.g., silence only the final hardware output / run with silent or offline output rather than muting tracks in a way that prunes DSP) so the user isn't hit with sudden loud noises while listening to something else.
+
 ## Crate Architecture & Boundaries
 
 The DAW spans five workspace crates with strict unidirectional boundaries:
