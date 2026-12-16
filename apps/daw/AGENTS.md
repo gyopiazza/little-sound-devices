@@ -2,6 +2,10 @@
 
 The DAW is a desktop digital audio workstation in the `little-sound-devices` workspace, built with `gpui-kit` (`gpui-fast`), a lock-free CPAL/midir audio engine, and cross-format VST3/CLAP/AudioUnit hosting. Workspace-wide conventions and performance standards live in [../../AGENTS.md](../../AGENTS.md).
 
+## Domain Vocabulary
+
+Canonical DAW terminology lives in [GLOSSARY.md](GLOSSARY.md) (mapped from [../../GLOSSARY-MAP.md](../../GLOSSARY-MAP.md)). Read it to stay consistent with established names in code and UI, and use the `/domain-modeling` skill whenever introducing new domain concepts or modifying existing terminology in the DAW crates.
+
 ## Commands
 
 Run from the workspace root:
