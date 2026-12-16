@@ -36,23 +36,30 @@ thread_local! {
     static RUN_SCRATCH: RefCell<Vec<NoteRun>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Fold start-sorted notes of one loop iteration (`[0, loop_len)`) into per-pitch runs,
-/// merging same-pitch notes separated by less than `merge_gap_beats`. Output is grouped
-/// by pitch (ascending) and start-sorted within each pitch.
+/// Fold start-sorted notes of one loop iteration (`[offset_beats, offset_beats + loop_len)`)
+/// into per-pitch runs (loop-relative beats in `[0, loop_len)`), merging same-pitch notes
+/// separated by less than `merge_gap_beats`. Output is grouped by pitch (ascending) and
+/// start-sorted within each pitch.
 pub(crate) fn build_loop_runs(
     sorted: &[MidiNote],
+    offset_beats: f64,
     loop_len: f64,
     merge_gap_beats: f64,
     out: &mut Vec<NoteRun>,
 ) {
     out.clear();
+    let region_start = offset_beats.max(0.0);
+    let region_end = region_start + loop_len;
+    let start_idx = sorted.partition_point(|n| n.start_beat < region_start);
     let mut open: [Option<(f64, f64)>; 128] = [None; 128];
-    for note in sorted {
-        if note.start_beat >= loop_len {
+    for note in &sorted[start_idx..] {
+        if note.start_beat >= region_end {
             break;
         }
-        let s = note.start_beat.max(0.0);
-        let e = (note.start_beat + note.duration_beats).min(loop_len).max(s);
+        let s = (note.start_beat - region_start).max(0.0);
+        let e = (note.start_beat + note.duration_beats - region_start)
+            .min(loop_len)
+            .max(s);
         let p = (note.pitch & 0x7F) as usize;
         match &mut open[p] {
             Some((_, oe)) if s <= *oe + merge_gap_beats => {
@@ -88,6 +95,7 @@ pub(crate) fn build_loop_runs(
 #[allow(clippy::too_many_arguments)]
 pub fn paint_midi_clip_preview(
     notes: &SharedNotes,
+    offset_beats: f64,
     clip_bounds: Bounds<Pixels>,
     clip_start_beat: f64,
     clip_length_beats: f64,
@@ -137,7 +145,7 @@ pub fn paint_midi_clip_preview(
     };
     let beat_to_x = |beat: f64| -> f32 { clip_ox + ((beat - clip_start_beat) as f32) * px_per_beat };
 
-    let loop_len = loop_length_beats.max(0.25);
+    let loop_len = loop_length_beats.max(0.0625);
     let loop_px = (loop_len as f32) * px_per_beat;
     let merge_gap_beats = (MERGE_GAP_PX / px_per_beat) as f64;
     let first_iter = ((draw_start - clip_start_beat).max(0.0) / loop_len).floor() as u64;
@@ -145,7 +153,7 @@ pub fn paint_midi_clip_preview(
 
     RUN_SCRATCH.with(|scratch| {
         let mut runs = scratch.borrow_mut();
-        build_loop_runs(&stats.sorted, loop_len, merge_gap_beats, &mut runs);
+        build_loop_runs(&stats.sorted, offset_beats, loop_len, merge_gap_beats, &mut runs);
         if runs.is_empty() {
             return;
         }
@@ -251,7 +259,7 @@ mod tests {
             note(67, 4.0, 1.0),  // outside loop -> ignored
         ];
         let mut runs = Vec::new();
-        build_loop_runs(&sorted, 4.0, 0.01, &mut runs);
+        build_loop_runs(&sorted, 0.0, 4.0, 0.01, &mut runs);
         assert_eq!(
             runs,
             vec![
@@ -264,14 +272,33 @@ mod tests {
     }
 
     #[test]
+    fn loop_runs_respect_region_offset_beats() {
+        let sorted = vec![
+            note(60, 0.0, 0.5),  // before region -> excluded
+            note(62, 2.0, 0.5),  // at region start -> 0.0..0.5
+            note(64, 3.5, 2.0),  // clipped to region end (4.0) -> 1.5..2.0
+            note(67, 4.0, 1.0),  // after region -> excluded
+        ];
+        let mut runs = Vec::new();
+        build_loop_runs(&sorted, 2.0, 2.0, 0.01, &mut runs);
+        assert_eq!(
+            runs,
+            vec![
+                NoteRun { pitch: 62, start: 0.0, end: 0.5 },
+                NoteRun { pitch: 64, start: 1.5, end: 2.0 },
+            ]
+        );
+    }
+
+    #[test]
     fn loop_runs_merge_sub_pixel_gaps_only() {
         let sorted = vec![note(60, 0.0, 1.0), note(60, 1.05, 1.0)];
         let mut runs = Vec::new();
         // 0.05-beat gap: merged at coarse zoom (gap threshold 0.1 beat) ...
-        build_loop_runs(&sorted, 8.0, 0.1, &mut runs);
+        build_loop_runs(&sorted, 0.0, 8.0, 0.1, &mut runs);
         assert_eq!(runs.len(), 1);
         // ... but kept distinct when zoomed in (gap threshold 0.01 beat).
-        build_loop_runs(&sorted, 8.0, 0.01, &mut runs);
+        build_loop_runs(&sorted, 0.0, 8.0, 0.01, &mut runs);
         assert_eq!(runs.len(), 2);
     }
 }

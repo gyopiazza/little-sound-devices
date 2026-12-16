@@ -180,7 +180,10 @@ pub enum PaintClipKind {
         buffer: Arc<AudioBuffer>,
         offset_secs: f64,
     },
-    Midi(SharedNotes),
+    Midi {
+        notes: SharedNotes,
+        offset_beats: f64,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,7 +214,10 @@ pub fn collect_visible_paint_clips(
                 buffer: Arc::clone(&audio.buffer),
                 offset_secs: audio.offset_secs,
             },
-            ClipKind::Midi(midi) => PaintClipKind::Midi(midi.notes.clone()),
+            ClipKind::Midi(midi) => PaintClipKind::Midi {
+                notes: midi.notes.clone(),
+                offset_beats: midi.offset_beats,
+            },
         };
         let name = if include_names && clip_w > 18.0 {
             clip.name.clone().into()
@@ -375,7 +381,10 @@ pub fn paint_track_clips_in_canvas(
                         );
                     }
                 }
-                PaintClipKind::Midi(notes) => {
+                PaintClipKind::Midi {
+                    notes,
+                    offset_beats,
+                } => {
                     let clip_end = clip.start_beat + clip.length_beats;
                     let vis_s = lane_vis_start_beat.max(clip.start_beat);
                     let vis_e = lane_vis_end_beat.min(clip_end);
@@ -386,6 +395,7 @@ pub fn paint_track_clips_in_canvas(
                         );
                         paint_midi_clip_preview(
                             notes,
+                            *offset_beats,
                             midi_bounds,
                             clip.start_beat,
                             clip.length_beats,
@@ -1945,12 +1955,12 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                             start_beat,
                                         },
                                     );
-                                    let orig_offset_secs = this
+                                    let orig_offset = this
                                         .project
                                         .clip(track_id, clip_id)
                                         .and_then(|c| match &c.kind {
                                             ClipKind::Audio(a) => Some(a.offset_secs),
-                                            _ => None,
+                                            ClipKind::Midi(m) => Some(m.offset_beats),
                                         })
                                         .unwrap_or(0.0);
                                     this.drag_state = Some(DragState::ResizeClipLeft {
@@ -1958,7 +1968,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                         clip_id,
                                         orig_start_beat: start_beat,
                                         orig_length_beats: length_beats,
-                                        orig_offset_secs,
+                                        orig_offset,
                                         orig_loop_length_beats: loop_beats,
                                         start_x: ev.position.x,
                                     });

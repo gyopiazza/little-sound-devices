@@ -2660,7 +2660,9 @@ fn collect_midi_events(
         let max_dur = stats.max_duration_beats.max(0.0);
 
         let clip_end_beat = clip.start_beat + clip.length_beats;
-        let loop_len = clip.loop_length_beats.max(0.25);
+        let loop_len = clip.loop_length_beats.max(0.0625);
+        let region_start = midi_clip.offset_beats.max(0.0);
+        let region_end = region_start + loop_len;
         let block_start_beat = samples_to_beats(block_start, sr_f64, bpm);
         let block_end_beat = samples_to_beats(block_end, sr_f64, bpm);
 
@@ -2676,15 +2678,16 @@ fn collect_midi_events(
             }
             let iter_end_beat = (iter_start_beat + loop_len).min(clip_end_beat);
 
-            let rel_lo = (block_start_beat - iter_start_beat - max_dur - 1e-6).max(0.0);
-            let rel_hi = (block_end_beat - iter_start_beat + 1e-6).min(loop_len);
+            let rel_lo =
+                (region_start + block_start_beat - iter_start_beat - max_dur - 1e-6).max(region_start);
+            let rel_hi = (region_start + block_end_beat - iter_start_beat + 1e-6).min(region_end);
             let start_idx = sorted.partition_point(|n| n.start_beat < rel_lo);
 
             for note in &sorted[start_idx..] {
-                if note.start_beat >= loop_len || note.start_beat > rel_hi {
+                if note.start_beat >= region_end || note.start_beat > rel_hi {
                     break;
                 }
-                let note_start_beat = iter_start_beat + note.start_beat;
+                let note_start_beat = iter_start_beat + (note.start_beat - region_start);
                 if note_start_beat >= iter_end_beat {
                     continue;
                 }
@@ -3248,15 +3251,12 @@ mod tests {
             length_beats: 4.0,
             loop_length_beats: 4.0,
             color: TrackColor::PALETTE[1],
-            kind: ClipKind::Midi(MidiClip {
-                notes: vec![MidiNote {
-                    pitch: 69, // A4 = 440Hz
-                    velocity: 127,
-                    start_beat: 0.0,
-                    duration_beats: 2.0,
-                }]
-                .into(),
-            }),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 69, // A4 = 440Hz
+                velocity: 127,
+                start_beat: 0.0,
+                duration_beats: 2.0,
+            }])),
         };
 
         let tracks = vec![
@@ -3434,15 +3434,12 @@ mod tests {
             length_beats: 0.5,
             loop_length_beats: 0.25,
             color: TrackColor::PALETTE[1],
-            kind: ClipKind::Midi(MidiClip {
-                notes: vec![MidiNote {
-                    pitch: 69,
-                    velocity: 100,
-                    start_beat: 0.0,
-                    duration_beats: 0.125,
-                }]
-                .into(),
-            }),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 69,
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 0.125,
+            }])),
         };
 
         cmd_tx
@@ -3933,15 +3930,12 @@ mod tests {
             length_beats: 4.0,
             loop_length_beats: 4.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Midi(MidiClip {
-                notes: vec![MidiNote {
-                    pitch: 60,
-                    velocity: 100,
-                    start_beat: 0.0,
-                    duration_beats: 2.0,
-                }]
-                .into(),
-            }),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 60,
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 2.0,
+            }])),
         });
 
         cmd_tx
@@ -4006,15 +4000,12 @@ mod tests {
             length_beats: 4.0,
             loop_length_beats: 4.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Midi(MidiClip {
-                notes: vec![MidiNote {
-                    pitch: 60,
-                    velocity: 100,
-                    start_beat: 0.0,
-                    duration_beats: 4.0,
-                }]
-                .into(),
-            }),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 60,
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 4.0,
+            }])),
         });
 
         cmd_tx
@@ -4412,9 +4403,7 @@ mod tests {
                 length_beats: 32.0,
                 loop_length_beats: 8.0,
                 color: TrackColor::PALETTE[0],
-                kind: ClipKind::Midi(MidiClip {
-                    notes: daw_core::SharedNotes::from(notes),
-                }),
+                kind: ClipKind::Midi(MidiClip::new(notes)),
             }],
             ..simple_track(TrackId(1), TrackKind::Midi)
         });
@@ -4775,5 +4764,60 @@ mod tests {
         assert!(out[99 * 2].abs() > 0.1);
         assert!(out[100 * 2].abs() < 1e-6);
         assert!(out[255 * 2].abs() < 1e-6);
+    }
+
+    #[test]
+    fn midi_clip_region_offset_plays_only_active_region_and_loops_cleanly() {
+        let sr = 48_000.0;
+        let bpm = 120.0; // 0.5s = 24_000 samples per beat
+        let mut midi = MidiClip::new(vec![
+            MidiNote {
+                pitch: 60, // before region [2.0, 4.0) -> must not play
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 0.5,
+            },
+            MidiNote {
+                pitch: 64, // at region start (2.0) -> plays at beat 0.0 and beat 2.0 (loop)
+                velocity: 100,
+                start_beat: 2.0,
+                duration_beats: 0.5,
+            },
+            MidiNote {
+                pitch: 67, // at region end (4.0) -> must not play
+                velocity: 100,
+                start_beat: 4.0,
+                duration_beats: 0.5,
+            },
+        ]);
+        midi.offset_beats = 2.0;
+
+        let track_state = TrackRuntimeState {
+            clips: vec![Clip {
+                id: ClipId(1),
+                name: "Region".into(),
+                start_beat: 0.0,
+                length_beats: 4.0, // 2 loops of 2.0 beats
+                loop_length_beats: 2.0,
+                color: TrackColor::PALETTE[0],
+                kind: ClipKind::Midi(midi),
+            }],
+            ..simple_track(TrackId(1), TrackKind::Midi)
+        };
+        let mut rt = TrackNode::new(track_state);
+        let mut events = Vec::with_capacity(64);
+
+        // Collect across all 4 beats (96_000 samples).
+        let spb = 24_000u64;
+        collect_midi_events(&mut rt, &mut events, 0, spb * 4, sr, bpm);
+
+        let note_ons: Vec<(u32, u8)> = events
+            .iter()
+            .filter_map(|e| match e.kind {
+                MidiEventKind::NoteOn { note, .. } => Some((e.sample_offset, note)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(note_ons, vec![(0, 64), ((spb * 2) as u32, 64)]);
     }
 }

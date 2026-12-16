@@ -701,7 +701,8 @@ pub enum DragState {
         clip_id: ClipId,
         orig_start_beat: f64,
         orig_length_beats: f64,
-        orig_offset_secs: f64,
+        /// `offset_secs` for Audio clips, `offset_beats` for MIDI clips.
+        orig_offset: f64,
         orig_loop_length_beats: f64,
         start_x: Pixels,
     },
@@ -767,27 +768,30 @@ pub enum DragState {
         track_id: TrackId,
         active_pitch: u8,
     },
-    DragAudioRegionStart {
+    DragClipRegionStart {
         track_id: TrackId,
         clip_id: ClipId,
-        orig_offset_secs: f64,
-        orig_end_secs: f64,
+        /// Seconds for Audio clips, beats for MIDI clips.
+        orig_start: f64,
+        orig_end: f64,
         sync_clip_length: bool,
         start_x: Pixels,
     },
-    DragAudioRegionEnd {
+    DragClipRegionEnd {
         track_id: TrackId,
         clip_id: ClipId,
-        orig_offset_secs: f64,
-        orig_end_secs: f64,
+        /// Seconds for Audio clips, beats for MIDI clips.
+        orig_start: f64,
+        orig_end: f64,
         sync_clip_length: bool,
         start_x: Pixels,
     },
-    DragAudioRegionSlide {
+    DragClipRegionSlide {
         track_id: TrackId,
         clip_id: ClipId,
-        orig_offset_secs: f64,
-        region_dur_secs: f64,
+        /// Seconds for Audio clips, beats for MIDI clips.
+        orig_start: f64,
+        region_dur: f64,
         sync_clip_length: bool,
         start_x: Pixels,
     },
@@ -2682,9 +2686,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     format!("{track_name} Rec"),
                     start_beat,
                     clip_len,
-                    ClipKind::Midi(MidiClip {
-                        notes: notes.into(),
-                    }),
+                    ClipKind::Midi(MidiClip::new(notes)),
                 )?;
                 Some((track_id, clip_id, start_beat))
             }
@@ -3909,27 +3911,32 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if current_beat >= clip.start_beat && current_beat <= clip.start_beat + clip.length_beats {
             let rel_beat = current_beat - clip.start_beat;
             let px_per_beat = self.detail_view.px_per_beat;
+            let loop_beats = clip.loop_length_beats.max(1e-4);
+            let in_loop = if clip.length_beats > loop_beats + 1e-4 {
+                rel_beat % loop_beats
+            } else {
+                rel_beat
+            };
             let (content_x, total_content_w) = match &clip.kind {
                 ClipKind::Audio(audio) => {
                     let bpm = self.project.bpm.max(1.0);
                     let buf_dur_beats = audio.buffer.duration_secs() * bpm / 60.0;
                     let region_start = (audio.offset_secs * bpm / 60.0).clamp(0.0, buf_dur_beats);
-                    let loop_beats = clip.loop_length_beats.max(1e-4);
-                    let in_loop = if clip.length_beats > loop_beats + 1e-4 {
-                        rel_beat % loop_beats
-                    } else {
-                        rel_beat
-                    };
                     let buf_beat = (region_start + in_loop).clamp(0.0, buf_dur_beats);
                     (
                         (buf_beat as f32) * px_per_beat,
                         (buf_dur_beats as f32) * px_per_beat,
                     )
                 }
-                ClipKind::Midi(_) => (
-                    (rel_beat as f32) * px_per_beat,
-                    (clip.length_beats as f32) * px_per_beat,
-                ),
+                ClipKind::Midi(midi) => {
+                    let region_start = midi.offset_beats.max(0.0);
+                    let content_beat = region_start + in_loop;
+                    let total_beats = (region_start + loop_beats).max(clip.length_beats);
+                    (
+                        (content_beat as f32) * px_per_beat,
+                        (total_beats as f32) * px_per_beat,
+                    )
+                }
             };
             self.detail_view.follow_x(content_x, total_content_w)
         } else {
@@ -3966,7 +3973,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let bpm = self.project.bpm.max(1.0);
                 ((audio.buffer.duration_secs() * bpm / 60.0) as f32) * ppb
             }
-            ClipKind::Midi(_) => (clip.length_beats as f32) * ppb,
+            ClipKind::Midi(midi) => {
+                let total_beats =
+                    (midi.offset_beats.max(0.0) + clip.loop_length_beats).max(clip.length_beats);
+                (total_beats as f32) * ppb
+            }
         };
         total_w > view_w + 1.0
     }
@@ -4044,15 +4055,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.detail_view.scroll_x = target.min((total_w - view_w).max(0.0));
                 }
             }
-            ClipKind::Midi(_) => {
-                self.detail_view.scroll_x = 0.0;
+            ClipKind::Midi(midi) => {
+                let region_start = midi.offset_beats.max(0.0);
+                let ppb = self.detail_view.px_per_beat.max(1.0);
+                self.detail_view.scroll_x = if region_start > 0.0 {
+                    ((region_start as f32) * ppb - 32.0).max(0.0)
+                } else {
+                    0.0
+                };
                 self.center_piano_roll_on_clip(track_id, clip_id);
             }
         }
     }
 
-    /// Begin dragging the audio clip's active region start marker, end marker, or region brace.
-    pub fn start_drag_audio_region(
+    /// Begin dragging an audio or MIDI clip's active Clip Region start marker, end marker, or brace.
+    pub fn start_drag_clip_region(
         &mut self,
         track_id: TrackId,
         clip_id: ClipId,
@@ -4065,17 +4082,23 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let Some(clip) = self.project.clip(track_id, clip_id) else {
             return;
         };
-        let ClipKind::Audio(audio) = &clip.kind else {
-            return;
+        let (orig_start, orig_end, region_dur) = match &clip.kind {
+            ClipKind::Audio(audio) => {
+                let buf_dur = audio.buffer.duration_secs();
+                if buf_dur <= 0.0 {
+                    return;
+                }
+                let start = audio.offset_secs.clamp(0.0, buf_dur);
+                let dur = (clip.loop_length_beats * 60.0 / bpm).clamp(0.0, buf_dur - start);
+                let end = (start + dur).clamp(start, buf_dur);
+                (start, end, dur)
+            }
+            ClipKind::Midi(midi) => {
+                let start = midi.offset_beats.max(0.0);
+                let dur = clip.loop_length_beats.max(0.0625);
+                (start, start + dur, dur)
+            }
         };
-        let buf_dur = audio.buffer.duration_secs();
-        if buf_dur <= 0.0 {
-            return;
-        }
-        let orig_offset_secs = audio.offset_secs.clamp(0.0, buf_dur);
-        let region_dur_secs =
-            (clip.loop_length_beats * 60.0 / bpm).clamp(0.0, buf_dur - orig_offset_secs);
-        let orig_end_secs = (orig_offset_secs + region_dur_secs).clamp(orig_offset_secs, buf_dur);
         let sync_clip_length = (clip.length_beats - clip.loop_length_beats).abs() < 1e-2;
         let start_beat = clip.start_beat;
 
@@ -4093,27 +4116,27 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             },
         );
         self.drag_state = Some(match mode {
-            0 => DragState::DragAudioRegionStart {
+            0 => DragState::DragClipRegionStart {
                 track_id,
                 clip_id,
-                orig_offset_secs,
-                orig_end_secs,
+                orig_start,
+                orig_end,
                 sync_clip_length,
                 start_x,
             },
-            1 => DragState::DragAudioRegionEnd {
+            1 => DragState::DragClipRegionEnd {
                 track_id,
                 clip_id,
-                orig_offset_secs,
-                orig_end_secs,
+                orig_start,
+                orig_end,
                 sync_clip_length,
                 start_x,
             },
-            _ => DragState::DragAudioRegionSlide {
+            _ => DragState::DragClipRegionSlide {
                 track_id,
                 clip_id,
-                orig_offset_secs,
-                region_dur_secs,
+                orig_start,
+                region_dur,
                 sync_clip_length,
                 start_x,
             },
@@ -4166,26 +4189,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             return Some((note.start_beat + note.duration_beats * 0.5) as f32);
                         }
                     }
-                    if let ClipKind::Audio(audio) = &clip.kind {
-                        let region_start = audio.offset_secs * bpm / 60.0;
-                        if playhead_beat >= clip.start_beat
-                            && playhead_beat <= clip.start_beat + clip.length_beats
-                        {
-                            let rel = playhead_beat - clip.start_beat;
-                            let loop_b = clip.loop_length_beats.max(1e-4);
-                            let in_loop = if clip.length_beats > loop_b + 1e-4 {
-                                rel % loop_b
-                            } else {
-                                rel
-                            };
-                            return Some((region_start + in_loop) as f32);
-                        }
-                        return None;
-                    }
+                    let region_start = match &clip.kind {
+                        ClipKind::Audio(audio) => audio.offset_secs * bpm / 60.0,
+                        ClipKind::Midi(midi) => midi.offset_beats.max(0.0),
+                    };
                     if playhead_beat >= clip.start_beat
                         && playhead_beat <= clip.start_beat + clip.length_beats
                     {
-                        Some((playhead_beat - clip.start_beat) as f32)
+                        let rel = playhead_beat - clip.start_beat;
+                        let loop_b = clip.loop_length_beats.max(1e-4);
+                        let in_loop = if clip.length_beats > loop_b + 1e-4 {
+                            rel % loop_b
+                        } else {
+                            rel
+                        };
+                        Some((region_start + in_loop) as f32)
                     } else {
                         None
                     }
@@ -7127,9 +7145,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             "MIDI Clip (4 Bars)",
             start_beat,
             16.0,
-            ClipKind::Midi(MidiClip {
-                        notes: notes.into(),
-                    }),
+            ClipKind::Midi(MidiClip::new(notes)),
         ) {
             self.center_piano_roll_on_clip(track_id, cid);
             self.record_undo(
@@ -8067,7 +8083,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 orig_start_beat,
                 orig_length_beats,
-                orig_offset_secs,
+                orig_offset,
                 orig_loop_length_beats,
                 start_x,
             } => {
@@ -8079,20 +8095,20 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let max_start = (orig_end - min_len).max(0.0);
                 let mut new_start =
                     snap_to_grid(orig_start_beat + delta_beats, snap).clamp(0.0, max_start);
-                let is_unlooped_audio = (orig_length_beats - orig_loop_length_beats).abs() < 1e-2
-                    && self
-                        .project
-                        .clip(track_id, clip_id)
-                        .is_some_and(|c| matches!(c.kind, ClipKind::Audio(_)));
-                if is_unlooped_audio {
+                let is_unlooped = (orig_length_beats - orig_loop_length_beats).abs() < 1e-2;
+                let clip_is_audio = self
+                    .project
+                    .clip(track_id, clip_id)
+                    .map(|c| matches!(c.kind, ClipKind::Audio(_)));
+                if is_unlooped && clip_is_audio == Some(true) {
                     let bpm = self.project.bpm.max(1.0);
                     let secs_per_beat = 60.0 / bpm;
                     // Clamp left uncrop so we never move before buffer time 0.0.
-                    let min_start = (orig_start_beat - orig_offset_secs / secs_per_beat).max(0.0);
+                    let min_start = (orig_start_beat - orig_offset / secs_per_beat).max(0.0);
                     new_start = new_start.clamp(min_start, max_start);
                     let applied_delta = new_start - orig_start_beat;
                     let new_offset_secs =
-                        (orig_offset_secs + applied_delta * secs_per_beat).max(0.0);
+                        (orig_offset + applied_delta * secs_per_beat).max(0.0);
                     let new_len = (orig_end - new_start).max(min_len);
                     let new_end_secs = new_offset_secs + new_len * secs_per_beat;
                     if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
@@ -8103,6 +8119,28 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         clip_id,
                         new_offset_secs,
                         new_end_secs,
+                        true,
+                    ) {
+                        self.sync_time_selection_to_selected_clips_silent();
+                        self.notify_arrangement(cx);
+                        self.notify_clip_detail(cx);
+                    }
+                } else if is_unlooped && clip_is_audio == Some(false) {
+                    // Clamp left uncrop so we never move before MIDI beat 0.0.
+                    let min_start = (orig_start_beat - orig_offset).max(0.0);
+                    new_start = new_start.clamp(min_start, max_start);
+                    let applied_delta = new_start - orig_start_beat;
+                    let new_offset_beats = (orig_offset + applied_delta).max(0.0);
+                    let new_len = (orig_end - new_start).max(min_len);
+                    let new_end_beats = new_offset_beats + new_len;
+                    if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
+                        clip.start_beat = new_start;
+                    }
+                    if self.project.set_midi_clip_region(
+                        track_id,
+                        clip_id,
+                        new_offset_beats,
+                        new_end_beats,
                         true,
                     ) {
                         self.sync_time_selection_to_selected_clips_silent();
@@ -8533,99 +8571,165 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.notify_clip_detail(cx);
                 }
             }
-            DragState::DragAudioRegionStart {
+            DragState::DragClipRegionStart {
                 track_id,
                 clip_id,
-                orig_offset_secs,
-                orig_end_secs,
+                orig_start,
+                orig_end,
                 sync_clip_length,
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let bpm = self.project.bpm.max(1.0);
                 let ppb = self.detail_view.px_per_beat.max(1.0);
-                let px_per_sec = (ppb as f64) * bpm / 60.0;
-                let mut new_start_secs = (orig_offset_secs + (dx as f64) / px_per_sec).max(0.0);
-                if self.detail_snap_beats() > 0.0 {
-                    let beat = new_start_secs * bpm / 60.0;
-                    new_start_secs = Self::snap_beat(beat, self.detail_snap_beats()) * 60.0 / bpm;
-                }
-                if self.project.set_audio_clip_region(
-                    track_id,
-                    clip_id,
-                    new_start_secs,
-                    orig_end_secs,
-                    sync_clip_length,
-                ) {
+                let is_audio = self
+                    .project
+                    .clip(track_id, clip_id)
+                    .is_some_and(|c| matches!(c.kind, ClipKind::Audio(_)));
+                let changed = if is_audio {
+                    let bpm = self.project.bpm.max(1.0);
+                    let px_per_sec = (ppb as f64) * bpm / 60.0;
+                    let mut new_start_secs = (orig_start + (dx as f64) / px_per_sec).max(0.0);
+                    if self.detail_snap_beats() > 0.0 {
+                        let beat = new_start_secs * bpm / 60.0;
+                        new_start_secs =
+                            Self::snap_beat(beat, self.detail_snap_beats()) * 60.0 / bpm;
+                    }
+                    self.project.set_audio_clip_region(
+                        track_id,
+                        clip_id,
+                        new_start_secs,
+                        orig_end,
+                        sync_clip_length,
+                    )
+                } else {
+                    let snap = self.detail_snap_beats();
+                    let min_len = min_length(snap);
+                    let max_start = (orig_end - min_len).max(0.0);
+                    let mut new_start_beats =
+                        (orig_start + (dx as f64) / (ppb as f64)).clamp(0.0, max_start);
+                    if snap > 0.0 {
+                        new_start_beats = Self::snap_beat(new_start_beats, snap).clamp(0.0, max_start);
+                    }
+                    self.project.set_midi_clip_region(
+                        track_id,
+                        clip_id,
+                        new_start_beats,
+                        orig_end,
+                        sync_clip_length,
+                    )
+                };
+                if changed {
                     self.notify_clip_detail(cx);
                     self.notify_arrangement(cx);
                 }
             }
-            DragState::DragAudioRegionEnd {
+            DragState::DragClipRegionEnd {
                 track_id,
                 clip_id,
-                orig_offset_secs,
-                orig_end_secs,
+                orig_start,
+                orig_end,
                 sync_clip_length,
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let bpm = self.project.bpm.max(1.0);
                 let ppb = self.detail_view.px_per_beat.max(1.0);
-                let px_per_sec = (ppb as f64) * bpm / 60.0;
-                let mut new_end_secs =
-                    (orig_end_secs + (dx as f64) / px_per_sec).max(orig_offset_secs);
-                if self.detail_snap_beats() > 0.0 {
-                    let beat = new_end_secs * bpm / 60.0;
-                    new_end_secs = Self::snap_beat(beat, self.detail_snap_beats()) * 60.0 / bpm;
-                }
-                if self.project.set_audio_clip_region(
-                    track_id,
-                    clip_id,
-                    orig_offset_secs,
-                    new_end_secs,
-                    sync_clip_length,
-                ) {
+                let is_audio = self
+                    .project
+                    .clip(track_id, clip_id)
+                    .is_some_and(|c| matches!(c.kind, ClipKind::Audio(_)));
+                let changed = if is_audio {
+                    let bpm = self.project.bpm.max(1.0);
+                    let px_per_sec = (ppb as f64) * bpm / 60.0;
+                    let mut new_end_secs =
+                        (orig_end + (dx as f64) / px_per_sec).max(orig_start);
+                    if self.detail_snap_beats() > 0.0 {
+                        let beat = new_end_secs * bpm / 60.0;
+                        new_end_secs =
+                            Self::snap_beat(beat, self.detail_snap_beats()) * 60.0 / bpm;
+                    }
+                    self.project.set_audio_clip_region(
+                        track_id,
+                        clip_id,
+                        orig_start,
+                        new_end_secs,
+                        sync_clip_length,
+                    )
+                } else {
+                    let snap = self.detail_snap_beats();
+                    let min_len = min_length(snap);
+                    let mut new_end_beats =
+                        (orig_end + (dx as f64) / (ppb as f64)).max(orig_start + min_len);
+                    if snap > 0.0 {
+                        new_end_beats =
+                            Self::snap_beat(new_end_beats, snap).max(orig_start + min_len);
+                    }
+                    self.project.set_midi_clip_region(
+                        track_id,
+                        clip_id,
+                        orig_start,
+                        new_end_beats,
+                        sync_clip_length,
+                    )
+                };
+                if changed {
                     self.notify_clip_detail(cx);
                     self.notify_arrangement(cx);
                 }
             }
-            DragState::DragAudioRegionSlide {
+            DragState::DragClipRegionSlide {
                 track_id,
                 clip_id,
-                orig_offset_secs,
-                region_dur_secs,
+                orig_start,
+                region_dur,
                 sync_clip_length,
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let bpm = self.project.bpm.max(1.0);
                 let ppb = self.detail_view.px_per_beat.max(1.0);
-                let px_per_sec = (ppb as f64) * bpm / 60.0;
-                let buf_dur = self
+                let audio_buf_dur = self
                     .project
                     .clip(track_id, clip_id)
                     .and_then(|c| match &c.kind {
                         ClipKind::Audio(a) => Some(a.buffer.duration_secs()),
-                        _ => None,
-                    })
-                    .unwrap_or(0.0);
-                let max_start = (buf_dur - region_dur_secs).max(0.0);
-                let mut new_start_secs =
-                    (orig_offset_secs + (dx as f64) / px_per_sec).clamp(0.0, max_start);
-                if self.detail_snap_beats() > 0.0 {
-                    let beat = new_start_secs * bpm / 60.0;
-                    new_start_secs = (Self::snap_beat(beat, self.detail_snap_beats()) * 60.0 / bpm)
-                        .clamp(0.0, max_start);
-                }
-                let new_end_secs = (new_start_secs + region_dur_secs).min(buf_dur);
-                if self.project.set_audio_clip_region(
-                    track_id,
-                    clip_id,
-                    new_start_secs,
-                    new_end_secs,
-                    sync_clip_length,
-                ) {
+                        ClipKind::Midi(_) => None,
+                    });
+                let changed = if let Some(buf_dur) = audio_buf_dur {
+                    let bpm = self.project.bpm.max(1.0);
+                    let px_per_sec = (ppb as f64) * bpm / 60.0;
+                    let max_start = (buf_dur - region_dur).max(0.0);
+                    let mut new_start_secs =
+                        (orig_start + (dx as f64) / px_per_sec).clamp(0.0, max_start);
+                    if self.detail_snap_beats() > 0.0 {
+                        let beat = new_start_secs * bpm / 60.0;
+                        new_start_secs = (Self::snap_beat(beat, self.detail_snap_beats()) * 60.0
+                            / bpm)
+                            .clamp(0.0, max_start);
+                    }
+                    let new_end_secs = (new_start_secs + region_dur).min(buf_dur);
+                    self.project.set_audio_clip_region(
+                        track_id,
+                        clip_id,
+                        new_start_secs,
+                        new_end_secs,
+                        sync_clip_length,
+                    )
+                } else {
+                    let snap = self.detail_snap_beats();
+                    let mut new_start_beats =
+                        (orig_start + (dx as f64) / (ppb as f64)).max(0.0);
+                    if snap > 0.0 {
+                        new_start_beats = Self::snap_beat(new_start_beats, snap).max(0.0);
+                    }
+                    let new_end_beats = new_start_beats + region_dur;
+                    self.project.set_midi_clip_region(
+                        track_id,
+                        clip_id,
+                        new_start_beats,
+                        new_end_beats,
+                        sync_clip_length,
+                    )
+                };
+                if changed {
                     self.notify_clip_detail(cx);
                     self.notify_arrangement(cx);
                 }
@@ -8804,13 +8908,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     (lx / self.detail_view.px_per_beat.max(1.0)) as f64,
                     self.detail_snap_beats(),
                 );
-                let clip_start = self
+                let clip_origin = self
                     .project
                     .clip(track_id, clip_id)
-                    .map(|c| c.start_beat)
+                    .map(|c| match &c.kind {
+                        ClipKind::Midi(m) => c.start_beat - m.offset_beats.max(0.0),
+                        ClipKind::Audio(_) => c.start_beat,
+                    })
                     .unwrap_or(0.0);
-                self.time_selection = Some(TimeSelection::point(track_id, clip_start + rel_beat));
-                self.set_insert_marker_beat(clip_start + rel_beat, cx);
+                let arr_beat = (clip_origin + rel_beat).max(0.0);
+                self.time_selection = Some(TimeSelection::point(track_id, arr_beat));
+                self.set_insert_marker_beat(arr_beat, cx);
             }
 
             // Plain click without drag outside clips in Arrangement selects the track and
@@ -8879,9 +8987,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             match drag {
                 DragState::ResizeClipRight { track_id, .. }
                 | DragState::ResizeClipLeft { track_id, .. }
-                | DragState::DragAudioRegionStart { track_id, .. }
-                | DragState::DragAudioRegionEnd { track_id, .. }
-                | DragState::DragAudioRegionSlide { track_id, .. }
+                | DragState::DragClipRegionStart { track_id, .. }
+                | DragState::DragClipRegionEnd { track_id, .. }
+                | DragState::DragClipRegionSlide { track_id, .. }
                 | DragState::DrawMidiNote { track_id, .. } => {
                     self.sync_track_clips_only(track_id);
                     self.notify_arrangement(cx);
@@ -9041,13 +9149,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             | DragState::ResizeClipRight {
                 track_id, clip_id, ..
             }
-            | DragState::DragAudioRegionStart {
+            | DragState::DragClipRegionStart {
                 track_id, clip_id, ..
             }
-            | DragState::DragAudioRegionEnd {
+            | DragState::DragClipRegionEnd {
                 track_id, clip_id, ..
             }
-            | DragState::DragAudioRegionSlide {
+            | DragState::DragClipRegionSlide {
                 track_id, clip_id, ..
             } => {
                 let old_c = before.clip(track_id, clip_id);
@@ -9057,6 +9165,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         let offset_changed = match (&a.kind, &b.kind) {
                             (ClipKind::Audio(aa), ClipKind::Audio(bb)) => {
                                 (aa.offset_secs - bb.offset_secs).abs() > 1e-5
+                            }
+                            (ClipKind::Midi(aa), ClipKind::Midi(bb)) => {
+                                (aa.offset_beats - bb.offset_beats).abs() > 1e-5
                             }
                             _ => false,
                         };
@@ -9696,9 +9807,7 @@ mod tests {
                     "Clip",
                     0.0,
                     4.0,
-                    ClipKind::Midi(MidiClip {
-                        notes: SharedNotes::default(),
-                    }),
+                    ClipKind::Midi(MidiClip::new(SharedNotes::default())),
                 )
                 .unwrap();
             a.select_track(tid, cx);
@@ -10038,18 +10147,14 @@ mod tests {
                 "OffGrid A",
                 0.25,
                 1.25,
-                ClipKind::Midi(MidiClip {
-                    notes: daw_core::SharedNotes::default(),
-                }),
+                ClipKind::Midi(MidiClip::new(daw_core::SharedNotes::default())),
             );
             a.project.add_clip(
                 t1,
                 "OffGrid B",
                 1.75,
                 0.75,
-                ClipKind::Midi(MidiClip {
-                    notes: daw_core::SharedNotes::default(),
-                }),
+                ClipKind::Midi(MidiClip::new(daw_core::SharedNotes::default())),
             );
 
             // Marquee drag across both tracks from raw 0.1 beats (4px) to 3.9 beats (156px).
@@ -10150,9 +10255,7 @@ mod tests {
 
             a.project.tracks.clear();
             let tid = a.project.add_track(TrackKind::Midi, Some("Synth".into()));
-            let mut midi = MidiClip {
-                notes: daw_core::SharedNotes::default(),
-            };
+            let mut midi = MidiClip::new(daw_core::SharedNotes::default());
             midi.notes.make_mut().push(MidiNote {
                 pitch: 60,
                 start_beat: 0.25,
@@ -10258,9 +10361,7 @@ mod tests {
                     "Clip 1",
                     2.0,
                     8.0,
-                    ClipKind::Midi(MidiClip {
-                        notes: daw_core::SharedNotes::default(),
-                    }),
+                    ClipKind::Midi(MidiClip::new(daw_core::SharedNotes::default())),
                 )
                 .unwrap();
             let _c1 = a
@@ -10270,9 +10371,7 @@ mod tests {
                     "Clip 2",
                     0.0,
                     12.0,
-                    ClipKind::Midi(MidiClip {
-                        notes: daw_core::SharedNotes::default(),
-                    }),
+                    ClipKind::Midi(MidiClip::new(daw_core::SharedNotes::default())),
                 )
                 .unwrap();
 
@@ -10337,7 +10436,7 @@ mod tests {
     #[gpui_kit::test]
     fn resize_midi_notes_from_start_and_end_works_in_both_modes(cx: &mut TestAppContext) {
         use super::{DragState, MidiNoteResizeEdge};
-        use daw_core::{ClipKind, MidiClip, MidiNote, SharedNotes};
+        use daw_core::{ClipKind, MidiClip, MidiNote};
         use daw_ui::{FixedGrid, GridMode, GridSettings};
         use gpui_kit::{Modifiers, MouseButton, MouseMoveEvent, point};
 
@@ -10353,22 +10452,20 @@ mod tests {
                     "MIDI",
                     0.0,
                     8.0,
-                    ClipKind::Midi(MidiClip {
-                        notes: SharedNotes::from(vec![
-                            MidiNote {
-                                pitch: 60,
-                                start_beat: 1.0,
-                                duration_beats: 1.0,
-                                velocity: 100,
-                            },
-                            MidiNote {
-                                pitch: 64,
-                                start_beat: 0.25,
-                                duration_beats: 0.75,
-                                velocity: 100,
-                            },
-                        ]),
-                    }),
+                    ClipKind::Midi(MidiClip::new(vec![
+                        MidiNote {
+                            pitch: 60,
+                            start_beat: 1.0,
+                            duration_beats: 1.0,
+                            velocity: 100,
+                        },
+                        MidiNote {
+                            pitch: 64,
+                            start_beat: 0.25,
+                            duration_beats: 0.75,
+                            velocity: 100,
+                        },
+                    ])),
                 )
                 .unwrap();
 

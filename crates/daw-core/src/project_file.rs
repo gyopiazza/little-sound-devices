@@ -507,15 +507,12 @@ mod tests {
                 "Bassline",
                 4.0,
                 8.0,
-                ClipKind::Midi(MidiClip {
-                    notes: vec![MidiNote {
-                        pitch: 36,
-                        velocity: 110,
-                        start_beat: 0.0,
-                        duration_beats: 1.0,
-                    }]
-                    .into(),
-                }),
+                ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                    pitch: 36,
+                    velocity: 110,
+                    start_beat: 0.0,
+                    duration_beats: 1.0,
+                }])),
             )
             .unwrap();
 

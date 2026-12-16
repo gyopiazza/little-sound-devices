@@ -774,15 +774,12 @@ mod tests {
             "Lead",
             0.0,
             4.0,
-            ClipKind::Midi(MidiClip {
-                notes: vec![MidiNote {
-                    pitch: 60,
-                    velocity: 100,
-                    start_beat: 0.0,
-                    duration_beats: 2.0,
-                }]
-                .into(),
-            }),
+            ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 60,
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 2.0,
+            }])),
         );
 
         engine.sync_project(&project);

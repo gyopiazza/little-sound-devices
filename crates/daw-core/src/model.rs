@@ -263,6 +263,18 @@ pub struct AudioClip {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MidiClip {
     pub notes: SharedNotes,
+    /// Start offset of the active Clip Region into `notes` in beats.
+    #[serde(default)]
+    pub offset_beats: f64,
+}
+
+impl MidiClip {
+    pub fn new(notes: impl Into<SharedNotes>) -> Self {
+        Self {
+            notes: notes.into(),
+            offset_beats: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1218,6 +1230,39 @@ impl Project {
         true
     }
 
+    /// Update the active Clip Region `[region_start_beats, region_end_beats]` inside a MIDI clip's
+    /// underlying note timeline without destroying notes outside the region.
+    ///
+    /// When `sync_clip_length` is `true` (typically when the clip was not looped),
+    /// `clip.length_beats` is updated to match the new region duration; otherwise
+    /// `clip.length_beats` is preserved (clamped to at least `new_loop_length_beats`).
+    pub fn set_midi_clip_region(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        region_start_beats: f64,
+        region_end_beats: f64,
+        sync_clip_length: bool,
+    ) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            return false;
+        };
+        let min_len = 0.0625;
+        let start = region_start_beats.max(0.0);
+        let end = region_end_beats.max(start + min_len);
+        let new_loop_beats = (end - start).max(min_len);
+
+        midi.offset_beats = start;
+        clip.loop_length_beats = new_loop_beats;
+        if sync_clip_length || clip.length_beats < new_loop_beats {
+            clip.length_beats = new_loop_beats;
+        }
+        true
+    }
+
     pub fn add_midi_note(
         &mut self,
         track_id: TrackId,
@@ -1634,9 +1679,7 @@ impl Project {
                         .total_cmp(&b.start_beat)
                         .then_with(|| a.pitch.cmp(&b.pitch))
                 });
-                ClipKind::Midi(MidiClip {
-                    notes: merged.into(),
-                })
+                ClipKind::Midi(MidiClip::new(merged))
             }
             TrackKind::Audio => {
                 let audio_clip = join_audio_segments(&overlapping, total_len, bpm, sample_rate)?;
@@ -1721,16 +1764,18 @@ fn slice_clip_segment(
     let kind = match &clip.kind {
         ClipKind::Midi(midi) => {
             let mut notes = Vec::new();
+            let region_start = midi.offset_beats.max(0.0);
+            let region_end = region_start + loop_len;
             let first_iter = (r0 / loop_len).floor().max(0.0) as u64;
             let last_iter = (r1 / loop_len).floor().max(0.0) as u64;
             for iter in first_iter..=last_iter {
                 let iter_start = (iter as f64) * loop_len;
                 let iter_end = (iter_start + loop_len).min(clip.length_beats);
                 for n in &midi.notes {
-                    if n.start_beat >= loop_len {
+                    if n.start_beat < region_start || n.start_beat >= region_end {
                         continue;
                     }
-                    let ns = iter_start + n.start_beat;
+                    let ns = iter_start + (n.start_beat - region_start);
                     let ne = (ns + n.duration_beats).min(iter_end);
                     let s = ns.max(r0);
                     let e = ne.min(r1);
@@ -1749,9 +1794,7 @@ fn slice_clip_segment(
                     .total_cmp(&b.start_beat)
                     .then_with(|| a.pitch.cmp(&b.pitch))
             });
-            ClipKind::Midi(MidiClip {
-                notes: notes.into(),
-            })
+            ClipKind::Midi(MidiClip::new(notes))
         }
         ClipKind::Audio(audio) => {
             let secs_per_beat = 60.0 / bpm.max(1.0);
@@ -2005,9 +2048,7 @@ mod tests {
                 "Pattern",
                 0.0,
                 4.0,
-                ClipKind::Midi(MidiClip {
-                    notes: SharedNotes::default(),
-                }),
+                ClipKind::Midi(MidiClip::new(SharedNotes::default())),
             )
             .unwrap();
         assert_eq!(p.selected_clip, Some((midi_tid, cid)));
@@ -2051,15 +2092,12 @@ mod tests {
                 "Chord",
                 0.0,
                 4.0,
-                ClipKind::Midi(MidiClip {
-                    notes: vec![MidiNote {
-                        pitch: 60,
-                        velocity: 100,
-                        start_beat: 0.0,
-                        duration_beats: 4.0,
-                    }]
-                    .into(),
-                }),
+                ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                    pitch: 60,
+                    velocity: 100,
+                    start_beat: 0.0,
+                    duration_beats: 4.0,
+                }])),
             )
             .unwrap();
 
@@ -2292,23 +2330,20 @@ mod tests {
             "Original",
             0.0,
             8.0,
-            ClipKind::Midi(MidiClip {
-                notes: vec![
-                    MidiNote {
-                        pitch: 60,
-                        velocity: 100,
-                        start_beat: 0.5,
-                        duration_beats: 0.5,
-                    },
-                    MidiNote {
-                        pitch: 64,
-                        velocity: 100,
-                        start_beat: 6.5,
-                        duration_beats: 0.5,
-                    },
-                ]
-                .into(),
-            }),
+            ClipKind::Midi(MidiClip::new(vec![
+                MidiNote {
+                    pitch: 60,
+                    velocity: 100,
+                    start_beat: 0.5,
+                    duration_beats: 0.5,
+                },
+                MidiNote {
+                    pitch: 64,
+                    velocity: 100,
+                    start_beat: 6.5,
+                    duration_beats: 0.5,
+                },
+            ])),
         );
 
         // Punch-in recording over [2.0, 6.0] should trim left to [0, 2], insert recorded [2, 6],
@@ -2319,15 +2354,12 @@ mod tests {
                 "1 MIDI Rec",
                 2.0,
                 4.0,
-                ClipKind::Midi(MidiClip {
-                    notes: vec![MidiNote {
-                        pitch: 67,
-                        velocity: 110,
-                        start_beat: 0.0,
-                        duration_beats: 1.0,
-                    }]
-                    .into(),
-                }),
+                ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                    pitch: 67,
+                    velocity: 110,
+                    start_beat: 0.0,
+                    duration_beats: 1.0,
+                }])),
             )
             .expect("commit recorded clip");
 
@@ -2355,9 +2387,7 @@ mod tests {
                 "Lead",
                 0.0,
                 4.0,
-                ClipKind::Midi(MidiClip {
-                    notes: SharedNotes::default(),
-                }),
+                ClipKind::Midi(MidiClip::new(SharedNotes::default())),
             )
             .unwrap();
         p.selected_clip = Some((src_tid, clip_id));
@@ -2442,5 +2472,73 @@ mod tests {
         assert_eq!(return_track_letter(25), "Z");
         assert_eq!(return_track_letter(26), "AA");
         assert_eq!(return_track_letter(27), "AB");
+    }
+
+    #[test]
+    fn set_midi_clip_region_is_non_destructive_and_handles_loop_and_split() {
+        let mut p = Project::new_default(48_000);
+        let midi_tid = p.tracks[0].id;
+        let cid = p
+            .add_clip(
+                midi_tid,
+                "Pattern",
+                0.0,
+                4.0,
+                ClipKind::Midi(MidiClip::new(vec![
+                    MidiNote {
+                        pitch: 60,
+                        velocity: 100,
+                        start_beat: 0.0,
+                        duration_beats: 0.5,
+                    },
+                    MidiNote {
+                        pitch: 64,
+                        velocity: 100,
+                        start_beat: 1.5,
+                        duration_beats: 0.5,
+                    },
+                    MidiNote {
+                        pitch: 67,
+                        velocity: 100,
+                        start_beat: 3.0,
+                        duration_beats: 0.5,
+                    },
+                ])),
+            )
+            .unwrap();
+
+        // Trim Clip Region to [1.0, 3.0] with sync_clip_length = true: notes outside remain intact.
+        assert!(p.set_midi_clip_region(midi_tid, cid, 1.0, 3.0, true));
+        let clip = p.clip(midi_tid, cid).unwrap();
+        assert!((clip.loop_length_beats - 2.0).abs() < 1e-6);
+        assert!((clip.length_beats - 2.0).abs() < 1e-6);
+        if let ClipKind::Midi(m) = &clip.kind {
+            assert!((m.offset_beats - 1.0).abs() < 1e-6);
+            assert_eq!(m.notes.len(), 3);
+        } else {
+            panic!("expected midi");
+        }
+
+        // Loop on arrangement (length 6.0) then adjust region with sync_clip_length = false.
+        assert!(p.resize_clip(midi_tid, cid, 0.0, 6.0));
+        assert!(p.set_midi_clip_region(midi_tid, cid, 1.0, 2.5, false));
+        let clip = p.clip(midi_tid, cid).unwrap();
+        assert!((clip.loop_length_beats - 1.5).abs() < 1e-6);
+        assert!((clip.length_beats - 6.0).abs() < 1e-6);
+
+        // Splitting respects offset_beats: only notes inside [1.0, 2.5) appear in the slice.
+        let (left_id, _right_id) = p.split_clip(midi_tid, cid, 1.5).unwrap();
+        let left = p.clip(midi_tid, left_id).unwrap();
+        if let ClipKind::Midi(m) = &left.kind {
+            assert_eq!(m.notes.len(), 1);
+            assert_eq!(m.notes[0].pitch, 64);
+            assert!((m.notes[0].start_beat - 0.5).abs() < 1e-6);
+        } else {
+            panic!("expected midi");
+        }
+
+        // Backwards-compatible deserialization of MidiClip JSON without `offset_beats`.
+        let legacy: MidiClip = serde_json::from_str(r#"{"notes":[]}"#).unwrap();
+        assert_eq!(legacy.offset_beats, 0.0);
     }
 }

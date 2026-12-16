@@ -221,9 +221,7 @@ mod tests {
                 "Clip 1",
                 0.0,
                 4.0,
-                ClipKind::Midi(MidiClip {
-                    notes: Default::default(),
-                }),
+                ClipKind::Midi(MidiClip::new(Vec::new())),
             )
             .unwrap();
         history.push(
@@ -250,9 +248,7 @@ mod tests {
                 "Clip 2",
                 8.0,
                 4.0,
-                ClipKind::Midi(MidiClip {
-                    notes: Default::default(),
-                }),
+                ClipKind::Midi(MidiClip::new(Vec::new())),
             )
             .unwrap();
         history.push(
