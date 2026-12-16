@@ -171,8 +171,19 @@ The specific **Mixer** parameter (**Volume**, **Pan**, mute, or **Send**) or **D
 The global playback, recording, tempo, time signature, and **Loop Region** state of a **Project**.
 
 **Playhead**:
-The current playback and edit position along the **Arrangement** timeline.
+The live current playback position along the **Arrangement** timeline.
 _Avoid_: Cursor, Playback Position
+
+**Insert Marker**:
+The **Beat** position in the **Arrangement** where **Transport** playback starts when launched normally (set by clicking a **Track** or starting a selection; defaults to the start of the **Arrangement**).
+_Avoid_: Start Marker, Edit Cursor
+
+**Time Ruler**:
+The top horizontal bar-and-time strip in the **Arrangement** and **Clip Detail** showing bar numbers and timestamps, where clicking or dragging moves the **Playhead** and **Insert Marker**.
+_Avoid_: Timeline Ruler, Beat-Time Ruler
+
+**Scrub Area**:
+The horizontal strip below the **Loop Region** and above the **Tracks** in the **Arrangement** where clicking immediately starts or jumps playback to that **Beat**, and where the **Insert Marker** triangle is displayed.
 
 **Loop Region**:
 The start-and-length **Beat** range in the **Arrangement** that the **Playhead** wraps around when **Transport** looping is enabled.

@@ -5,11 +5,12 @@ mod ui;
 use std::sync::Arc;
 
 use actions::{
-    CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid, NewProject,
-    OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection, PasteWithoutAutomation, Redo,
-    RenameTrack, RequestQuit, SaveProject, SaveProjectAs, SplitClip, StopAndRewind,
-    ToggleCollapseAllTracks, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo,
-    WidenGrid, setup_menus_and_keybindings,
+    ContinuePlay, CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
+    NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
+    PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, RequestQuit,
+    SaveProject, SaveProjectAs, SplitClip, StopAndRewind, StopTransport, ToggleCollapseAllTracks,
+    ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
+    setup_menus_and_keybindings,
 };
 use app::{DawApp, DawShell};
 use daw_host::{RackPluginHost, install_ctrl_c_handler, run_scanner_cli};
@@ -114,6 +115,12 @@ fn main() {
             bind_app_action!(JoinClips, |app, cx| app.join_selection(cx));
             bind_app_action!(RenameTrack, |app, cx| app.request_rename_selected_track(cx));
             bind_app_action!(TogglePlay, |app, cx| app.toggle_play(cx));
+            bind_app_action!(ContinuePlay, |app, cx| app.continue_play(cx));
+            bind_app_action!(PlaySelection, |app, cx| app.play_selection(cx));
+            bind_app_action!(PlayFromInsertMarker, |app, cx| {
+                app.play_from_insert_marker(cx)
+            });
+            bind_app_action!(StopTransport, |app, cx| app.stop_transport(cx));
             bind_app_action!(ToggleRecord, |app, cx| app.toggle_record(cx));
             bind_app_action!(ToggleLoop, |app, cx| app.toggle_loop(cx));
             bind_app_action!(StopAndRewind, |app, cx| app.stop_and_rewind(cx));

@@ -671,6 +671,27 @@ pub fn paint_region_marker_triangle(
     }
 }
 
+/// Paint a crisp downward-pointing triangular marker (`▼`) centered horizontally at `center_x`
+/// with top edge at `y`, width `w`, and height `h` (used for the Insert Marker in the Scrub Area).
+pub fn paint_down_marker_triangle(
+    center_x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let half_w = w * 0.5;
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(center_x - half_w), px(y)));
+    builder.line_to(point(px(center_x + half_w), px(y)));
+    builder.line_to(point(px(center_x), px(y + h)));
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

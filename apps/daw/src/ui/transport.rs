@@ -83,29 +83,26 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                // Rewind-to-start button (|<)
+                // Play button (▶) — starts or restarts playback from the Insert Marker
                 .child(
-                    TogglePill::new("btn-rewind", "|<", false)
+                    TogglePill::new("btn-play", "▶", is_playing)
+                        .active_bg(p.accent)
                         .inactive_bg(p.bg_surface)
+                        .width(30.0)
                         .height(24.0)
                         .on_click(cx.listener(|this, _, _w, cx| {
-                            this.stop_and_rewind(cx);
+                            this.play_from_insert_marker(cx);
                         })),
                 )
-                // Play / Stop toggle button
+                // Stop button (■) — stops playback; 2nd click when stopped rewinds to 1.1.1
                 .child(
-                    TogglePill::new(
-                        "btn-play-stop",
-                        if is_playing { "Stop" } else { "Play" },
-                        is_playing,
-                    )
-                    .active_bg(p.accent)
-                    .inactive_bg(p.bg_surface)
-                    .width(48.0)
-                    .height(24.0)
-                    .on_click(cx.listener(|this, _, _w, cx| {
-                        this.toggle_play(cx);
-                    })),
+                    TogglePill::new("btn-stop", "■", false)
+                        .inactive_bg(p.bg_surface)
+                        .width(30.0)
+                        .height(24.0)
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.stop_transport(cx);
+                        })),
                 )
                 // Arrangement Record button (●, F9) — Ableton Live style
                 .child(

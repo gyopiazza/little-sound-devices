@@ -16,9 +16,9 @@ use daw_core::{
 };
 use daw_host::OverlayRect;
 use daw_ui::{
-    GridSelect, GridSettings, TogglePill, is_pan_mod, is_primary_mod, paint_midi_clip_preview,
-    paint_region_marker_triangle, paint_text_cached, paint_timeline_grid, paint_waveform_segment,
-    shape_line_cached, track_rgb,
+    GridSelect, GridSettings, TogglePill, is_pan_mod, is_primary_mod, paint_down_marker_triangle,
+    paint_midi_clip_preview, paint_region_marker_triangle, paint_text_cached, paint_timeline_grid,
+    paint_waveform_segment, shape_line_cached, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -143,6 +143,7 @@ pub fn track_total_height(track: &Track) -> f32 {
     }
 }
 const RULER_H: f32 = 24.0;
+const SCRUB_AREA_H: f32 = 16.0;
 const LOOP_LANE_H: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -838,6 +839,9 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
     let loop_selected = app.loop_region_selected;
     let loop_x0 = app.arrangement_view.beat_to_local_x(loop_start_beat);
     let loop_x1 = app.arrangement_view.beat_to_local_x(loop_end_beat);
+    let insert_marker_x = app
+        .arrangement_view
+        .beat_to_local_x(app.effective_insert_marker_beat());
     let lane_bounds_cell = app.arrangement_view.bounds.clone();
     let tracks_bounds_cell = app.arrangement_tracks_bounds.clone();
     let marquee_rect = match app.drag_state {
@@ -936,7 +940,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     lane_bounds_cell,
                     cx,
                 ))
-                // 1.5. Arrangement Loop Region Row (below time bar, directly above tracks)
+                // 1.25. Arrangement Loop Region Row (directly below Time Ruler)
                 .child(render_loop_region_row(
                     bpb,
                     px_per_beat,
@@ -948,6 +952,16 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     loop_x1,
                     is_dragging_loop_edge,
                     is_sliding_loop,
+                    cx,
+                ))
+                // 1.5. Arrangement Scrub Area (below Loop Region, directly above tracks)
+                .child(render_scrub_area_row(
+                    bpb,
+                    px_per_beat,
+                    scroll_x,
+                    view_w,
+                    insert_marker_x,
+                    is_scrubbing,
                     cx,
                 ))
                 // 2. Vertically Virtualized User Tracks (Audio & MIDI) + Marquee Selection + Scrollbar
@@ -1103,11 +1117,12 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                                         if loop_enabled {
                                             let vis_l = loop_x0.clamp(0.0, bw);
                                             let vis_r = loop_x1.clamp(vis_l, bw);
-                                            if vis_r > vis_l {
+                                            let tint_h = (bh - SCRUB_AREA_H).max(0.0);
+                                            if vis_r > vis_l && tint_h > 0.0 {
                                                 window.paint_quad(fill(
                                                     Bounds::new(
-                                                        point(px(ox + vis_l), px(oy)),
-                                                        size(px(vis_r - vis_l), px(bh)),
+                                                        point(px(ox + vis_l), px(oy + SCRUB_AREA_H)),
+                                                        size(px(vis_r - vis_l), px(tint_h)),
                                                     ),
                                                     rgba(0x7CB8FF0C),
                                                 ));
@@ -1467,6 +1482,139 @@ fn render_loop_region_row<H: PluginHost + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_scrub_area_row<H: PluginHost + Send + Sync + 'static>(
+    beats_per_bar: u32,
+    px_per_beat: f32,
+    scroll_x: f32,
+    view_w: f32,
+    insert_marker_x: f32,
+    is_scrubbing: bool,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let bpb = beats_per_bar as f32;
+    let px_per_bar = px_per_beat * bpb;
+    let mut bar_step = 1usize;
+    while (bar_step as f32) * px_per_bar < 40.0 {
+        bar_step *= 2;
+    }
+    let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
+    let visible_bars = ((view_w + 160.0) / px_per_bar).ceil() as usize + bar_step;
+    let end_bar = first_bar + visible_bars;
+    let mut bar_ticks: Vec<f32> = Vec::new();
+    let mut bar = first_bar;
+    while bar <= end_bar {
+        let beat = (bar * beats_per_bar as usize) as f32;
+        bar_ticks.push(beat * px_per_beat - scroll_x);
+        bar += bar_step;
+    }
+
+    div()
+        .id("arrangement-scrub-row")
+        .flex_none()
+        .h(px(SCRUB_AREA_H))
+        .w_full()
+        .bg(rgb(0x191C22))
+        .border_b_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .flex_row()
+        // Left timeline-aligned Scrub Area (click launches/jumps playback, drag scrubs)
+        .child(
+            div()
+                .id("arrangement-scrub-area")
+                .relative()
+                .flex_1()
+                .h_full()
+                .overflow_hidden()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x232833)))
+                .when(is_scrubbing, |el| el.cursor_ew_resize())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                        this.active_panel = ActivePanel::Arrangement;
+                        if is_pan_mod(&ev.modifiers) {
+                            cx.stop_propagation();
+                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.start_scrub_area(ev.position.x, &ev.modifiers, cx);
+                    }),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _cx| {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let bw = f32::from(bounds.size.width);
+                            let bh = f32::from(bounds.size.height);
+                            if bw <= 1.0 || bh <= 1.0 {
+                                return;
+                            }
+                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                let tick_color = rgb(0x252830);
+                                for &tx in &bar_ticks {
+                                    if tx > bw + 4.0 {
+                                        break;
+                                    }
+                                    if tx >= -1.0 {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(px(ox + tx), px(oy)),
+                                                size(px(1.0), px(bh)),
+                                            ),
+                                            tick_color,
+                                        ));
+                                    }
+                                }
+                                // Insert Marker triangle (▼) indicating where normal Spacebar playback starts
+                                if insert_marker_x >= -8.0 && insert_marker_x <= bw + 8.0 {
+                                    let tri_w = 9.0;
+                                    let tri_h = 6.0;
+                                    let tri_y = oy + (bh - tri_h - 1.0).max(1.0);
+                                    paint_down_marker_triangle(
+                                        ox + insert_marker_x,
+                                        tri_y,
+                                        tri_w,
+                                        tri_h,
+                                        rgb(0x4DD6FF).into(),
+                                        window,
+                                    );
+                                }
+                            });
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
+        // Right header-column cap aligned with Track Headers
+        .child(
+            div()
+                .id("arrangement-scrub-header-cap")
+                .flex_none()
+                .w(px(HEADER_WIDTH))
+                .h_full()
+                .px(px(8.0))
+                .bg(rgb(p.bg_dark))
+                .border_l_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text_muted))
+                        .child("SCRUB"),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
     bpm: f64,
     beats_per_bar: u32,
@@ -1534,7 +1682,13 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
                         }
                         cx.stop_propagation();
                         this.clear_time_selection(cx);
-                        this.start_scrub(ActivePanel::Arrangement, 0.0, ev.position.x, cx);
+                        this.start_scrub(
+                            ActivePanel::Arrangement,
+                            0.0,
+                            ev.position.x,
+                            &ev.modifiers,
+                            cx,
+                        );
                     }),
                 )
                 .child(
@@ -1852,6 +2006,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                         this.select_clip(track_id, clip_id, cx);
                                     }
                                     this.time_selection = None;
+                                    this.set_insert_marker_beat(start_beat, cx);
                                     this.snapshot_selected_clips_for_drag();
                                     let label = if this.selected_clips.len() > 1 {
                                         "Move Clips"

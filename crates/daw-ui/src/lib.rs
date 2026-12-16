@@ -41,4 +41,6 @@ pub use viewport::{
     PanSession, PlayheadClock, ScrollResult, TimelineViewport, edge_autoscroll_velocity,
     is_pan_mod, is_primary_mod, wheel_zoom_factor,
 };
-pub use waveform::{paint_region_marker_triangle, paint_waveform_segment};
+pub use waveform::{
+    paint_down_marker_triangle, paint_region_marker_triangle, paint_waveform_segment,
+};

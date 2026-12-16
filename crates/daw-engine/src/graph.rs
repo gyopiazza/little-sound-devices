@@ -713,6 +713,7 @@ pub struct AudioGraph {
     is_playing: bool,
     is_recording: bool,
     sample_position: u64,
+    stop_at_sample: Option<u64>,
     loop_enabled: bool,
     loop_start_beat: f64,
     loop_end_beat: f64,
@@ -811,6 +812,7 @@ impl AudioGraph {
             is_playing: false,
             is_recording: false,
             sample_position: 0,
+            stop_at_sample: None,
             loop_enabled: false,
             loop_start_beat: 0.0,
             loop_end_beat: Project::DEFAULT_LOOP_LENGTH_BEATS,
@@ -1195,11 +1197,15 @@ impl AudioGraph {
                 }
                 EngineCommand::Stop => {
                     self.is_recording = false;
+                    self.stop_at_sample = None;
                     if self.is_playing {
                         self.is_playing = false;
                         self.mark_all_midi_notes_off();
                     }
                     self.idle_zero_meter_publishes = 0;
+                }
+                EngineCommand::SetStopAtSample(stop_at) => {
+                    self.stop_at_sample = stop_at;
                 }
                 EngineCommand::SetRecording(recording) => {
                     self.is_recording = recording;
@@ -1444,6 +1450,7 @@ impl AudioGraph {
         let mut frame_offset = 0;
 
         let loop_bounds = if self.is_playing
+            && self.stop_at_sample.is_none()
             && self.loop_enabled
             && self.loop_end_beat > self.loop_start_beat
         {
@@ -1458,17 +1465,37 @@ impl AudioGraph {
         while frame_offset < total_frames {
             let mut frames = (total_frames - frame_offset).min(self.max_block_size);
             let mut wrap_to_loop_start: Option<u64> = None;
+            let mut stop_after_chunk = false;
 
-            if let Some((loop_start, loop_end)) = loop_bounds {
-                if self.sample_position == loop_end {
-                    self.sample_position = loop_start;
-                    self.mark_all_midi_notes_off();
+            if self.is_playing {
+                if let Some(stop_at) = self.stop_at_sample {
+                    if self.sample_position >= stop_at {
+                        self.is_playing = false;
+                        self.is_recording = false;
+                        self.stop_at_sample = None;
+                        self.mark_all_midi_notes_off();
+                    } else {
+                        let to_stop = (stop_at - self.sample_position) as usize;
+                        if to_stop <= frames {
+                            frames = to_stop;
+                            stop_after_chunk = true;
+                        }
+                    }
                 }
-                if self.sample_position < loop_end {
-                    let to_end = (loop_end - self.sample_position) as usize;
-                    if to_end <= frames {
-                        frames = to_end;
-                        wrap_to_loop_start = Some(loop_start);
+            }
+
+            if self.is_playing {
+                if let Some((loop_start, loop_end)) = loop_bounds {
+                    if self.sample_position == loop_end {
+                        self.sample_position = loop_start;
+                        self.mark_all_midi_notes_off();
+                    }
+                    if self.sample_position < loop_end {
+                        let to_end = (loop_end - self.sample_position) as usize;
+                        if to_end <= frames {
+                            frames = to_end;
+                            wrap_to_loop_start = Some(loop_start);
+                        }
                     }
                 }
             }
@@ -1478,7 +1505,12 @@ impl AudioGraph {
             self.process_chunk(&mut out_interleaved[slice_start..slice_end], frames, channels);
             frame_offset += frames;
 
-            if let Some(loop_start) = wrap_to_loop_start {
+            if stop_after_chunk {
+                self.is_playing = false;
+                self.is_recording = false;
+                self.stop_at_sample = None;
+                self.mark_all_midi_notes_off();
+            } else if let Some(loop_start) = wrap_to_loop_start {
                 self.sample_position = loop_start;
                 self.mark_all_midi_notes_off();
             }
@@ -4670,5 +4702,78 @@ mod tests {
             .unwrap();
         graph.process_block(&mut out, 2);
         assert_eq!(transport.snapshot().sample_position, 316 + 256);
+    }
+
+    #[test]
+    fn stop_at_sample_stops_sample_accurately_mid_block_even_with_loop_enabled() {
+        let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::new(32);
+        let (drop_tx, _drop_rx) = rtrb::RingBuffer::new(32);
+        let (meter_tx, _meter_rx) = create_meter_triple_buffer();
+        let transport = Arc::new(SharedTransport::new(48_000, 120.0));
+        let mut graph = AudioGraph::new(48_000, 256, cmd_rx, drop_tx, meter_tx, transport.clone());
+        let buf = Arc::new(AudioBuffer::from_stereo(
+            48_000,
+            vec![0.5; 48_000],
+            vec![0.5; 48_000],
+        ));
+        let track = TrackRuntimeState {
+            id: TrackId(1),
+            kind: TrackKind::Audio,
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            soloed: false,
+            armed: false,
+            routing: TrackRouting::default_for(TrackKind::Audio),
+            audio_in_slot: None,
+            midi_in_port: None,
+            midi_out_port: None,
+            clips: vec![Clip {
+                id: ClipId(1),
+                name: "Const".into(),
+                start_beat: 0.0,
+                length_beats: 2.0,
+                loop_length_beats: 2.0,
+                color: TrackColor::PALETTE[0],
+                kind: ClipKind::Audio(AudioClip {
+                    buffer: buf,
+                    file_name: "const.wav".into(),
+                    source_path: None,
+                    offset_secs: 0.0,
+                }),
+            }],
+            sends: Vec::new(),
+            automation: Vec::new(),
+        };
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![track],
+                returns: Vec::new(),
+                master: simple_master(),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::SetLoop {
+                enabled: true,
+                start_beat: 0.0,
+                end_beat: 0.005,
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::SeekSamples(20)).unwrap();
+        cmd_tx
+            .push(EngineCommand::SetStopAtSample(Some(120)))
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let mut out = vec![0.0f32; 256 * 2];
+        graph.process_block(&mut out, 2);
+
+        let snap = transport.snapshot();
+        assert!(!snap.is_playing, "expected engine to auto-stop at sample 120");
+        assert_eq!(snap.sample_position, 120);
+        // Frames 0..100 played [20..120), frames 100..256 are silent after stop.
+        assert!(out[99 * 2].abs() > 0.1);
+        assert!(out[100 * 2].abs() < 1e-6);
+        assert!(out[255 * 2].abs() < 1e-6);
     }
 }

@@ -623,6 +623,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             lane: Some(target),
             head_lane: Some(target),
         });
+        self.set_insert_marker_beat(beat, cx);
         self.drag_state = Some(DragState::SelectTimeRange {
             panel: ActivePanel::Arrangement,
             track_id,

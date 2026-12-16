@@ -661,6 +661,8 @@ pub enum DragState {
         panel: ActivePanel,
         clip_start_beat: f64,
         last_window_x: Pixels,
+        snap: bool,
+        launch_playback: bool,
     },
     SelectTimeRange {
         panel: ActivePanel,
@@ -857,6 +859,12 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub drag_orig_clips: Vec<(TrackId, ClipId, f64)>,
     pub drag_marquee_orig_clips: BTreeSet<(TrackId, ClipId)>,
     pub time_selection: Option<TimeSelection>,
+    /// Arrangement Insert Marker beat where normal playback (`Space` / Play) starts.
+    pub insert_marker_beat: f64,
+    /// Exact sample position where playback last stopped (for `Shift+Space` Continue Play).
+    pub last_stop_sample: Option<u64>,
+    /// Active sample-accurate stop target when `PlaySelection` (`Option/Ctrl+Space`) is running.
+    play_selection_stop_sample: Option<u64>,
     /// True when the Arrangement loop brace is focused/selected for keyboard editing.
     pub loop_region_selected: bool,
     pub clipboard: Option<DawClipboard>,
@@ -1140,6 +1148,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             drag_orig_clips: Vec::new(),
             drag_marquee_orig_clips: BTreeSet::new(),
             time_selection: None,
+            insert_marker_beat: 0.0,
+            last_stop_sample: None,
+            play_selection_stop_sample: None,
             loop_region_selected: false,
             clipboard: None,
             selected_note_indices: BTreeSet::new(),
@@ -1357,6 +1368,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.selected_clips.insert(sel);
         }
         self.time_selection = None;
+        self.insert_marker_beat = 0.0;
+        self.last_stop_sample = None;
+        self.play_selection_stop_sample = None;
         self.renaming_track = None;
         self.pending_rename = None;
         self.sync_engine();
@@ -1909,6 +1923,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.selected_note_indices.clear();
         self.selected_clips.clear();
         self.time_selection = None;
+        self.insert_marker_beat = 0.0;
+        self.last_stop_sample = None;
+        self.play_selection_stop_sample = None;
         self.renaming_track = None;
         self.pending_rename = None;
         self.arrangement_view.scroll_x = 0.0;
@@ -2671,43 +2688,187 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.notify_transport(cx);
     }
 
-    pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
+    /// Canonical Arrangement Insert Marker beat where normal playback starts.
+    #[inline]
+    pub fn effective_insert_marker_beat(&self) -> f64 {
+        self.time_selection
+            .map(|sel| sel.start())
+            .unwrap_or(self.insert_marker_beat)
+            .max(0.0)
+    }
+
+    /// Move the Arrangement Insert Marker to `beat`. When stopped, also moves the Playhead
+    /// there so the Transport readout reflects the Insert Marker (matching Ableton Live).
+    pub fn set_insert_marker_beat(&mut self, beat: f64, cx: &mut Context<Self>) {
+        let clamped = beat.max(0.0);
+        self.insert_marker_beat = clamped;
+        if !self.transport.is_playing {
+            let samples = beats_to_samples(
+                clamped,
+                self.transport.sample_rate.max(1) as f64,
+                self.project.bpm,
+            );
+            self.seek_to_samples_internal(samples, false, cx);
+        }
+    }
+
+    fn play_from_samples(
+        &mut self,
+        start_samples: u64,
+        stop_at_sample: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
-        if self.transport.is_playing {
-            if self.recording.is_some() {
-                self.stop_recording(cx);
-            }
-            self.transport.is_playing = false;
-            self.transport.is_recording = false;
-            if let Some(ref mut eng) = self.engine {
-                eng.send(EngineCommand::Stop);
-                self.transport = eng.transport();
-                self.transport.is_playing = false;
-                self.transport.is_recording = false;
-                eng.drain_retired();
-            }
-            self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
-            self.meters = MeterSnapshot::default();
-            self.wake_overlay();
-            self.notify_transport(cx);
+        self.play_selection_stop_sample = stop_at_sample;
+        self.transport.sample_position = start_samples;
+        self.transport.is_playing = true;
+        if let Some(ref mut eng) = self.engine {
+            eng.send(EngineCommand::SetStopAtSample(stop_at_sample));
+            eng.send(EngineCommand::SeekSamples(start_samples));
+            eng.send(EngineCommand::Play);
+        }
+        self.playhead_clock.snap_to(start_samples, now);
+        self.playhead_samples = start_samples as f64;
+        self.wake_overlay_at_sample(start_samples);
+        self.notify_transport(cx);
+        if !self.overlay_active() {
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
             self.notify_mixer(cx);
+        }
+    }
+
+    /// Start (or restart if already playing) playback from the Arrangement Insert Marker.
+    pub fn play_from_insert_marker(&mut self, cx: &mut Context<Self>) {
+        let start_beat = self.effective_insert_marker_beat();
+        let samples = beats_to_samples(
+            start_beat,
+            self.transport.sample_rate.max(1) as f64,
+            self.project.bpm,
+        );
+        self.play_from_samples(samples, None, cx);
+    }
+
+    /// Stop active playback, keeping the Playhead right where it stopped and remembering
+    /// that position for `Shift+Space` Continue Play. Pressing `Space` / Play again will
+    /// jump back to the Insert Marker (matching Ableton Live 6.3).
+    pub fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.recording.is_some() {
+            self.stop_recording(cx);
+        }
+        let mut stop_sample = self.playhead_samples.round().max(0.0) as u64;
+        self.transport.is_playing = false;
+        self.transport.is_recording = false;
+        self.play_selection_stop_sample = None;
+        if let Some(ref mut eng) = self.engine {
+            let snap = eng.transport();
+            stop_sample = snap.sample_position;
+            eng.send(EngineCommand::Stop);
+            eng.send(EngineCommand::SeekSamples(stop_sample));
+            self.transport = snap;
+            self.transport.is_playing = false;
+            self.transport.is_recording = false;
+            eng.drain_retired();
+        }
+        self.last_stop_sample = Some(stop_sample);
+        self.transport.sample_position = stop_sample;
+        self.playhead_clock.snap_to(stop_sample, now);
+        self.playhead_samples = stop_sample as f64;
+        self.meters = MeterSnapshot::default();
+        self.wake_overlay_for_stop(stop_sample);
+        self.notify_transport(cx);
+        self.notify_arrangement(cx);
+        self.notify_clip_detail(cx);
+        self.notify_mixer(cx);
+    }
+
+    fn handle_engine_auto_stop(&mut self, stop_sample: u64, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.recording.is_some() {
+            self.stop_recording(cx);
+        }
+        self.transport.is_playing = false;
+        self.transport.is_recording = false;
+        self.play_selection_stop_sample = None;
+        self.last_stop_sample = Some(stop_sample);
+        self.transport.sample_position = stop_sample;
+        if let Some(ref mut eng) = self.engine {
+            eng.drain_retired();
+        }
+        self.playhead_clock.snap_to(stop_sample, now);
+        self.playhead_samples = stop_sample as f64;
+        self.meters = MeterSnapshot::default();
+        self.wake_overlay_for_stop(stop_sample);
+        self.notify_transport(cx);
+        self.notify_arrangement(cx);
+        self.notify_clip_detail(cx);
+        self.notify_mixer(cx);
+    }
+
+    /// Separate Transport Stop button behavior: stops playback if playing; if already stopped,
+    /// rewinds the Insert Marker and Playhead to `1.1.1` (matching Ableton Live 6.3).
+    pub fn stop_transport(&mut self, cx: &mut Context<Self>) {
+        if self.transport.is_playing {
+            self.stop_playback(cx);
         } else {
-            self.transport.is_playing = true;
-            if let Some(ref mut eng) = self.engine {
-                eng.send(EngineCommand::Play);
-            }
-            self.playhead_clock
-                .snap_to(self.transport.sample_position, now);
-            self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
-            self.wake_overlay();
-            self.notify_transport(cx);
-            if !self.overlay_active() {
-                self.notify_arrangement(cx);
-                self.notify_clip_detail(cx);
-                self.notify_mixer(cx);
-            }
+            self.stop_and_rewind(cx);
+        }
+    }
+
+    /// `Space`: Start playback from the Insert Marker, or stop if currently playing.
+    pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.transport.is_playing {
+            self.stop_playback(cx);
+        } else {
+            self.play_from_insert_marker(cx);
+        }
+    }
+
+    /// `Shift+Space`: Continue playback from where it last stopped (or stop if currently playing).
+    pub fn continue_play(&mut self, cx: &mut Context<Self>) {
+        if self.transport.is_playing {
+            self.stop_playback(cx);
+        } else {
+            let start_samples = self.last_stop_sample.unwrap_or_else(|| {
+                beats_to_samples(
+                    self.effective_insert_marker_beat(),
+                    self.transport.sample_rate.max(1) as f64,
+                    self.project.bpm,
+                )
+            });
+            self.play_from_samples(start_samples, None, cx);
+        }
+    }
+
+    /// `Option+Space` (macOS) / `Ctrl+Space` (Windows/Linux): Play the active time selection
+    /// (or selected clips span) and automatically stop at its end.
+    pub fn play_selection(&mut self, cx: &mut Context<Self>) {
+        let range = self
+            .time_selection
+            .filter(|s| s.is_range())
+            .map(|s| (s.start(), s.end()))
+            .or_else(|| {
+                let mut min_start = f64::INFINITY;
+                let mut max_end = 0.0f64;
+                for &(tid, cid) in &self.selected_clips {
+                    if let Some(clip) = self.project.clip(tid, cid) {
+                        min_start = min_start.min(clip.start_beat);
+                        max_end = max_end.max(clip.start_beat + clip.length_beats);
+                    }
+                }
+                (min_start.is_finite() && max_end > min_start + 1e-6).then_some((min_start, max_end))
+            });
+
+        if let Some((start_beat, end_beat)) = range {
+            let sr = self.transport.sample_rate.max(1) as f64;
+            let bpm = self.project.bpm;
+            self.insert_marker_beat = start_beat.max(0.0);
+            let start_samples = beats_to_samples(start_beat.max(0.0), sr, bpm);
+            let stop_samples = beats_to_samples(end_beat.max(0.0), sr, bpm).max(start_samples + 1);
+            self.play_from_samples(start_samples, Some(stop_samples), cx);
+        } else {
+            self.play_from_insert_marker(cx);
         }
     }
 
@@ -2883,6 +3044,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.transport.is_playing = false;
         self.transport.is_recording = false;
         self.transport.sample_position = 0;
+        self.insert_marker_beat = 0.0;
+        self.last_stop_sample = None;
+        self.play_selection_stop_sample = None;
+        self.time_selection = None;
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::Stop);
             eng.send(EngineCommand::SeekSamples(0));
@@ -2898,36 +3063,56 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn seek_to_beat(&mut self, beat: f64, cx: &mut Context<Self>) {
+        let clamped = beat.max(0.0);
+        self.insert_marker_beat = clamped;
+        self.last_stop_sample = None;
         let samples = beats_to_samples(
-            beat.max(0.0),
+            clamped,
             self.transport.sample_rate.max(1) as f64,
             self.project.bpm,
         );
-        self.seek_to_samples(samples, cx);
+        self.seek_to_samples_internal(samples, true, cx);
     }
 
     pub fn seek_to_seconds(&mut self, seconds: f64, cx: &mut Context<Self>) {
         let sr = self.transport.sample_rate.max(1) as f64;
         let samples = (seconds.max(0.0) * sr).round() as u64;
-        self.seek_to_samples(samples, cx);
+        self.insert_marker_beat = samples_to_beats(samples, sr, self.project.bpm);
+        self.last_stop_sample = None;
+        self.seek_to_samples_internal(samples, true, cx);
     }
 
-    fn seek_to_samples(&mut self, samples: u64, cx: &mut Context<Self>) {
+    fn seek_to_samples_internal(
+        &mut self,
+        samples: u64,
+        clear_stop_target: bool,
+        cx: &mut Context<Self>,
+    ) {
         let was_recording = self.recording.is_some();
         if was_recording {
             self.stop_recording(cx);
+        }
+        if clear_stop_target {
+            self.play_selection_stop_sample = None;
         }
         self.transport.sample_position = samples;
         self.playhead_clock.snap_to(samples, Instant::now());
         self.playhead_samples = samples as f64;
         if let Some(ref mut eng) = self.engine {
+            if clear_stop_target {
+                eng.send(EngineCommand::SetStopAtSample(None));
+            }
             eng.send(EngineCommand::SeekSamples(samples));
         }
         if was_recording && self.transport.is_playing {
             self.toggle_record(cx);
             return;
         }
-        self.wake_overlay();
+        if self.transport.is_playing {
+            self.wake_overlay_at_sample(samples);
+        } else {
+            self.wake_overlay();
+        }
         self.notify_transport(cx);
         self.notify_arrangement(cx);
         self.notify_clip_detail(cx);
@@ -3034,21 +3219,51 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    /// Begin a press-and-drag playhead scrub gesture on the Arrangement or Clip Detail ruler.
+    /// Begin a press-and-drag playhead scrub gesture on the Arrangement or Clip Detail Time Ruler
+    /// (snaps to the active Grid, with `Cmd`/`Ctrl` inverting snap on the fly).
     pub fn start_scrub(
         &mut self,
         panel: ActivePanel,
         clip_start_beat: f64,
         window_x: Pixels,
+        modifiers: &Modifiers,
         cx: &mut Context<Self>,
     ) {
         self.active_panel = panel;
+        self.update_snap_bypass(modifiers);
         self.drag_state = Some(DragState::ScrubPlayhead {
             panel,
             clip_start_beat,
             last_window_x: window_x,
+            snap: true,
+            launch_playback: false,
         });
-        self.scrub_to_window_x(panel, clip_start_beat, window_x, cx);
+        self.scrub_to_window_x(panel, clip_start_beat, window_x, true, false, cx);
+    }
+
+    /// Click or press-and-drag in the Arrangement Scrub Area: silences playback while the
+    /// mouse button is held so dragging never glitches audio, snaps to the Arrangement Grid
+    /// (unless the snap-bypass modifier is held) without overwriting the Insert Marker, and
+    /// launches playback cleanly on mouse release.
+    pub fn start_scrub_area(
+        &mut self,
+        window_x: Pixels,
+        modifiers: &Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_panel = ActivePanel::Arrangement;
+        self.update_snap_bypass(modifiers);
+        if self.transport.is_playing {
+            self.stop_playback(cx);
+        }
+        self.drag_state = Some(DragState::ScrubPlayhead {
+            panel: ActivePanel::Arrangement,
+            clip_start_beat: 0.0,
+            last_window_x: window_x,
+            snap: true,
+            launch_playback: true,
+        });
+        self.scrub_to_window_x(ActivePanel::Arrangement, 0.0, window_x, true, true, cx);
     }
 
     fn scrub_to_window_x(
@@ -3056,9 +3271,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         panel: ActivePanel,
         clip_start_beat: f64,
         window_x: Pixels,
+        snap: bool,
+        launch_playback: bool,
         cx: &mut Context<Self>,
     ) {
-        let beat = match panel {
+        let raw_beat = match panel {
             ActivePanel::Arrangement => {
                 let lx = self.arrangement_view.local_x(window_x);
                 if lx < 0.0 && self.arrangement_view.scroll_x > 0.0 {
@@ -3089,7 +3306,27 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_start_beat + self.detail_view.beat_at_local_x(lx)
             }
         };
-        self.seek_to_beat(beat, cx);
+        let beat = if snap {
+            let grid = match panel {
+                ActivePanel::Arrangement => self.arrangement_snap_beats(),
+                ActivePanel::ClipDetail => self.detail_snap_beats(),
+            };
+            Self::snap_beat(raw_beat, grid)
+        } else {
+            raw_beat.max(0.0)
+        };
+        if launch_playback {
+            // Scrub Area: move playhead silently while dragging without touching Insert Marker;
+            // playback launches cleanly on mouse release (`handle_mouse_up`).
+            let samples = beats_to_samples(
+                beat.max(0.0),
+                self.transport.sample_rate.max(1) as f64,
+                self.project.bpm,
+            );
+            self.seek_to_samples_internal(samples, true, cx);
+        } else {
+            self.seek_to_beat(beat, cx);
+        }
     }
 
     /// Keep auto-scrolling the viewport while the user holds the playhead scrub cursor
@@ -3131,9 +3368,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     panel: p,
                     clip_start_beat: csb,
                     last_window_x: lwx,
+                    snap,
+                    launch_playback,
                 }) = this.drag_state
                 {
-                    this.scrub_to_window_x(p, csb, lwx, cx);
+                    this.scrub_to_window_x(p, csb, lwx, snap, launch_playback, cx);
                 }
             });
         });
@@ -4040,6 +4279,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
         self.time_selection = Some(TimeSelection::point(track_id, snapped_beat));
+        self.set_insert_marker_beat(snapped_beat, cx);
         self.drag_state = Some(DragState::SelectTimeRange {
             panel,
             track_id,
@@ -6890,6 +7130,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    pub fn wake_overlay_at_sample(&self, start_sample: u64) {
+        self.update_overlay_layout_state();
+        if let Some(ref ov) = *self.overlay.borrow() {
+            ov.set_monitoring_active(self.has_any_monitoring_track());
+            ov.sync_layout(self.overlay_layout.borrow().clone());
+            ov.wake_at_sample(start_sample);
+        }
+    }
+
+    pub fn wake_overlay_for_stop(&self, stop_sample: u64) {
+        self.update_overlay_layout_state();
+        if let Some(ref ov) = *self.overlay.borrow() {
+            ov.set_monitoring_active(self.has_any_monitoring_track());
+            ov.sync_layout(self.overlay_layout.borrow().clone());
+            ov.wake_for_stop(stop_sample);
+        }
+    }
+
     fn sync_overlay_monitoring(&self) {
         if let Some(ref ov) = *self.overlay.borrow() {
             ov.set_monitoring_active(self.has_any_monitoring_track());
@@ -6900,13 +7158,23 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if !self.transport.is_playing && self.recording.is_none() {
             return;
         }
+        let mut auto_stopped_at: Option<u64> = None;
         if let Some(ref mut eng) = self.engine {
             eng.drain_retired();
             let mut snap = eng.transport();
+            if let Some(stop_sample) = self.play_selection_stop_sample {
+                if !snap.is_playing && snap.sample_position >= stop_sample {
+                    auto_stopped_at = Some(snap.sample_position);
+                }
+            }
             snap.is_playing = self.transport.is_playing;
             snap.is_recording = self.recording.is_some();
             self.transport = snap;
             eng.flush_midi_out();
+        }
+        if let Some(stop_sample) = auto_stopped_at {
+            self.handle_engine_auto_stop(stop_sample, cx);
+            return;
         }
         let mut notify_arr = false;
         let mut notify_det = false;
@@ -7316,14 +7584,18 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             DragState::ScrubPlayhead {
                 panel,
                 clip_start_beat,
+                snap,
+                launch_playback,
                 ..
             } => {
                 self.drag_state = Some(DragState::ScrubPlayhead {
                     panel,
                     clip_start_beat,
                     last_window_x: ev.position.x,
+                    snap,
+                    launch_playback,
                 });
-                self.scrub_to_window_x(panel, clip_start_beat, ev.position.x, cx);
+                self.scrub_to_window_x(panel, clip_start_beat, ev.position.x, snap, launch_playback, cx);
             }
             DragState::SelectTimeRange {
                 panel,
@@ -7352,13 +7624,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.lane_at_window_y(track_id, ev.position.y)
                         .or(lane),
                 );
-                self.time_selection = Some(TimeSelection {
+                let sel = TimeSelection {
                     track_id,
                     anchor_beat,
                     head_beat,
                     lane,
                     head_lane,
-                });
+                };
+                self.time_selection = Some(sel);
+                self.set_insert_marker_beat(sel.start(), cx);
                 match panel {
                     ActivePanel::Arrangement => {
                         self.notify_arrangement(cx);
@@ -7763,6 +8037,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .map(|c| c.start_beat)
                     .unwrap_or(0.0);
                 self.time_selection = Some(TimeSelection::point(track_id, clip_start + rel_beat));
+                self.set_insert_marker_beat(clip_start + rel_beat, cx);
             }
 
             // Plain click without drag outside clips in Arrangement selects the track and
@@ -7786,6 +8061,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         let raw_beat = self.arrangement_view.beat_at_local_x(lx);
                         let snapped = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
                         self.time_selection = Some(TimeSelection::point(tid, snapped));
+                        self.set_insert_marker_beat(snapped, cx);
                     } else {
                         self.time_selection = None;
                     }
@@ -7855,11 +8131,18 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     ActivePanel::Arrangement => self.notify_arrangement(cx),
                     ActivePanel::ClipDetail => self.notify_clip_detail(cx),
                 },
-                DragState::ScrubPlayhead { .. } => {
-                    self.wake_overlay();
-                    self.notify_transport(cx);
-                    self.notify_arrangement(cx);
-                    self.notify_clip_detail(cx);
+                DragState::ScrubPlayhead {
+                    launch_playback, ..
+                } => {
+                    if launch_playback {
+                        let start_samples = self.transport.sample_position;
+                        self.play_from_samples(start_samples, None, cx);
+                    } else {
+                        self.wake_overlay();
+                        self.notify_transport(cx);
+                        self.notify_arrangement(cx);
+                        self.notify_clip_detail(cx);
+                    }
                 }
                 DragState::SelectTimeRange {
                     panel: ActivePanel::Arrangement,
@@ -8122,9 +8405,15 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
 
         if self.transport.is_playing {
             if !self.overlay_active() {
+                let mut auto_stopped_at: Option<u64> = None;
                 if let Some(ref mut eng) = self.engine {
                     eng.drain_retired();
                     let mut snap = eng.transport();
+                    if let Some(stop_sample) = self.play_selection_stop_sample {
+                        if !snap.is_playing && snap.sample_position >= stop_sample {
+                            auto_stopped_at = Some(snap.sample_position);
+                        }
+                    }
                     // Keep UI playing/recording state authoritative while commands are in flight.
                     snap.is_playing = true;
                     snap.is_recording = self.recording.is_some();
@@ -8132,12 +8421,16 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     self.meters = eng.meters().clone();
                     eng.flush_midi_out();
                 }
-                if self.recording.is_some() {
-                    self.drain_recording_buffers();
+                if let Some(stop_sample) = auto_stopped_at {
+                    self.handle_engine_auto_stop(stop_sample, cx);
+                } else {
+                    if self.recording.is_some() {
+                        self.drain_recording_buffers();
+                    }
+                    self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
+                    self.follow_clip_detail_playhead();
+                    self.schedule_next_playback_frame(window, cx);
                 }
-                self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
-                self.follow_clip_detail_playhead();
-                self.schedule_next_playback_frame(window, cx);
             }
         } else if self.has_any_monitoring_track() && !self.overlay_active() {
             if let Some(ref mut eng) = self.engine {
@@ -8750,6 +9043,158 @@ mod tests {
         .unwrap();
         app.read_with(cx, |a, _| {
             assert!(!a.project.loop_enabled);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn live_63_transport_insert_marker_continue_play_stop_rewind_and_scrub_area(
+        cx: &mut TestAppContext,
+    ) {
+        use daw_core::beats_to_samples;
+        use gpui_kit::{Modifiers, point};
+
+        let (_handle, app) = open_test_daw(cx);
+
+        app.update(cx, |a, cx| {
+            a.arrangement_grid = daw_ui::GridSettings {
+                mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+                snap: true,
+            };
+            a.arrangement_view.px_per_beat = 40.0;
+            a.arrangement_view.scroll_x = 0.0;
+            a.arrangement_view.bounds.set(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(800.0), px(400.0)),
+            ));
+
+            // 1. Moving Insert Marker while stopped moves Playhead to beat 4.0.
+            a.set_insert_marker_beat(4.0, cx);
+            assert!((a.insert_marker_beat - 4.0).abs() < 1e-6);
+            assert!((a.current_playhead_beat() - 4.0).abs() < 1e-4);
+
+            // 2. Space (toggle_play) starts playback from Insert Marker (beat 4.0).
+            a.toggle_play(cx);
+            assert!(a.transport.is_playing);
+            assert!((a.current_playhead_beat() - 4.0).abs() < 1e-4);
+
+            // Simulate playback advancing to beat 7.5, then Stop.
+            let sr = a.transport.sample_rate.max(1) as f64;
+            let bpm = a.project.bpm;
+            let stop_samples = beats_to_samples(7.5, sr, bpm);
+            a.transport.sample_position = stop_samples;
+            a.playhead_samples = stop_samples as f64;
+            a.stop_playback(cx);
+
+            assert!(!a.transport.is_playing);
+            assert!(a.last_stop_sample.is_some());
+            // Playhead stays at stop position (does NOT jump back to Insert Marker on Stop).
+            assert_eq!(a.transport.sample_position, a.last_stop_sample.unwrap());
+            assert!((a.insert_marker_beat - 4.0).abs() < 1e-6);
+
+            // 3. Shift+Space (continue_play) resumes from last_stop_sample.
+            a.last_stop_sample = Some(stop_samples);
+            a.continue_play(cx);
+            assert!(a.transport.is_playing);
+            assert_eq!(a.transport.sample_position, stop_samples);
+
+            // 4. Space while stopped jumps Playhead back to Insert Marker (4.0) and plays.
+            a.stop_playback(cx);
+            assert!(!a.transport.is_playing);
+            a.toggle_play(cx);
+            assert!(a.transport.is_playing);
+            assert!((a.current_playhead_beat() - 4.0).abs() < 1e-4);
+
+            // 5. Clicking Play while already playing restarts from Insert Marker (4.0).
+            a.transport.sample_position = stop_samples;
+            a.play_from_insert_marker(cx);
+            assert!(a.transport.is_playing);
+            assert!((a.current_playhead_beat() - 4.0).abs() < 1e-4);
+
+            // 6. Separate Stop button: 1st click stops (keeps Insert Marker),
+            //    2nd click while stopped rewinds Insert Marker & Playhead to 1.1.1 (beat 0.0).
+            a.stop_transport(cx);
+            assert!(!a.transport.is_playing);
+            assert!((a.insert_marker_beat - 4.0).abs() < 1e-6);
+            a.stop_transport(cx);
+            assert!(!a.transport.is_playing);
+            assert!((a.insert_marker_beat - 0.0).abs() < 1e-6);
+            assert!((a.current_playhead_beat() - 0.0).abs() < 1e-4);
+            assert!(a.last_stop_sample.is_none());
+
+            // 7. Play Selection starts at selection start and arms stop_at_sample at selection end.
+            let tid = a.project.tracks[0].id;
+            a.time_selection = Some(TimeSelection {
+                track_id: tid,
+                anchor_beat: 2.0,
+                head_beat: 6.0,
+                lane: None,
+                head_lane: None,
+            });
+            a.play_selection(cx);
+            assert!(a.transport.is_playing);
+            assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+            assert!((a.current_playhead_beat() - 2.0).abs() < 1e-4);
+            let expected_stop = beats_to_samples(6.0, sr, bpm);
+            assert_eq!(a.play_selection_stop_sample, Some(expected_stop));
+
+            // Engine auto-stop keeps Playhead at stop point (6.0) and preserves Insert Marker (2.0).
+            a.handle_engine_auto_stop(expected_stop, cx);
+            assert!(!a.transport.is_playing);
+            assert!(a.play_selection_stop_sample.is_none());
+            assert_eq!(a.last_stop_sample, Some(expected_stop));
+            assert_eq!(a.transport.sample_position, expected_stop);
+            assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+
+            // 8. Scrub Area click/drag snaps to grid (1 beat), stays silent while held,
+            //    preserves Insert Marker (2.0), and launches playback cleanly on mouse release.
+            // x = 132px at 40 px/beat => 3.3 beats -> snaps to 3.0.
+            a.start_scrub_area(px(132.0), &Modifiers::default(), cx);
+            assert!(!a.transport.is_playing);
+            assert!((a.current_playhead_beat() - 3.0).abs() < 1e-4);
+            assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+            a.handle_mouse_up(cx);
+            assert!(a.transport.is_playing);
+            assert!((a.current_playhead_beat() - 3.0).abs() < 1e-4);
+            assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+
+            // With snap-bypass modifier (Cmd on macOS, Ctrl elsewhere), Scrub Area seeks unsnapped
+            // (pausing playback while held) and launches playback cleanly on release.
+            let mut bypass_mods = Modifiers::default();
+            #[cfg(target_os = "macos")]
+            {
+                bypass_mods.platform = true;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                bypass_mods.control = true;
+            }
+            a.start_scrub_area(px(132.0), &bypass_mods, cx);
+            assert!(!a.transport.is_playing);
+            assert!((a.current_playhead_beat() - 3.3).abs() < 1e-3);
+            assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+            a.handle_mouse_up(cx);
+            assert!(a.transport.is_playing);
+            assert!((a.current_playhead_beat() - 3.3).abs() < 1e-3);
+            assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+
+            // 9. Time Ruler scrub snaps to grid and respects Cmd/Ctrl snap-bypass without auto-playing.
+            a.stop_playback(cx);
+            a.start_scrub(
+                ActivePanel::Arrangement,
+                0.0,
+                px(132.0),
+                &Modifiers::default(),
+                cx,
+            );
+            assert!(!a.transport.is_playing);
+            assert!((a.current_playhead_beat() - 3.0).abs() < 1e-4);
+            assert!((a.insert_marker_beat - 3.0).abs() < 1e-6);
+
+            a.start_scrub(ActivePanel::Arrangement, 0.0, px(132.0), &bypass_mods, cx);
+            assert!(!a.transport.is_playing);
+            assert!((a.current_playhead_beat() - 3.3).abs() < 1e-3);
+            assert!((a.insert_marker_beat - 3.3).abs() < 1e-3);
+            a.drag_state = None;
         });
     }
 }

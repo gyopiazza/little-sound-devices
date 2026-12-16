@@ -62,6 +62,9 @@ pub struct RecordedMidiEvent {
 pub enum EngineCommand {
     Play,
     Stop,
+    /// Optional sample-accurate auto-stop position (used by Play Selection).
+    /// Cleared automatically when reached or on `Stop`.
+    SetStopAtSample(Option<u64>),
     SetRecording(bool),
     SeekSamples(u64),
     SetBpm(f64),

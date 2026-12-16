@@ -589,6 +589,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                             ActivePanel::ClipDetail,
                             clip_origin_beat,
                             ev.position.x,
+                            &ev.modifiers,
                             cx,
                         );
                     }),

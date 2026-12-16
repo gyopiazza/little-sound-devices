@@ -385,6 +385,9 @@ mod macos {
         meters_active: bool,
         monitoring_active: bool,
         wake_grace_until: Option<Instant>,
+        pending_start_sample: Option<u64>,
+        pending_stop_sample: Option<u64>,
+        initial_glide_active: bool,
         layout_dirty: bool,
         layout: OverlayLayout,
 
@@ -561,6 +564,9 @@ mod macos {
                 meters_active: false,
                 monitoring_active: false,
                 wake_grace_until: None,
+                pending_start_sample: None,
+                pending_stop_sample: None,
+                initial_glide_active: false,
                 layout_dirty: true,
                 layout: OverlayLayout::default(),
                 transport,
@@ -597,6 +603,56 @@ mod macos {
             if let Ok(mut guard) = inner.try_borrow_mut() {
                 guard.wake_grace_until =
                     Some(Instant::now() + std::time::Duration::from_millis(500));
+                guard.pending_start_sample = None;
+                guard.pending_stop_sample = None;
+                guard.initial_glide_active = false;
+                guard.layout_dirty = true;
+                guard.tick(true);
+            }
+        }
+
+        /// Wake the overlay for an explicit playback start/jump at `start_sample`:
+        /// snaps the playhead immediately to `start_sample`, flushes that snap so
+        /// Core Animation never animates from the previous position, then starts a
+        /// 1x-velocity linear glide to `start_sample + OVERLAY_TICK_SECS`.
+        pub fn wake_at_sample(&self, start_sample: u64) {
+            let Some(ref inner) = self.inner else {
+                return;
+            };
+            if self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut guard) = inner.try_borrow_mut() {
+                guard.wake_grace_until =
+                    Some(Instant::now() + std::time::Duration::from_millis(500));
+                guard.pending_start_sample = Some(start_sample);
+                guard.pending_stop_sample = None;
+                guard.initial_glide_active = false;
+                guard.stop_timer();
+                guard.layout_dirty = true;
+                guard.tick(true);
+                // Flush the snapped transaction so Core Animation commits `start_sample`
+                // before the subsequent glide transaction begins (no backward animation).
+                CATransaction::flush();
+                guard.start_initial_playhead_glide(start_sample);
+            }
+        }
+
+        /// Immediately freeze the playhead at `stop_sample`, cancelling any in-flight
+        /// Core Animation glide so pausing never jumps forward or backward.
+        pub fn wake_for_stop(&self, stop_sample: u64) {
+            let Some(ref inner) = self.inner else {
+                return;
+            };
+            if self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut guard) = inner.try_borrow_mut() {
+                guard.wake_grace_until =
+                    Some(Instant::now() + std::time::Duration::from_millis(200));
+                guard.pending_start_sample = None;
+                guard.pending_stop_sample = Some(stop_sample);
+                guard.initial_glide_active = false;
                 guard.layout_dirty = true;
                 guard.tick(true);
             }
@@ -695,15 +751,132 @@ mod macos {
             self.tick_with_bounds(from_layout, None);
         }
 
+        /// Start a 1x-speed Core Animation glide from `start_sample` to
+        /// `start_sample + OVERLAY_TICK_SECS` in a fresh transaction right after snapping.
+        fn start_initial_playhead_glide(&mut self, start_sample: u64) {
+            if self.layout.occluded || self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let snap = self.transport.snapshot();
+            let sr = snap.sample_rate.max(1) as f64;
+            let bpm = snap.bpm.max(1.0);
+            let lookahead_samples = (sr * OVERLAY_TICK_SECS).round() as u64;
+            let target_beat = samples_to_beats(start_sample + lookahead_samples, sr, bpm);
+            let scale = self.time_atlas.scale;
+            let linear = &self.linear;
+            let mut tx_open = false;
+
+            let arr = self.layout.arr_clip;
+            if !arr.is_empty() && self.layout.arr_px_per_beat > 0.0 {
+                let local_x =
+                    (target_beat as f32 * self.layout.arr_px_per_beat) - self.layout.arr_scroll_x;
+                if local_x >= -4.0
+                    && local_x <= arr.w + 4.0
+                    && self.arr_line_cache.hidden == Some(false)
+                {
+                    let line_rect = CGRect::new(
+                        CGPoint::new((local_x - 0.75) as f64, 0.0),
+                        CGSize::new(1.5, snap_val(arr.h, scale)),
+                    );
+                    let cap_rect = CGRect::new(
+                        CGPoint::new((local_x - 4.0) as f64, 0.0),
+                        CGSize::new(8.0, 6.0),
+                    );
+                    set_frame_glided(
+                        &self.arr_line,
+                        &mut self.arr_line_cache,
+                        line_rect,
+                        linear,
+                        &mut tx_open,
+                    );
+                    set_frame_glided(
+                        &self.arr_cap,
+                        &mut self.arr_cap_cache,
+                        cap_rect,
+                        linear,
+                        &mut tx_open,
+                    );
+                }
+            }
+
+            let det = self.layout.detail_clip;
+            if self.layout.detail_open && !det.is_empty() && self.layout.detail_px_per_beat > 0.0 {
+                let clip_s = self.layout.detail_clip_start_beat;
+                let clip_e = clip_s + self.layout.detail_clip_length_beats;
+                if target_beat >= clip_s && target_beat <= clip_e {
+                    let mut rel_beat = (target_beat - clip_s).max(0.0);
+                    let loop_len = self.layout.detail_clip_loop_beats.max(0.25);
+                    if self.layout.detail_wrap_loop && rel_beat > 0.0 {
+                        rel_beat %= loop_len;
+                    }
+                    let local_x = (rel_beat as f32 * self.layout.detail_px_per_beat)
+                        - self.layout.detail_scroll_x;
+                    if local_x >= -4.0
+                        && local_x <= det.w + 4.0
+                        && self.detail_line_cache.hidden == Some(false)
+                    {
+                        let line_rect = CGRect::new(
+                            CGPoint::new((local_x - 0.75) as f64, 0.0),
+                            CGSize::new(1.5, snap_val(det.h, scale)),
+                        );
+                        set_frame_glided(
+                            &self.detail_line,
+                            &mut self.detail_line_cache,
+                            line_rect,
+                            linear,
+                            &mut tx_open,
+                        );
+                    }
+                }
+            }
+
+            if tx_open {
+                CATransaction::commit();
+                self.commits.fetch_add(1, Ordering::Relaxed);
+                self.initial_glide_active = true;
+            }
+        }
+
         fn tick_with_bounds(&mut self, from_layout: bool, new_root_bounds: Option<CGRect>) {
             if self.shutdown.load(Ordering::Acquire) {
                 return;
             }
+            if !from_layout {
+                self.initial_glide_active = false;
+            }
             let now = Instant::now();
-            let (is_playing, is_recording, beat, secs, bpm) =
+            let (mut is_playing, is_recording, mut beat, mut secs, bpm) =
                 self.tracker.current_beat(&self.transport, now);
             let in_grace = self.wake_grace_until.is_some_and(|until| now < until);
-            if is_playing || is_recording || !in_grace {
+            let mut force_stop_snap = false;
+            let use_pending = if let Some(stop_sample) = self.pending_stop_sample {
+                if is_playing && in_grace {
+                    let snap = self.transport.snapshot();
+                    let sr = snap.sample_rate.max(1) as f64;
+                    is_playing = false;
+                    beat = samples_to_beats(stop_sample, sr, bpm);
+                    secs = stop_sample as f64 / sr;
+                    force_stop_snap = true;
+                    true
+                } else {
+                    self.pending_stop_sample = None;
+                    false
+                }
+            } else if let Some(pending) = self.pending_start_sample {
+                if from_layout || (!is_playing && in_grace) {
+                    let snap = self.transport.snapshot();
+                    let sr = snap.sample_rate.max(1) as f64;
+                    beat = samples_to_beats(pending, sr, bpm);
+                    secs = pending as f64 / sr;
+                    true
+                } else {
+                    self.pending_start_sample = None;
+                    false
+                }
+            } else {
+                false
+            };
+            if (is_playing && self.pending_stop_sample.is_none()) || is_recording || !in_grace {
                 self.wake_grace_until = None;
             }
 
@@ -790,7 +963,15 @@ mod macos {
             }
 
             let snap_keys_pos: [&NSString; 1] = [ns_string!("position")];
-            let stop_just_happened = self.was_playing && !is_playing;
+            let stop_just_happened = (self.was_playing && !is_playing) || force_stop_snap;
+            // Lead the Core Animation glide target by one tick duration during steady playback
+            // so the visual presentation layer tracks the live audio clock with 0ms lag.
+            let lookahead_beats = if is_playing && !use_pending && !from_layout {
+                (bpm / 60.0) * OVERLAY_TICK_SECS
+            } else {
+                0.0
+            };
+            let playhead_beat = beat + lookahead_beats;
 
             // 1. Arrangement Playhead
             let arr = self.layout.arr_clip;
@@ -822,7 +1003,7 @@ mod macos {
                 );
 
                 let local_x =
-                    (beat as f32 * self.layout.arr_px_per_beat) - self.layout.arr_scroll_x;
+                    (playhead_beat as f32 * self.layout.arr_px_per_beat) - self.layout.arr_scroll_x;
                 if local_x < -4.0 || local_x > arr.w + 4.0 {
                     set_hidden_cached(
                         &self.arr_line,
@@ -867,8 +1048,12 @@ mod macos {
                             let dx = target_line_x - px;
                             dx < -0.5 || dx > max_step
                         });
-                    if !is_playing
-                        || !self.was_playing
+                    let preserve_initial_glide =
+                        from_layout && self.initial_glide_active && !arr_geom_changed && !was_hidden;
+                    if preserve_initial_glide {
+                        // Keep the in-flight initial glide from `start_sample` uninterrupted.
+                    } else if !is_playing
+                        || use_pending
                         || arr_geom_changed
                         || was_hidden
                         || is_jump
@@ -941,8 +1126,8 @@ mod macos {
             } else {
                 let clip_s = self.layout.detail_clip_start_beat;
                 let clip_e = clip_s + self.layout.detail_clip_length_beats;
-                if beat >= clip_s && beat <= clip_e {
-                    let mut rel_beat = (beat - clip_s).max(0.0);
+                if playhead_beat >= clip_s && playhead_beat <= clip_e {
+                    let mut rel_beat = (playhead_beat - clip_s).max(0.0);
                     let loop_len = self.layout.detail_clip_loop_beats.max(0.25);
                     if self.layout.detail_wrap_loop && rel_beat > 0.0 {
                         rel_beat %= loop_len;
@@ -985,8 +1170,14 @@ mod macos {
                             let dx = target_line_x - px;
                             dx < -0.5 || dx > max_step
                         });
-                        if !is_playing
-                            || !self.was_playing
+                        let preserve_initial_glide = from_layout
+                            && self.initial_glide_active
+                            && !detail_geom_changed
+                            && !was_hidden;
+                        if preserve_initial_glide {
+                            // Keep the in-flight initial glide from `start_sample` uninterrupted.
+                        } else if !is_playing
+                            || use_pending
                             || detail_geom_changed
                             || was_hidden
                             || is_jump
@@ -1200,7 +1391,10 @@ mod macos {
             self.was_playing = is_playing;
             self.layout_dirty = false;
 
-            if !from_layout && self.layout.needs_ui_tick && (is_playing || is_recording) {
+            if !from_layout
+                && ((self.layout.needs_ui_tick && (is_playing || is_recording))
+                    || stop_just_happened)
+            {
                 if let Some(ref tx) = self.ui_tick_tx {
                     let _ = tx.try_send(());
                 }
@@ -1912,6 +2106,10 @@ mod stub {
         }
 
         pub fn wake(&self) {}
+
+        pub fn wake_at_sample(&self, _start_sample: u64) {}
+
+        pub fn wake_for_stop(&self, _stop_sample: u64) {}
 
         pub fn set_monitoring_active(&self, _active: bool) {}
 
