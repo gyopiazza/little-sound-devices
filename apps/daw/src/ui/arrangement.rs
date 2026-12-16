@@ -16,9 +16,10 @@ use daw_core::{
 };
 use daw_host::OverlayRect;
 use daw_ui::{
-    GridSelect, GridSettings, TogglePill, is_pan_mod, is_primary_mod, paint_down_marker_triangle,
-    paint_midi_clip_preview, paint_region_marker_triangle, paint_text_cached, paint_timeline_grid,
-    paint_waveform_segment, shape_line_cached, track_rgb,
+    GridSelect, GridSettings, TogglePill, is_pan_mod, is_primary_mod, paint_midi_clip_preview,
+    paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
+    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, shape_line_cached,
+    track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -717,6 +718,8 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     .hovered_arrangement_clip
                     .filter(|(tid, _, _)| *tid == track.id)
                     .map(|(_, _, z)| z);
+                let track_time_sel =
+                    time_selection.filter(|s| app.time_selection_includes_track(s, track.id));
                 track_rows.push(
                     render_user_track_row(
                         track,
@@ -726,7 +729,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                         selected_clips,
                         hovered_clip,
                         hovered_zone,
-                        time_selection,
+                        track_time_sel,
                         active_rec,
                         current_beat,
                         bpm,
@@ -842,6 +845,12 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
     let insert_marker_x = app
         .arrangement_view
         .beat_to_local_x(app.effective_insert_marker_beat());
+    let selection_range_x = app.time_selection.filter(|s| s.is_range()).map(|s| {
+        (
+            app.arrangement_view.beat_to_local_x(s.start()),
+            app.arrangement_view.beat_to_local_x(s.end()),
+        )
+    });
     let lane_bounds_cell = app.arrangement_view.bounds.clone();
     let tracks_bounds_cell = app.arrangement_tracks_bounds.clone();
     let marquee_rect = match app.drag_state {
@@ -961,6 +970,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     scroll_x,
                     view_w,
                     insert_marker_x,
+                    selection_range_x,
                     is_scrubbing,
                     cx,
                 ))
@@ -1486,28 +1496,13 @@ fn render_scrub_area_row<H: PluginHost + Send + Sync + 'static>(
     beats_per_bar: u32,
     px_per_beat: f32,
     scroll_x: f32,
-    view_w: f32,
+    _view_w: f32,
     insert_marker_x: f32,
+    selection_range_x: Option<(f32, f32)>,
     is_scrubbing: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
-    let bpb = beats_per_bar as f32;
-    let px_per_bar = px_per_beat * bpb;
-    let mut bar_step = 1usize;
-    while (bar_step as f32) * px_per_bar < 40.0 {
-        bar_step *= 2;
-    }
-    let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
-    let visible_bars = ((view_w + 160.0) / px_per_bar).ceil() as usize + bar_step;
-    let end_bar = first_bar + visible_bars;
-    let mut bar_ticks: Vec<f32> = Vec::new();
-    let mut bar = first_bar;
-    while bar <= end_bar {
-        let beat = (bar * beats_per_bar as usize) as f32;
-        bar_ticks.push(beat * px_per_beat - scroll_x);
-        bar += bar_step;
-    }
 
     div()
         .id("arrangement-scrub-row")
@@ -1547,44 +1542,15 @@ fn render_scrub_area_row<H: PluginHost + Send + Sync + 'static>(
                     canvas(
                         |_, _, _| {},
                         move |bounds, _, window, _cx| {
-                            let ox = f32::from(bounds.origin.x);
-                            let oy = f32::from(bounds.origin.y);
-                            let bw = f32::from(bounds.size.width);
-                            let bh = f32::from(bounds.size.height);
-                            if bw <= 1.0 || bh <= 1.0 {
-                                return;
-                            }
-                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                                let tick_color = rgb(0x252830);
-                                for &tx in &bar_ticks {
-                                    if tx > bw + 4.0 {
-                                        break;
-                                    }
-                                    if tx >= -1.0 {
-                                        window.paint_quad(fill(
-                                            Bounds::new(
-                                                point(px(ox + tx), px(oy)),
-                                                size(px(1.0), px(bh)),
-                                            ),
-                                            tick_color,
-                                        ));
-                                    }
-                                }
-                                // Insert Marker triangle (▼) indicating where normal Spacebar playback starts
-                                if insert_marker_x >= -8.0 && insert_marker_x <= bw + 8.0 {
-                                    let tri_w = 9.0;
-                                    let tri_h = 6.0;
-                                    let tri_y = oy + (bh - tri_h - 1.0).max(1.0);
-                                    paint_down_marker_triangle(
-                                        ox + insert_marker_x,
-                                        tri_y,
-                                        tri_w,
-                                        tri_h,
-                                        rgb(0x4DD6FF).into(),
-                                        window,
-                                    );
-                                }
-                            });
+                            paint_scrub_area_canvas(
+                                bounds,
+                                beats_per_bar,
+                                px_per_beat,
+                                scroll_x,
+                                selection_range_x,
+                                Some(insert_marker_x),
+                                window,
+                            );
                         },
                     )
                     .size_full(),
@@ -1843,7 +1809,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
         true,
     );
 
-    let track_time_sel = time_selection.filter(|s| s.track_id == track_id && s.lane.is_none());
+    let track_time_sel = time_selection;
     let live_rec_el = active_recording.and_then(|rec| {
         render_live_recording_clip(
             rec,
@@ -2004,9 +1970,9 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                     }
                                     if !this.selected_clips.contains(&(track_id, clip_id)) {
                                         this.select_clip(track_id, clip_id, cx);
+                                    } else {
+                                        this.sync_time_selection_to_selected_clips(cx);
                                     }
-                                    this.time_selection = None;
-                                    this.set_insert_marker_beat(start_beat, cx);
                                     this.snapshot_selected_clips_for_drag();
                                     let label = if this.selected_clips.len() > 1 {
                                         "Move Clips"
@@ -2037,11 +2003,10 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                         this.select_clip_with_shift(track_id, clip_id, true, cx);
                                         return;
                                     }
-                                    this.start_time_range_select(
-                                        ActivePanel::Arrangement,
-                                        track_id,
-                                        0.0,
-                                        ev.position.x,
+                                    this.start_marquee_select_clips(
+                                        Some(track_id),
+                                        ev.position,
+                                        false,
                                         cx,
                                     );
                                 }
@@ -2303,39 +2268,16 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                 window,
                                 cx,
                             );
-                            if let Some(sel) = track_time_sel {
-                                let ox = f32::from(bounds.origin.x);
-                                let oy = f32::from(bounds.origin.y);
-                                let bh = f32::from(bounds.size.height);
-                                if sel.is_range() {
-                                    let x0 = (sel.start() as f32) * px_per_beat - scroll_x;
-                                    let x1 = (sel.end() as f32) * px_per_beat - scroll_x;
-                                    let mut q = fill(
-                                        Bounds::new(
-                                            point(px(ox + x0), px(oy)),
-                                            size(px((x1 - x0).max(2.0)), px(bh)),
-                                        ),
-                                        rgba(0x7CB8FF40),
-                                    );
-                                    q.border_widths = Edges {
-                                        top: px(0.0),
-                                        bottom: px(0.0),
-                                        left: px(1.0),
-                                        right: px(1.0),
-                                    };
-                                    q.border_color = rgb(0xA8D4FF).into();
-                                    window.paint_quad(q);
-                                } else {
-                                    let hx = (sel.start() as f32) * px_per_beat - scroll_x;
-                                    window.paint_quad(fill(
-                                        Bounds::new(
-                                            point(px(ox + hx), px(oy)),
-                                            size(px(1.5), px(bh)),
-                                        ),
-                                        rgb(0xFFFFFF),
-                                    ));
-                                }
-                            }
+                            paint_time_selection_overlay(
+                                f32::from(bounds.origin.x),
+                                f32::from(bounds.origin.y),
+                                f32::from(bounds.size.width),
+                                f32::from(bounds.size.height),
+                                px_per_beat,
+                                scroll_x,
+                                track_time_sel.map(|sel| (sel.start(), sel.end(), sel.is_range())),
+                                window,
+                            );
                         },
                     )
                     .absolute()

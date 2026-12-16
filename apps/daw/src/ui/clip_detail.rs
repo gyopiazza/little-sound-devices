@@ -17,7 +17,9 @@ use daw_core::{
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
     GridSelect, GridSettings, TogglePill, is_pan_mod, paint_region_marker_triangle,
-    paint_text_cached, paint_timeline_grid, paint_waveform_segment, snap_to_grid_floor, track_rgb,
+    paint_scrub_area_canvas, paint_scrub_selection_markers, paint_text_cached,
+    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, snap_to_grid_floor,
+    track_rgb,
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -30,6 +32,7 @@ pub const MIN_PITCH: u8 = 24; // C1
 pub const MAX_PITCH: u8 = 96; // C7
 const RULER_H: f32 = 20.0;
 const MARKER_LANE_H: f32 = 16.0;
+const SCRUB_AREA_H: f32 = 16.0;
 const MAX_GHOST_LOOP_ITERS: usize = 128;
 
 #[inline]
@@ -180,11 +183,11 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
     let is_midi = matches!(clip.kind, ClipKind::Midi(_));
     let clip_time_sel = app
         .time_selection
-        .filter(|s| s.track_id == track_id)
+        .filter(|s| app.time_selection_includes_track(s, track_id) && s.end() >= clip.start_beat - 1e-4)
         .map(|s| {
-            let s0 = (s.start() - clip.start_beat).clamp(0.0, clip.length_beats);
-            let s1 = (s.end() - clip.start_beat).clamp(0.0, clip.length_beats);
-            (s0, s1, s.is_range())
+            let s0 = (s.start() - clip.start_beat).max(0.0);
+            let s1 = (s.end() - clip.start_beat).max(0.0);
+            (s0, s1, s.is_range() && (s1 - s0) > 1e-4)
         });
     let marquee_rect = match app.drag_state {
         Some(DragState::MarqueeSelectNotes {
@@ -246,6 +249,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
         clip, is_midi, draw_mode, &loop_info, grid, grid_step, bpb, cx,
     );
 
+    let insert_marker_beat = app.effective_insert_marker_beat();
     let body = match &clip.kind {
         ClipKind::Audio(audio) => {
             let buf_dur_beats = audio.buffer.duration_secs() * bpm / 60.0;
@@ -270,6 +274,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                     is_range,
                 )
             });
+            let audio_insert_marker_beat = region_start_beat + (insert_marker_beat - clip.start_beat);
             {
                 let loop_b = clip.loop_length_beats.max(1e-4);
                 let mut ov = overlay_layout.borrow_mut();
@@ -292,6 +297,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 view_w,
                 audio_playhead_beat,
                 audio_time_sel,
+                audio_insert_marker_beat,
                 view_bounds_cell,
                 Rc::clone(&overlay_layout),
                 cx,
@@ -323,6 +329,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 selected_note_indices,
                 if overlay_active { None } else { rel_playhead_beat },
                 clip_time_sel,
+                insert_marker_beat - clip.start_beat,
                 marquee_rect,
                 view_bounds_cell,
                 app.detail_vscroll_bounds.clone(),
@@ -494,6 +501,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     view_w: f32,
     buf_playhead_beat: Option<f64>,
     clip_time_sel: Option<(f64, f64, bool)>,
+    audio_insert_marker_beat: f64,
     view_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     overlay_layout: Rc<RefCell<OverlayLayout>>,
     cx: &mut Context<DawApp<H>>,
@@ -585,6 +593,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                             return;
                         }
                         cx.stop_propagation();
+                        this.clear_time_selection(cx);
                         this.start_scrub(
                             ActivePanel::ClipDetail,
                             clip_origin_beat,
@@ -653,7 +662,219 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                     .size_full(),
                 ),
         )
-        // Full-buffer waveform canvas + top draggable region marker lane
+        // Clip Region marker lane (start/end region markers + draggable slide brace)
+        .child(
+            div()
+                .id("audio-region-marker-lane")
+                .flex_none()
+                .relative()
+                .h(px(MARKER_LANE_H))
+                .w_full()
+                .overflow_hidden()
+                .bg(rgb(0x1B1E24))
+                .border_b_1()
+                .border_color(rgb(0x2A2E37))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _cx| {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let w = f32::from(bounds.size.width).max(1.0);
+                            let bh = f32::from(bounds.size.height).max(1.0);
+                            let active_left = region_x0.clamp(0.0, w);
+                            let active_right = region_x1.clamp(active_left, w);
+                            if active_right > active_left {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(ox + active_left), px(oy)),
+                                        size(px(active_right - active_left), px(bh)),
+                                    ),
+                                    rgba(0xFFFFFF18),
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(ox + active_left), px(oy)),
+                                        size(px(active_right - active_left), px(2.0)),
+                                    ),
+                                    track_rgb(clip_color),
+                                ));
+                            }
+                            let marker_color: Hsla = rgb(0xE8ECF2).into();
+                            if region_x0 >= -12.0 && region_x0 <= w + 12.0 {
+                                paint_region_marker_triangle(
+                                    ox + region_x0,
+                                    oy + 2.0,
+                                    10.0,
+                                    bh - 4.0,
+                                    true,
+                                    marker_color,
+                                    window,
+                                );
+                            }
+                            if region_x1 >= -12.0 && region_x1 <= w + 12.0 {
+                                paint_region_marker_triangle(
+                                    ox + region_x1,
+                                    oy + 2.0,
+                                    10.0,
+                                    bh - 4.0,
+                                    false,
+                                    marker_color,
+                                    window,
+                                );
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                // Draggable region brace between Start and End markers (slides window)
+                .when(brace_w > 12.0, |el| {
+                    el.child(
+                        div()
+                            .id(("audio-region-slide", clip_id.0))
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(brace_left))
+                            .w(px(brace_w))
+                            .cursor_grab()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    if is_pan_mod(&ev.modifiers) {
+                                        this.start_pan(
+                                            ActivePanel::ClipDetail,
+                                            ev.position,
+                                            false,
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    this.start_drag_audio_region(
+                                        track_id,
+                                        clip_id,
+                                        2,
+                                        ev.position.x,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    )
+                })
+                // Draggable Start marker handle (▶)
+                .when(region_x0 >= -18.0 && region_x0 <= view_w + 18.0, |el| {
+                    el.child(
+                        div()
+                            .id(("audio-region-start-marker", clip_id.0))
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(region_x0 - 4.0))
+                            .w(px(16.0))
+                            .cursor_ew_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.start_drag_audio_region(
+                                        track_id,
+                                        clip_id,
+                                        0,
+                                        ev.position.x,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    )
+                })
+                // Draggable End marker handle (◀)
+                .when(region_x1 >= -18.0 && region_x1 <= view_w + 18.0, |el| {
+                    el.child(
+                        div()
+                            .id(("audio-region-end-marker", clip_id.0))
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(region_x1 - 12.0))
+                            .w(px(16.0))
+                            .cursor_ew_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.start_drag_audio_region(
+                                        track_id,
+                                        clip_id,
+                                        1,
+                                        ev.position.x,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    )
+                }),
+        )
+        // Scrub Area below Clip Region (shared with Arrangement; shows start/end or Insert Marker ▼)
+        .child(
+            div()
+                .id("clip-detail-audio-scrub-area")
+                .flex_none()
+                .relative()
+                .h(px(SCRUB_AREA_H))
+                .w_full()
+                .overflow_hidden()
+                .bg(rgb(0x191C22))
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x232833)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.active_panel = ActivePanel::ClipDetail;
+                        if is_pan_mod(&ev.modifiers) {
+                            cx.stop_propagation();
+                            this.start_pan(ActivePanel::ClipDetail, ev.position, false, cx);
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.start_clip_detail_scrub_area(
+                            clip_origin_beat,
+                            ev.position.x,
+                            &ev.modifiers,
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _cx| {
+                            let range_x = match clip_time_sel {
+                                Some((s0, s1, true)) => Some((
+                                    (s0 as f32) * px_per_beat - scroll_x,
+                                    (s1 as f32) * px_per_beat - scroll_x,
+                                )),
+                                _ => None,
+                            };
+                            let point_x =
+                                Some((audio_insert_marker_beat as f32) * px_per_beat - scroll_x);
+                            paint_scrub_area_canvas(
+                                bounds,
+                                grid_lines.1,
+                                px_per_beat,
+                                scroll_x,
+                                range_x,
+                                point_x,
+                                window,
+                            );
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
+        // Full-buffer waveform canvas
         .child(
             div()
                 .id("clip-detail-audio-canvas-wrap")
@@ -705,103 +926,6 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                         },
                     )
                     .size_full(),
-                )
-                // Top marker lane interactive hit targets (slide brace + start/end markers)
-                .child(
-                    div()
-                        .id("audio-region-marker-lane")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(MARKER_LANE_H))
-                        // Draggable region brace between Start and End markers (slides window)
-                        .when(brace_w > 12.0, |el| {
-                            el.child(
-                                div()
-                                    .id(("audio-region-slide", clip_id.0))
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(brace_left))
-                                    .w(px(brace_w))
-                                    .cursor_grab()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                            cx.stop_propagation();
-                                            if is_pan_mod(&ev.modifiers) {
-                                                this.start_pan(
-                                                    ActivePanel::ClipDetail,
-                                                    ev.position,
-                                                    false,
-                                                    cx,
-                                                );
-                                                return;
-                                            }
-                                            this.start_drag_audio_region(
-                                                track_id,
-                                                clip_id,
-                                                2,
-                                                ev.position.x,
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                            )
-                        })
-                        // Draggable Start marker handle (▶)
-                        .when(region_x0 >= -18.0 && region_x0 <= view_w + 18.0, |el| {
-                            el.child(
-                                div()
-                                    .id(("audio-region-start-marker", clip_id.0))
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(region_x0 - 4.0))
-                                    .w(px(16.0))
-                                    .cursor_ew_resize()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                            cx.stop_propagation();
-                                            this.start_drag_audio_region(
-                                                track_id,
-                                                clip_id,
-                                                0,
-                                                ev.position.x,
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                            )
-                        })
-                        // Draggable End marker handle (◀)
-                        .when(region_x1 >= -18.0 && region_x1 <= view_w + 18.0, |el| {
-                            el.child(
-                                div()
-                                    .id(("audio-region-end-marker", clip_id.0))
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(region_x1 - 12.0))
-                                    .w(px(16.0))
-                                    .cursor_ew_resize()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                            cx.stop_propagation();
-                                            this.start_drag_audio_region(
-                                                track_id,
-                                                clip_id,
-                                                1,
-                                                ev.position.x,
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                            )
-                        }),
                 ),
         )
 }
@@ -911,24 +1035,11 @@ fn paint_audio_waveform_detail(
     let h = f32::from(bounds.size.height).max(1.0);
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
-    let wave_oy = oy + MARKER_LANE_H;
-    let wave_h = (h - MARKER_LANE_H).max(8.0);
+    let wave_oy = oy;
+    let wave_h = h.max(8.0);
     let mid_y = wave_oy + wave_h * 0.5;
 
-    // 1. Marker lane background bar
-    window.paint_quad(fill(
-        Bounds::new(point(px(ox), px(oy)), size(px(w), px(MARKER_LANE_H))),
-        rgb(0x1B1E24),
-    ));
-    window.paint_quad(fill(
-        Bounds::new(
-            point(px(ox), px(oy + MARKER_LANE_H - 1.0)),
-            size(px(w), px(1.0)),
-        ),
-        rgb(0x2A2E37),
-    ));
-
-    // 2. Timeline background (shared with the arrangement lanes): lane base,
+    // 1. Timeline background (shared with the arrangement lanes): lane base,
     //    zebra bar columns, and grid lines across the waveform area.
     let (grid_step, bpb) = grid_lines;
     paint_timeline_grid(
@@ -942,26 +1053,9 @@ fn paint_audio_waveform_detail(
         &PALETTE,
     );
 
-    // 3. Active playback region: brace in the marker lane; outside the region
-    //    the waveform area is dimmed so the active part matches the arrangement.
+    // 2. Dim outside the active playback region so the active part matches the arrangement.
     let active_left = region_x0.clamp(0.0, w);
     let active_right = region_x1.clamp(active_left, w);
-    if active_right > active_left {
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(ox + active_left), px(oy)),
-                size(px(active_right - active_left), px(MARKER_LANE_H - 1.0)),
-            ),
-            rgba(0xFFFFFF18),
-        ));
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(ox + active_left), px(oy)),
-                size(px(active_right - active_left), px(2.0)),
-            ),
-            track_rgb(clip_color),
-        ));
-    }
     let outside_dim = rgba(0x00000059);
     if active_left > 0.0 {
         window.paint_quad(fill(
@@ -1047,47 +1141,24 @@ fn paint_audio_waveform_detail(
         }
     }
 
-    // 6. Region Start & End vertical boundary lines + Ableton-style triangular markers (▶ / ◀)
-    let marker_color: Hsla = rgb(0xE8ECF2).into();
+    // 6. Region Start & End vertical boundary lines
     let boundary_color = rgba(0xE8ECF2AA);
 
-    if region_x0 >= -12.0 && region_x0 <= w + 12.0 {
-        if region_x0 >= 0.0 && region_x0 <= w {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox + region_x0), px(oy)), size(px(1.5), px(h))),
-                boundary_color,
-            ));
-        }
-        paint_region_marker_triangle(
-            ox + region_x0,
-            oy + 2.0,
-            10.0,
-            MARKER_LANE_H - 4.0,
-            true,
-            marker_color,
-            window,
-        );
+    if region_x0 >= 0.0 && region_x0 <= w {
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox + region_x0), px(oy)), size(px(1.5), px(h))),
+            boundary_color,
+        ));
     }
 
-    if region_x1 >= -12.0 && region_x1 <= w + 12.0 {
-        if region_x1 >= 0.0 && region_x1 <= w {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(ox + region_x1 - 1.5), px(oy)),
-                    size(px(1.5), px(h)),
-                ),
-                boundary_color,
-            ));
-        }
-        paint_region_marker_triangle(
-            ox + region_x1,
-            oy + 2.0,
-            10.0,
-            MARKER_LANE_H - 4.0,
-            false,
-            marker_color,
-            window,
-        );
+    if region_x1 >= 0.0 && region_x1 <= w {
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(ox + region_x1 - 1.5), px(oy)),
+                size(px(1.5), px(h)),
+            ),
+            boundary_color,
+        ));
     }
 
     // 7. Active thin snapped highlight line / time selection
@@ -1108,54 +1179,6 @@ fn paint_audio_waveform_detail(
             window.paint_quad(fill(
                 Bounds::new(point(px(ox + px_pos), px(oy)), size(px(1.5), px(h))),
                 rgb(PALETTE.accent),
-            ));
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_time_selection_overlay(
-    ox: f32,
-    oy: f32,
-    w: f32,
-    h: f32,
-    px_per_beat: f32,
-    scroll_x: f32,
-    clip_time_sel: Option<(f64, f64, bool)>,
-    window: &mut Window,
-) {
-    let Some((s0, s1, is_range)) = clip_time_sel else {
-        return;
-    };
-    if is_range {
-        let x0 = (s0 as f32) * px_per_beat - scroll_x;
-        let x1 = (s1 as f32) * px_per_beat - scroll_x;
-        let left = x0.max(0.0);
-        let right = x1.min(w);
-        if right > left {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox + left), px(oy)), size(px(right - left), px(h))),
-                rgba(0x7CB8FF38),
-            ));
-        }
-        if x0 >= 0.0 && x0 <= w {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox + x0), px(oy)), size(px(1.5), px(h))),
-                rgb(0xA8D4FF),
-            ));
-        }
-        if x1 >= 0.0 && x1 <= w {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox + x1), px(oy)), size(px(1.5), px(h))),
-                rgb(0xA8D4FF),
-            ));
-        }
-    } else {
-        let hx = (s0 as f32) * px_per_beat - scroll_x;
-        if hx >= 0.0 && hx <= w {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox + hx), px(oy)), size(px(1.5), px(h))),
-                rgb(0xFFFFFF),
             ));
         }
     }
@@ -1183,6 +1206,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     selected_note_indices: &BTreeSet<usize>,
     rel_playhead_beat: Option<f64>,
     clip_time_sel: Option<(f64, f64, bool)>,
+    rel_insert_marker_beat: f64,
     marquee_rect: Option<(f32, f32, f32, f32)>,
     view_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     vscroll_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
@@ -1190,9 +1214,11 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     overlay_layout: Rc<RefCell<OverlayLayout>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let _p = PALETTE;
+    let p = PALETTE;
     let clip_id = clip.id;
+    let clip_start_beat = clip.start_beat;
     let clip_color = clip.color;
+    let beats_per_bar = grid_lines.1.max(1);
     let length_beats = clip.length_beats.max(0.25);
     let loop_beats = clip.loop_length_beats.max(0.25);
     let total_rows = (MAX_PITCH - MIN_PITCH) as usize + 1;
@@ -1329,22 +1355,202 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
 
     let overlay_detail_clip = overlay_layout;
 
+    // Build visible beat/bar ticks for the Piano Roll top ruler / scrub bar
+    let mut midi_ruler_ticks: Vec<(f32, bool, SharedString)> = Vec::new();
+    {
+        let bpb = beats_per_bar as f32;
+        let px_per_bar = px_per_beat * bpb;
+        let mut bar_step = 1usize;
+        while (bar_step as f32) * px_per_bar < 44.0 {
+            bar_step *= 2;
+        }
+        let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
+        let visible_bars = ((eff_view_w + 160.0) / px_per_bar).ceil() as usize + bar_step;
+        let end_bar = first_bar + visible_bars;
+        let mut bar = first_bar;
+        while bar <= end_bar {
+            let beat = (bar * beats_per_bar as usize) as f32;
+            let x = beat * px_per_beat - scroll_x;
+            midi_ruler_ticks.push((x, true, SharedString::from(format!("{}", bar + 1))));
+            if bar_step == 1 && px_per_beat >= 36.0 {
+                for sub in 1..beats_per_bar {
+                    let sx = (beat + sub as f32) * px_per_beat - scroll_x;
+                    midi_ruler_ticks.push((
+                        sx,
+                        false,
+                        SharedString::from(format!("{}.{}", bar + 1, sub + 1)),
+                    ));
+                }
+            }
+            bar += bar_step;
+        }
+    }
+
     div()
         .relative()
         .flex_1()
         .w_full()
         .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Top beat-time ruler / scrub bar (aligned with Piano Roll grid)
         .child(
-            canvas(
-                move |bounds, _w, _cx| {
-                    vscroll_bounds_cell.set(bounds);
-                },
-                |_bounds, _, _w, _cx| {},
-            )
-            .absolute()
-            .inset_0(),
+            div()
+                .id("clip-detail-midi-ruler-row")
+                .flex_none()
+                .h(px(RULER_H))
+                .w_full()
+                .bg(rgb(p.bg_dark))
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(PIANO_KEY_W))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text_muted))
+                        .child("SCRUB"),
+                )
+                .child(
+                    div()
+                        .id("clip-detail-midi-ruler")
+                        .relative()
+                        .flex_1()
+                        .h_full()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x232833)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                this.active_panel = ActivePanel::ClipDetail;
+                                if is_pan_mod(&ev.modifiers) {
+                                    cx.stop_propagation();
+                                    this.start_pan(
+                                        ActivePanel::ClipDetail,
+                                        ev.position,
+                                        true,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.clear_time_selection(cx);
+                                this.start_scrub(
+                                    ActivePanel::ClipDetail,
+                                    clip_start_beat,
+                                    ev.position.x,
+                                    &ev.modifiers,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    let ox = f32::from(bounds.origin.x);
+                                    let oy = f32::from(bounds.origin.y);
+                                    let bw = f32::from(bounds.size.width);
+                                    let bh = f32::from(bounds.size.height);
+                                    if bw <= 1.0 || bh <= 1.0 {
+                                        return;
+                                    }
+                                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                        let major_line = rgb(p.border_strong);
+                                        let minor_line = rgb(0x2B2E35);
+                                        let pri_hsla: Hsla = rgb(p.text_primary).into();
+                                        let mut_hsla: Hsla = rgb(p.text_muted).into();
+                                        for (x, is_major, label) in &midi_ruler_ticks {
+                                            if *x > bw + 90.0 {
+                                                break;
+                                            }
+                                            if *x < -40.0 {
+                                                continue;
+                                            }
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(px(ox + *x), px(oy)),
+                                                    size(px(1.0), px(bh)),
+                                                ),
+                                                if *is_major { major_line } else { minor_line },
+                                            ));
+                                            let (hex, hsla) = if *is_major {
+                                                (p.text_primary, pri_hsla)
+                                            } else {
+                                                (p.text_muted, mut_hsla)
+                                            };
+                                            paint_text_cached(
+                                                window,
+                                                cx,
+                                                label,
+                                                9.0,
+                                                hex,
+                                                hsla,
+                                                point(px(ox + *x + 3.0), px(oy + (bh - 11.0) * 0.5)),
+                                                11.0,
+                                                TextAlign::Left,
+                                                None,
+                                            );
+                                        }
+                                        let range_x = match clip_time_sel {
+                                            Some((s0, s1, true)) => Some((
+                                                (s0 as f32) * px_per_beat - scroll_x,
+                                                (s1 as f32) * px_per_beat - scroll_x,
+                                            )),
+                                            _ => None,
+                                        };
+                                        let point_x = Some(
+                                            (rel_insert_marker_beat as f32) * px_per_beat
+                                                - scroll_x,
+                                        );
+                                        paint_scrub_selection_markers(
+                                            ox, oy, bw, bh, 8.0, 5.5, range_x, point_x, window,
+                                        );
+                                        if let Some(px_pos) = playhead_x {
+                                            if px_pos >= -4.0 && px_pos <= bw + 4.0 {
+                                                window.paint_quad(fill(
+                                                    Bounds::new(
+                                                        point(px(ox + px_pos), px(oy)),
+                                                        size(px(2.0), px(bh)),
+                                                    ),
+                                                    rgb(p.accent),
+                                                ));
+                                            }
+                                        }
+                                    });
+                                },
+                            )
+                            .size_full(),
+                        ),
+                ),
         )
         .child(
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        move |bounds, _w, _cx| {
+                            vscroll_bounds_cell.set(bounds);
+                        },
+                        |_bounds, _, _w, _cx| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
             div()
                 .id("clip-detail-piano-roll-vscroll")
                 .relative()
@@ -1488,13 +1694,16 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                         } else {
                                             this.selected_note_indices.insert(idx);
                                         }
+                                        this.time_selection = None;
                                         this.notify_clip_detail(cx);
+                                        this.notify_arrangement(cx);
                                         return;
                                     }
                                     if !this.selected_note_indices.contains(&idx) {
                                         this.selected_note_indices.clear();
                                         this.selected_note_indices.insert(idx);
                                     }
+                                    this.time_selection = None;
                                     this.snapshot_selected_notes_for_drag(track_id, clip_id);
                                     let sel_indices: Vec<usize> =
                                         this.selected_note_indices.iter().copied().collect();
@@ -1661,6 +1870,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                             ),
                     )
                 }),
+            ),
         )
 }
 
@@ -1888,7 +2098,7 @@ fn paint_piano_roll_canvas(
             window.paint_quad(q);
         }
 
-        // 7. Active thin snapped highlight line / time selection
+        // 7. Active thin snapped highlight line / solid time selection
         paint_time_selection_overlay(ox, oy, w, h, px_per_beat, scroll_x, clip_time_sel, window);
 
         // 8. Active marquee selection rectangle

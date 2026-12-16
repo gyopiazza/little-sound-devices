@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use daw_core::AudioBuffer;
 use gpui_kit::{
-    Bounds, Corners, Hsla, PathBuilder, RenderImage, Rgba, Window, fill, point, px, size,
+    Bounds, Corners, Hsla, PathBuilder, Pixels, RenderImage, Rgba, Window, fill, point, px, rgb,
+    rgba, size,
 };
 use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
@@ -690,6 +691,139 @@ pub fn paint_down_marker_triangle(
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
+}
+
+/// Paint the shared time-selection overlay (translucent blue span with solid vertical start/end
+/// lines for a range, or a thin white insert line for a point) in Arrangement, Audio Detail,
+/// and MIDI Piano Roll views.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_time_selection_overlay(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    px_per_beat: f32,
+    scroll_x: f32,
+    selection: Option<(f64, f64, bool)>,
+    window: &mut Window,
+) {
+    let Some((s0, s1, is_range)) = selection else {
+        return;
+    };
+    if is_range {
+        let x0 = (s0 as f32) * px_per_beat - scroll_x;
+        let x1 = (s1 as f32) * px_per_beat - scroll_x;
+        let left = x0.min(x1).max(0.0);
+        let right = x0.max(x1).min(w);
+        if right > left {
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox + left), px(oy)), size(px(right - left), px(h))),
+                rgba(0x7CB8FF40),
+            ));
+        }
+        if x0 >= 0.0 && x0 <= w {
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox + x0 - 0.75), px(oy)), size(px(1.5), px(h))),
+                rgb(0xA8D4FF),
+            ));
+        }
+        if x1 >= 0.0 && x1 <= w {
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox + x1 - 0.75), px(oy)), size(px(1.5), px(h))),
+                rgb(0xA8D4FF),
+            ));
+        }
+    } else {
+        let hx = (s0 as f32) * px_per_beat - scroll_x;
+        if hx >= 0.0 && hx <= w {
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox + hx - 0.75), px(oy)), size(px(1.5), px(h))),
+                rgb(0xFFFFFF),
+            ));
+        }
+    }
+}
+
+/// Paint the subtle scrub-bar start/end marker triangles (`▼`) for an active time-range selection,
+/// or a single Insert Marker triangle when no range is active.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_scrub_selection_markers(
+    ox: f32,
+    oy: f32,
+    bw: f32,
+    bh: f32,
+    tri_w: f32,
+    tri_h: f32,
+    range_x: Option<(f32, f32)>,
+    point_x: Option<f32>,
+    window: &mut Window,
+) {
+    let marker_color: Hsla = rgb(0x4DD6FF).into();
+    let tri_y = oy + (bh - tri_h - 1.0).max(1.0);
+    if let Some((sx0, sx1)) = range_x {
+        let left = sx0.min(sx1);
+        let right = sx0.max(sx1);
+        if left >= -8.0 && left <= bw + 8.0 {
+            paint_down_marker_triangle(ox + left, tri_y, tri_w, tri_h, marker_color, window);
+        }
+        if right >= -8.0 && right <= bw + 8.0 {
+            paint_down_marker_triangle(ox + right, tri_y, tri_w, tri_h, marker_color, window);
+        }
+    } else if let Some(px_pos) = point_x {
+        if px_pos >= -8.0 && px_pos <= bw + 8.0 {
+            paint_down_marker_triangle(ox + px_pos, tri_y, tri_w, tri_h, marker_color, window);
+        }
+    }
+}
+
+/// Paint a full Scrub Area canvas (adaptive bar ticks + start/end or single Insert Marker `▼`),
+/// shared between Arrangement and Clip Detail panels.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_scrub_area_canvas(
+    bounds: Bounds<Pixels>,
+    beats_per_bar: u32,
+    px_per_beat: f32,
+    scroll_x: f32,
+    range_x: Option<(f32, f32)>,
+    point_x: Option<f32>,
+    window: &mut Window,
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    if bw <= 1.0 || bh <= 1.0 {
+        return;
+    }
+    let bpb = beats_per_bar.max(1) as f32;
+    let px_per_bar = (px_per_beat * bpb).max(1.0);
+    let mut bar_step = 1usize;
+    while (bar_step as f32) * px_per_bar < 40.0 {
+        bar_step *= 2;
+    }
+    let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
+    let visible_bars = ((bw + 160.0) / px_per_bar).ceil() as usize + bar_step;
+    let end_bar = first_bar + visible_bars;
+
+    window.with_content_mask(Some(gpui_kit::ContentMask { bounds }), |window| {
+        let tick_color = rgb(0x252830);
+        let mut bar = first_bar;
+        while bar <= end_bar {
+            let beat = (bar * beats_per_bar.max(1) as usize) as f32;
+            let tx = beat * px_per_beat - scroll_x;
+            if tx > bw + 4.0 {
+                break;
+            }
+            if tx >= -1.0 {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + tx), px(oy)), size(px(1.0), px(bh))),
+                    tick_color,
+                ));
+            }
+            bar += bar_step;
+        }
+        paint_scrub_selection_markers(ox, oy, bw, bh, 9.0, 6.0, range_x, point_x, window);
+    });
 }
 
 #[cfg(test)]

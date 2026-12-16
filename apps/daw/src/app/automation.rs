@@ -618,6 +618,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.track_selection_active = false;
         self.time_selection = Some(TimeSelection {
             track_id,
+            end_track_id: track_id,
             anchor_beat: beat,
             head_beat: beat,
             lane: Some(target),
@@ -834,6 +835,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let hi = pasted.iter().max().map(|&i| dest[i]);
             self.time_selection = Some(TimeSelection {
                 track_id,
+                end_track_id: track_id,
                 anchor_beat: at,
                 head_beat: at + length_beats,
                 lane: lo,
