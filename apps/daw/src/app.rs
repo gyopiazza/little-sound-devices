@@ -536,6 +536,7 @@ impl ActiveMidiRecording {
                         velocity: vel,
                         start_beat: start_b,
                         duration_beats: (rel - start_b).max(1.0 / 32.0),
+                        probability: 1.0,
                     });
                 }
                 self.open_notes.push((note, velocity, rel));
@@ -551,6 +552,7 @@ impl ActiveMidiRecording {
                         velocity: vel,
                         start_beat: start_b,
                         duration_beats: (rel - start_b).max(1.0 / 32.0),
+                        probability: 1.0,
                     });
                 }
             }
@@ -567,6 +569,7 @@ impl ActiveMidiRecording {
                 velocity: vel,
                 start_beat: start_b,
                 duration_beats: (end - start_b).max(1.0 / 32.0),
+                probability: 1.0,
             });
         }
         self.completed_notes.sort_by(|a, b| {
@@ -607,6 +610,12 @@ pub struct RecordingSession {
 pub enum MidiNoteResizeEdge {
     Start,
     End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiLaneKind {
+    Velocity,
+    Probability,
 }
 
 /// Compute the new `(start_beat, duration_beats)` when resizing a MIDI note from its beginning.
@@ -753,6 +762,37 @@ pub enum DragState {
         pitch: u8,
         start_beat: f64,
         start_x: Pixels,
+    },
+    /// Dragging a Velocity or Probability marker vertically (single note or relative multi-selection).
+    EditMidiLaneMarker {
+        track_id: TrackId,
+        clip_id: ClipId,
+        lane: MidiLaneKind,
+        note_idx: usize,
+        start_y: Pixels,
+        lane_height: f32,
+        orig_norm: f32,
+        current_norm: f32,
+    },
+    /// Freehand drawing or `Alt+Drag` linear ramp across Velocity or Probability lane.
+    DrawMidiLane {
+        track_id: TrackId,
+        clip_id: ClipId,
+        lane: MidiLaneKind,
+        start_x: Pixels,
+        start_y: Pixels,
+        prev_x: Pixels,
+        current_x: Pixels,
+        current_y: Pixels,
+        ramp: bool,
+    },
+    /// Dragging the per-lane Randomize amount (`±vel` / `±prob%`) control.
+    AdjustMidiLaneRandomAmount {
+        lane: MidiLaneKind,
+        start_x: Pixels,
+        start_y: Pixels,
+        orig_vel_amount: u8,
+        orig_prob_amount: f32,
     },
     MarqueeSelectNotes {
         track_id: TrackId,
@@ -915,12 +955,20 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub detail_view: TimelineViewport,
     pub detail_vscroll_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub detail_grid_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub velocity_lane_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub probability_lane_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub show_velocity_lane: bool,
+    pub show_probability_lane: bool,
+    pub velocity_randomize_amount: u8,
+    pub probability_randomize_amount: f32,
+    midi_randomize_seed: u64,
     pub piano_roll_scroll_y: f32,
     pub mixer_scroll_x: f32,
     pub mixer_viewport_w: Rc<Cell<f32>>,
     pub detail_grid: GridSettings,
     pub hovered_arrangement_clip: Option<(TrackId, ClipId, ArrHoverZone)>,
-    pub hovered_piano_note: Option<(TrackId, ClipId, PianoNoteHoverZone)>,
+    pub hovered_piano_note: Option<(TrackId, ClipId, usize, PianoNoteHoverZone)>,
+    pub hovered_midi_lane_note: Option<(TrackId, ClipId, MidiLaneKind, usize)>,
     overlay: Rc<RefCell<Option<LiveOverlay>>>,
     pub overlay_layout: Rc<RefCell<OverlayLayout>>,
     overlay_attach_attempted: bool,
@@ -1209,12 +1257,20 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             detail_view: TimelineViewport::new(64.0, 16.0, 480.0),
             detail_vscroll_bounds: Rc::new(Cell::new(Bounds::default())),
             detail_grid_bounds: Rc::new(Cell::new(Bounds::default())),
+            velocity_lane_bounds: Rc::new(Cell::new(Bounds::default())),
+            probability_lane_bounds: Rc::new(Cell::new(Bounds::default())),
+            show_velocity_lane: true,
+            show_probability_lane: false,
+            velocity_randomize_amount: 20,
+            probability_randomize_amount: 0.25,
+            midi_randomize_seed: 0x5A17_C0DE_1234_5678,
             piano_roll_scroll_y: 0.0,
             mixer_scroll_x: 0.0,
             mixer_viewport_w: Rc::new(Cell::new(0.0)),
             detail_grid: GridSettings::default(),
             hovered_arrangement_clip: None,
             hovered_piano_note: None,
+            hovered_midi_lane_note: None,
             overlay: Rc::new(RefCell::new(None)),
             overlay_layout: Rc::new(RefCell::new(OverlayLayout::default())),
             overlay_attach_attempted: false,
@@ -2020,6 +2076,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.mixer_scroll_x = 0.0;
         self.hovered_arrangement_clip = None;
         self.hovered_piano_note = None;
+        self.hovered_midi_lane_note = None;
         self.transport.bpm = self.project.bpm;
         self.sync_engine();
         self.status_message = Some("Created new project".to_string());
@@ -2058,6 +2115,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         app.mixer_scroll_x = 0.0;
                         app.hovered_arrangement_clip = None;
                         app.hovered_piano_note = None;
+                        app.hovered_midi_lane_note = None;
                         app.status_message = if loaded_proj.warnings.is_empty() {
                             Some(format!("Opened {}", app.project.name))
                         } else {
@@ -4378,6 +4436,439 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.notify_clip_detail(cx);
     }
 
+    pub fn toggle_velocity_lane(&mut self, cx: &mut Context<Self>) {
+        self.show_velocity_lane = !self.show_velocity_lane;
+        self.hovered_midi_lane_note = None;
+        self.notify_clip_detail(cx);
+    }
+
+    pub fn toggle_probability_lane(&mut self, cx: &mut Context<Self>) {
+        self.show_probability_lane = !self.show_probability_lane;
+        self.hovered_midi_lane_note = None;
+        self.notify_clip_detail(cx);
+    }
+
+    pub fn midi_lane_bounds(&self, lane: MidiLaneKind) -> Bounds<Pixels> {
+        match lane {
+            MidiLaneKind::Velocity => self.velocity_lane_bounds.get(),
+            MidiLaneKind::Probability => self.probability_lane_bounds.get(),
+        }
+    }
+
+    /// Map a window Y coordinate to normalized `[0.0, 1.0]` inside the given MIDI lane
+    /// (top pad = `1.0`, bottom pad = `0.0`).
+    pub fn midi_lane_norm_at_y(&self, lane: MidiLaneKind, window_y: Pixels) -> f32 {
+        const TOP_PAD: f32 = 8.0;
+        const BOT_PAD: f32 = 6.0;
+        let b = self.midi_lane_bounds(lane);
+        let h = f32::from(b.size.height);
+        let usable = (h - TOP_PAD - BOT_PAD).max(1.0);
+        let ly = f32::from(window_y - b.origin.y);
+        (1.0 - (ly - TOP_PAD) / usable).clamp(0.0, 1.0)
+    }
+
+    pub fn snapshot_all_notes_for_drag(&mut self, track_id: TrackId, clip_id: ClipId) {
+        self.drag_orig_notes.clear();
+        if let Some(clip) = self.project.clip(track_id, clip_id) {
+            if let ClipKind::Midi(midi) = &clip.kind {
+                self.drag_orig_notes
+                    .extend(midi.notes.iter().enumerate().map(|(i, &n)| (i, n)));
+            }
+        }
+    }
+
+    pub fn start_edit_midi_lane_marker(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        lane: MidiLaneKind,
+        note_idx: usize,
+        window_y: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(orig_note) = self.project.clip(track_id, clip_id).and_then(|c| {
+            if let ClipKind::Midi(m) = &c.kind {
+                m.notes.get(note_idx).copied()
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+
+        if !self.selected_note_indices.contains(&note_idx) {
+            self.selected_note_indices.clear();
+            self.selected_note_indices.insert(note_idx);
+        }
+        self.time_selection = None;
+        self.snapshot_selected_notes_for_drag(track_id, clip_id);
+
+        let sel_indices: Vec<usize> = self.selected_note_indices.iter().copied().collect();
+        let label = match lane {
+            MidiLaneKind::Velocity => {
+                if sel_indices.len() > 1 {
+                    "Edit MIDI Velocities"
+                } else {
+                    "Edit MIDI Velocity"
+                }
+            }
+            MidiLaneKind::Probability => {
+                if sel_indices.len() > 1 {
+                    "Edit MIDI Probabilities"
+                } else {
+                    "Edit MIDI Probability"
+                }
+            }
+        };
+        self.begin_drag_undo(
+            label,
+            FocusTarget::MidiNote {
+                track_id,
+                clip_id,
+                pitch: orig_note.pitch,
+                start_beat: orig_note.start_beat,
+                note_indices: sel_indices,
+            },
+        );
+
+        let b = self.midi_lane_bounds(lane);
+        let lane_height = (f32::from(b.size.height) - 14.0).max(24.0);
+        let orig_norm = match lane {
+            MidiLaneKind::Velocity => (orig_note.velocity.clamp(1, 127) as f32) / 127.0,
+            MidiLaneKind::Probability => orig_note.probability.clamp(0.0, 1.0),
+        };
+        self.drag_state = Some(DragState::EditMidiLaneMarker {
+            track_id,
+            clip_id,
+            lane,
+            note_idx,
+            start_y: window_y,
+            lane_height,
+            orig_norm,
+            current_norm: orig_norm,
+        });
+        self.notify_clip_detail(cx);
+    }
+
+    pub fn start_draw_midi_lane(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        lane: MidiLaneKind,
+        position: Point<Pixels>,
+        ramp: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.time_selection = None;
+        self.snapshot_all_notes_for_drag(track_id, clip_id);
+        let label = match (lane, ramp) {
+            (MidiLaneKind::Velocity, true) => "Ramp MIDI Velocities",
+            (MidiLaneKind::Velocity, false) => "Draw MIDI Velocities",
+            (MidiLaneKind::Probability, true) => "Ramp MIDI Probabilities",
+            (MidiLaneKind::Probability, false) => "Draw MIDI Probabilities",
+        };
+        self.begin_drag_undo(
+            label,
+            FocusTarget::Clip {
+                track_id,
+                clip_id,
+                start_beat: 0.0,
+            },
+        );
+        self.drag_state = Some(DragState::DrawMidiLane {
+            track_id,
+            clip_id,
+            lane,
+            start_x: position.x,
+            start_y: position.y,
+            prev_x: position.x,
+            current_x: position.x,
+            current_y: position.y,
+            ramp,
+        });
+        if !ramp {
+            let norm = self.midi_lane_norm_at_y(lane, position.y);
+            self.paint_midi_lane_span(track_id, clip_id, lane, position.x, position.x, norm);
+        }
+        self.notify_clip_detail(cx);
+    }
+
+    pub fn start_adjust_midi_lane_random_amount(
+        &mut self,
+        lane: MidiLaneKind,
+        position: Point<Pixels>,
+    ) {
+        self.drag_state = Some(DragState::AdjustMidiLaneRandomAmount {
+            lane,
+            start_x: position.x,
+            start_y: position.y,
+            orig_vel_amount: self.velocity_randomize_amount,
+            orig_prob_amount: self.probability_randomize_amount,
+        });
+    }
+
+    /// Freehand paint: set all targeted notes whose start X lies within `[x_a, x_b]` (with ±6px tolerance)
+    /// to the normalized value `norm`.
+    fn paint_midi_lane_span(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        lane: MidiLaneKind,
+        x_a: Pixels,
+        x_b: Pixels,
+        norm: f32,
+    ) -> bool {
+        let b = self.midi_lane_bounds(lane);
+        let ox = f32::from(b.origin.x);
+        let lo_x = f32::from(x_a).min(f32::from(x_b)) - ox - 6.0;
+        let hi_x = f32::from(x_a).max(f32::from(x_b)) - ox + 6.0;
+        let px_per_beat = self.detail_view.px_per_beat.max(1.0);
+        let scroll_x = self.detail_view.scroll_x;
+        let has_sel = !self.selected_note_indices.is_empty();
+
+        let targets: Vec<usize> = self
+            .drag_orig_notes
+            .iter()
+            .filter_map(|&(idx, note)| {
+                if has_sel && !self.selected_note_indices.contains(&idx) {
+                    return None;
+                }
+                let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
+                (nx >= lo_x && nx <= hi_x).then_some(idx)
+            })
+            .collect();
+
+        let mut changed = false;
+        for idx in targets {
+            let did = match lane {
+                MidiLaneKind::Velocity => {
+                    let v = (norm * 126.0).round() as u8 + 1;
+                    self.project.set_midi_note_velocity(track_id, clip_id, idx, v)
+                }
+                MidiLaneKind::Probability => {
+                    let p = (norm * 100.0).round() / 100.0;
+                    self.project
+                        .set_midi_note_probability(track_id, clip_id, idx, p)
+                }
+            };
+            changed |= did;
+        }
+        changed
+    }
+
+    /// Linear ramp: restore notes outside `[start_x, current_x]` from `drag_orig_notes` and
+    /// linearly interpolate targeted notes inside `[start_x, current_x]`.
+    fn apply_midi_lane_ramp(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        lane: MidiLaneKind,
+        start_x: Pixels,
+        start_norm: f32,
+        end_x: Pixels,
+        end_norm: f32,
+    ) -> bool {
+        let b = self.midi_lane_bounds(lane);
+        let ox = f32::from(b.origin.x);
+        let x0 = f32::from(start_x) - ox;
+        let x1 = f32::from(end_x) - ox;
+        let lo_x = x0.min(x1) - 4.0;
+        let hi_x = x0.max(x1) + 4.0;
+        let span = x1 - x0;
+        let px_per_beat = self.detail_view.px_per_beat.max(1.0);
+        let scroll_x = self.detail_view.scroll_x;
+        let has_sel = !self.selected_note_indices.is_empty();
+
+        let origs = self.drag_orig_notes.clone();
+        let mut changed = false;
+        for (idx, orig_note) in origs {
+            if has_sel && !self.selected_note_indices.contains(&idx) {
+                continue;
+            }
+            let nx = (orig_note.start_beat as f32) * px_per_beat - scroll_x;
+            let did = if nx >= lo_x && nx <= hi_x {
+                let t = if span.abs() < 1.0 {
+                    1.0
+                } else {
+                    ((nx - x0) / span).clamp(0.0, 1.0)
+                };
+                let norm = (start_norm + (end_norm - start_norm) * t).clamp(0.0, 1.0);
+                match lane {
+                    MidiLaneKind::Velocity => {
+                        let v = (norm * 126.0).round() as u8 + 1;
+                        self.project.set_midi_note_velocity(track_id, clip_id, idx, v)
+                    }
+                    MidiLaneKind::Probability => {
+                        let p = (norm * 100.0).round() / 100.0;
+                        self.project
+                            .set_midi_note_probability(track_id, clip_id, idx, p)
+                    }
+                }
+            } else {
+                match lane {
+                    MidiLaneKind::Velocity => self.project.set_midi_note_velocity(
+                        track_id,
+                        clip_id,
+                        idx,
+                        orig_note.velocity,
+                    ),
+                    MidiLaneKind::Probability => self.project.set_midi_note_probability(
+                        track_id,
+                        clip_id,
+                        idx,
+                        orig_note.probability,
+                    ),
+                }
+            };
+            changed |= did;
+        }
+        changed
+    }
+
+    /// Randomize velocity or probability for selected notes (or all notes in the clip if none selected)
+    /// within `±amount` of each note's current value.
+    pub fn randomize_midi_lane(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        lane: MidiLaneKind,
+        cx: &mut Context<Self>,
+    ) {
+        let note_count = match self.project.clip(track_id, clip_id) {
+            Some(c) => match &c.kind {
+                ClipKind::Midi(m) => m.notes.len(),
+                _ => return,
+            },
+            None => return,
+        };
+        if note_count == 0 {
+            return;
+        }
+        let targets: Vec<usize> = if !self.selected_note_indices.is_empty() {
+            self.selected_note_indices
+                .iter()
+                .copied()
+                .filter(|&i| i < note_count)
+                .collect()
+        } else {
+            (0..note_count).collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+
+        let before = self.project.clone();
+        let vel_amt = self.velocity_randomize_amount as i32;
+        let prob_amt = self.probability_randomize_amount;
+        let mut changed = false;
+
+        for &idx in &targets {
+            // SplitMix64 step -> [-1.0, 1.0]
+            self.midi_randomize_seed = self.midi_randomize_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.midi_randomize_seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let u = ((z >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+
+            let orig = self.project.clip(track_id, clip_id).and_then(|c| {
+                if let ClipKind::Midi(m) = &c.kind {
+                    m.notes.get(idx).copied()
+                } else {
+                    None
+                }
+            });
+            let Some(note) = orig else { continue };
+            match lane {
+                MidiLaneKind::Velocity => {
+                    let delta = (u * (vel_amt as f32)).round() as i32;
+                    let next_v = (note.velocity as i32 + delta).clamp(1, 127) as u8;
+                    changed |= self
+                        .project
+                        .set_midi_note_velocity(track_id, clip_id, idx, next_v);
+                }
+                MidiLaneKind::Probability => {
+                    let next_p = ((note.probability + u * prob_amt).clamp(0.0, 1.0) * 100.0).round()
+                        / 100.0;
+                    changed |= self
+                        .project
+                        .set_midi_note_probability(track_id, clip_id, idx, next_p);
+                }
+            }
+        }
+
+        if changed {
+            let label = match lane {
+                MidiLaneKind::Velocity => "Randomize MIDI Velocities",
+                MidiLaneKind::Probability => "Randomize MIDI Probabilities",
+            };
+            self.record_undo(
+                label,
+                before,
+                FocusTarget::Clip {
+                    track_id,
+                    clip_id,
+                    start_beat: 0.0,
+                },
+                FocusTarget::Clip {
+                    track_id,
+                    clip_id,
+                    start_beat: 0.0,
+                },
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_track_clips_only(track_id);
+            self.notify_clip_detail(cx);
+        }
+    }
+
+    /// Reset a single note's velocity (to `100`) or probability (to `1.0`) with undo.
+    pub fn reset_midi_lane_note(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        lane: MidiLaneKind,
+        note_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.project.clone();
+        let changed = match lane {
+            MidiLaneKind::Velocity => {
+                self.project
+                    .set_midi_note_velocity(track_id, clip_id, note_idx, 100)
+            }
+            MidiLaneKind::Probability => {
+                self.project
+                    .set_midi_note_probability(track_id, clip_id, note_idx, 1.0)
+            }
+        };
+        if changed {
+            let label = match lane {
+                MidiLaneKind::Velocity => "Reset MIDI Velocity",
+                MidiLaneKind::Probability => "Reset MIDI Probability",
+            };
+            self.record_undo(
+                label,
+                before,
+                FocusTarget::Clip {
+                    track_id,
+                    clip_id,
+                    start_beat: 0.0,
+                },
+                FocusTarget::Clip {
+                    track_id,
+                    clip_id,
+                    start_beat: 0.0,
+                },
+                HashMap::new(),
+                HashMap::new(),
+            );
+            self.sync_track_clips_only(track_id);
+            self.notify_clip_detail(cx);
+        }
+    }
+
     /// Update `time_selection` and `insert_marker_beat` to match the bounding `[start, end]`
     /// and track span of the currently selected clip(s) without notifying.
     fn sync_time_selection_to_selected_clips_silent(&mut self) -> Option<f64> {
@@ -6051,6 +6542,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 velocity: 100,
                 start_beat,
                 duration_beats: note_len,
+                probability: 1.0,
             },
         ) {
             self.selected_note_indices.clear();
@@ -7137,6 +7629,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     velocity: 96,
                     start_beat: bar_beat + (i as f64) * 0.25,
                     duration_beats: 3.5 - (i as f64) * 0.25,
+                    probability: 1.0,
                 });
             }
         }
@@ -8445,6 +8938,137 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.notify_clip_detail(cx);
                 }
             }
+            DragState::EditMidiLaneMarker {
+                track_id,
+                clip_id,
+                lane,
+                note_idx,
+                start_y,
+                lane_height,
+                orig_norm,
+                ..
+            } => {
+                // Fine-tune with Shift (0.25x sensitivity), standard 1:1 vertical drag otherwise.
+                let dy: f32 = (start_y - ev.position.y).into();
+                let sens = if ev.modifiers.shift { 0.25 } else { 1.0 };
+                let delta_norm = (dy / lane_height.max(1.0)) * sens;
+                let next_norm = (orig_norm + delta_norm).clamp(0.0, 1.0);
+                self.drag_state = Some(DragState::EditMidiLaneMarker {
+                    track_id,
+                    clip_id,
+                    lane,
+                    note_idx,
+                    start_y,
+                    lane_height,
+                    orig_norm,
+                    current_norm: next_norm,
+                });
+
+                let origs = self.drag_orig_notes.clone();
+                let mut changed = false;
+                for (idx, orig_note) in origs {
+                    match lane {
+                        MidiLaneKind::Velocity => {
+                            let delta_vel = (delta_norm * 126.0).round() as i32;
+                            let v = (orig_note.velocity as i32 + delta_vel).clamp(1, 127) as u8;
+                            changed |= self.project.set_midi_note_velocity(track_id, clip_id, idx, v);
+                        }
+                        MidiLaneKind::Probability => {
+                            let p = ((orig_note.probability + delta_norm).clamp(0.0, 1.0) * 100.0)
+                                .round()
+                                / 100.0;
+                            changed |= self
+                                .project
+                                .set_midi_note_probability(track_id, clip_id, idx, p);
+                        }
+                    }
+                }
+                if changed {
+                    self.notify_clip_detail(cx);
+                }
+            }
+            DragState::DrawMidiLane {
+                track_id,
+                clip_id,
+                lane,
+                start_x,
+                start_y,
+                prev_x,
+                ramp,
+                ..
+            } => {
+                let effective_ramp = ramp || ev.modifiers.alt;
+                let end_y = if effective_ramp && ev.modifiers.shift {
+                    start_y
+                } else {
+                    ev.position.y
+                };
+                self.drag_state = Some(DragState::DrawMidiLane {
+                    track_id,
+                    clip_id,
+                    lane,
+                    start_x,
+                    start_y,
+                    prev_x: ev.position.x,
+                    current_x: ev.position.x,
+                    current_y: end_y,
+                    ramp: effective_ramp,
+                });
+                if effective_ramp {
+                    let start_norm = self.midi_lane_norm_at_y(lane, start_y);
+                    let end_norm = self.midi_lane_norm_at_y(lane, end_y);
+                    let _ = self.apply_midi_lane_ramp(
+                        track_id,
+                        clip_id,
+                        lane,
+                        start_x,
+                        start_norm,
+                        ev.position.x,
+                        end_norm,
+                    );
+                } else {
+                    let norm = self.midi_lane_norm_at_y(lane, ev.position.y);
+                    let _ = self.paint_midi_lane_span(
+                        track_id,
+                        clip_id,
+                        lane,
+                        prev_x,
+                        ev.position.x,
+                        norm,
+                    );
+                }
+                self.notify_clip_detail(cx);
+            }
+            DragState::AdjustMidiLaneRandomAmount {
+                lane,
+                start_x,
+                start_y,
+                orig_vel_amount,
+                orig_prob_amount,
+            } => {
+                let dx: f32 = (ev.position.x - start_x).into();
+                let dy: f32 = (start_y - ev.position.y).into();
+                let delta = dx + dy;
+                match lane {
+                    MidiLaneKind::Velocity => {
+                        let next = (orig_vel_amount as f32 + delta * 0.5).round().clamp(1.0, 127.0)
+                            as u8;
+                        if next != self.velocity_randomize_amount {
+                            self.velocity_randomize_amount = next;
+                            self.notify_clip_detail(cx);
+                        }
+                    }
+                    MidiLaneKind::Probability => {
+                        let next = ((orig_prob_amount + delta * 0.005).clamp(0.05, 1.0) * 20.0)
+                            .round()
+                            / 20.0;
+                        if (next - self.probability_randomize_amount).abs() > 1e-4 {
+                            self.probability_randomize_amount = next;
+                            self.notify_clip_detail(cx);
+                        }
+                    }
+                }
+            }
             DragState::MarqueeSelectNotes {
                 track_id,
                 clip_id,
@@ -9063,7 +9687,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
                 | DragState::MarqueeSelectNotes { .. }
                 | DragState::AuditionPianoKey { .. }
-                | DragState::ScrollPianoY { .. } => {
+                | DragState::ScrollPianoY { .. }
+                | DragState::AdjustMidiLaneRandomAmount { .. } => {
+                    self.notify_clip_detail(cx);
+                }
+                DragState::EditMidiLaneMarker { track_id, .. }
+                | DragState::DrawMidiLane { track_id, .. } => {
+                    self.sync_track_clips_only(track_id);
                     self.notify_clip_detail(cx);
                 }
                 DragState::AutomationPoint { .. }
@@ -9275,6 +9905,77 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 self.automation_drag_changed(track_id, target, before),
                 FocusTarget::Track { track_id },
             ),
+            DragState::EditMidiLaneMarker {
+                track_id,
+                clip_id,
+                note_idx,
+                ..
+            } => {
+                let get_note = |p: &Project, i: usize| {
+                    p.clip(track_id, clip_id).and_then(|c| {
+                        if let ClipKind::Midi(m) = &c.kind {
+                            m.notes.get(i).copied()
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let affected_indices: Vec<usize> = if self.drag_orig_notes.is_empty() {
+                    vec![note_idx]
+                } else {
+                    self.drag_orig_notes.iter().map(|&(i, _)| i).collect()
+                };
+                let changed = affected_indices.iter().any(|&i| {
+                    match (get_note(before, i), get_note(&self.project, i)) {
+                        (Some(a), Some(b)) => {
+                            a.velocity != b.velocity || (a.probability - b.probability).abs() > 1e-4
+                        }
+                        _ => false,
+                    }
+                });
+                match get_note(&self.project, note_idx) {
+                    Some(b) => (
+                        changed,
+                        FocusTarget::MidiNote {
+                            track_id,
+                            clip_id,
+                            pitch: b.pitch,
+                            start_beat: b.start_beat,
+                            note_indices: affected_indices,
+                        },
+                    ),
+                    None => (
+                        false,
+                        FocusTarget::Clip {
+                            track_id,
+                            clip_id,
+                            start_beat: 0.0,
+                        },
+                    ),
+                }
+            }
+            DragState::DrawMidiLane {
+                track_id, clip_id, ..
+            } => {
+                let changed = match (
+                    before.clip(track_id, clip_id),
+                    self.project.clip(track_id, clip_id),
+                ) {
+                    (Some(a), Some(b)) => match (&a.kind, &b.kind) {
+                        (ClipKind::Midi(ma), ClipKind::Midi(mb)) => ma.notes != mb.notes,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                (
+                    changed,
+                    FocusTarget::Clip {
+                        track_id,
+                        clip_id,
+                        start_beat: 0.0,
+                    },
+                )
+            }
             DragState::PanViewport { .. }
             | DragState::ScrubPlayhead { .. }
             | DragState::SelectTimeRange { .. }
@@ -9284,7 +9985,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             | DragState::ResizeTrackHeight { .. }
             | DragState::ScrollArrY { .. }
             | DragState::ScrollMixerX { .. }
-            | DragState::ScrollPianoY { .. } => (false, FocusTarget::Global),
+            | DragState::ScrollPianoY { .. }
+            | DragState::AdjustMidiLaneRandomAmount { .. } => (false, FocusTarget::Global),
         }
     }
 }
@@ -10261,6 +10963,7 @@ mod tests {
                 start_beat: 0.25,
                 duration_beats: 0.5,
                 velocity: 100,
+                probability: 1.0,
             });
             let cid = a
                 .project
@@ -10458,12 +11161,14 @@ mod tests {
                             start_beat: 1.0,
                             duration_beats: 1.0,
                             velocity: 100,
+                            probability: 1.0,
                         },
                         MidiNote {
                             pitch: 64,
                             start_beat: 0.25,
                             duration_beats: 0.75,
                             velocity: 100,
+                            probability: 1.0,
                         },
                     ])),
                 )
@@ -10561,6 +11266,76 @@ mod tests {
                 assert!((m.notes[0].duration_beats - 3.0).abs() < 1e-6);
             } else {
                 panic!("expected midi clip");
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn midi_velocity_and_probability_ramp_randomize_and_reset(cx: &mut gpui_kit::TestAppContext) {
+        use super::MidiLaneKind;
+        use daw_core::{ClipKind, MidiClip, MidiNote, TrackKind};
+
+        let (_handle, app) = open_test_daw(cx);
+        app.update(cx, |a, cx| {
+            a.project.tracks.clear();
+            let t0 = a.project.add_track(TrackKind::Midi, Some("Track 1".into()));
+            let c0 = a
+                .project
+                .add_clip(
+                    t0,
+                    "Expr",
+                    0.0,
+                    4.0,
+                    ClipKind::Midi(MidiClip::new(vec![
+                        MidiNote::new(60, 100, 0.0, 0.5),
+                        MidiNote::new(64, 100, 1.0, 0.5),
+                        MidiNote::new(67, 100, 2.0, 0.5),
+                    ])),
+                )
+                .unwrap();
+            a.detail_view.px_per_beat = 64.0;
+            a.detail_view.scroll_x = 0.0;
+            a.velocity_lane_bounds.set(Bounds::new(
+                gpui_kit::point(px(0.0), px(0.0)),
+                size(px(400.0), px(76.0)),
+            ));
+            a.probability_lane_bounds.set(Bounds::new(
+                gpui_kit::point(px(0.0), px(0.0)),
+                size(px(400.0), px(76.0)),
+            ));
+
+            // Linear ramp across beats [0.0..2.0] (x = [0..128]) from norm 0.0 -> 1.0
+            a.snapshot_all_notes_for_drag(t0, c0);
+            assert!(a.apply_midi_lane_ramp(
+                t0,
+                c0,
+                MidiLaneKind::Velocity,
+                px(0.0),
+                0.0,
+                px(128.0),
+                1.0
+            ));
+            if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+                assert_eq!(m.notes[0].velocity, 1);
+                assert!((m.notes[1].velocity as i32 - 64).abs() <= 1);
+                assert_eq!(m.notes[2].velocity, 127);
+            }
+
+            // Reset note 0 velocity to default (100)
+            a.reset_midi_lane_note(t0, c0, MidiLaneKind::Velocity, 0, cx);
+            if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+                assert_eq!(m.notes[0].velocity, 100);
+            }
+
+            // Randomize probability only for selected note 1
+            a.selected_note_indices.clear();
+            a.selected_note_indices.insert(1);
+            a.probability_randomize_amount = 0.5;
+            a.randomize_midi_lane(t0, c0, MidiLaneKind::Probability, cx);
+            if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+                assert_eq!(m.notes[0].probability, 1.0);
+                assert!((0.0..=1.0).contains(&m.notes[1].probability));
+                assert_eq!(m.notes[2].probability, 1.0);
             }
         });
     }

@@ -22,7 +22,7 @@ use daw_ui::{
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
-use crate::app::{ActivePanel, DawApp, DragState, MidiNoteResizeEdge};
+use crate::app::{ActivePanel, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge};
 use crate::ui::widgets::PALETTE;
 
 pub const PIANO_KEY_W: f32 = 44.0;
@@ -32,6 +32,10 @@ pub const MAX_PITCH: u8 = 96; // C7
 const RULER_H: f32 = 20.0;
 const MARKER_LANE_H: f32 = 16.0;
 const SCRUB_AREA_H: f32 = 16.0;
+const MIDI_LANE_H_SINGLE: f32 = 76.0;
+const MIDI_LANE_H_BOTH: f32 = 64.0;
+const MIDI_LANE_TOP_PAD: f32 = 8.0;
+const MIDI_LANE_BOT_PAD: f32 = 6.0;
 
 #[inline]
 fn is_black_key(pitch: u8) -> bool {
@@ -287,10 +291,62 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
     let is_resizing_note = matches!(app.drag_state, Some(DragState::ResizeMidiNote { .. }));
     let is_moving_note = matches!(app.drag_state, Some(DragState::MoveMidiNote { .. }));
     let is_drawing_note = matches!(app.drag_state, Some(DragState::DrawMidiNote { .. }));
+    let is_editing_lane_marker = matches!(
+        app.drag_state,
+        Some(
+            DragState::EditMidiLaneMarker { .. } | DragState::AdjustMidiLaneRandomAmount { .. }
+        )
+    );
+    let is_drawing_lane = matches!(app.drag_state, Some(DragState::DrawMidiLane { .. }));
     let hovered_piano_zone = app
         .hovered_piano_note
-        .filter(|&(tid, cid, _)| tid == track_id && cid == clip.id)
-        .map(|(_, _, zone)| zone);
+        .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
+        .map(|(_, _, _, zone)| zone);
+    let hovered_piano_note_idx = app
+        .hovered_piano_note
+        .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
+        .map(|(_, _, idx, _)| idx);
+    let hovered_lane_note = app
+        .hovered_midi_lane_note
+        .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
+        .map(|(_, _, lane, idx)| (lane, idx));
+    let show_velocity_lane = app.show_velocity_lane;
+    let show_probability_lane = app.show_probability_lane;
+    let vel_rand_amount = app.velocity_randomize_amount;
+    let prob_rand_amount = app.probability_randomize_amount;
+    let active_lane_drag = match app.drag_state {
+        Some(DragState::EditMidiLaneMarker {
+            track_id: tid,
+            clip_id: cid,
+            lane,
+            note_idx,
+            current_norm,
+            ..
+        }) if tid == track_id && cid == clip.id => Some(ActiveLaneDrag::Marker {
+            lane,
+            note_idx,
+            current_norm,
+        }),
+        Some(DragState::DrawMidiLane {
+            track_id: tid,
+            clip_id: cid,
+            lane,
+            start_x,
+            start_y,
+            current_x,
+            current_y,
+            ramp,
+            ..
+        }) if tid == track_id && cid == clip.id => Some(ActiveLaneDrag::Draw {
+            lane,
+            start_x,
+            start_y,
+            current_x,
+            current_y,
+            ramp,
+        }),
+        _ => None,
+    };
     let view_bounds_cell = app.detail_view.bounds.clone();
 
     let loop_info = if clip.length_beats > clip.loop_length_beats + 0.01 {
@@ -303,7 +359,16 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
     };
 
     let header = render_detail_header(
-        clip, is_midi, draw_mode, &loop_info, grid, grid_step, bpb, cx,
+        clip,
+        is_midi,
+        draw_mode,
+        show_velocity_lane,
+        show_probability_lane,
+        &loop_info,
+        grid,
+        grid_step,
+        bpb,
+        cx,
     );
 
     let insert_marker_beat = app.effective_insert_marker_beat();
@@ -401,6 +466,13 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 ),
                 audition_pitch,
                 selected_note_indices,
+                hovered_piano_note_idx,
+                hovered_lane_note,
+                show_velocity_lane,
+                show_probability_lane,
+                vel_rand_amount,
+                prob_rand_amount,
+                active_lane_drag,
                 midi_playhead_beat,
                 midi_time_sel,
                 midi_insert_marker_beat,
@@ -408,6 +480,8 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 view_bounds_cell,
                 app.detail_vscroll_bounds.clone(),
                 app.detail_grid_bounds.clone(),
+                app.velocity_lane_bounds.clone(),
+                app.probability_lane_bounds.clone(),
                 Rc::clone(&overlay_layout),
                 cx,
             )
@@ -430,7 +504,8 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
             is_scrubbing || is_dragging_marker || is_resizing_note,
             |el| el.cursor_ew_resize(),
         )
-        .when(is_drawing_note, |el| el.cursor_crosshair())
+        .when(is_editing_lane_marker, |el| el.cursor_ns_resize())
+        .when(is_drawing_note || is_drawing_lane, |el| el.cursor_crosshair())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -449,10 +524,13 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_detail_header<H: PluginHost + Send + Sync + 'static>(
     clip: &Clip,
     is_midi: bool,
     draw_mode: bool,
+    show_velocity_lane: bool,
+    show_probability_lane: bool,
     loop_info: &str,
     grid: GridSettings,
     grid_step: f64,
@@ -544,6 +622,24 @@ fn render_detail_header<H: PluginHost + Send + Sync + 'static>(
                             } else {
                                 "Drag: select · Alt+Drag: draw note · Right-click: delete"
                             }),
+                    )
+                    .child(
+                        TogglePill::new("detail-vel-lane", "Vel", show_velocity_lane)
+                            .active_bg(p.accent)
+                            .inactive_bg(p.bg_surface)
+                            .height(16.0)
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.toggle_velocity_lane(cx);
+                            })),
+                    )
+                    .child(
+                        TogglePill::new("detail-prob-lane", "Prob", show_probability_lane)
+                            .active_bg(0x6BB5D8)
+                            .inactive_bg(p.bg_surface)
+                            .height(16.0)
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.toggle_probability_lane(cx);
+                            })),
                     )
                     .child(
                         TogglePill::new("detail-draw-mode", "Draw", draw_mode)
@@ -1363,12 +1459,97 @@ fn paint_audio_waveform_detail(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ActiveLaneDrag {
+    Marker {
+        lane: MidiLaneKind,
+        note_idx: usize,
+        current_norm: f32,
+    },
+    Draw {
+        lane: MidiLaneKind,
+        start_x: Pixels,
+        start_y: Pixels,
+        current_x: Pixels,
+        current_y: Pixels,
+        ramp: bool,
+    },
+}
+
 struct PianoPaintNote {
     x: f32,
     y: f32,
     w: f32,
+    velocity: u8,
+    probability: f32,
     in_region: bool,
     label: Option<SharedString>,
+}
+
+struct MidiLaneMarker {
+    x: f32,
+    norm: f32,
+    in_region: bool,
+    selected: bool,
+    hovered: bool,
+}
+
+#[inline]
+fn midi_lane_y_for_norm(norm: f32, lane_h: f32) -> f32 {
+    let usable = (lane_h - MIDI_LANE_TOP_PAD - MIDI_LANE_BOT_PAD).max(1.0);
+    MIDI_LANE_TOP_PAD + (1.0 - norm.clamp(0.0, 1.0)) * usable
+}
+
+fn hit_test_midi_lane_marker(
+    midi: &MidiClip,
+    lane: MidiLaneKind,
+    local_x: f32,
+    local_y: f32,
+    lane_h: f32,
+    px_per_beat: f32,
+    scroll_x: f32,
+    selected_note_indices: &BTreeSet<usize>,
+) -> Option<usize> {
+    if px_per_beat <= 0.0 || lane_h <= 1.0 {
+        return None;
+    }
+    let y_base = lane_h - MIDI_LANE_BOT_PAD;
+    let mut best: Option<(usize, f32, bool)> = None; // (idx, score, is_selected)
+    for (idx, note) in midi.notes.iter().enumerate() {
+        let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
+        let dx = (local_x - nx).abs();
+        if dx > 8.0 {
+            continue;
+        }
+        let norm = match lane {
+            MidiLaneKind::Velocity => (note.velocity.clamp(1, 127) as f32) / 127.0,
+            MidiLaneKind::Probability => note.probability.clamp(0.0, 1.0),
+        };
+        let ny = midi_lane_y_for_norm(norm, lane_h);
+        let dy_head = (local_y - ny).abs();
+        let on_head = dx <= 8.0 && dy_head <= 8.0;
+        let on_stem = dx <= 4.5 && local_y >= ny - 2.0 && local_y <= y_base + 4.0;
+        if !on_head && !on_stem {
+            continue;
+        }
+        let dist = if on_head {
+            (dx * dx + dy_head * dy_head).sqrt()
+        } else {
+            10.0 + dx + (local_y - ny).abs() * 0.1
+        };
+        let is_sel = selected_note_indices.contains(&idx);
+        let better = match best {
+            None => true,
+            Some((_, best_dist, best_sel)) => {
+                // Prefer head hits over stem hits, and selected notes on ties
+                (is_sel && !best_sel && dist <= best_dist + 3.0) || dist < best_dist
+            }
+        };
+        if better {
+            best = Some((idx, dist, is_sel));
+        }
+    }
+    best.map(|(idx, _, _)| idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1385,6 +1566,13 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     grid_cursor: Option<CursorStyle>,
     audition_pitch: Option<u8>,
     selected_note_indices: &BTreeSet<usize>,
+    hovered_piano_note_idx: Option<usize>,
+    hovered_lane_note: Option<(MidiLaneKind, usize)>,
+    show_velocity_lane: bool,
+    show_probability_lane: bool,
+    vel_rand_amount: u8,
+    prob_rand_amount: f32,
+    active_lane_drag: Option<ActiveLaneDrag>,
     detail_playhead_beat: Option<f64>,
     clip_time_sel: Option<(f64, f64, bool)>,
     detail_insert_marker_beat: f64,
@@ -1392,6 +1580,8 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     view_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     vscroll_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     grid_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    velocity_lane_bounds: Rc<Cell<Bounds<Pixels>>>,
+    probability_lane_bounds: Rc<Cell<Bounds<Pixels>>>,
     overlay_layout: Rc<RefCell<OverlayLayout>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -1470,10 +1660,126 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
             x,
             y,
             w,
+            velocity: note.velocity,
+            probability: note.probability,
             in_region,
             label,
         });
     }
+
+    // Cross-hover highlight when hovering a Velocity/Probability marker
+    let hovered_note_rect: Option<(f32, f32, f32)> = hovered_lane_note
+        .map(|(_, idx)| idx)
+        .or_else(|| match active_lane_drag {
+            Some(ActiveLaneDrag::Marker { note_idx, .. }) => Some(note_idx),
+            _ => None,
+        })
+        .and_then(|idx| midi.notes.get(idx))
+        .and_then(|note| {
+            if note.pitch < MIN_PITCH || note.pitch > MAX_PITCH {
+                return None;
+            }
+            let row = (MAX_PITCH - note.pitch) as usize;
+            if row < first_row || row >= last_row {
+                return None;
+            }
+            let end_b = note.start_beat + note.duration_beats;
+            if end_b < vis_start_beat || note.start_beat >= vis_end_beat {
+                return None;
+            }
+            let x = (note.start_beat as f32) * px_per_beat - scroll_x;
+            let w = ((note.duration_beats as f32) * px_per_beat).max(10.0);
+            let y = (row as f32) * PIANO_ROW_H - clamped_scroll_y + 1.0;
+            Some((x, y, w))
+        });
+
+    let lane_h = if show_velocity_lane && show_probability_lane {
+        MIDI_LANE_H_BOTH
+    } else {
+        MIDI_LANE_H_SINGLE
+    };
+    let cross_hovered_idx = hovered_piano_note_idx
+        .or(hovered_lane_note.map(|(_, idx)| idx))
+        .or_else(|| match active_lane_drag {
+            Some(ActiveLaneDrag::Marker { note_idx, .. }) => Some(note_idx),
+            _ => None,
+        });
+
+    let build_lane_markers = |lane: MidiLaneKind| -> Vec<MidiLaneMarker> {
+        let mut markers = Vec::new();
+        for (idx, note) in midi.notes.iter().enumerate() {
+            if note.start_beat < vis_start_beat - 0.1 || note.start_beat >= vis_end_beat {
+                continue;
+            }
+            let x = (note.start_beat as f32) * px_per_beat - scroll_x;
+            let norm = match lane {
+                MidiLaneKind::Velocity => (note.velocity.clamp(1, 127) as f32) / 127.0,
+                MidiLaneKind::Probability => note.probability.clamp(0.0, 1.0),
+            };
+            let in_region = note.start_beat >= region_start_beat - 1e-6
+                && note.start_beat < region_end_beat - 1e-6;
+            markers.push(MidiLaneMarker {
+                x,
+                norm,
+                in_region,
+                selected: selected_note_indices.contains(&idx),
+                hovered: cross_hovered_idx == Some(idx),
+            });
+        }
+        markers
+    };
+    let velocity_markers = if show_velocity_lane {
+        build_lane_markers(MidiLaneKind::Velocity)
+    } else {
+        Vec::new()
+    };
+    let probability_markers = if show_probability_lane {
+        build_lane_markers(MidiLaneKind::Probability)
+    } else {
+        Vec::new()
+    };
+    let lane_readout = |lane: MidiLaneKind| -> Option<SharedString> {
+        if let Some(ActiveLaneDrag::Marker {
+            lane: d_lane,
+            current_norm,
+            ..
+        }) = active_lane_drag
+        {
+            if d_lane == lane {
+                return Some(match lane {
+                    MidiLaneKind::Velocity => {
+                        let v = (current_norm * 126.0).round() as u8 + 1;
+                        format!("Vel {v}").into()
+                    }
+                    MidiLaneKind::Probability => {
+                        let pct = (current_norm * 100.0).round() as u8;
+                        format!("Prob {pct}%").into()
+                    }
+                });
+            }
+        }
+        let idx = hovered_lane_note
+            .filter(|&(l, _)| l == lane)
+            .map(|(_, i)| i)
+            .or(hovered_piano_note_idx)?;
+        let note = midi.notes.get(idx)?;
+        Some(match lane {
+            MidiLaneKind::Velocity => format!("Vel {}", note.velocity).into(),
+            MidiLaneKind::Probability => {
+                format!("Prob {}%", (note.probability * 100.0).round() as u8).into()
+            }
+        })
+    };
+    let vel_readout = if show_velocity_lane {
+        lane_readout(MidiLaneKind::Velocity)
+    } else {
+        None
+    };
+    let prob_readout = if show_probability_lane {
+        lane_readout(MidiLaneKind::Probability)
+    } else {
+        None
+    };
 
     // Selected note highlights in O(|selected|) directly by index on `midi.notes`
     let mut selected_notes: Vec<(f32, f32, f32)> = Vec::new();
@@ -1609,7 +1915,29 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                             )
                             .size_full(),
                         ),
-                ),
+                )
+                .when(show_velocity_lane, |el| {
+                    el.child(render_midi_lane_gutter(
+                        track_id,
+                        clip_id,
+                        MidiLaneKind::Velocity,
+                        lane_h,
+                        vel_rand_amount,
+                        prob_rand_amount,
+                        cx,
+                    ))
+                })
+                .when(show_probability_lane, |el| {
+                    el.child(render_midi_lane_gutter(
+                        track_id,
+                        clip_id,
+                        MidiLaneKind::Probability,
+                        lane_h,
+                        vel_rand_amount,
+                        prob_rand_amount,
+                        cx,
+                    ))
+                }),
         )
         // Right timeline column: shared Time Ruler, Clip Region, Scrub Area + Piano Roll Grid
         .child(
@@ -1714,7 +2042,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                             ),
                                             _ => None,
                                         })
-                                        .map(|hit| (track_id, clip_id, hit.zone));
+                                        .map(|hit| (track_id, clip_id, hit.idx, hit.zone));
                                     if this.hovered_piano_note != next {
                                         this.hovered_piano_note = next;
                                         this.notify_clip_detail(cx);
@@ -1923,6 +2251,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                                 clip_color,
                                                 &primary_notes,
                                                 &selected_notes,
+                                                hovered_note_rect,
                                                 marquee_rect,
                                                 playhead_x,
                                                 clip_time_sel,
@@ -1971,8 +2300,529 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                             )
                         }),
                 )
+                .when(show_velocity_lane, |el| {
+                    el.child(render_midi_lane_canvas(
+                        track_id,
+                        clip_id,
+                        MidiLaneKind::Velocity,
+                        lane_h,
+                        px_per_beat,
+                        scroll_x,
+                        grid_lines,
+                        region_x0,
+                        region_x1,
+                        clip_color,
+                        velocity_markers,
+                        vel_readout,
+                        active_lane_drag,
+                        playhead_x,
+                        velocity_lane_bounds,
+                        cx,
+                    ))
+                })
+                .when(show_probability_lane, |el| {
+                    el.child(render_midi_lane_canvas(
+                        track_id,
+                        clip_id,
+                        MidiLaneKind::Probability,
+                        lane_h,
+                        px_per_beat,
+                        scroll_x,
+                        grid_lines,
+                        region_x0,
+                        region_x1,
+                        clip_color,
+                        probability_markers,
+                        prob_readout,
+                        active_lane_drag,
+                        playhead_x,
+                        probability_lane_bounds,
+                        cx,
+                    ))
+                })
                 .child(render_detail_clip_region_lines(region_x0, region_x1)),
         )
+}
+
+fn render_midi_lane_gutter<H: PluginHost + Send + Sync + 'static>(
+    track_id: TrackId,
+    clip_id: ClipId,
+    lane: MidiLaneKind,
+    lane_h: f32,
+    vel_rand_amount: u8,
+    prob_rand_amount: f32,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let (id_prefix, title, accent_hex, amt_text) = match lane {
+        MidiLaneKind::Velocity => (
+            "vel-lane",
+            "VEL",
+            p.accent,
+            format!("±{vel_rand_amount}"),
+        ),
+        MidiLaneKind::Probability => (
+            "prob-lane",
+            "PROB",
+            0x6BB5D8,
+            format!("±{}%", (prob_rand_amount * 100.0).round() as u8),
+        ),
+    };
+
+    div()
+        .id((id_prefix, 0u32))
+        .flex_none()
+        .h(px(lane_h))
+        .w_full()
+        .bg(rgb(0x191C22))
+        .border_t_1()
+        .border_r_1()
+        .border_color(rgb(p.border))
+        .px(px(3.0))
+        .py(px(3.0))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .items_center()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(8.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(accent_hex))
+                .child(title),
+        )
+        .child(
+            div()
+                .id((id_prefix, 1u32))
+                .w_full()
+                .h(px(16.0))
+                .rounded(px(2.5))
+                .bg(rgb(p.bg_surface))
+                .hover(|s| s.bg(rgb(0x363B46)))
+                .border_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(8.5))
+                .text_color(rgb(p.text_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.active_panel = ActivePanel::ClipDetail;
+                        this.randomize_midi_lane(track_id, clip_id, lane, cx);
+                    }),
+                )
+                .child("Rand"),
+        )
+        .child(
+            div()
+                .id((id_prefix, 2u32))
+                .w_full()
+                .h(px(15.0))
+                .rounded(px(2.0))
+                .bg(rgb(0x14171C))
+                .border_1()
+                .border_color(rgb(0x2A2E37))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_ns_resize()
+                .text_size(px(8.0))
+                .text_color(rgb(p.text_muted))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.active_panel = ActivePanel::ClipDetail;
+                        this.start_adjust_midi_lane_random_amount(lane, ev.position);
+                    }),
+                )
+                .child(amt_text),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_midi_lane_canvas<H: PluginHost + Send + Sync + 'static>(
+    track_id: TrackId,
+    clip_id: ClipId,
+    lane: MidiLaneKind,
+    lane_h: f32,
+    px_per_beat: f32,
+    scroll_x: f32,
+    grid_lines: (f64, u32),
+    region_x0: f32,
+    region_x1: f32,
+    clip_color: TrackColor,
+    markers: Vec<MidiLaneMarker>,
+    readout: Option<SharedString>,
+    active_lane_drag: Option<ActiveLaneDrag>,
+    playhead_x: Option<f32>,
+    lane_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let id = match lane {
+        MidiLaneKind::Velocity => "clip-detail-velocity-lane",
+        MidiLaneKind::Probability => "clip-detail-probability-lane",
+    };
+    let bounds_paint = lane_bounds_cell.clone();
+    let bounds_hover = lane_bounds_cell.clone();
+    let bounds_click = lane_bounds_cell;
+
+    let ramp_line = match active_lane_drag {
+        Some(ActiveLaneDrag::Draw {
+            lane: d_lane,
+            start_x,
+            start_y,
+            current_x,
+            current_y,
+            ramp: true,
+        }) if d_lane == lane => Some((start_x, start_y, current_x, current_y)),
+        _ => None,
+    };
+
+    div()
+        .id(id)
+        .flex_none()
+        .relative()
+        .h(px(lane_h))
+        .w_full()
+        .overflow_hidden()
+        .bg(rgb(0x16181D))
+        .border_t_1()
+        .border_color(rgb(p.border))
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
+            if this.drag_state.is_some() {
+                return;
+            }
+            let b = bounds_hover.get();
+            let lx = f32::from(ev.position.x - b.origin.x);
+            let ly = f32::from(ev.position.y - b.origin.y);
+            let h = f32::from(b.size.height);
+            let next = this
+                .project
+                .clip(track_id, clip_id)
+                .and_then(|c| match &c.kind {
+                    ClipKind::Midi(m) => hit_test_midi_lane_marker(
+                        m,
+                        lane,
+                        lx,
+                        ly,
+                        h,
+                        this.detail_view.px_per_beat,
+                        this.detail_view.scroll_x,
+                        &this.selected_note_indices,
+                    ),
+                    _ => None,
+                })
+                .map(|idx| (track_id, clip_id, lane, idx));
+            if this.hovered_midi_lane_note != next {
+                this.hovered_midi_lane_note = next;
+                this.notify_clip_detail(cx);
+            }
+        }))
+        .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+            if !*hovered {
+                if let Some((_, _, l, _)) = this.hovered_midi_lane_note {
+                    if l == lane {
+                        this.hovered_midi_lane_note = None;
+                        this.notify_clip_detail(cx);
+                    }
+                }
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                cx.stop_propagation();
+                this.active_panel = ActivePanel::ClipDetail;
+                if is_pan_mod(&ev.modifiers) {
+                    this.start_pan(ActivePanel::ClipDetail, ev.position, true, cx);
+                    return;
+                }
+                if ev.modifiers.alt {
+                    this.start_draw_midi_lane(track_id, clip_id, lane, ev.position, true, cx);
+                    return;
+                }
+                let b = bounds_click.get();
+                let lx = f32::from(ev.position.x - b.origin.x);
+                let ly = f32::from(ev.position.y - b.origin.y);
+                let h = f32::from(b.size.height);
+                let hit = this
+                    .project
+                    .clip(track_id, clip_id)
+                    .and_then(|c| match &c.kind {
+                        ClipKind::Midi(m) => hit_test_midi_lane_marker(
+                            m,
+                            lane,
+                            lx,
+                            ly,
+                            h,
+                            this.detail_view.px_per_beat,
+                            this.detail_view.scroll_x,
+                            &this.selected_note_indices,
+                        ),
+                        _ => None,
+                    });
+
+                if let Some(idx) = hit {
+                    if ev.click_count >= 2 {
+                        this.reset_midi_lane_note(track_id, clip_id, lane, idx, cx);
+                        return;
+                    }
+                    if !this.piano_roll_draw_mode {
+                        if ev.modifiers.shift {
+                            if this.selected_note_indices.contains(&idx) {
+                                this.selected_note_indices.remove(&idx);
+                            } else {
+                                this.selected_note_indices.insert(idx);
+                            }
+                            this.time_selection = None;
+                            this.notify_clip_detail(cx);
+                            return;
+                        }
+                        this.start_edit_midi_lane_marker(
+                            track_id,
+                            clip_id,
+                            lane,
+                            idx,
+                            ev.position.y,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                this.start_draw_midi_lane(track_id, clip_id, lane, ev.position, false, cx);
+            }),
+        )
+        .child(
+            canvas(
+                move |bounds, _w, _cx| {
+                    bounds_paint.set(bounds);
+                },
+                move |bounds, _, window, cx| {
+                    paint_midi_lane_canvas(
+                        bounds,
+                        lane,
+                        px_per_beat,
+                        scroll_x,
+                        grid_lines,
+                        region_x0,
+                        region_x1,
+                        clip_color,
+                        &markers,
+                        readout.as_ref(),
+                        ramp_line,
+                        playhead_x,
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .size_full(),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_midi_lane_canvas(
+    bounds: Bounds<Pixels>,
+    lane: MidiLaneKind,
+    px_per_beat: f32,
+    scroll_x: f32,
+    grid_lines: (f64, u32),
+    region_x0: f32,
+    region_x1: f32,
+    clip_color: TrackColor,
+    markers: &[MidiLaneMarker],
+    readout: Option<&SharedString>,
+    ramp_line: Option<(Pixels, Pixels, Pixels, Pixels)>,
+    playhead_x: Option<f32>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let w = f32::from(bounds.size.width).max(1.0);
+    let h = f32::from(bounds.size.height).max(1.0);
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // 1. Beat grid + horizontal reference guides (25%, 50%, 75%)
+        let (step_beats, bpb) = grid_lines;
+        paint_timeline_grid(
+            window, bounds, None, px_per_beat, bpb, scroll_x, step_beats, &PALETTE,
+        );
+        for &ref_norm in &[0.25f32, 0.5, 0.75] {
+            let gy = oy + midi_lane_y_for_norm(ref_norm, h);
+            let col = if (ref_norm - 0.5).abs() < 0.01 {
+                rgba(0xFFFFFF18)
+            } else {
+                rgba(0xFFFFFF0D)
+            };
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox), px(gy)), size(px(w), px(1.0))),
+                col,
+            ));
+        }
+
+        // 2. Dim outside active Clip Region
+        let active_left = region_x0.clamp(0.0, w);
+        let active_right = region_x1.clamp(active_left, w);
+        let outside_dim = rgba(0x00000059);
+        if active_left > 0.0 {
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox), px(oy)), size(px(active_left), px(h))),
+                outside_dim,
+            ));
+        }
+        if active_right < w {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(ox + active_right), px(oy)),
+                    size(px(w - active_right), px(h)),
+                ),
+                outside_dim,
+            ));
+        }
+
+        // 3. Lollipop markers (unselected -> selected -> hovered for clean chord stacking)
+        let base_color: Hsla = match lane {
+            MidiLaneKind::Velocity => track_rgb(clip_color).into(),
+            MidiLaneKind::Probability => rgb(0x6BB5D8).into(),
+        };
+        let mut dim_color = base_color;
+        dim_color.a *= 0.35;
+        let sel_ring: Hsla = rgb(0xFFFFFF).into();
+        let hover_ring: Hsla = rgb(0xFFE082).into();
+        let y_base = oy + h - MIDI_LANE_BOT_PAD;
+
+        let paint_one = |m: &MidiLaneMarker, window: &mut Window| {
+            let mx = ox + m.x;
+            if mx < ox - 10.0 || mx > ox + w + 10.0 {
+                return;
+            }
+            let my = oy + midi_lane_y_for_norm(m.norm, h);
+            let stem_w = if m.selected || m.hovered { 2.4 } else { 1.8 };
+            let head_r = if m.hovered {
+                4.2
+            } else if m.selected {
+                3.8
+            } else {
+                3.2
+            };
+            let mut col = if m.in_region { base_color } else { dim_color };
+            if m.in_region && !m.selected && !m.hovered {
+                col.a *= 0.65 + 0.35 * m.norm;
+            }
+
+            // Stem
+            let stem_h = (y_base - my).max(1.0);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(mx - stem_w * 0.5), px(my)),
+                    size(px(stem_w), px(stem_h)),
+                ),
+                col,
+            ));
+
+            // Head
+            let mut head = fill(
+                Bounds::new(
+                    point(px(mx - head_r), px(my - head_r)),
+                    size(px(head_r * 2.0), px(head_r * 2.0)),
+                ),
+                col,
+            );
+            head.corner_radii = Corners::all(px(head_r));
+            if m.hovered {
+                head.border_widths = Edges::all(px(1.5));
+                head.border_color = hover_ring;
+            } else if m.selected {
+                head.border_widths = Edges::all(px(1.5));
+                head.border_color = sel_ring;
+            }
+            window.paint_quad(head);
+        };
+
+        for m in markers.iter().filter(|m| !m.selected && !m.hovered) {
+            paint_one(m, window);
+        }
+        for m in markers.iter().filter(|m| m.selected && !m.hovered) {
+            paint_one(m, window);
+        }
+        for m in markers.iter().filter(|m| m.hovered) {
+            paint_one(m, window);
+        }
+
+        // 4. Linear ramp preview line (Alt+Drag)
+        if let Some((sx, sy, cx_p, cy_p)) = ramp_line {
+            let p0 = point(sx, sy);
+            let p1 = point(cx_p, cy_p);
+            let mut pb = PathBuilder::stroke(px(1.5));
+            pb.move_to(p0);
+            pb.line_to(p1);
+            if let Ok(path) = pb.build() {
+                let ramp_col: Hsla = rgb(0xFFE082).into();
+                window.paint_path(path, ramp_col);
+            }
+            for pt in [p0, p1] {
+                let mut dot = fill(
+                    Bounds::new(
+                        point(pt.x - px(3.0), pt.y - px(3.0)),
+                        size(px(6.0), px(6.0)),
+                    ),
+                    rgb(0xFFE082),
+                );
+                dot.corner_radii = Corners::all(px(3.0));
+                window.paint_quad(dot);
+            }
+        }
+
+        // 5. Live value readout pill (top-right corner)
+        if let Some(label) = readout {
+            let pill_w = 58.0;
+            let pill_h = 15.0;
+            let px0 = ox + w - pill_w - 6.0;
+            let py0 = oy + 4.0;
+            let mut pill = fill(
+                Bounds::new(point(px(px0), px(py0)), size(px(pill_w), px(pill_h))),
+                rgba(0x0E1014D8),
+            );
+            pill.corner_radii = Corners::all(px(3.0));
+            pill.border_widths = Edges::all(px(1.0));
+            pill.border_color = rgb(PALETTE.border).into();
+            window.paint_quad(pill);
+            let txt_hsla: Hsla = rgb(PALETTE.text_primary).into();
+            paint_text_cached(
+                window,
+                cx,
+                label,
+                9.0,
+                PALETTE.text_primary,
+                txt_hsla,
+                point(px(px0), px(py0 + 2.0)),
+                pill_h - 2.0,
+                TextAlign::Center,
+                Some(px(pill_w)),
+            );
+        }
+
+        // 6. GPUI Playhead fallback (when LiveOverlay is inactive)
+        if let Some(px_pos) = playhead_x {
+            if px_pos >= 0.0 && px_pos <= w {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + px_pos), px(oy)), size(px(1.5), px(h))),
+                    rgb(PALETTE.accent),
+                ));
+            }
+        }
+    });
 }
 
 #[inline]
@@ -2066,6 +2916,7 @@ fn paint_piano_roll_canvas(
     clip_color: TrackColor,
     primary_notes: &[PianoPaintNote],
     selected_notes: &[(f32, f32, f32)],
+    hovered_note_rect: Option<(f32, f32, f32)>,
     marquee_rect: Option<(f32, f32, f32, f32)>,
     playhead_x: Option<f32>,
     clip_time_sel: Option<(f64, f64, bool)>,
@@ -2131,7 +2982,7 @@ fn paint_piano_roll_canvas(
             ));
         }
 
-        // 4. MIDI notes (full color inside Clip Region, dimmed outside)
+        // 4. MIDI notes (velocity-shaded inside Clip Region, dimmed outside, with probability dog-ear)
         let note_h = (PIANO_ROW_H - 2.0).max(2.0);
         let note_bg: Hsla = track_rgb(clip_color).into();
         let mut dim_note_bg = note_bg;
@@ -2139,14 +2990,21 @@ fn paint_piano_roll_canvas(
         let note_border: Hsla = rgb(0x141619).into();
         let mut dim_note_border = note_border;
         dim_note_border.a *= 0.55;
+        let dog_ear_col: Hsla = rgb(0x141619).into();
         let text_hsla: Hsla = rgb(PALETTE.bg_dark).into();
         for note in primary_notes {
+            let vel_norm = (note.velocity.clamp(1, 127) as f32) / 127.0;
+            let mut fill_col = if note.in_region { note_bg } else { dim_note_bg };
+            if note.in_region {
+                // Subtle Ableton-style velocity opacity shading (soft notes look visibly gentler)
+                fill_col.a *= 0.42 + 0.58 * vel_norm;
+            }
             let mut q = fill(
                 Bounds::new(
                     point(px(ox + note.x), px(oy + note.y)),
                     size(px(note.w), px(note_h)),
                 ),
-                if note.in_region { note_bg } else { dim_note_bg },
+                fill_col,
             );
             q.corner_radii = Corners::all(px(2.0));
             q.border_widths = Edges::all(px(1.0));
@@ -2156,11 +3014,30 @@ fn paint_piano_roll_canvas(
                 dim_note_border
             };
             window.paint_quad(q);
+            // Upper-left dog-ear triangle when probability < 100% (Ableton Live 12 §11.5.13)
+            if note.probability < 0.999 && note_h >= 6.0 && note.w >= 6.0 {
+                let tri = 5.5_f32.min(note_h * 0.55).min(note.w * 0.45);
+                let x0 = ox + note.x + 1.0;
+                let y0 = oy + note.y + 1.0;
+                let mut pb = PathBuilder::fill();
+                pb.move_to(point(px(x0), px(y0)));
+                pb.line_to(point(px(x0 + tri), px(y0)));
+                pb.line_to(point(px(x0), px(y0 + tri)));
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, dog_ear_col);
+                }
+            }
             if note.in_region {
                 if let Some(ref label) = note.label {
                     let left = (ox + note.x + 3.0).max(ox);
                     let right = (ox + note.x + note.w - 2.0).min(ox + w);
                     if right > left + 6.0 {
+                        let label_x = if note.probability < 0.999 {
+                            ox + note.x + 6.5
+                        } else {
+                            ox + note.x + 3.0
+                        };
                         paint_text_cached(
                             window,
                             cx,
@@ -2168,7 +3045,7 @@ fn paint_piano_roll_canvas(
                             8.5,
                             PALETTE.bg_dark,
                             text_hsla,
-                            point(px(ox + note.x + 3.0), px(oy + note.y + 1.0)),
+                            point(px(label_x), px(oy + note.y + 1.0)),
                             note_h,
                             TextAlign::Left,
                             None,
@@ -2191,6 +3068,21 @@ fn paint_piano_roll_canvas(
             q.corner_radii = Corners::all(px(2.0));
             q.border_widths = Edges::all(px(2.0));
             q.border_color = sel_border;
+            window.paint_quad(q);
+        }
+
+        // 6. Cross-hover outline when hovering a Velocity/Probability marker
+        if let Some((hx, hy, hw)) = hovered_note_rect {
+            let mut q = fill(
+                Bounds::new(
+                    point(px(ox + hx), px(oy + hy)),
+                    size(px(hw), px(note_h)),
+                ),
+                rgba(0xFFE08222),
+            );
+            q.corner_radii = Corners::all(px(2.0));
+            q.border_widths = Edges::all(px(1.5));
+            q.border_color = rgb(0xFFE082).into();
             window.paint_quad(q);
         }
 
@@ -2240,6 +3132,7 @@ mod tests {
             start_beat: 1.0,
             duration_beats: 1.0,
             velocity: 100,
+            probability: 1.0,
         }]);
         let px_per_beat = 64.0;
         let y = row_center_y(60);
@@ -2269,6 +3162,7 @@ mod tests {
             start_beat: 1.0,
             duration_beats: 0.0625,
             velocity: 100,
+            probability: 1.0,
         }]);
         let px_per_beat = 64.0;
         let y = row_center_y(64);
@@ -2295,12 +3189,14 @@ mod tests {
                 start_beat: 0.0,
                 duration_beats: 1.0,
                 velocity: 100,
+                probability: 1.0,
             },
             MidiNote {
                 pitch: 60,
                 start_beat: 1.0,
                 duration_beats: 1.0,
                 velocity: 100,
+                probability: 1.0,
             },
         ]);
         let px_per_beat = 64.0;
@@ -2369,6 +3265,105 @@ mod tests {
         assert_eq!(
             piano_roll_grid_cursor(false, false, false, false, None, true),
             Some(CursorStyle::Crosshair)
+        );
+    }
+
+    #[test]
+    fn hit_test_midi_lane_marker_disambiguates_stacked_chord_notes_by_y() {
+        use super::{MidiLaneKind, hit_test_midi_lane_marker, midi_lane_y_for_norm};
+        use std::collections::BTreeSet;
+
+        let midi = MidiClip::new(vec![
+            MidiNote {
+                pitch: 60,
+                start_beat: 1.0,
+                duration_beats: 0.5,
+                velocity: 40,
+                probability: 0.25,
+            },
+            MidiNote {
+                pitch: 64,
+                start_beat: 1.0,
+                duration_beats: 0.5,
+                velocity: 115,
+                probability: 0.90,
+            },
+        ]);
+        let lane_h = 76.0;
+        let px_per_beat = 64.0;
+        let x = 64.0; // beat 1.0
+        let empty = BTreeSet::new();
+
+        let y_low_vel = midi_lane_y_for_norm(40.0 / 127.0, lane_h);
+        let y_high_vel = midi_lane_y_for_norm(115.0 / 127.0, lane_h);
+        assert_eq!(
+            hit_test_midi_lane_marker(
+                &midi,
+                MidiLaneKind::Velocity,
+                x,
+                y_low_vel,
+                lane_h,
+                px_per_beat,
+                0.0,
+                &empty
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_midi_lane_marker(
+                &midi,
+                MidiLaneKind::Velocity,
+                x,
+                y_high_vel,
+                lane_h,
+                px_per_beat,
+                0.0,
+                &empty
+            ),
+            Some(1)
+        );
+
+        let y_low_prob = midi_lane_y_for_norm(0.25, lane_h);
+        let y_high_prob = midi_lane_y_for_norm(0.90, lane_h);
+        assert_eq!(
+            hit_test_midi_lane_marker(
+                &midi,
+                MidiLaneKind::Probability,
+                x,
+                y_low_prob,
+                lane_h,
+                px_per_beat,
+                0.0,
+                &empty
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_midi_lane_marker(
+                &midi,
+                MidiLaneKind::Probability,
+                x,
+                y_high_prob,
+                lane_h,
+                px_per_beat,
+                0.0,
+                &empty
+            ),
+            Some(1)
+        );
+        // Far horizontally -> miss
+        assert_eq!(
+            hit_test_midi_lane_marker(
+                &midi,
+                MidiLaneKind::Velocity,
+                x + 30.0,
+                y_low_vel,
+                lane_h,
+                px_per_beat,
+                0.0,
+                &empty
+            ),
+            None
         );
     }
 }

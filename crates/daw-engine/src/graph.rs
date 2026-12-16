@@ -717,6 +717,7 @@ pub struct AudioGraph {
     loop_enabled: bool,
     loop_start_beat: f64,
     loop_end_beat: f64,
+    midi_rng_generation: u64,
 
     tracks: Vec<TrackNode>,
     returns: Vec<TrackNode>,
@@ -816,6 +817,7 @@ impl AudioGraph {
             loop_enabled: false,
             loop_start_beat: 0.0,
             loop_end_beat: Project::DEFAULT_LOOP_LENGTH_BEATS,
+            midi_rng_generation: 1,
             tracks: Vec::with_capacity(MAX_TRACKS),
             returns: Vec::with_capacity(MAX_RETURNS),
             master: TrackNode::new(master_state),
@@ -1193,6 +1195,7 @@ impl AudioGraph {
             match cmd {
                 EngineCommand::Play => {
                     self.is_playing = true;
+                    self.midi_rng_generation = self.midi_rng_generation.wrapping_add(1);
                     self.idle_zero_meter_publishes = 0;
                 }
                 EngineCommand::Stop => {
@@ -1488,6 +1491,7 @@ impl AudioGraph {
                 if let Some((loop_start, loop_end)) = loop_bounds {
                     if self.sample_position == loop_end {
                         self.sample_position = loop_start;
+                        self.midi_rng_generation = self.midi_rng_generation.wrapping_add(1);
                         self.mark_all_midi_notes_off();
                     }
                     if self.sample_position < loop_end {
@@ -1512,6 +1516,7 @@ impl AudioGraph {
                 self.mark_all_midi_notes_off();
             } else if let Some(loop_start) = wrap_to_loop_start {
                 self.sample_position = loop_start;
+                self.midi_rng_generation = self.midi_rng_generation.wrapping_add(1);
                 self.mark_all_midi_notes_off();
             }
         }
@@ -1972,6 +1977,7 @@ impl AudioGraph {
                                 block_end,
                                 sr,
                                 bpm,
+                                self.midi_rng_generation,
                             );
                         }
                     }
@@ -2632,6 +2638,37 @@ fn mix_audio_clips(
     wrote_any
 }
 
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn note_triggers_with_probability(
+    rng_generation: u64,
+    clip_id: u64,
+    iter: u64,
+    note_start_beat: f64,
+    pitch: u8,
+    probability: f32,
+) -> bool {
+    if probability >= 1.0 {
+        return true;
+    }
+    if probability <= 0.0 {
+        return false;
+    }
+    let mut h = splitmix64(rng_generation ^ clip_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    h = splitmix64(h ^ iter.wrapping_mul(0x517C_C1B7_2722_0A95));
+    h = splitmix64(h ^ note_start_beat.to_bits() ^ ((pitch as u64) << 56));
+    let u = ((h >> 40) as f32) * (1.0 / 16_777_216.0);
+    u < probability
+}
+
 fn collect_midi_events(
     track: &mut TrackNode,
     midi_buf: &mut Vec<MidiEvent>,
@@ -2639,6 +2676,7 @@ fn collect_midi_events(
     block_end: u64,
     sr_f64: f64,
     bpm: f64,
+    rng_generation: u64,
 ) {
     let mut active_notes = track.active_notes;
 
@@ -2695,7 +2733,22 @@ fn collect_midi_events(
                 let on_sample = beats_to_samples(note_start_beat, sr_f64, bpm);
                 let off_sample = beats_to_samples(note_end_beat, sr_f64, bpm);
 
-                if on_sample >= block_start && on_sample < block_end {
+                let on_in_block = on_sample >= block_start && on_sample < block_end;
+                let off_in_block = off_sample >= block_start && off_sample < block_end;
+                if (on_in_block || off_in_block)
+                    && !note_triggers_with_probability(
+                        rng_generation,
+                        clip.id.0,
+                        iter,
+                        note.start_beat,
+                        note.pitch,
+                        note.probability,
+                    )
+                {
+                    continue;
+                }
+
+                if on_in_block {
                     push_midi(
                         midi_buf,
                         MidiEvent {
@@ -2711,7 +2764,7 @@ fn collect_midi_events(
                     active_notes[p / 64] |= 1u64 << (p % 64);
                 }
 
-                if off_sample >= block_start && off_sample < block_end {
+                if off_in_block {
                     push_midi(
                         midi_buf,
                         MidiEvent {
@@ -3256,6 +3309,7 @@ mod tests {
                 velocity: 127,
                 start_beat: 0.0,
                 duration_beats: 2.0,
+                probability: 1.0,
             }])),
         };
 
@@ -3439,6 +3493,7 @@ mod tests {
                 velocity: 100,
                 start_beat: 0.0,
                 duration_beats: 0.125,
+                probability: 1.0,
             }])),
         };
 
@@ -3935,6 +3990,7 @@ mod tests {
                 velocity: 100,
                 start_beat: 0.0,
                 duration_beats: 2.0,
+                probability: 1.0,
             }])),
         });
 
@@ -4005,6 +4061,7 @@ mod tests {
                 velocity: 100,
                 start_beat: 0.0,
                 duration_beats: 4.0,
+                probability: 1.0,
             }])),
         });
 
@@ -4385,6 +4442,7 @@ mod tests {
             velocity: 110,
             start_beat: 0.25,
             duration_beats: 6.0,
+            probability: 1.0,
         });
         // Add 500 dense short notes unsorted
         for i in (0..500).rev() {
@@ -4393,6 +4451,7 @@ mod tests {
                 velocity: 90,
                 start_beat: (i as f64) * 0.015,
                 duration_beats: 0.01,
+                probability: 1.0,
             });
         }
         let mut track = TrackNode::new(TrackRuntimeState {
@@ -4414,7 +4473,7 @@ mod tests {
         let b0 = beats_to_samples(6.20, sr, bpm);
         let b1 = beats_to_samples(6.30, sr, bpm);
         let mut midi_buf = Vec::with_capacity(512);
-        collect_midi_events(&mut track, &mut midi_buf, b0, b1, sr, bpm);
+        collect_midi_events(&mut track, &mut midi_buf, b0, b1, sr, bpm, 1);
         assert!(
             midi_buf.iter().any(|e| matches!(
                 e.kind,
@@ -4776,18 +4835,21 @@ mod tests {
                 velocity: 100,
                 start_beat: 0.0,
                 duration_beats: 0.5,
+                probability: 1.0,
             },
             MidiNote {
                 pitch: 64, // at region start (2.0) -> plays at beat 0.0 and beat 2.0 (loop)
                 velocity: 100,
                 start_beat: 2.0,
                 duration_beats: 0.5,
+                probability: 1.0,
             },
             MidiNote {
                 pitch: 67, // at region end (4.0) -> must not play
                 velocity: 100,
                 start_beat: 4.0,
                 duration_beats: 0.5,
+                probability: 1.0,
             },
         ]);
         midi.offset_beats = 2.0;
@@ -4809,7 +4871,7 @@ mod tests {
 
         // Collect across all 4 beats (96_000 samples).
         let spb = 24_000u64;
-        collect_midi_events(&mut rt, &mut events, 0, spb * 4, sr, bpm);
+        collect_midi_events(&mut rt, &mut events, 0, spb * 4, sr, bpm, 1);
 
         let note_ons: Vec<(u32, u8)> = events
             .iter()
@@ -4819,5 +4881,89 @@ mod tests {
             })
             .collect();
         assert_eq!(note_ons, vec![(0, 64), ((spb * 2) as u32, 64)]);
+    }
+
+    #[test]
+    fn midi_note_probability_gates_events_and_pairs_note_on_off_across_blocks() {
+        let sr = 48_000.0;
+        let bpm = 120.0; // 24_000 samples per beat
+        let spb = 24_000u64;
+
+        let midi = MidiClip::new(vec![
+            MidiNote {
+                pitch: 60,
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 0.5,
+                probability: 0.0, // never triggers
+            },
+            MidiNote {
+                pitch: 64,
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 0.5,
+                probability: 1.0, // always triggers
+            },
+            MidiNote {
+                pitch: 67,
+                velocity: 100,
+                start_beat: 0.0,
+                duration_beats: 0.5,
+                probability: 0.5, // ~50% triggers across 64 loops
+            },
+        ]);
+
+        let track_state = TrackRuntimeState {
+            clips: vec![Clip {
+                id: ClipId(7),
+                name: "Prob".into(),
+                start_beat: 0.0,
+                length_beats: 64.0,
+                loop_length_beats: 1.0,
+                color: TrackColor::PALETTE[0],
+                kind: ClipKind::Midi(midi),
+            }],
+            ..simple_track(TrackId(1), TrackKind::Midi)
+        };
+        let mut rt = TrackNode::new(track_state);
+
+        // Process in 512-sample blocks so NoteOn (beat 0.0) and NoteOff (beat 0.5 = 12_000 samples)
+        // always land in separate blocks.
+        let mut on_60 = 0usize;
+        let mut off_60 = 0usize;
+        let mut on_64 = 0usize;
+        let mut off_64 = 0usize;
+        let mut on_67 = 0usize;
+        let mut off_67 = 0usize;
+        let mut events = Vec::with_capacity(64);
+        let total_samples = spb * 64;
+        let mut pos = 0u64;
+        while pos < total_samples {
+            let next = (pos + 512).min(total_samples);
+            events.clear();
+            collect_midi_events(&mut rt, &mut events, pos, next, sr, bpm, 42);
+            for ev in &events {
+                match ev.kind {
+                    MidiEventKind::NoteOn { note: 60, .. } => on_60 += 1,
+                    MidiEventKind::NoteOff { note: 60, .. } => off_60 += 1,
+                    MidiEventKind::NoteOn { note: 64, .. } => on_64 += 1,
+                    MidiEventKind::NoteOff { note: 64, .. } => off_64 += 1,
+                    MidiEventKind::NoteOn { note: 67, .. } => on_67 += 1,
+                    MidiEventKind::NoteOff { note: 67, .. } => off_67 += 1,
+                    _ => {}
+                }
+            }
+            pos = next;
+        }
+
+        assert_eq!(on_60, 0);
+        assert_eq!(off_60, 0);
+        assert_eq!(on_64, 64);
+        assert_eq!(off_64, 64);
+        assert_eq!(on_67, off_67, "every triggered NoteOn must pair with a NoteOff");
+        assert!(
+            (15..=49).contains(&on_67),
+            "expected ~32 triggers at 50% over 64 loops, got {on_67}"
+        );
     }
 }

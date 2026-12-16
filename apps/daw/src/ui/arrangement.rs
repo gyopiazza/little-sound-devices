@@ -3069,6 +3069,7 @@ fn render_live_recording_clip(
                     velocity: vel,
                     start_beat: start_b,
                     duration_beats: (len_beats - start_b).max(0.05),
+                    probability: 1.0,
                 });
             }
             let min_p = notes.iter().map(|n| n.pitch).min().unwrap_or(48).min(60);

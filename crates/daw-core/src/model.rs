@@ -55,6 +55,20 @@ impl TrackColor {
     }
 }
 
+#[inline]
+pub const fn default_note_probability() -> f32 {
+    1.0
+}
+
+#[inline]
+pub fn sanitize_note_probability(p: f32) -> f32 {
+    if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
 /// A single MIDI note inside a `MidiClip`, positioned relative to the clip start (in beats).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MidiNote {
@@ -62,6 +76,22 @@ pub struct MidiNote {
     pub velocity: u8,
     pub start_beat: f64,
     pub duration_beats: f64,
+    /// Trigger probability in `0.0..=1.0` (default `1.0` = 100%).
+    #[serde(default = "default_note_probability")]
+    pub probability: f32,
+}
+
+impl MidiNote {
+    #[inline]
+    pub const fn new(pitch: u8, velocity: u8, start_beat: f64, duration_beats: f64) -> Self {
+        Self {
+            pitch,
+            velocity,
+            start_beat,
+            duration_beats,
+            probability: 1.0,
+        }
+    }
 }
 
 static NEXT_NOTES_ID: AtomicU64 = AtomicU64::new(1);
@@ -1278,6 +1308,7 @@ impl Project {
             velocity: note.velocity.clamp(1, 127),
             start_beat: note.start_beat.max(0.0),
             duration_beats: note.duration_beats.max(0.0625),
+            probability: sanitize_note_probability(note.probability),
         };
         midi.notes.push(sanitized);
         Some(midi.notes.len() - 1)
@@ -1323,6 +1354,54 @@ impl Project {
         note.pitch = pitch.min(127);
         note.start_beat = start_beat.max(0.0);
         note.duration_beats = duration_beats.max(0.0625);
+        true
+    }
+
+    pub fn set_midi_note_velocity(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_idx: usize,
+        velocity: u8,
+    ) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            return false;
+        };
+        let Some(note) = midi.notes.get_mut(note_idx) else {
+            return false;
+        };
+        let v = velocity.clamp(1, 127);
+        if note.velocity == v {
+            return false;
+        }
+        note.velocity = v;
+        true
+    }
+
+    pub fn set_midi_note_probability(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_idx: usize,
+        probability: f32,
+    ) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            return false;
+        };
+        let Some(note) = midi.notes.get_mut(note_idx) else {
+            return false;
+        };
+        let p = sanitize_note_probability(probability);
+        if (note.probability - p).abs() < 1e-4 {
+            return false;
+        }
+        note.probability = p;
         true
     }
 
@@ -1648,6 +1727,7 @@ impl Project {
                                     velocity: n.velocity,
                                     start_beat: s,
                                     duration_beats: e - s,
+                                    probability: n.probability,
                                 });
                             }
                         }
@@ -1785,6 +1865,7 @@ fn slice_clip_segment(
                             velocity: n.velocity,
                             start_beat: s - r0,
                             duration_beats: e - s,
+                            probability: n.probability,
                         });
                     }
                 }
@@ -2070,6 +2151,7 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.5,
                     duration_beats: 1.0,
+                    probability: 1.0,
                 },
             )
             .unwrap();
@@ -2097,6 +2179,7 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.0,
                     duration_beats: 4.0,
+                    probability: 1.0,
                 }])),
             )
             .unwrap();
@@ -2336,12 +2419,14 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.5,
                     duration_beats: 0.5,
+                    probability: 1.0,
                 },
                 MidiNote {
                     pitch: 64,
                     velocity: 100,
                     start_beat: 6.5,
                     duration_beats: 0.5,
+                    probability: 1.0,
                 },
             ])),
         );
@@ -2359,6 +2444,7 @@ mod tests {
                     velocity: 110,
                     start_beat: 0.0,
                     duration_beats: 1.0,
+                    probability: 1.0,
                 }])),
             )
             .expect("commit recorded clip");
@@ -2427,12 +2513,14 @@ mod tests {
                 velocity: 100,
                 start_beat: 2.0,
                 duration_beats: 1.5,
+                probability: 1.0,
             },
             MidiNote {
                 pitch: 48,
                 velocity: 90,
                 start_beat: 0.5,
                 duration_beats: 0.5,
+                probability: 1.0,
             },
         ]);
         let mut b = a.clone();
@@ -2449,6 +2537,7 @@ mod tests {
             velocity: 110,
             start_beat: 1.0,
             duration_beats: 3.0,
+            probability: 1.0,
         });
         assert_ne!(a.id(), b.id());
         assert_eq!(a.len(), 2);
@@ -2490,18 +2579,21 @@ mod tests {
                         velocity: 100,
                         start_beat: 0.0,
                         duration_beats: 0.5,
+                        probability: 1.0,
                     },
                     MidiNote {
                         pitch: 64,
                         velocity: 100,
                         start_beat: 1.5,
                         duration_beats: 0.5,
+                        probability: 1.0,
                     },
                     MidiNote {
                         pitch: 67,
                         velocity: 100,
                         start_beat: 3.0,
                         duration_beats: 0.5,
+                        probability: 1.0,
                     },
                 ])),
             )
@@ -2540,5 +2632,47 @@ mod tests {
         // Backwards-compatible deserialization of MidiClip JSON without `offset_beats`.
         let legacy: MidiClip = serde_json::from_str(r#"{"notes":[]}"#).unwrap();
         assert_eq!(legacy.offset_beats, 0.0);
+    }
+
+    #[test]
+    fn midi_note_velocity_and_probability_sanitize_and_deserialize_backwards_compat() {
+        // Legacy MidiNote JSON without `probability` defaults to 1.0.
+        let legacy: MidiNote = serde_json::from_str(
+            r#"{"pitch":60,"velocity":100,"start_beat":0.5,"duration_beats":0.25}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.probability, 1.0);
+
+        let mut p = Project::new_default(48_000);
+        let tid = p.tracks[0].id;
+        let cid = p
+            .add_clip(tid, "VelProb", 0.0, 4.0, ClipKind::Midi(MidiClip::new(vec![])))
+            .unwrap();
+        let idx = p
+            .add_midi_note(
+                tid,
+                cid,
+                MidiNote {
+                    pitch: 60,
+                    velocity: 0,
+                    start_beat: 0.0,
+                    duration_beats: 0.5,
+                    probability: 1.5,
+                },
+            )
+            .unwrap();
+        if let ClipKind::Midi(m) = &p.clip(tid, cid).unwrap().kind {
+            assert_eq!(m.notes[idx].velocity, 1);
+            assert_eq!(m.notes[idx].probability, 1.0);
+        } else {
+            panic!("expected midi");
+        }
+        assert!(p.set_midi_note_velocity(tid, cid, idx, 127));
+        assert!(p.set_midi_note_probability(tid, cid, idx, 0.35));
+        assert!(!p.set_midi_note_probability(tid, cid, idx, 0.35));
+        if let ClipKind::Midi(m) = &p.clip(tid, cid).unwrap().kind {
+            assert_eq!(m.notes[idx].velocity, 127);
+            assert!((m.notes[idx].probability - 0.35).abs() < 1e-5);
+        }
     }
 }

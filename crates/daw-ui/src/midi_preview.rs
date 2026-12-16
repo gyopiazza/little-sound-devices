@@ -245,6 +245,7 @@ mod tests {
             start_beat: start,
             duration_beats: dur,
             velocity: 100,
+            probability: 1.0,
         }
     }
 
