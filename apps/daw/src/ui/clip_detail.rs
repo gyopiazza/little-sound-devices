@@ -2,7 +2,7 @@
 //! - Audio clips: high-resolution bipolar waveform canvas with beat grid,
 //!   vertical loop repeat lines, live playhead, progressive zoom, and pan.
 //! - MIDI clips: interactive editable piano roll with left keyboard,
-//!   click-to-add notes, drag-to-move (pitch & time), drag right edge to resize,
+//!   click-to-add notes, drag-to-move (pitch & time), drag left or right edge to resize,
 //!   right-click (or Delete/Backspace) to remove, snap grid, looped ghost repeats,
 //!   progressive zoom (`+`/`-` or `Ctrl/Cmd + scroll`), and pan (`Ctrl+Alt` / `Cmd+Option + drag`).
 
@@ -23,7 +23,7 @@ use daw_ui::{
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
-use crate::app::{ActivePanel, DawApp, DragState};
+use crate::app::{ActivePanel, DawApp, DragState, MidiNoteResizeEdge};
 use crate::ui::widgets::PALETTE;
 
 pub const PIANO_KEY_W: f32 = 44.0;
@@ -49,12 +49,31 @@ fn note_name(pitch: u8) -> SharedString {
     format!("{name}{octave}").into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PianoNoteHoverZone {
+    ResizeLeft,
+    ResizeRight,
+    Body,
+}
+
+impl PianoNoteHoverZone {
+    #[inline]
+    pub fn resize_edge(self) -> Option<MidiNoteResizeEdge> {
+        match self {
+            Self::ResizeLeft => Some(MidiNoteResizeEdge::Start),
+            Self::ResizeRight => Some(MidiNoteResizeEdge::End),
+            Self::Body => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct HitPianoNote {
     idx: usize,
     pitch: u8,
     start_beat: f64,
     duration_beats: f64,
-    is_resize_edge: bool,
+    zone: PianoNoteHoverZone,
 }
 
 fn hit_test_piano_roll_note(
@@ -80,17 +99,50 @@ fn hit_test_piano_roll_note(
         let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
         let nw = ((note.duration_beats as f32) * px_per_beat).max(10.0);
         if local_x >= nx && local_x <= nx + nw {
-            let is_resize_edge = local_x >= (nx + nw - 6.0).max(nx + nw * 0.55);
+            let edge_w = 6.0_f32.min(nw * 0.3);
+            let zone = if local_x <= nx + edge_w {
+                PianoNoteHoverZone::ResizeLeft
+            } else if local_x >= nx + nw - edge_w {
+                PianoNoteHoverZone::ResizeRight
+            } else {
+                PianoNoteHoverZone::Body
+            };
             return Some(HitPianoNote {
                 idx,
                 pitch: note.pitch,
                 start_beat: note.start_beat,
                 duration_beats: note.duration_beats,
-                is_resize_edge,
+                zone,
             });
         }
     }
     None
+}
+
+fn piano_roll_grid_cursor(
+    is_panning: bool,
+    is_resizing_note: bool,
+    is_moving_note: bool,
+    is_drawing_note: bool,
+    hovered_zone: Option<PianoNoteHoverZone>,
+    draw_mode: bool,
+) -> Option<CursorStyle> {
+    if is_panning || is_moving_note {
+        Some(CursorStyle::ClosedHand)
+    } else if is_resizing_note {
+        Some(CursorStyle::ResizeLeftRight)
+    } else if is_drawing_note {
+        Some(CursorStyle::Crosshair)
+    } else {
+        match hovered_zone {
+            Some(PianoNoteHoverZone::ResizeLeft | PianoNoteHoverZone::ResizeRight) => {
+                Some(CursorStyle::ResizeLeftRight)
+            }
+            Some(PianoNoteHoverZone::Body) => Some(CursorStyle::OpenHand),
+            None if draw_mode => Some(CursorStyle::Crosshair),
+            None => None,
+        }
+    }
 }
 
 pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
@@ -234,6 +286,13 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
         Some(DragState::DragAudioRegionStart { .. } | DragState::DragAudioRegionEnd { .. })
     );
     let is_sliding_region = matches!(app.drag_state, Some(DragState::DragAudioRegionSlide { .. }));
+    let is_resizing_note = matches!(app.drag_state, Some(DragState::ResizeMidiNote { .. }));
+    let is_moving_note = matches!(app.drag_state, Some(DragState::MoveMidiNote { .. }));
+    let is_drawing_note = matches!(app.drag_state, Some(DragState::DrawMidiNote { .. }));
+    let hovered_piano_zone = app
+        .hovered_piano_note
+        .filter(|&(tid, cid, _)| tid == track_id && cid == clip.id)
+        .map(|(_, _, zone)| zone);
     let view_bounds_cell = app.detail_view.bounds.clone();
 
     let loop_info = if clip.length_beats > clip.loop_length_beats + 0.01 {
@@ -324,7 +383,14 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 app.piano_roll_scroll_y,
                 view_w,
                 grid_lines,
-                draw_mode,
+                piano_roll_grid_cursor(
+                    is_panning,
+                    is_resizing_note,
+                    is_moving_note,
+                    is_drawing_note,
+                    hovered_piano_zone,
+                    draw_mode,
+                ),
                 audition_pitch,
                 selected_note_indices,
                 if overlay_active { None } else { rel_playhead_beat },
@@ -348,10 +414,15 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .when(is_panning || is_sliding_region, |el| el.cursor_grabbing())
-        .when(is_scrubbing || is_dragging_marker, |el| {
-            el.cursor_ew_resize()
-        })
+        .when(
+            is_panning || is_sliding_region || is_moving_note,
+            |el| el.cursor_grabbing(),
+        )
+        .when(
+            is_scrubbing || is_dragging_marker || is_resizing_note,
+            |el| el.cursor_ew_resize(),
+        )
+        .when(is_drawing_note, |el| el.cursor_crosshair())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -1201,7 +1272,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     scroll_y: f32,
     view_w: f32,
     grid_lines: (f64, u32),
-    draw_mode: bool,
+    grid_cursor: Option<CursorStyle>,
     audition_pitch: Option<u8>,
     selected_note_indices: &BTreeSet<usize>,
     rel_playhead_beat: Option<f64>,
@@ -1242,6 +1313,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
         .min(total_rows);
 
     let grid_bounds_paint = grid_bounds_cell.clone();
+    let grid_bounds_hover = grid_bounds_cell.clone();
     let grid_bounds_click = grid_bounds_cell;
 
     let eff_view_w = if view_w > 1.0 { view_w } else { 1600.0 };
@@ -1617,7 +1689,39 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                         .flex_1()
                         .h_full()
                         .overflow_hidden()
-                        .when(draw_mode, |el| el.cursor_crosshair())
+                        .when_some(grid_cursor, |el, c| el.cursor(c))
+                        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
+                            if this.drag_state.is_some() {
+                                return;
+                            }
+                            let b = grid_bounds_hover.get();
+                            let lx_vis = f32::from(ev.position.x - b.origin.x);
+                            let content_y = this.detail_content_y(ev.position.y);
+                            let next = this
+                                .project
+                                .clip(track_id, clip_id)
+                                .and_then(|c| match &c.kind {
+                                    ClipKind::Midi(m) => hit_test_piano_roll_note(
+                                        m,
+                                        lx_vis,
+                                        content_y,
+                                        this.detail_view.px_per_beat,
+                                        this.detail_view.scroll_x,
+                                    ),
+                                    _ => None,
+                                })
+                                .map(|hit| (track_id, clip_id, hit.zone));
+                            if this.hovered_piano_note != next {
+                                this.hovered_piano_note = next;
+                                this.notify_clip_detail(cx);
+                            }
+                        }))
+                        .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                            if !*hovered && this.hovered_piano_note.is_some() {
+                                this.hovered_piano_note = None;
+                                this.notify_clip_detail(cx);
+                            }
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -1651,7 +1755,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
 
                                 if let Some(hit) = hit {
                                     let idx = hit.idx;
-                                    if hit.is_resize_edge {
+                                    if let Some(edge) = hit.zone.resize_edge() {
                                         if !this.selected_note_indices.contains(&idx) {
                                             this.selected_note_indices.clear();
                                             this.selected_note_indices.insert(idx);
@@ -1681,6 +1785,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                             orig_pitch: hit.pitch,
                                             orig_start_beat: hit.start_beat,
                                             orig_duration_beats: hit.duration_beats,
+                                            edge,
                                             start_x: ev.position.x,
                                             has_dragged: false,
                                         });
@@ -2122,4 +2227,163 @@ fn paint_piano_roll_canvas(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_PITCH, PIANO_ROW_H, PianoNoteHoverZone, hit_test_piano_roll_note,
+        piano_roll_grid_cursor,
+    };
+    use daw_core::{MidiClip, MidiNote, SharedNotes};
+    use gpui_kit::CursorStyle;
+
+    fn row_center_y(pitch: u8) -> f32 {
+        ((MAX_PITCH - pitch) as f32) * PIANO_ROW_H + PIANO_ROW_H * 0.5
+    }
+
+    #[test]
+    fn hit_test_piano_roll_note_detects_left_body_and_right_edges() {
+        let midi = MidiClip {
+            notes: SharedNotes::from(vec![MidiNote {
+                pitch: 60,
+                start_beat: 1.0,
+                duration_beats: 1.0,
+                velocity: 100,
+            }]),
+        };
+        let px_per_beat = 64.0;
+        let y = row_center_y(60);
+
+        // Note spans x in [64.0, 128.0], edge_w = 6.0.
+        assert_eq!(hit_test_piano_roll_note(&midi, 63.0, y, px_per_beat, 0.0), None);
+        assert_eq!(
+            hit_test_piano_roll_note(&midi, 65.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            Some(PianoNoteHoverZone::ResizeLeft)
+        );
+        assert_eq!(
+            hit_test_piano_roll_note(&midi, 96.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            Some(PianoNoteHoverZone::Body)
+        );
+        assert_eq!(
+            hit_test_piano_roll_note(&midi, 126.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            Some(PianoNoteHoverZone::ResizeRight)
+        );
+        assert_eq!(hit_test_piano_roll_note(&midi, 129.0, y, px_per_beat, 0.0), None);
+    }
+
+    #[test]
+    fn hit_test_narrow_note_preserves_left_body_and_right_zones() {
+        // Duration 0.0625 * 64 = 4px, clamped to visual min width 10px -> edge_w = 3px.
+        let midi = MidiClip {
+            notes: SharedNotes::from(vec![MidiNote {
+                pitch: 64,
+                start_beat: 1.0,
+                duration_beats: 0.0625,
+                velocity: 100,
+            }]),
+        };
+        let px_per_beat = 64.0;
+        let y = row_center_y(64);
+
+        assert_eq!(
+            hit_test_piano_roll_note(&midi, 65.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            Some(PianoNoteHoverZone::ResizeLeft)
+        );
+        assert_eq!(
+            hit_test_piano_roll_note(&midi, 69.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            Some(PianoNoteHoverZone::Body)
+        );
+        assert_eq!(
+            hit_test_piano_roll_note(&midi, 73.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            Some(PianoNoteHoverZone::ResizeRight)
+        );
+    }
+
+    #[test]
+    fn hit_test_touching_adjacent_notes_resolves_right_and_left_edges() {
+        let midi = MidiClip {
+            notes: SharedNotes::from(vec![
+                MidiNote {
+                    pitch: 60,
+                    start_beat: 0.0,
+                    duration_beats: 1.0,
+                    velocity: 100,
+                },
+                MidiNote {
+                    pitch: 60,
+                    start_beat: 1.0,
+                    duration_beats: 1.0,
+                    velocity: 100,
+                },
+            ]),
+        };
+        let px_per_beat = 64.0;
+        let y = row_center_y(60);
+
+        let left_hit = hit_test_piano_roll_note(&midi, 62.0, y, px_per_beat, 0.0).unwrap();
+        assert_eq!(left_hit.idx, 0);
+        assert_eq!(left_hit.zone, PianoNoteHoverZone::ResizeRight);
+
+        let right_hit = hit_test_piano_roll_note(&midi, 66.0, y, px_per_beat, 0.0).unwrap();
+        assert_eq!(right_hit.idx, 1);
+        assert_eq!(right_hit.zone, PianoNoteHoverZone::ResizeLeft);
+    }
+
+    #[test]
+    fn piano_roll_grid_cursor_shows_resize_cursor_with_and_without_draw_mode() {
+        for draw_mode in [false, true] {
+            assert_eq!(
+                piano_roll_grid_cursor(
+                    false,
+                    false,
+                    false,
+                    false,
+                    Some(PianoNoteHoverZone::ResizeLeft),
+                    draw_mode,
+                ),
+                Some(CursorStyle::ResizeLeftRight)
+            );
+            assert_eq!(
+                piano_roll_grid_cursor(
+                    false,
+                    false,
+                    false,
+                    false,
+                    Some(PianoNoteHoverZone::ResizeRight),
+                    draw_mode,
+                ),
+                Some(CursorStyle::ResizeLeftRight)
+            );
+            assert_eq!(
+                piano_roll_grid_cursor(
+                    false,
+                    false,
+                    false,
+                    false,
+                    Some(PianoNoteHoverZone::Body),
+                    draw_mode,
+                ),
+                Some(CursorStyle::OpenHand)
+            );
+            assert_eq!(
+                piano_roll_grid_cursor(false, true, false, false, None, draw_mode),
+                Some(CursorStyle::ResizeLeftRight)
+            );
+            assert_eq!(
+                piano_roll_grid_cursor(false, false, true, false, None, draw_mode),
+                Some(CursorStyle::ClosedHand)
+            );
+        }
+
+        // Empty space depends on draw mode.
+        assert_eq!(
+            piano_roll_grid_cursor(false, false, false, false, None, false),
+            None
+        );
+        assert_eq!(
+            piano_roll_grid_cursor(false, false, false, false, None, true),
+            Some(CursorStyle::Crosshair)
+        );
+    }
 }

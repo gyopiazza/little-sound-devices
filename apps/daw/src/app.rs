@@ -56,7 +56,9 @@ use crate::ui::{
         render_arrangement_panel, track_main_height, track_total_height,
     },
     automation::render_automation_menu_overlay,
-    clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H, render_clip_detail_panel},
+    clip_detail::{
+        MAX_PITCH, MIN_PITCH, PIANO_ROW_H, PianoNoteHoverZone, render_clip_detail_panel,
+    },
     devices::render_devices_panel,
     dialogs::render_unsaved_changes_dialog,
     mixer::{render_mixer_panel, render_routing_dropdown_overlay},
@@ -601,6 +603,45 @@ pub struct RecordingSession {
     pub take_counter: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiNoteResizeEdge {
+    Start,
+    End,
+}
+
+/// Compute the new `(start_beat, duration_beats)` when resizing a MIDI note from its beginning.
+/// Keeps the note's end beat pinned, clamps `start_beat >= 0.0`, and preserves at least
+/// `min_len.min(orig_duration_beats)` so short notes never jump left when dragged right.
+fn resize_midi_note_start(
+    orig_start_beat: f64,
+    orig_duration_beats: f64,
+    delta_beats: f64,
+    snap: f64,
+    min_len: f64,
+) -> (f64, f64) {
+    let orig_end = orig_start_beat + orig_duration_beats;
+    let eff_min_len = min_len.min(orig_duration_beats);
+    let max_start = (orig_end - eff_min_len).max(0.0);
+    let new_start = snap_to_grid(orig_start_beat + delta_beats, snap).clamp(0.0, max_start);
+    let new_dur = (orig_end - new_start).max(eff_min_len);
+    (new_start, new_dur)
+}
+
+/// Apply an already-snapped `start_shift` to a selected MIDI note while keeping its end pinned.
+fn shift_midi_note_start(
+    orig_start_beat: f64,
+    orig_duration_beats: f64,
+    start_shift: f64,
+    min_len: f64,
+) -> (f64, f64) {
+    let orig_end = orig_start_beat + orig_duration_beats;
+    let eff_min_len = min_len.min(orig_duration_beats);
+    let max_start = (orig_end - eff_min_len).max(0.0);
+    let new_start = (orig_start_beat + start_shift).clamp(0.0, max_start);
+    let new_dur = (orig_end - new_start).max(eff_min_len);
+    (new_start, new_dur)
+}
+
 /// Active pointer-drag gesture tracked at the root level so dragging remains
 /// smooth even when the cursor leaves the control bounds.
 #[derive(Clone, Copy)]
@@ -682,6 +723,7 @@ pub enum DragState {
         orig_pitch: u8,
         orig_start_beat: f64,
         orig_duration_beats: f64,
+        edge: MidiNoteResizeEdge,
         start_x: Pixels,
         has_dragged: bool,
     },
@@ -874,6 +916,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub mixer_viewport_w: Rc<Cell<f32>>,
     pub detail_grid: GridSettings,
     pub hovered_arrangement_clip: Option<(TrackId, ClipId, ArrHoverZone)>,
+    pub hovered_piano_note: Option<(TrackId, ClipId, PianoNoteHoverZone)>,
     overlay: Rc<RefCell<Option<LiveOverlay>>>,
     pub overlay_layout: Rc<RefCell<OverlayLayout>>,
     overlay_attach_attempted: bool,
@@ -1167,6 +1210,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             mixer_viewport_w: Rc::new(Cell::new(0.0)),
             detail_grid: GridSettings::default(),
             hovered_arrangement_clip: None,
+            hovered_piano_note: None,
             overlay: Rc::new(RefCell::new(None)),
             overlay_layout: Rc::new(RefCell::new(OverlayLayout::default())),
             overlay_attach_attempted: false,
@@ -1239,6 +1283,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             app.piano_roll_scroll_y = 0.0;
                             app.mixer_scroll_x = 0.0;
                             app.hovered_arrangement_clip = None;
+                            app.hovered_piano_note = None;
                         }
                     }
                 }
@@ -1970,6 +2015,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.piano_roll_scroll_y = 0.0;
         self.mixer_scroll_x = 0.0;
         self.hovered_arrangement_clip = None;
+        self.hovered_piano_note = None;
         self.transport.bpm = self.project.bpm;
         self.sync_engine();
         self.status_message = Some("Created new project".to_string());
@@ -2007,6 +2053,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         app.piano_roll_scroll_y = 0.0;
                         app.mixer_scroll_x = 0.0;
                         app.hovered_arrangement_clip = None;
+                        app.hovered_piano_note = None;
                         app.status_message = if loaded_proj.warnings.is_empty() {
                             Some(format!("Opened {}", app.project.name))
                         } else {
@@ -8152,6 +8199,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 orig_pitch,
                 orig_start_beat,
                 orig_duration_beats,
+                edge,
                 start_x,
                 has_dragged,
             } => {
@@ -8168,6 +8216,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         orig_pitch,
                         orig_start_beat,
                         orig_duration_beats,
+                        edge,
                         start_x,
                         has_dragged: true,
                     });
@@ -8175,31 +8224,75 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let snap = self.detail_snap_beats();
                 let min_len = min_length(snap);
                 let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
-                let new_anchor_dur = snap_to_grid(orig_duration_beats + delta_beats, snap).max(min_len);
-                let dur_shift = new_anchor_dur - orig_duration_beats;
 
                 let mut updated = false;
-                if self.drag_orig_notes.is_empty() {
-                    updated = self.project.update_midi_note(
-                        track_id,
-                        clip_id,
-                        note_idx,
-                        orig_pitch,
-                        orig_start_beat,
-                        new_anchor_dur,
-                    );
-                } else {
-                    for &(idx, orig) in &self.drag_orig_notes {
-                        let new_dur = (orig.duration_beats + dur_shift).max(min_len);
-                        if self.project.update_midi_note(
-                            track_id,
-                            clip_id,
-                            idx,
-                            orig.pitch,
-                            orig.start_beat,
-                            new_dur,
-                        ) {
-                            updated = true;
+                match edge {
+                    MidiNoteResizeEdge::End => {
+                        let new_anchor_dur =
+                            snap_to_grid(orig_duration_beats + delta_beats, snap).max(min_len);
+                        let dur_shift = new_anchor_dur - orig_duration_beats;
+                        if self.drag_orig_notes.is_empty() {
+                            updated = self.project.update_midi_note(
+                                track_id,
+                                clip_id,
+                                note_idx,
+                                orig_pitch,
+                                orig_start_beat,
+                                new_anchor_dur,
+                            );
+                        } else {
+                            for &(idx, orig) in &self.drag_orig_notes {
+                                let new_dur = (orig.duration_beats + dur_shift).max(min_len);
+                                if self.project.update_midi_note(
+                                    track_id,
+                                    clip_id,
+                                    idx,
+                                    orig.pitch,
+                                    orig.start_beat,
+                                    new_dur,
+                                ) {
+                                    updated = true;
+                                }
+                            }
+                        }
+                    }
+                    MidiNoteResizeEdge::Start => {
+                        let (new_anchor_start, new_anchor_dur) = resize_midi_note_start(
+                            orig_start_beat,
+                            orig_duration_beats,
+                            delta_beats,
+                            snap,
+                            min_len,
+                        );
+                        let start_shift = new_anchor_start - orig_start_beat;
+                        if self.drag_orig_notes.is_empty() {
+                            updated = self.project.update_midi_note(
+                                track_id,
+                                clip_id,
+                                note_idx,
+                                orig_pitch,
+                                new_anchor_start,
+                                new_anchor_dur,
+                            );
+                        } else {
+                            for &(idx, orig) in &self.drag_orig_notes {
+                                let (new_start, new_dur) = shift_midi_note_start(
+                                    orig.start_beat,
+                                    orig.duration_beats,
+                                    start_shift,
+                                    min_len,
+                                );
+                                if self.project.update_midi_note(
+                                    track_id,
+                                    clip_id,
+                                    idx,
+                                    orig.pitch,
+                                    new_start,
+                                    new_dur,
+                                ) {
+                                    updated = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -8807,6 +8900,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.sync_track_clips_only(track_id);
                     self.notify_clip_detail(cx);
                     self.notify_arrangement(cx);
+                }
+                DragState::MoveMidiNote {
+                    has_dragged: false, ..
+                }
+                | DragState::ResizeMidiNote {
+                    has_dragged: false, ..
+                } => {
+                    self.notify_clip_detail(cx);
                 }
                 DragState::MoveClip {
                     track_id,
@@ -10204,6 +10305,165 @@ mod tests {
                 let clip = a.project.clip(tid, cid).unwrap();
                 assert!((clip.start_beat - 4.0).abs() < 1e-6);
                 assert!((clip.length_beats - 4.0).abs() < 1e-6);
+            }
+        });
+    }
+
+    #[test]
+    fn resize_midi_note_start_keeps_end_pinned_and_respects_bounds() {
+        use super::resize_midi_note_start;
+
+        // Extend left: [1.0, 2.0] dragged -0.5 -> [0.5, 2.0]
+        let (s, d) = resize_midi_note_start(1.0, 1.0, -0.5, 0.25, 0.25);
+        assert!((s - 0.5).abs() < 1e-6);
+        assert!((d - 1.5).abs() < 1e-6);
+
+        // Extend left past 0.0: clamps start to 0.0, end stays 2.0
+        let (s, d) = resize_midi_note_start(1.0, 1.0, -3.0, 0.25, 0.25);
+        assert!((s - 0.0).abs() < 1e-6);
+        assert!((d - 2.0).abs() < 1e-6);
+
+        // Shrink right past end: clamps duration to min_len, end stays 2.0
+        let (s, d) = resize_midi_note_start(1.0, 1.0, 2.0, 0.25, 0.25);
+        assert!((s - 1.75).abs() < 1e-6);
+        assert!((d - 0.25).abs() < 1e-6);
+
+        // Already shorter than min_len: dragging right must not jump left
+        let (s, d) = resize_midi_note_start(1.0, 0.125, 0.25, 0.25, 0.25);
+        assert!((s - 1.0).abs() < 1e-6);
+        assert!((d - 0.125).abs() < 1e-6);
+    }
+
+    #[gpui_kit::test]
+    fn resize_midi_notes_from_start_and_end_works_in_both_modes(cx: &mut TestAppContext) {
+        use super::{DragState, MidiNoteResizeEdge};
+        use daw_core::{ClipKind, MidiClip, MidiNote, SharedNotes};
+        use daw_ui::{FixedGrid, GridMode, GridSettings};
+        use gpui_kit::{Modifiers, MouseButton, MouseMoveEvent, point};
+
+        let (_handle, app) = open_test_daw(cx);
+
+        app.update(cx, |a, cx| {
+            a.project.tracks.clear();
+            let t0 = a.project.add_track(TrackKind::Midi, Some("Track 1".into()));
+            let c0 = a
+                .project
+                .add_clip(
+                    t0,
+                    "MIDI",
+                    0.0,
+                    8.0,
+                    ClipKind::Midi(MidiClip {
+                        notes: SharedNotes::from(vec![
+                            MidiNote {
+                                pitch: 60,
+                                start_beat: 1.0,
+                                duration_beats: 1.0,
+                                velocity: 100,
+                            },
+                            MidiNote {
+                                pitch: 64,
+                                start_beat: 0.25,
+                                duration_beats: 0.75,
+                                velocity: 100,
+                            },
+                        ]),
+                    }),
+                )
+                .unwrap();
+
+            a.detail_view.px_per_beat = 64.0;
+            a.detail_grid = GridSettings {
+                snap: true,
+                mode: GridMode::Fixed(FixedGrid::Sixteenth),
+            };
+
+            let make_move = |x: f32| MouseMoveEvent {
+                position: point(px(x), px(100.0)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            };
+
+            // 1. Resize note 0 from the beginning with draw_mode = false.
+            a.piano_roll_draw_mode = false;
+            a.selected_note_indices.clear();
+            a.selected_note_indices.insert(0);
+            a.snapshot_selected_notes_for_drag(t0, c0);
+            a.drag_state = Some(DragState::ResizeMidiNote {
+                track_id: t0,
+                clip_id: c0,
+                note_idx: 0,
+                orig_pitch: 60,
+                orig_start_beat: 1.0,
+                orig_duration_beats: 1.0,
+                edge: MidiNoteResizeEdge::Start,
+                start_x: px(100.0),
+                has_dragged: false,
+            });
+            // Drag left by 32px = -0.5 beats -> start 0.5, duration 1.5 (end pinned at 2.0)
+            a.handle_mouse_move(&make_move(68.0), cx);
+            a.handle_mouse_up(cx);
+            if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+                assert!((m.notes[0].start_beat - 0.5).abs() < 1e-6);
+                assert!((m.notes[0].duration_beats - 1.5).abs() < 1e-6);
+            } else {
+                panic!("expected midi clip");
+            }
+
+            // 2. Multi-note resize from the beginning with draw_mode = true.
+            a.piano_roll_draw_mode = true;
+            a.selected_note_indices.clear();
+            a.selected_note_indices.insert(0);
+            a.selected_note_indices.insert(1);
+            a.snapshot_selected_notes_for_drag(t0, c0);
+            a.drag_state = Some(DragState::ResizeMidiNote {
+                track_id: t0,
+                clip_id: c0,
+                note_idx: 0,
+                orig_pitch: 60,
+                orig_start_beat: 0.5,
+                orig_duration_beats: 1.5,
+                edge: MidiNoteResizeEdge::Start,
+                start_x: px(100.0),
+                has_dragged: false,
+            });
+            // Drag left by 32px = -0.5 beats:
+            // note 0: [0.5, 2.0] -> [0.0, 2.0] (dur 2.0)
+            // note 1: [0.25, 1.0] -> clamped to [0.0, 1.0] (dur 1.0)
+            a.handle_mouse_move(&make_move(68.0), cx);
+            a.handle_mouse_up(cx);
+            if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+                assert!((m.notes[0].start_beat - 0.0).abs() < 1e-6);
+                assert!((m.notes[0].duration_beats - 2.0).abs() < 1e-6);
+                assert!((m.notes[1].start_beat - 0.0).abs() < 1e-6);
+                assert!((m.notes[1].duration_beats - 1.0).abs() < 1e-6);
+            } else {
+                panic!("expected midi clip");
+            }
+
+            // 3. Resize note 0 from the end with draw_mode = true.
+            a.selected_note_indices.clear();
+            a.selected_note_indices.insert(0);
+            a.snapshot_selected_notes_for_drag(t0, c0);
+            a.drag_state = Some(DragState::ResizeMidiNote {
+                track_id: t0,
+                clip_id: c0,
+                note_idx: 0,
+                orig_pitch: 60,
+                orig_start_beat: 0.0,
+                orig_duration_beats: 2.0,
+                edge: MidiNoteResizeEdge::End,
+                start_x: px(100.0),
+                has_dragged: false,
+            });
+            // Drag right by 64px = +1.0 beat -> start stays 0.0, duration 3.0
+            a.handle_mouse_move(&make_move(164.0), cx);
+            a.handle_mouse_up(cx);
+            if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+                assert!((m.notes[0].start_beat - 0.0).abs() < 1e-6);
+                assert!((m.notes[0].duration_beats - 3.0).abs() < 1e-6);
+            } else {
+                panic!("expected midi clip");
             }
         });
     }
