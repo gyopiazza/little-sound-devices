@@ -142,3 +142,59 @@ impl RenderOnce for TogglePill {
             .child(self.label)
     }
 }
+
+/// Crisp vector wrench icon (for opening a Device's Plugin Editor) drawn via `PathBuilder`.
+#[derive(IntoElement)]
+pub struct WrenchIcon {
+    size: f32,
+    color: u32,
+}
+
+impl WrenchIcon {
+    pub fn new(size: f32, color: u32) -> Self {
+        Self { size, color }
+    }
+}
+
+impl RenderOnce for WrenchIcon {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let color = rgb(self.color);
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _cx| {
+                let x = f32::from(bounds.origin.x);
+                let y = f32::from(bounds.origin.y);
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                if w <= 0.0 || h <= 0.0 {
+                    return;
+                }
+                let pt = |nx: f32, ny: f32| point(px(x + nx * w), px(y + ny * h));
+                let mut pb = PathBuilder::fill();
+                // Diagonal spanner silhouette symmetric across the bottom-left -> top-right axis.
+                pb.move_to(pt(0.11, 0.89));
+                pb.line_to(pt(0.09, 0.78));
+                pb.line_to(pt(0.48, 0.39));
+                pb.line_to(pt(0.44, 0.26));
+                pb.line_to(pt(0.54, 0.11));
+                pb.line_to(pt(0.71, 0.09));
+                pb.line_to(pt(0.76, 0.14));
+                pb.line_to(pt(0.64, 0.26));
+                pb.line_to(pt(0.64, 0.36));
+                pb.line_to(pt(0.74, 0.36));
+                pb.line_to(pt(0.86, 0.24));
+                pb.line_to(pt(0.91, 0.29));
+                pb.line_to(pt(0.89, 0.46));
+                pb.line_to(pt(0.74, 0.56));
+                pb.line_to(pt(0.61, 0.52));
+                pb.line_to(pt(0.22, 0.91));
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .w(px(self.size))
+        .h(px(self.size))
+    }
+}

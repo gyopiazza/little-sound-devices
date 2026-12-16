@@ -920,6 +920,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub audio_selects: AudioSettingsSelects,
     audio_selects_dirty: bool,
     pub show_mixer_io: bool,
+    pub show_mixer_devices: bool,
     pub open_routing_menu: Option<RoutingMenuState>,
     pub open_automation_menu: Option<AutomationMenuState>,
     /// Per-track automation chooser selection (device + parameter).
@@ -1229,6 +1230,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             audio_selects,
             audio_selects_dirty: true,
             show_mixer_io: true,
+            show_mixer_devices: true,
             open_routing_menu: None,
             open_automation_menu: None,
             automation_picks: HashMap::new(),
@@ -1701,9 +1703,37 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    /// Maximum number of devices across all tracks, returns, and master.
+    pub fn max_track_devices(&self) -> usize {
+        self.project
+            .tracks
+            .iter()
+            .chain(self.project.returns.iter())
+            .chain(std::iter::once(&self.project.master))
+            .map(|t| t.devices.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn mixer_devices_visible(&self) -> bool {
+        self.show_mixer_devices && self.max_track_devices() > 0
+    }
+
+    #[inline]
+    pub fn mixer_strip_w(&self, is_master: bool) -> f32 {
+        if self.show_mixer_io || self.mixer_devices_visible() {
+            if is_master { 110.0 } else { 108.0 }
+        } else if is_master {
+            88.0
+        } else {
+            82.0
+        }
+    }
+
     #[inline]
     pub fn mixer_strip_step_w(&self) -> f32 {
-        if self.show_mixer_io { 97.0 } else { 83.0 }
+        self.mixer_strip_w(false) + 1.0
     }
 
     pub fn max_mixer_scroll_x(&self) -> f32 {
@@ -7491,6 +7521,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
+    pub fn toggle_mixer_devices(&mut self, cx: &mut Context<Self>) {
+        self.show_mixer_devices = !self.show_mixer_devices;
+        let max_x = self.max_mixer_scroll_x();
+        self.mixer_scroll_x = self.mixer_scroll_x.clamp(0.0, max_x);
+        self.notify_mixer(cx);
+    }
+
     pub fn set_send(
         &mut self,
         track_id: TrackId,
@@ -11337,6 +11374,57 @@ mod tests {
                 assert!((0.0..=1.0).contains(&m.notes[1].probability));
                 assert_eq!(m.notes[2].probability, 1.0);
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mixer_device_slots_visibility_and_direct_actions(cx: &mut gpui_kit::TestAppContext) {
+        use daw_core::{PluginDescriptor, PluginFormat, PluginKind, TrackKind};
+
+        let (_handle, app) = open_test_daw(cx);
+        app.update(cx, |a, cx| {
+            a.project.tracks.clear();
+            let t0 = a.project.add_track(TrackKind::Audio, Some("Drums".into()));
+            let t1 = a.project.add_track(TrackKind::Midi, Some("Synth".into()));
+            a.project.selected_track = t0;
+
+            // With no devices, mixer device slots stay collapsed.
+            assert_eq!(a.max_track_devices(), 0);
+            assert!(!a.mixer_devices_visible());
+            a.show_mixer_io = false;
+            assert_eq!(a.mixer_strip_w(false), 82.0);
+            assert_eq!(a.mixer_strip_step_w(), 83.0);
+
+            // Adding a device on an unselected track surfaces device slots and widens strips.
+            let desc = PluginDescriptor {
+                id: "test.clipper".into(),
+                name: "Clipper".into(),
+                vendor: "Test".into(),
+                format: PluginFormat::Clap,
+                kind: PluginKind::Effect,
+                uri: "test://clipper".into(),
+            };
+            let dev_id = a.project.add_device(t1, desc).expect("add device slot");
+            assert_eq!(a.max_track_devices(), 1);
+            assert!(a.mixer_devices_visible());
+            assert_eq!(a.mixer_strip_w(false), 108.0);
+            assert_eq!(a.mixer_strip_step_w(), 109.0);
+
+            assert!(!a.project.track(t1).unwrap().devices[0].bypassed);
+
+            // Toggling bypass and opening editor on t1 leaves selected_track on t0.
+            a.toggle_device_bypass(t1, dev_id, cx);
+            assert!(a.project.track(t1).unwrap().devices[0].bypassed);
+            assert_eq!(a.project.selected_track, t0);
+
+            a.open_device_editor(t1, dev_id, cx);
+            assert_eq!(a.project.selected_track, t0);
+
+            // Hiding mixer device slots via the toggle collapses strip width when I-O is off.
+            a.toggle_mixer_devices(cx);
+            assert!(!a.show_mixer_devices);
+            assert!(!a.mixer_devices_visible());
+            assert_eq!(a.mixer_strip_w(false), 82.0);
         });
     }
 }

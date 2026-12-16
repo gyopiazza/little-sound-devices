@@ -6,12 +6,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use daw_core::{
-    AudioChannel, AudioInputSource, AudioOutputDest, MeterLevel, MidiChannelFilter,
-    MidiInputSource, MidiOutputDest, MonitorMode, PluginDescriptor, PluginHost, Track, TrackId,
-    TrackKind, TrackTapPoint, return_track_letter,
+    AudioChannel, AudioInputSource, AudioOutputDest, DeviceSlot, MeterLevel, MidiChannelFilter,
+    MidiInputSource, MidiOutputDest, MonitorMode, PluginDescriptor, PluginFormat, PluginHost,
+    Track, TrackId, TrackKind, TrackTapPoint, return_track_letter,
 };
 use daw_host::{MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
-use daw_ui::{PeakMeter, TogglePill, format_db, track_rgb};
+use daw_ui::{PeakMeter, TogglePill, WrenchIcon, format_db, track_rgb};
 use gpui_kit::{
     component::{
         input::InputState,
@@ -34,6 +34,14 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
     let p = PALETTE;
     let selected_id = app.project.selected_track;
     let show_io = app.show_mixer_io;
+    let show_devices = app.show_mixer_devices;
+    let max_devices = if show_devices {
+        app.max_track_devices()
+    } else {
+        0
+    };
+    let max_visible_device_rows = if show_io { 3 } else { 5 };
+    let visible_device_rows = max_devices.min(max_visible_device_rows);
     let plugins = &app.scanned_plugins;
     let return_labels: Vec<(TrackId, String)> = app
         .project
@@ -85,6 +93,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
             Some((abs_idx + 1).to_string()),
             selected_id,
             show_io,
+            visible_device_rows,
             meter,
             &return_labels,
             rename_input,
@@ -108,6 +117,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
             Some(return_track_letter(ret_idx)),
             selected_id,
             show_io,
+            visible_device_rows,
             meter,
             &[],
             rename_input,
@@ -125,6 +135,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
         None,
         selected_id,
         show_io,
+        visible_device_rows,
         master_meter,
         &[],
         None,
@@ -329,6 +340,16 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.toggle_mixer_io(cx);
                                 })),
+                        )
+                        .child(
+                            TogglePill::new("mixer-toggle-devices", "D", show_devices)
+                                .active_bg(p.accent)
+                                .inactive_bg(p.bg_surface)
+                                .width(20.0)
+                                .height(20.0)
+                                .on_click(cx.listener(|this, _, _w, cx| {
+                                    this.toggle_mixer_devices(cx);
+                                })),
                         ),
                 ),
         )
@@ -341,6 +362,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
     activator_label: Option<String>,
     selected_id: TrackId,
     show_io: bool,
+    visible_device_rows: usize,
     meter: MeterLevel,
     return_labels: &[(TrackId, String)],
     rename_input: Option<&Entity<InputState>>,
@@ -361,13 +383,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
     };
     let clipped_to_scroll = !is_master && !is_return;
     let meter_layout_rc = Rc::clone(overlay_layout);
-    let strip_w = if show_io {
-        if is_master { 98.0 } else { 96.0 }
-    } else if is_master {
-        88.0
-    } else {
-        82.0
-    };
+    let strip_w = app.mixer_strip_w(is_master);
     let plugins_clone = Arc::clone(plugins);
     let app_weak = cx.entity().downgrade();
 
@@ -532,6 +548,10 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                         }),
                 ),
         )
+        // Device slots section (aligned across all tracks when any track has devices)
+        .when(visible_device_rows > 0, |el| {
+            el.child(render_devices_section(track, visible_device_rows, cx))
+        })
         // Routing & I/O section (Audio From / MIDI From, Monitor, Audio To / MIDI To)
         .when(show_io, |el| el.child(render_io_section(app, track, cx)))
         // Sends section (only for Audio/MIDI tracks when returns exist)
@@ -732,6 +752,193 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                     .inset_0()
                     .border_1()
                     .border_color(rgb(p.selected_outline)),
+            )
+        })
+}
+
+const MIXER_DEVICE_ROW_H: f32 = 18.0;
+const MIXER_DEVICE_ROW_GAP: f32 = 2.0;
+const MIXER_DEVICE_SECTION_PAD_Y: f32 = 6.0;
+
+/// Compact vertical list of Device slots on a Mixer strip with direct on/off
+/// bypass and Plugin Editor buttons (usable without selecting the track).
+fn render_devices_section<H: PluginHost + Send + Sync + 'static>(
+    track: &Track,
+    visible_rows: usize,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let track_id = track.id;
+    let section_h = (visible_rows as f32) * MIXER_DEVICE_ROW_H
+        + (visible_rows.saturating_sub(1) as f32) * MIXER_DEVICE_ROW_GAP
+        + MIXER_DEVICE_SECTION_PAD_Y;
+    let overflows = track.devices.len() > visible_rows;
+
+    let mut rows = Vec::with_capacity(track.devices.len());
+    for slot in &track.devices {
+        rows.push(render_mixer_device_slot(track_id, slot, cx));
+    }
+
+    div()
+        .id(("mixer-devices-scroll", track_id.0))
+        .flex_none()
+        .w_full()
+        .h(px(section_h))
+        .bg(rgb(p.bg_dark))
+        .border_b_1()
+        .border_color(rgb(p.border))
+        .px(px(3.0))
+        .py(px(3.0))
+        .flex()
+        .flex_col()
+        .gap(px(MIXER_DEVICE_ROW_GAP))
+        .when(overflows, |el| {
+            el.overflow_y_scroll()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+        })
+        .when(!overflows, |el| el.overflow_hidden())
+        .children(rows)
+}
+
+fn render_mixer_device_slot<H: PluginHost + Send + Sync + 'static>(
+    track_id: TrackId,
+    slot: &DeviceSlot,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let device_id = slot.id;
+    let bypassed = slot.bypassed;
+    let has_editor = slot.format != PluginFormat::Native;
+    let name = slot.name.clone();
+    let app_weak = cx.entity().downgrade();
+
+    div()
+        .id(("mixer-device-slot", device_id.0))
+        .flex_none()
+        .w_full()
+        .h(px(MIXER_DEVICE_ROW_H))
+        .px(px(2.0))
+        .rounded(px(3.0))
+        .bg(if bypassed {
+            rgb(p.bg_panel)
+        } else {
+            rgb(p.bg_surface)
+        })
+        .border_1()
+        .border_color(if bypassed {
+            rgb(p.border)
+        } else {
+            rgb(p.border_strong)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .context_menu(move |menu, _window, _cx| {
+            let a_editor = app_weak.clone();
+            let a_bypass = app_weak.clone();
+            let a_remove = app_weak.clone();
+            let mut m = menu;
+            if has_editor {
+                m = m.item(
+                    PopupMenuItem::new("Open Plugin Editor").on_click(move |_, _w, cx| {
+                        let _ = a_editor.update(cx, |this, cx| {
+                            this.open_device_editor(track_id, device_id, cx);
+                        });
+                    }),
+                );
+            }
+            let bypass_label = if bypassed {
+                "Enable Device"
+            } else {
+                "Bypass Device"
+            };
+            m.item(PopupMenuItem::new(bypass_label).on_click(move |_, _w, cx| {
+                let _ = a_bypass.update(cx, |this, cx| {
+                    this.toggle_device_bypass(track_id, device_id, cx);
+                });
+            }))
+            .separator()
+            .item(PopupMenuItem::new("Remove Device").on_click(move |_, _w, cx| {
+                let _ = a_remove.update(cx, |this, cx| {
+                    this.remove_device(track_id, device_id, cx);
+                });
+            }))
+        })
+        // On/off circular indicator button (toggles bypass without selecting the track)
+        .child(
+            div()
+                .id(("mixer-dev-bypass", device_id.0))
+                .flex_none()
+                .w(px(13.0))
+                .h(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _w, cx| {
+                        cx.stop_propagation();
+                        this.toggle_device_bypass(track_id, device_id, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(rgb(if bypassed { p.mute_off } else { p.accent })),
+                ),
+        )
+        // Truncated device name
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(9.5))
+                .line_height(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if bypassed {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                }))
+                .child(name),
+        )
+        // Plugin Editor wrench button (opens editor without selecting the track)
+        .when(has_editor, |el| {
+            el.child(
+                div()
+                    .id(("mixer-dev-editor", device_id.0))
+                    .flex_none()
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(p.bg_dark))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .hover(|s| s.bg(rgb(p.bg_elevated)).border_color(rgb(p.border_strong)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _w, cx| {
+                            cx.stop_propagation();
+                            this.open_device_editor(track_id, device_id, cx);
+                        }),
+                    )
+                    .child(WrenchIcon::new(
+                        9.5,
+                        if bypassed {
+                            p.text_muted
+                        } else {
+                            p.text_primary
+                        },
+                    )),
             )
         })
 }

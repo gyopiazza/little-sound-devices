@@ -21,7 +21,7 @@ pub use automation::{
     AUTOMATION_LANE_PAD, AUTOMATION_POINT_HIT_RADIUS, AutomationLaneStyle, automation_value_to_y,
     automation_y_to_value, hit_test_automation_point, paint_automation_lane,
 };
-pub use badge::{FormatBadge, TogglePill};
+pub use badge::{FormatBadge, TogglePill, WrenchIcon};
 pub use controls::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner};
 pub use divider::{PANEL_GUTTER, panel_divider_appearance};
 pub use grid::{
