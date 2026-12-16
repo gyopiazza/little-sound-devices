@@ -14,26 +14,29 @@ pub const STANDARD_BUFFER_SIZES: &[u32] = &[64, 128, 256, 512, 1024, 2048];
 /// Standard sample rates offered in the Audio Settings UI (in Hz).
 pub const STANDARD_SAMPLE_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000];
 
-/// General application preferences (startup behavior, last arrangement path).
+/// General application preferences (startup behavior, last project path).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneralConfig {
-    /// Automatically reopen the most recently opened/saved arrangement on startup.
-    #[serde(default = "default_load_last_arrangement")]
-    pub load_last_arrangement: bool,
-    /// Path to the most recently opened or saved `.daw` arrangement file.
-    #[serde(default)]
-    pub last_arrangement_path: Option<PathBuf>,
+    /// Automatically reopen the most recently opened/saved project on startup.
+    #[serde(
+        default = "default_load_last_project",
+        alias = "load_last_arrangement"
+    )]
+    pub load_last_project: bool,
+    /// Path to the most recently opened or saved `.daw` project file.
+    #[serde(default, alias = "last_arrangement_path")]
+    pub last_project_path: Option<PathBuf>,
 }
 
-fn default_load_last_arrangement() -> bool {
+fn default_load_last_project() -> bool {
     true
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            load_last_arrangement: true,
-            last_arrangement_path: None,
+            load_last_project: true,
+            last_project_path: None,
         }
     }
 }
@@ -259,14 +262,36 @@ mod tests {
     }
 
     #[test]
-    fn general_settings_default_load_last_arrangement_true() {
+    fn general_settings_default_load_last_project_true() {
         let defaults = DawSettings::default();
-        assert!(defaults.general.load_last_arrangement);
-        assert!(defaults.general.last_arrangement_path.is_none());
+        assert!(defaults.general.load_last_project);
+        assert!(defaults.general.last_project_path.is_none());
 
         // Legacy settings JSON without `general` field still defaults to true.
         let parsed: DawSettings = serde_json::from_str("{}").unwrap();
-        assert!(parsed.general.load_last_arrangement);
-        assert!(parsed.general.last_arrangement_path.is_none());
+        assert!(parsed.general.load_last_project);
+        assert!(parsed.general.last_project_path.is_none());
+
+        // Legacy field names (`load_last_arrangement`, `last_arrangement_path`, `device_name`)
+        // remain readable via serde aliases.
+        let legacy_json = r#"{
+            "general": {
+                "load_last_arrangement": false,
+                "last_arrangement_path": "/tmp/demo.daw"
+            },
+            "audio": {
+                "device_name": "Built-in Output"
+            }
+        }"#;
+        let legacy: DawSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.general.load_last_project);
+        assert_eq!(
+            legacy.general.last_project_path,
+            Some(PathBuf::from("/tmp/demo.daw"))
+        );
+        assert_eq!(
+            legacy.audio.output_device_name.as_deref(),
+            Some("Built-in Output")
+        );
     }
 }

@@ -26,7 +26,7 @@ pub enum TrackKind {
     Audio,
     Midi,
     Return,
-    /// Singleton master bus — cannot be added or deleted.
+    /// Singleton Master track — cannot be added or deleted.
     Master,
 }
 
@@ -575,7 +575,7 @@ pub struct Track {
     pub name: String,
     pub kind: TrackKind,
     pub color: TrackColor,
-    /// Linear gain (`0.0..=2.0`, default `1.0` = 0.0 dB unity).
+    /// Linear gain (`0.0..=1.5`, default `1.0` = 0.0 dB unity).
     pub volume: f32,
     /// Stereo pan (`-1.0` = hard left, `0.0` = center, `1.0` = hard right).
     pub pan: f32,
@@ -675,7 +675,7 @@ impl Project {
 
     pub fn new_default(sample_rate: u32) -> Self {
         let mut project = Self {
-            name: "Untitled Set".to_string(),
+            name: "Untitled Project".to_string(),
             bpm: 120.0,
             beats_per_bar: 4,
             sample_rate,
@@ -1179,7 +1179,7 @@ impl Project {
         None
     }
 
-    /// Update an audio clip's active playback region `[region_start_secs, region_end_secs]`
+    /// Update an audio clip's active Clip Region `[region_start_secs, region_end_secs]`
     /// inside its underlying `AudioBuffer`, keeping the full buffer intact so non-active
     /// portions remain visible (greyed out) and re-editable.
     ///

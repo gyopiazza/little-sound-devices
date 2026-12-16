@@ -18,15 +18,16 @@ pub mod viewport;
 pub mod waveform;
 
 pub use automation::{
-    ENVELOPE_PAD, ENVELOPE_POINT_HIT_RADIUS, EnvelopeStyle, envelope_value_to_y,
-    envelope_y_to_value, hit_test_envelope_point, paint_automation_envelope,
+    AUTOMATION_LANE_PAD, AUTOMATION_POINT_HIT_RADIUS, AutomationLaneStyle, automation_value_to_y,
+    automation_y_to_value, hit_test_automation_point, paint_automation_lane,
 };
 pub use badge::{FormatBadge, TogglePill};
 pub use controls::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner};
 pub use divider::{PANEL_GUTTER, panel_divider_appearance};
 pub use grid::{
     FixedGrid, GridDensity, GridLineKind, GridMode, GridSelect, GridSettings, MIN_GRID_BEATS,
-    grid_label, grid_line_kind, paint_timeline_grid, zebra_bar_bands, min_length, quantize, quantize_ceil, quantize_floor,
+    grid_label, grid_line_kind, min_length, paint_timeline_grid, snap_to_grid, snap_to_grid_ceil,
+    snap_to_grid_floor, zebra_bar_bands,
 };
 pub use input::{EditableReadout, InlineTextInput};
 pub use menu::append_plugin_submenus;

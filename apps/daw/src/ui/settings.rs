@@ -197,13 +197,13 @@ fn render_general_settings_tab<H: PluginHost + Send + Sync + 'static>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let load_last = app.settings.general.load_last_arrangement;
-    let desc = match &app.settings.general.last_arrangement_path {
+    let load_last = app.settings.general.load_last_project;
+    let desc = match &app.settings.general.last_project_path {
         Some(path) => format!(
-            "Automatically reopen the last arrangement on launch ({}).",
+            "Automatically reopen the last project on launch ({}).",
             path.display()
         ),
-        None => "Automatically reopen the most recently opened or saved arrangement on launch."
+        None => "Automatically reopen the most recently opened or saved project on launch."
             .to_string(),
     };
 
@@ -211,7 +211,7 @@ fn render_general_settings_tab<H: PluginHost + Send + Sync + 'static>(
         desc,
         load_last,
         cx.listener(|this, _, _w, cx| {
-            this.toggle_load_last_arrangement(cx);
+            this.toggle_load_last_project(cx);
         }),
     )
 }
@@ -234,15 +234,15 @@ fn render_general_settings_content(
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(SectionHeader::new("Startup & Session"))
+                .child(SectionHeader::new("Startup & Project"))
             .child(
-                SettingRow::new("Load last arrangement")
+                SettingRow::new("Load last project")
                     .description(desc)
                     .control(
-                        Switch::new("setting-load-last-arrangement")
+                        Switch::new("setting-load-last-project")
                             .small()
                             .checked(load_last)
-                            .accessibility_label("Load last arrangement")
+                            .accessibility_label("Load last project")
                             .on_change(on_change),
                     ),
             ),
@@ -294,12 +294,12 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
                 "ACTIVE AUDIO ENGINE",
                 format!(
                     "Out: {} · {} Hz · {}",
-                    app.device_name, active_sr, latency_label
+                    app.output_device_name, active_sr, latency_label
                 ),
             )
             .subtitle(input_summary, has_in_err)
             .trailing(
-                TogglePill::new("btn-refresh-audio-devs", "Refresh Devices", false)
+                TogglePill::new("btn-refresh-audio-devs", "Refresh Interfaces", false)
                     .inactive_bg(p.bg_surface)
                     .height(22.0)
                     .on_click(cx.listener(|this, _, _w, cx| {
@@ -318,7 +318,7 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
                 .child(SectionHeader::new("Audio Interface & Engine"))
                 .child(
                     SettingRow::new("Audio Output Interface")
-                        .description("Primary playback device for the master bus.")
+                        .description("Primary playback interface for the Master track.")
                         .control(
                             Select::new(&app.audio_selects.output_device)
                                 .small()
@@ -327,7 +327,7 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
                 )
                 .child(
                     SettingRow::new("Audio Input Interface")
-                        .description("Default hardware capture device for audio tracks.")
+                        .description("Default hardware capture interface for audio tracks.")
                         .control(
                             Select::new(&app.audio_selects.input_device)
                                 .small()
@@ -407,7 +407,7 @@ fn render_midi_settings_tab<H: PluginHost + Send + Sync + 'static>(
                 .child(SectionHeader::new("MIDI Inputs (Track)"))
                 .when(app.midi_input_ports.is_empty(), |el| {
                     el.child(EmptyStateCard::new(
-                        "No MIDI input devices detected. Connect a MIDI controller and click Refresh.",
+                        "No MIDI input ports detected. Connect a MIDI controller and click Refresh.",
                     ))
                 })
                 .children(app.midi_input_ports.iter().enumerate().map(|(idx, port_name)| {
@@ -961,7 +961,7 @@ mod tests {
             .unwrap();
 
         let switch_width = |window: &Window| {
-            f32::from(window.find("setting-load-last-arrangement").bounds().size.width)
+            f32::from(window.find("setting-load-last-project").bounds().size.width)
         };
 
         // 1. Closed -> open transition under retained `window.draw`
@@ -1010,7 +1010,7 @@ mod tests {
 
         // 2. Click Switch and advance clock without forcing `inner.notify()` every frame
         cx.update_window(handle, |_, window, cx| {
-            window.click("setting-load-last-arrangement", cx);
+            window.click("setting-load-last-project", cx);
         })
         .unwrap();
         for _ in 0..25 {

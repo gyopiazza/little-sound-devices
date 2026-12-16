@@ -1,11 +1,11 @@
-//! Arrangement automation envelopes (Ableton Live-style breakpoint lanes).
+//! Arrangement automation lanes (timed, normalized value curves).
 //!
-//! Every [`AutomationLane`] stores its breakpoints in a **normalized** `0.0..=1.0`
-//! value space, so the same evaluation code drives mixer controls (volume, pan,
-//! track mute, sends) and hosted plugin parameters. Mapping normalized values
-//! back to plain mixer values lives in [`MixerParam::denormalize`]; plugin
-//! parameters are passed to the plugin as normalized values and converted by the
-//! hosting backend.
+//! Every [`AutomationLane`] stores its [`AutomationPoint`]s in a **normalized**
+//! `0.0..=1.0` value space, so the same evaluation code drives mixer controls
+//! (volume, pan, track mute, sends) and hosted device parameters. Mapping
+//! normalized values back to plain mixer values lives in [`MixerParam::denormalize`];
+//! device parameters are passed to the plugin as normalized values and converted by
+//! the hosting backend.
 
 use serde::{Deserialize, Serialize};
 
@@ -161,7 +161,7 @@ impl AutomationValueKind {
     }
 }
 
-/// A single automation breakpoint.
+/// A single automation point.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AutomationPoint {
     /// Absolute arrangement position in beats.
@@ -186,7 +186,7 @@ pub fn curve_shape(t: f32, curve: f32) -> f32 {
     }
 }
 
-/// One automation envelope on a track (shown as its own lane in the Arrangement).
+/// One automation lane on a track in the Arrangement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutomationLane {
     pub target: AutomationTarget,
@@ -194,9 +194,9 @@ pub struct AutomationLane {
     /// keep their name even when the plugin fails to load).
     pub param_name: String,
     pub kind: AutomationValueKind,
-    /// Normalized value shown (and left untouched) while the lane has no breakpoints.
+    /// Normalized value shown (and left untouched) while the lane has no points.
     pub default_value: f32,
-    /// Breakpoints sorted by `beat` (equal beats allowed for vertical jumps).
+    /// Points sorted by `beat` (equal beats allowed for vertical jumps).
     #[serde(default)]
     pub points: Vec<AutomationPoint>,
 }

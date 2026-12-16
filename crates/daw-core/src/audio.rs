@@ -233,14 +233,15 @@ pub struct AudioDeviceInfo {
 /// User-selected audio stream configuration (output + optional input interface).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioConfig {
-    /// Specific output device name, or `None` for the OS default output device.
-    pub device_name: Option<String>,
-    /// Specific input device name, or `None` for the OS default input device.
+    /// Specific output audio interface name, or `None` for the OS default output interface.
+    #[serde(default, alias = "device_name")]
+    pub output_device_name: Option<String>,
+    /// Specific input audio interface name, or `None` for the OS default input interface.
     #[serde(default)]
     pub input_device_name: Option<String>,
-    /// Requested sample rate in Hz, or `None` for the device's default sample rate.
+    /// Requested sample rate in Hz, or `None` for the interface's default sample rate.
     pub sample_rate: Option<u32>,
-    /// Requested fixed buffer size in frames (e.g. 64..=2048), or `None` for device default.
+    /// Requested fixed buffer size in frames (e.g. 64..=2048), or `None` for interface default.
     pub buffer_size: Option<u32>,
 }
 

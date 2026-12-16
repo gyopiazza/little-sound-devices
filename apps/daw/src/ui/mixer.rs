@@ -456,10 +456,15 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
             );
 
             if !is_master {
+                let delete_label = if is_return {
+                    "Delete Return Track"
+                } else {
+                    "Delete Track"
+                };
                 m = m
                     .separator()
                     .item(
-                        PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
+                        PopupMenuItem::new(delete_label).on_click(move |_, _w, cx| {
                             let _ = a4.update(cx, |this, cx| this.delete_track(track_id, cx));
                         }),
                     );
@@ -944,7 +949,7 @@ fn render_io_section<H: PluginHost + Send + Sync + 'static>(
             let out_ch_label = routing.audio_out_channel.label();
             container
                 .child(div().h(px(74.0)))
-                .child(io_label("Main Out"))
+                .child(io_label("Master Out"))
                 .child(io_chooser(
                     ("io-master-out-ch", track_id.0),
                     out_ch_label,
@@ -1133,14 +1138,14 @@ fn audio_out_dest_label<H: PluginHost + Send + Sync + 'static>(
     dest: &AudioOutputDest,
 ) -> String {
     match dest {
-        AudioOutputDest::Master => "Main".to_string(),
+        AudioOutputDest::Master => "Master".to_string(),
         AudioOutputDest::SendsOnly => "Sends Only".to_string(),
         AudioOutputDest::ExtOut => "Ext. Out".to_string(),
         AudioOutputDest::Track(id) => app
             .project
             .track(*id)
             .map(|t| t.name.clone())
-            .unwrap_or_else(|| "Main".to_string()),
+            .unwrap_or_else(|| "Master".to_string()),
     }
 }
 
@@ -1424,7 +1429,7 @@ pub fn render_routing_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
         RoutingMenuKind::AudioOutType => {
             push_item(
                 &mut items,
-                "Main".to_string(),
+                "Master".to_string(),
                 routing.audio_out == AudioOutputDest::Master,
                 Box::new(move |app, cx| {
                     app.update_track_routing(

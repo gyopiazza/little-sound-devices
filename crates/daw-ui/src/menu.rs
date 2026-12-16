@@ -19,7 +19,7 @@ where
     F: Fn(PluginDescriptor, &mut Window, &mut App) + Clone + 'static,
 {
     let formats = [
-        (PluginFormat::AudioUnit, "Audio Units (AU)"),
+        (PluginFormat::AudioUnit, "AudioUnit (AU)"),
         (PluginFormat::Vst3, "VST3 Plugins"),
         (PluginFormat::Clap, "CLAP Plugins"),
         (PluginFormat::Native, "Native Devices"),

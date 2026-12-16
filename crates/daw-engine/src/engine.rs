@@ -58,7 +58,7 @@ pub struct AudioEngine {
     sample_rate: u32,
     max_block_size: usize,
     buffer_size: Option<u32>,
-    device_name: String,
+    output_device_name: String,
     input_device_name: Option<String>,
     input_channels: usize,
     input_sample_rate: u32,
@@ -91,7 +91,7 @@ impl AudioEngine {
     /// to offline/headless mode if no audio output device is available.
     pub fn start(sample_rate_hint: Option<u32>) -> Result<Self, String> {
         let cfg = AudioConfig {
-            device_name: None,
+            output_device_name: None,
             input_device_name: None,
             sample_rate: sample_rate_hint,
             buffer_size: None,
@@ -162,7 +162,7 @@ impl AudioEngine {
         let output_channels = backend
             .list_output_devices()
             .into_iter()
-            .find(|d| match &audio_cfg.device_name {
+            .find(|d| match &audio_cfg.output_device_name {
                 Some(name) => &d.name == name,
                 None => d.is_default,
             })
@@ -193,7 +193,7 @@ impl AudioEngine {
             sample_rate: actual_sr,
             max_block_size,
             buffer_size: applied_buf,
-            device_name: resolved_name,
+            output_device_name: resolved_name,
             input_device_name,
             input_channels,
             input_sample_rate,
@@ -231,7 +231,7 @@ impl AudioEngine {
             sample_rate: sr,
             max_block_size: block,
             buffer_size: Some(block as u32),
-            device_name: "Offline (Headless)".to_string(),
+            output_device_name: "Offline (Headless)".to_string(),
             input_device_name: None,
             input_channels: 2,
             input_sample_rate: sr,
@@ -307,8 +307,8 @@ impl AudioEngine {
     }
 
     #[inline]
-    pub fn device_name(&self) -> &str {
-        &self.device_name
+    pub fn output_device_name(&self) -> &str {
+        &self.output_device_name
     }
 
     #[inline]
@@ -413,7 +413,7 @@ impl AudioEngine {
             })?;
 
         let cfg = AudioConfig {
-            device_name: None,
+            output_device_name: None,
             input_device_name: Some(device_name.to_string()),
             sample_rate: Some(self.sample_rate),
             buffer_size: self.buffer_size,

@@ -25,7 +25,7 @@ pub(crate) type SharedPlugin = Arc<Mutex<Box<dyn Plugin<f32>>>>;
 /// Uses `try_lock()` on the shared plugin mutex so the audio thread never
 /// blocks if the UI thread is momentarily opening or closing the plugin editor.
 /// During contention, stereo audio passes through unmodified.
-pub struct RackAudioProcessor {
+pub struct AuAudioProcessor {
     plugin: SharedPlugin,
     layout: BusLayout,
     sample_rate: f64,
@@ -43,14 +43,14 @@ pub struct RackAudioProcessor {
     /// Pre-allocated output event sink passed in `ProcessContext`.
     out_events: EventList,
     /// Parameter id -> (index, native range), sorted by id for RT binary search.
-    param_ranges: Vec<RackParamRange>,
+    param_ranges: Vec<AuParamRange>,
     /// Automation values queued by `set_parameter`, applied at the next block start.
     param_queue: ParamChangeQueue,
 }
 
 /// Native value range of a `truce-rack` parameter.
 #[derive(Debug, Clone, Copy)]
-struct RackParamRange {
+struct AuParamRange {
     id: u32,
     index: usize,
     min: f64,
@@ -58,7 +58,7 @@ struct RackParamRange {
     stepped: bool,
 }
 
-impl RackParamRange {
+impl AuParamRange {
     #[inline]
     fn to_plain(self, normalized: f64) -> f64 {
         let v = self.min + normalized.clamp(0.0, 1.0) * (self.max - self.min);
@@ -76,11 +76,11 @@ impl RackParamRange {
     }
 }
 
-fn rack_param_ranges(plugin: &dyn Plugin<f32>) -> Vec<RackParamRange> {
-    let mut out: Vec<RackParamRange> = (0..plugin.parameter_count())
+fn au_param_ranges(plugin: &dyn Plugin<f32>) -> Vec<AuParamRange> {
+    let mut out: Vec<AuParamRange> = (0..plugin.parameter_count())
         .filter_map(|index| {
             let info = plugin.parameter_info(index).ok()?;
-            Some(RackParamRange {
+            Some(AuParamRange {
                 id: info.id,
                 index,
                 min: info.min,
@@ -94,7 +94,7 @@ fn rack_param_ranges(plugin: &dyn Plugin<f32>) -> Vec<RackParamRange> {
 }
 
 /// User-facing automatable parameters of a `truce-rack` plugin (main thread).
-pub(crate) fn rack_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
+pub(crate) fn au_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
     (0..plugin.parameter_count())
         .filter_map(|index| {
             let info = plugin.parameter_info(index).ok()?;
@@ -104,7 +104,7 @@ pub(crate) fn rack_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> 
             {
                 return None;
             }
-            let range = RackParamRange {
+            let range = AuParamRange {
                 id: info.id,
                 index,
                 min: info.min,
@@ -130,14 +130,14 @@ pub(crate) fn rack_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> 
         .collect()
 }
 
-impl RackAudioProcessor {
+impl AuAudioProcessor {
     pub(crate) fn new(
         plugin: SharedPlugin,
         layout: BusLayout,
         sample_rate: f64,
         max_block_size: usize,
     ) -> Self {
-        let param_ranges = rack_param_ranges(plugin.lock().as_ref());
+        let param_ranges = au_param_ranges(plugin.lock().as_ref());
         let (in_bus_ranges, total_in_channels) = build_bus_ranges(&layout.inputs);
         let (out_bus_ranges, total_out_channels) = build_bus_ranges(&layout.outputs);
         let max_block = max_block_size.max(1);
@@ -172,7 +172,7 @@ fn build_bus_ranges(buses: &[truce_rack::core::bus::Bus]) -> (Vec<BusRange>, usi
     (ranges, offset)
 }
 
-impl AudioProcessor for RackAudioProcessor {
+impl AudioProcessor for AuAudioProcessor {
     fn prepare(&mut self, sample_rate: f64, max_block_size: usize) {
         let max_block = max_block_size.max(1);
         let config_changed = (self.sample_rate - sample_rate).abs() > f64::EPSILON

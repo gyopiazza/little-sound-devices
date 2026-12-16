@@ -1,4 +1,4 @@
-//! Versioned `.daw` project file format (JSON) for saving and loading songs,
+//! Versioned `.daw` project file format (JSON) for saving and loading projects,
 //! including tracks, clips, MIDI notes, audio file references, mixer state, and
 //! base64-encoded third-party plugin state blobs.
 
@@ -21,7 +21,7 @@ use crate::plugin::{PluginDescriptor, PluginFormat};
 /// Current `.daw` project file schema version.
 pub const PROJECT_FORMAT_VERSION: u32 = 1;
 
-/// File extension used for DAW songs.
+/// File extension used for DAW projects.
 pub const PROJECT_FILE_EXTENSION: &str = "daw";
 
 fn default_loop_length_beats() -> f64 {

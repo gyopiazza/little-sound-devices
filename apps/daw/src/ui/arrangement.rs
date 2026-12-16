@@ -56,7 +56,7 @@ pub const RETURN_ROW_H: f32 = 40.0;
 pub const EXPANDED_RETURN_ROW_H: f32 = 92.0;
 pub const MASTER_ROW_H: f32 = 44.0;
 pub const EXPANDED_MASTER_ROW_H: f32 = 96.0;
-pub const BUS_DIVIDER_H: f32 = 2.0;
+pub const RETURN_DIVIDER_H: f32 = 2.0;
 
 /// Height of a track's main row (User, Return, or Master).
 #[inline]
@@ -126,7 +126,7 @@ pub fn optimized_track_row_height(project: &Project, view_h: f32) -> Option<f32>
         .sum();
     let buses_h: f32 = project.returns.iter().map(track_total_height).sum::<f32>()
         + track_total_height(&project.master);
-    let free_h = view_h - BUS_DIVIDER_H - buses_h - lanes_h;
+    let free_h = view_h - RETURN_DIVIDER_H - buses_h - lanes_h;
     Some(clamp_track_row_height(
         (free_h / project.tracks.len() as f32).floor(),
     ))
@@ -458,8 +458,8 @@ fn hit_test_track_lane(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrRowKind {
     Track(usize),
-    BusGap,
-    BusDivider,
+    ReturnGap,
+    ReturnDivider,
     Return(usize),
     Master,
     Automation { track_id: TrackId, lane_idx: usize },
@@ -477,7 +477,7 @@ pub struct ArrRowSpec {
 pub fn arrangement_natural_content_height(project: &Project) -> f32 {
     let tracks_h: f32 = project.tracks.iter().map(track_total_height).sum();
     let returns_h: f32 = project.returns.iter().map(track_total_height).sum();
-    tracks_h + BUS_DIVIDER_H + returns_h + track_total_height(&project.master)
+    tracks_h + RETURN_DIVIDER_H + returns_h + track_total_height(&project.master)
 }
 
 fn push_track_and_lanes(
@@ -531,17 +531,17 @@ pub fn build_arrangement_rows(project: &Project, view_h: f32) -> (Vec<ArrRowSpec
         row_specs.push(ArrRowSpec {
             top: y,
             height: gap_h,
-            kind: ArrRowKind::BusGap,
+            kind: ArrRowKind::ReturnGap,
         });
         y += gap_h;
     }
 
     row_specs.push(ArrRowSpec {
         top: y,
-        height: BUS_DIVIDER_H,
-        kind: ArrRowKind::BusDivider,
+        height: RETURN_DIVIDER_H,
+        kind: ArrRowKind::ReturnDivider,
     });
-    y += BUS_DIVIDER_H;
+    y += RETURN_DIVIDER_H;
 
     for (ret_idx, ret) in project.returns.iter().enumerate() {
         push_track_and_lanes(&mut row_specs, &mut y, ArrRowKind::Return(ret_idx), ret);
@@ -563,7 +563,7 @@ pub fn arrangement_track_y_range(
             ArrRowKind::Track(idx) => project.tracks.get(idx),
             ArrRowKind::Return(idx) => project.returns.get(idx),
             ArrRowKind::Master => Some(&project.master),
-            ArrRowKind::BusGap | ArrRowKind::BusDivider | ArrRowKind::Automation { .. } => None,
+            ArrRowKind::ReturnGap | ArrRowKind::ReturnDivider | ArrRowKind::Automation { .. } => None,
         };
         if let Some(track) = track
             && track.id == track_id
@@ -742,15 +742,15 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     .into_any_element(),
                 );
             }
-            ArrRowKind::BusGap => {
+            ArrRowKind::ReturnGap => {
                 track_rows.push(div().flex_none().w_full().h(px(spec.height)).into_any_element());
             }
-            ArrRowKind::BusDivider => {
+            ArrRowKind::ReturnDivider => {
                 track_rows.push(
                     div()
                         .flex_none()
                         .w_full()
-                        .h(px(BUS_DIVIDER_H))
+                        .h(px(RETURN_DIVIDER_H))
                         .bg(rgb(p.border_strong))
                         .into_any_element(),
                 );
@@ -765,7 +765,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     .automation_expanded
                     .then(|| render_track_automation_choosers(app, ret, cx));
                 track_rows.push(
-                    render_bus_track_row(
+                    render_fixed_track_row(
                         ret,
                         Some(ret_idx),
                         selected_id,
@@ -783,7 +783,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     .automation_expanded
                     .then(|| render_track_automation_choosers(app, master, cx));
                 track_rows.push(
-                    render_bus_track_row(master, None, selected_id, None, plugins, choosers, cx)
+                    render_fixed_track_row(master, None, selected_id, None, plugins, choosers, cx)
                         .into_any_element(),
                 );
             }
@@ -2535,7 +2535,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Return or Master track row rendered inside the unified Arrangement scroll stack.
-fn render_bus_track_row<H: PluginHost + Send + Sync + 'static>(
+fn render_fixed_track_row<H: PluginHost + Send + Sync + 'static>(
     track: &Track,
     return_index: Option<usize>,
     selected_id: TrackId,
@@ -3036,7 +3036,7 @@ mod tests {
     use daw_core::{AutomationLane, AutomationTarget, MixerParam, Project};
 
     use super::{
-        AUTOMATION_LANE_H, ArrRowKind, BUS_DIVIDER_H, COLLAPSED_TRACK_ROW_H,
+        AUTOMATION_LANE_H, ArrRowKind, COLLAPSED_TRACK_ROW_H, RETURN_DIVIDER_H,
         EXPANDED_MASTER_ROW_H, EXPANDED_RETURN_ROW_H, EXPANDED_TRACK_ROW_H, MASTER_ROW_H,
         MAX_TRACK_ROW_H, RETURN_ROW_H, TRACK_ROW_H, apply_track_row_height,
         arrangement_natural_content_height, arrangement_track_y_range, build_arrangement_rows,
@@ -3090,7 +3090,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn optimized_track_row_height_fills_view_within_bounds() {
         let mut project = Project::new_default(48_000);
-        let buses = project.returns.len() as f32 * RETURN_ROW_H + MASTER_ROW_H + BUS_DIVIDER_H;
+        let buses = project.returns.len() as f32 * RETURN_ROW_H + MASTER_ROW_H + RETURN_DIVIDER_H;
         let view_h = buses + 2.0 * 200.0;
         let fit = optimized_track_row_height(&project, view_h).unwrap();
         assert_eq!(fit, 200.0);
@@ -3113,7 +3113,7 @@ mod tests {
     fn build_arrangement_rows_inserts_bus_gap_when_short_and_omits_when_overflowing() {
         let project = Project::new_default(48_000);
         let natural = project.tracks.len() as f32 * TRACK_ROW_H
-            + BUS_DIVIDER_H
+            + RETURN_DIVIDER_H
             + project.returns.len() as f32 * RETURN_ROW_H
             + MASTER_ROW_H;
         assert!((arrangement_natural_content_height(&project) - natural).abs() < 1e-4);
@@ -3124,7 +3124,7 @@ mod tests {
         assert!((total_short - view_h).abs() < 1e-4);
         let gap = rows_short
             .iter()
-            .find(|r| r.kind == ArrRowKind::BusGap)
+            .find(|r| r.kind == ArrRowKind::ReturnGap)
             .expect("short project should insert bottom-alignment BusGap");
         assert!((gap.height - 140.0).abs() < 1e-4);
         assert_eq!(rows_short.last().unwrap().kind, ArrRowKind::Master);
@@ -3133,7 +3133,7 @@ mod tests {
         let (rows_tall, total_tall, _) = build_arrangement_rows(&project, tight_view_h);
         assert!((total_tall - natural).abs() < 1e-4);
         assert!(
-            !rows_tall.iter().any(|r| r.kind == ArrRowKind::BusGap),
+            !rows_tall.iter().any(|r| r.kind == ArrRowKind::ReturnGap),
             "overflowing project must omit BusGap"
         );
     }
@@ -3149,7 +3149,7 @@ mod tests {
         let natural_collapsed = arrangement_natural_content_height(&project);
         let gap = view_h - natural_collapsed;
         let expected_ret_top =
-            project.tracks.len() as f32 * TRACK_ROW_H + gap + BUS_DIVIDER_H;
+            project.tracks.len() as f32 * TRACK_ROW_H + gap + RETURN_DIVIDER_H;
 
         assert_eq!(
             arrangement_track_y_range(&project, user_id, view_h),
@@ -3194,7 +3194,7 @@ mod tests {
         let natural_expanded = arrangement_natural_content_height(&project);
         let gap_expanded = (view_h - natural_expanded).max(0.0);
         let tracks_h = project.tracks.len() as f32 * TRACK_ROW_H;
-        let ret_top = tracks_h + gap_expanded + BUS_DIVIDER_H;
+        let ret_top = tracks_h + gap_expanded + RETURN_DIVIDER_H;
         let ret_total = EXPANDED_RETURN_ROW_H + AUTOMATION_LANE_H;
         let other_returns_h = (project.returns.len() - 1) as f32 * RETURN_ROW_H;
         let master_total = EXPANDED_MASTER_ROW_H + AUTOMATION_LANE_H;

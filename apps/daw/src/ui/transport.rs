@@ -361,7 +361,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.open_settings_tab(SettingsTab::Audio, cx);
                         }))
-                        .child(app.device_name.clone()),
+                        .child(app.output_device_name.clone()),
                 ),
         )
 }

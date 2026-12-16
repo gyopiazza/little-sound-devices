@@ -1,4 +1,4 @@
-//! Modal dialogs (Unsaved Changes confirmation on Quit / New Song / Open Song).
+//! Modal dialogs (Unsaved Changes confirmation on Quit / New Project / Open Project).
 
 use daw_core::PluginHost;
 use daw_ui::ModalBackdrop;
@@ -22,12 +22,12 @@ pub fn render_unsaved_changes_dialog<H: PluginHost + Send + Sync + 'static>(
     let project_name = app.project.name.clone();
     let title = match action {
         PendingUnsavedAction::Quit => "Save changes before quitting?",
-        PendingUnsavedAction::NewSong => "Save changes before creating a new song?",
-        PendingUnsavedAction::OpenSong => "Save changes before opening another song?",
+        PendingUnsavedAction::NewProject => "Save changes before creating a new project?",
+        PendingUnsavedAction::OpenProject => "Save changes before opening another project?",
     };
     let discard_label = match action {
         PendingUnsavedAction::Quit => "Quit Without Saving",
-        PendingUnsavedAction::NewSong | PendingUnsavedAction::OpenSong => "Don't Save",
+        PendingUnsavedAction::NewProject | PendingUnsavedAction::OpenProject => "Don't Save",
     };
 
     let card = div()

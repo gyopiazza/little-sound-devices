@@ -1,26 +1,26 @@
-//! Automation envelope painting (breakpoint polyline, curved segments, stepped
+//! Automation lane painting (point polyline, curved segments, stepped
 //! discrete values, bipolar center guide) shared by every timeline that shows
 //! automation lanes.
 
 use daw_core::{AutomationLane, AutomationPoint, AutomationValueKind};
 use gpui_kit::{Bounds, Hsla, PathBuilder, Pixels, Window, fill, point, px, size};
 
-/// Vertical inset (px) keeping the envelope line and breakpoints off the lane edges.
-pub const ENVELOPE_PAD: f32 = 5.0;
-/// Hit radius (px) for grabbing a breakpoint.
-pub const ENVELOPE_POINT_HIT_RADIUS: f32 = 6.0;
+/// Vertical inset (px) keeping the automation line and points off the lane edges.
+pub const AUTOMATION_LANE_PAD: f32 = 5.0;
+/// Hit radius (px) for grabbing an automation point.
+pub const AUTOMATION_POINT_HIT_RADIUS: f32 = 6.0;
 const POINT_SIZE: f32 = 7.0;
 /// Horizontal sampling step (px) for curved segments.
 const CURVE_SAMPLE_PX: f32 = 3.0;
 
-/// Colors used by [`paint_automation_envelope`].
+/// Colors used by [`paint_automation_lane`].
 #[derive(Debug, Clone, Copy)]
-pub struct EnvelopeStyle {
-    /// Active envelope line + breakpoints.
+pub struct AutomationLaneStyle {
+    /// Active automation line + points.
     pub line: Hsla,
-    /// Breakpoint centers (gives the hollow Ableton-style look).
+    /// Point centers (gives the hollow Ableton-style look).
     pub point_center: Hsla,
-    /// Flat line shown while the lane has no breakpoints yet.
+    /// Flat line shown while the lane has no points yet.
     pub inactive_line: Hsla,
     /// Bipolar center reference line.
     pub guide: Hsla,
@@ -28,22 +28,22 @@ pub struct EnvelopeStyle {
 
 /// Map a normalized value to a lane Y coordinate (window space).
 #[inline]
-pub fn envelope_value_to_y(value: f32, top: f32, height: f32) -> f32 {
-    let usable = (height - 2.0 * ENVELOPE_PAD).max(1.0);
-    top + ENVELOPE_PAD + (1.0 - value.clamp(0.0, 1.0)) * usable
+pub fn automation_value_to_y(value: f32, top: f32, height: f32) -> f32 {
+    let usable = (height - 2.0 * AUTOMATION_LANE_PAD).max(1.0);
+    top + AUTOMATION_LANE_PAD + (1.0 - value.clamp(0.0, 1.0)) * usable
 }
 
 /// Map a lane Y coordinate (window space) back to a normalized value.
 #[inline]
-pub fn envelope_y_to_value(y: f32, top: f32, height: f32) -> f32 {
-    let usable = (height - 2.0 * ENVELOPE_PAD).max(1.0);
-    (1.0 - (y - top - ENVELOPE_PAD) / usable).clamp(0.0, 1.0)
+pub fn automation_y_to_value(y: f32, top: f32, height: f32) -> f32 {
+    let usable = (height - 2.0 * AUTOMATION_LANE_PAD).max(1.0);
+    (1.0 - (y - top - AUTOMATION_LANE_PAD) / usable).clamp(0.0, 1.0)
 }
 
-/// Index of the breakpoint within [`ENVELOPE_POINT_HIT_RADIUS`] of window position
+/// Index of the automation point within [`AUTOMATION_POINT_HIT_RADIUS`] of window position
 /// `(x, y)`, preferring the closest one.
 #[allow(clippy::too_many_arguments)]
-pub fn hit_test_envelope_point(
+pub fn hit_test_automation_point(
     lane: &AutomationLane,
     x: f32,
     y: f32,
@@ -53,14 +53,14 @@ pub fn hit_test_envelope_point(
     px_per_beat: f32,
     scroll_x: f32,
 ) -> Option<usize> {
-    let r2 = ENVELOPE_POINT_HIT_RADIUS * ENVELOPE_POINT_HIT_RADIUS;
+    let r2 = AUTOMATION_POINT_HIT_RADIUS * AUTOMATION_POINT_HIT_RADIUS;
     let mut best: Option<(usize, f32)> = None;
     for (i, p) in lane.points.iter().enumerate() {
         let px_x = origin_x + (p.beat as f32) * px_per_beat - scroll_x;
-        if (px_x - x).abs() > ENVELOPE_POINT_HIT_RADIUS {
+        if (px_x - x).abs() > AUTOMATION_POINT_HIT_RADIUS {
             continue;
         }
-        let px_y = envelope_value_to_y(p.value, top, height);
+        let px_y = automation_value_to_y(p.value, top, height);
         let d2 = (px_x - x).powi(2) + (px_y - y).powi(2);
         if d2 <= r2 && best.is_none_or(|(_, bd)| d2 < bd) {
             best = Some((i, d2));
@@ -69,29 +69,29 @@ pub fn hit_test_envelope_point(
     best.map(|(i, _)| i)
 }
 
-/// Paint `lane`'s envelope into `bounds` for the visible timeline window.
+/// Paint `lane` into `bounds` for the visible timeline window.
 ///
 /// `fallback_value` is the (normalized) parameter value drawn as a flat inactive line
-/// while the lane has no breakpoints. Only the visible portion is walked, so cost is
-/// proportional to on-screen breakpoints.
-pub fn paint_automation_envelope(
+/// while the lane has no points. Only the visible portion is walked, so cost is
+/// proportional to on-screen points.
+pub fn paint_automation_lane(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     lane: &AutomationLane,
     fallback_value: f32,
     px_per_beat: f32,
     scroll_x: f32,
-    style: &EnvelopeStyle,
+    style: &AutomationLaneStyle,
 ) {
     let left = f32::from(bounds.origin.x);
     let top = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
-    if w <= 1.0 || h <= 2.0 * ENVELOPE_PAD || px_per_beat <= 0.0 {
+    if w <= 1.0 || h <= 2.0 * AUTOMATION_LANE_PAD || px_per_beat <= 0.0 {
         return;
     }
     let right = left + w;
-    let y_of = |v: f32| envelope_value_to_y(v, top, h);
+    let y_of = |v: f32| automation_value_to_y(v, top, h);
     let x_of = |beat: f64| left + (beat as f32) * px_per_beat - scroll_x;
     let beat_of = |x: f32| (((x - left) + scroll_x) / px_per_beat).max(0.0) as f64;
 
@@ -196,11 +196,11 @@ mod tests {
     #[test]
     fn value_y_mapping_round_trips_and_clamps() {
         for v in [0.0f32, 0.25, 0.5, 1.0] {
-            let y = envelope_value_to_y(v, 100.0, 60.0);
-            assert!((envelope_y_to_value(y, 100.0, 60.0) - v).abs() < 1e-5);
+            let y = automation_value_to_y(v, 100.0, 60.0);
+            assert!((automation_y_to_value(y, 100.0, 60.0) - v).abs() < 1e-5);
         }
-        assert_eq!(envelope_y_to_value(0.0, 100.0, 60.0), 1.0);
-        assert_eq!(envelope_y_to_value(500.0, 100.0, 60.0), 0.0);
+        assert_eq!(automation_y_to_value(0.0, 100.0, 60.0), 1.0);
+        assert_eq!(automation_y_to_value(500.0, 100.0, 60.0), 0.0);
     }
 
     #[test]
@@ -214,14 +214,14 @@ mod tests {
         );
         lane.insert_point(1.0, 1.0);
         lane.insert_point(2.0, 0.0);
-        let y_top = envelope_value_to_y(1.0, 0.0, 60.0);
+        let y_top = automation_value_to_y(1.0, 0.0, 60.0);
         // origin 10px, 20 px/beat, no scroll -> point 0 at x = 30.
         assert_eq!(
-            hit_test_envelope_point(&lane, 31.0, y_top + 1.0, 10.0, 0.0, 60.0, 20.0, 0.0),
+            hit_test_automation_point(&lane, 31.0, y_top + 1.0, 10.0, 0.0, 60.0, 20.0, 0.0),
             Some(0)
         );
         assert_eq!(
-            hit_test_envelope_point(&lane, 40.0, y_top, 10.0, 0.0, 60.0, 20.0, 0.0),
+            hit_test_automation_point(&lane, 40.0, y_top, 10.0, 0.0, 60.0, 20.0, 0.0),
             None
         );
     }

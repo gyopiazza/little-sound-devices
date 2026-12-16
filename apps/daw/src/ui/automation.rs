@@ -9,7 +9,7 @@ use daw_core::{
     TrackId,
 };
 use daw_ui::{
-    EnvelopeStyle, TogglePill, format_db, format_pan, is_pan_mod, paint_automation_envelope,
+    AutomationLaneStyle, TogglePill, format_db, format_pan, is_pan_mod, paint_automation_lane,
     paint_timeline_grid, track_rgb,
 };
 use gpui_kit::{
@@ -28,14 +28,14 @@ use crate::ui::arrangement::{
 use crate::ui::widgets::{HEADER_WIDTH, PALETTE};
 
 /// Ableton-style automation red.
-const ENVELOPE_RED: u32 = 0xFF5A5A;
+const AUTOMATION_RED: u32 = 0xFF5A5A;
 const MENU_WIDTH: f32 = 210.0;
 
-fn envelope_style() -> EnvelopeStyle {
-    let line: Hsla = rgb(ENVELOPE_RED).into();
+fn automation_lane_style() -> AutomationLaneStyle {
+    let line: Hsla = rgb(AUTOMATION_RED).into();
     let mut inactive = line;
     inactive.a = 0.45;
-    EnvelopeStyle {
+    AutomationLaneStyle {
         line,
         point_center: rgb(PALETTE.bg_lane).into(),
         inactive_line: inactive,
@@ -114,7 +114,7 @@ fn automation_chooser<H: PluginHost + Send + Sync + 'static>(
                     .flex_none()
                     .size(px(6.0))
                     .rounded_full()
-                    .bg(rgb(ENVELOPE_RED)),
+                    .bg(rgb(AUTOMATION_RED)),
             )
         })
         .child(
@@ -310,7 +310,7 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
         }
     });
     let lane_paint = lane.clone();
-    let style = envelope_style();
+    let style = automation_lane_style();
     let app_menu = cx.entity().downgrade();
 
     div()
@@ -360,7 +360,7 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
                 .context_menu(move |menu, _w, _cx| {
                     let a_clear = app_menu.clone();
                     let a_remove = app_menu.clone();
-                    menu.item(PopupMenuItem::new("Clear Envelope").on_click(move |_, _w, cx| {
+                    menu.item(PopupMenuItem::new("Clear Automation").on_click(move |_, _w, cx| {
                         let _ = a_clear.update(cx, |this, cx| {
                             this.clear_automation_lane(track_id, target, cx);
                         });
@@ -407,7 +407,7 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
                     canvas(
                         move |bounds, _w, _cx| bounds_paint.set(bounds),
                         move |bounds, _, window, _| {
-                            paint_automation_envelope(
+                            paint_automation_lane(
                                 window,
                                 bounds,
                                 &lane_paint,
@@ -503,7 +503,7 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
                             div()
                                 .text_size(px(9.5))
                                 .text_color(if lane.is_active() {
-                                    rgb(ENVELOPE_RED)
+                                    rgb(AUTOMATION_RED)
                                 } else {
                                     rgb(p.text_muted)
                                 })
@@ -645,7 +645,7 @@ pub fn render_automation_menu_overlay<H: PluginHost + Send + Sync + 'static>(
                         .flex_none()
                         .size(px(6.0))
                         .rounded_full()
-                        .when(automated, |el| el.bg(rgb(ENVELOPE_RED))),
+                        .when(automated, |el| el.bg(rgb(AUTOMATION_RED))),
                 )
                 .child(
                     div()

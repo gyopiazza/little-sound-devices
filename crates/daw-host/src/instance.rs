@@ -10,7 +10,7 @@ use crate::vst3_backend::Vst3HostedInstance;
 #[cfg(target_os = "macos")]
 use crate::editor::NativeEditorWindow;
 #[cfg(target_os = "macos")]
-use crate::processor::{RackAudioProcessor, SharedPlugin};
+use crate::processor::{AuAudioProcessor, SharedPlugin};
 
 /// Handle to an instantiated third-party plugin (VST3, CLAP, or macOS AU).
 pub struct RackPluginInstance(InstanceInner);
@@ -124,7 +124,7 @@ impl AuHostedInstance {
     pub(crate) fn new(
         descriptor: PluginDescriptor,
         plugin: SharedPlugin,
-        processor: RackAudioProcessor,
+        processor: AuAudioProcessor,
     ) -> Self {
         Self {
             descriptor,
@@ -213,7 +213,7 @@ impl PluginInstance for AuHostedInstance {
 
     fn parameters(&self) -> Vec<PluginParamInfo> {
         let plugin = self.plugin.lock();
-        crate::processor::rack_parameters(plugin.as_ref())
+        crate::processor::au_parameters(plugin.as_ref())
     }
 }
 

@@ -17,7 +17,7 @@ use daw_core::{
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
     GridSelect, GridSettings, TogglePill, is_pan_mod, paint_region_marker_triangle,
-    paint_text_cached, paint_timeline_grid, paint_waveform_segment, quantize_floor, track_rgb,
+    paint_text_cached, paint_timeline_grid, paint_waveform_segment, snap_to_grid_floor, track_rgb,
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -460,7 +460,7 @@ fn render_detail_header<H: PluginHost + Send + Sync + 'static>(
                             }),
                     )
                     .child(
-                        TogglePill::new("detail-write-mode", "Write", draw_mode)
+                        TogglePill::new("detail-draw-mode", "Draw", draw_mode)
                             .active_bg(p.accent)
                             .inactive_bg(p.bg_surface)
                             .height(16.0)
@@ -1532,7 +1532,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                     let lx = lx_vis.max(0.0) + this.detail_view.scroll_x;
                                     let raw_beat = (lx / px_per_beat.max(1.0)) as f64;
                                     let mut snapped_beat =
-                                        quantize_floor(raw_beat, this.detail_snap_beats());
+                                        snap_to_grid_floor(raw_beat, this.detail_snap_beats());
                                     if snapped_beat >= loop_beats {
                                         snapped_beat %= loop_beats;
                                     }

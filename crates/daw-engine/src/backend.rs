@@ -43,7 +43,8 @@ impl CpalBackend {
     where
         F: FnMut(&mut [f32], usize) + Send + 'static,
     {
-        let (device, resolved_name) = self.find_output_device(audio_cfg.device_name.as_deref())?;
+        let (device, resolved_name) =
+            self.find_output_device(audio_cfg.output_device_name.as_deref())?;
         let default_cfg = device
             .default_output_config()
             .map_err(|e| format!("failed to query output config for '{resolved_name}': {e}"))?;

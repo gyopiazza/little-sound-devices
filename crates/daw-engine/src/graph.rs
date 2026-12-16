@@ -16,7 +16,7 @@ use crate::midi::{IncomingMidiEvent, OutgoingMidiEvent};
 
 /// Maximum number of Audio/MIDI tracks supported without RT allocation.
 pub const MAX_TRACKS: usize = 128;
-/// Maximum number of Return buses pre-allocated in the audio graph.
+/// Maximum number of Return tracks pre-allocated in the audio graph.
 pub const MAX_RETURNS: usize = 16;
 /// Maximum number of devices per track chain (stored inline, zero heap allocation).
 pub const MAX_DEVICES_PER_TRACK: usize = 16;
@@ -745,7 +745,7 @@ pub struct AudioGraph {
     /// Per-track Post-FX tap bus (for `AudioInputSource::Track` + `TrackTapPoint::PostFx`).
     track_post_fx_left: Vec<Vec<f32>>,
     track_post_fx_right: Vec<Vec<f32>>,
-    /// Per-track post-fader output bus (for `AudioInputSource::Track` + `TrackTapPoint::PostMixer`).
+    /// Per-track Post Mixer output (for `AudioInputSource::Track` + `TrackTapPoint::PostMixer`).
     track_out_left: Vec<Vec<f32>>,
     track_out_right: Vec<Vec<f32>>,
     /// Per-track routed input bus (for `AudioOutputDest::Track`).
@@ -1404,7 +1404,7 @@ impl AudioGraph {
             return;
         }
 
-        // Fast idle path: near-0% CPU when stopped and no active plugins or monitoring tracks.
+        // Fast idle path: near-0% CPU when stopped and no active devices or monitoring tracks.
         if !self.is_playing
             && !self.has_any_active_device()
             && !self.has_any_monitoring_track()
@@ -2353,7 +2353,7 @@ impl AudioGraph {
             }
         }
 
-        // 3. Process Master bus (with click-free 5ms mute ramp).
+        // 3. Process Master track (with click-free 5ms mute ramp).
         let m_l = &mut self.master_left[..frames];
         let m_r = &mut self.master_right[..frames];
 

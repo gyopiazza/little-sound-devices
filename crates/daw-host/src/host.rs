@@ -347,7 +347,7 @@ impl PluginHost for RackPluginHost {
             #[cfg(target_os = "macos")]
             "au" => {
                 use crate::instance::AuHostedInstance;
-                use crate::processor::RackAudioProcessor;
+                use crate::processor::AuAudioProcessor;
 
                 let info = rec.to_au_info();
                 let mut plugin: Box<dyn RackPlugin<f32>> = Box::new(
@@ -361,7 +361,7 @@ impl PluginHost for RackPluginHost {
                     .map_err(|e| HostError::LoadFailed(e.to_string()))?;
 
                 let shared = Arc::new(Mutex::new(plugin));
-                let processor = RackAudioProcessor::new(
+                let processor = AuAudioProcessor::new(
                     Arc::clone(&shared),
                     layout,
                     sample_rate,

@@ -377,9 +377,9 @@ pub fn grid_line_kind(beat: f64, beats_per_bar: u32) -> GridLineKind {
     }
 }
 
-/// Round `value` to the nearest multiple of `snap` (identity when `snap <= 0`).
+/// Snap `value` to the nearest multiple of `snap` (identity when `snap <= 0`).
 #[inline]
-pub fn quantize(value: f64, snap: f64) -> f64 {
+pub fn snap_to_grid(value: f64, snap: f64) -> f64 {
     if snap > 0.0 {
         (value / snap).round() * snap
     } else {
@@ -387,9 +387,9 @@ pub fn quantize(value: f64, snap: f64) -> f64 {
     }
 }
 
-/// Round `value` up to the next multiple of `snap` (identity when `snap <= 0`).
+/// Snap `value` up to the next multiple of `snap` (identity when `snap <= 0`).
 #[inline]
-pub fn quantize_ceil(value: f64, snap: f64) -> f64 {
+pub fn snap_to_grid_ceil(value: f64, snap: f64) -> f64 {
     if snap > 0.0 {
         (value / snap - 1e-9).ceil() * snap
     } else {
@@ -397,9 +397,9 @@ pub fn quantize_ceil(value: f64, snap: f64) -> f64 {
     }
 }
 
-/// Round `value` down to a multiple of `snap` (identity when `snap <= 0`).
+/// Snap `value` down to a multiple of `snap` (identity when `snap <= 0`).
 #[inline]
-pub fn quantize_floor(value: f64, snap: f64) -> f64 {
+pub fn snap_to_grid_floor(value: f64, snap: f64) -> f64 {
     if snap > 0.0 {
         (value / snap + 1e-9).floor() * snap
     } else {
@@ -549,7 +549,7 @@ impl RenderOnce for GridSelect {
 mod tests {
     use super::{
         FixedGrid, GridDensity, GridLineKind, GridMode, GridSettings, MIN_GRID_BEATS, grid_label,
-        grid_line_kind, min_length, quantize, quantize_ceil, quantize_floor,
+        grid_line_kind, min_length, snap_to_grid, snap_to_grid_ceil, snap_to_grid_floor,
     };
 
     #[test]
@@ -662,11 +662,11 @@ mod tests {
 
     #[test]
     fn quantize_helpers() {
-        assert_eq!(quantize(1.3, 0.5), 1.5);
-        assert_eq!(quantize(1.3, 0.0), 1.3);
-        assert_eq!(quantize_ceil(1.1, 0.5), 1.5);
-        assert_eq!(quantize_ceil(1.5, 0.5), 1.5);
-        assert_eq!(quantize_floor(1.4, 0.5), 1.0);
+        assert_eq!(snap_to_grid(1.3, 0.5), 1.5);
+        assert_eq!(snap_to_grid(1.3, 0.0), 1.3);
+        assert_eq!(snap_to_grid_ceil(1.1, 0.5), 1.5);
+        assert_eq!(snap_to_grid_ceil(1.5, 0.5), 1.5);
+        assert_eq!(snap_to_grid_floor(1.4, 0.5), 1.0);
         assert_eq!(min_length(0.0), MIN_GRID_BEATS);
         assert_eq!(grid_line_kind(4.0, 4), GridLineKind::Bar);
         assert_eq!(grid_line_kind(3.0, 4), GridLineKind::Beat);

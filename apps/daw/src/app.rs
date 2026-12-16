@@ -28,7 +28,7 @@ use daw_host::{LiveOverlay, OverlayLayout, OverlayRect, SpacebarMonitor};
 use daw_ui::{
     GridSettings, PANEL_GUTTER, PanSession, PlayheadClock, ScrollResult, StudioPalette,
     TimelineViewport, edge_autoscroll_velocity, is_primary_mod, min_length,
-    panel_divider_appearance, quantize, quantize_ceil,
+    panel_divider_appearance, snap_to_grid, snap_to_grid_ceil,
 };
 use gpui_kit::{
     component::{
@@ -410,8 +410,8 @@ pub enum DawClipboard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingUnsavedAction {
     Quit,
-    NewSong,
-    OpenSong,
+    NewProject,
+    OpenProject,
 }
 
 /// Live in-progress audio recording buffer for one armed Audio track.
@@ -814,7 +814,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub pending_unsaved_action: Option<PendingUnsavedAction>,
     force_quit: bool,
     pub engine: Option<AudioEngine>,
-    pub device_name: String,
+    pub output_device_name: String,
     pub host: Arc<H>,
     pub scanned_plugins: Arc<[PluginDescriptor]>,
     pub scanning_plugins: bool,
@@ -919,19 +919,19 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             };
 
-        let (mut engine, sample_rate, device_name, status_message) = if enable_hardware {
+        let (mut engine, sample_rate, output_device_name, status_message) = if enable_hardware {
             match AudioEngine::start_with_configs(&settings.audio, &settings.midi)
                 .or_else(|_| AudioEngine::start(settings.audio.sample_rate))
             {
                 Ok(eng) => {
                     let sr = eng.sample_rate();
-                    let name = eng.device_name().to_string();
+                    let name = eng.output_device_name().to_string();
                     (Some(eng), sr, name, None)
                 }
                 Err(err) => (
                     None,
                     48_000,
-                    "No Audio Device".to_string(),
+                    "No Audio Interface".to_string(),
                     Some(format!("Audio init failed: {err}")),
                 ),
             }
@@ -1100,7 +1100,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             pending_unsaved_action: None,
             force_quit: false,
             engine,
-            device_name,
+            output_device_name,
             host,
             scanned_plugins: Arc::from([]),
             scanning_plugins: false,
@@ -1175,8 +1175,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     app.arrangement_view.scroll_x = 0.0;
                     app.detail_view.scroll_x = 0.0;
                 }
-            } else if app.settings.general.load_last_arrangement {
-                if let Some(last_path) = app.settings.general.last_arrangement_path.clone() {
+            } else if app.settings.general.load_last_project {
+                if let Some(last_path) = app.settings.general.last_project_path.clone() {
                     if last_path.exists() {
                         if let Ok(pf) = ProjectFile::load_from_path(&last_path) {
                             let loaded_proj = pf.into_project(load_audio_file);
@@ -1696,21 +1696,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     // File Operations (New / Open / Save / Save As) & Quit Guard
     // -------------------------------------------------------------------------
 
-    pub fn request_new_song(&mut self, cx: &mut Context<Self>) {
+    pub fn request_new_project(&mut self, cx: &mut Context<Self>) {
         if self.history.is_dirty() {
-            self.pending_unsaved_action = Some(PendingUnsavedAction::NewSong);
+            self.pending_unsaved_action = Some(PendingUnsavedAction::NewProject);
             cx.notify();
         } else {
-            self.reset_to_new_song_state(cx);
+            self.reset_to_new_project_state(cx);
         }
     }
 
-    pub fn request_open_song(&mut self, cx: &mut Context<Self>) {
+    pub fn request_open_project(&mut self, cx: &mut Context<Self>) {
         if self.history.is_dirty() {
-            self.pending_unsaved_action = Some(PendingUnsavedAction::OpenSong);
+            self.pending_unsaved_action = Some(PendingUnsavedAction::OpenProject);
             cx.notify();
         } else {
-            self.open_song_dialog(cx);
+            self.open_project_dialog(cx);
         }
     }
 
@@ -1758,8 +1758,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         match action {
             PendingUnsavedAction::Quit => self.shutdown_and_quit(cx),
-            PendingUnsavedAction::NewSong => self.reset_to_new_song_state(cx),
-            PendingUnsavedAction::OpenSong => self.open_song_dialog(cx),
+            PendingUnsavedAction::NewProject => self.reset_to_new_project_state(cx),
+            PendingUnsavedAction::OpenProject => self.open_project_dialog(cx),
         }
     }
 
@@ -1779,8 +1779,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     fn proceed_after_save(&mut self, action: PendingUnsavedAction, cx: &mut Context<Self>) {
         match action {
             PendingUnsavedAction::Quit => self.shutdown_and_quit(cx),
-            PendingUnsavedAction::NewSong => self.reset_to_new_song_state(cx),
-            PendingUnsavedAction::OpenSong => self.open_song_dialog(cx),
+            PendingUnsavedAction::NewProject => self.reset_to_new_project_state(cx),
+            PendingUnsavedAction::OpenProject => self.open_project_dialog(cx),
         }
     }
 
@@ -1828,7 +1828,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .background_executor()
                 .spawn(async move {
                     rfd::FileDialog::new()
-                        .add_filter("DAW Song", &[PROJECT_FILE_EXTENSION])
+                        .add_filter("DAW Project", &[PROJECT_FILE_EXTENSION])
                         .set_file_name(&suggested)
                         .save_file()
                 })
@@ -1847,17 +1847,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     match pf.save_to_path(&path) {
                         Ok(()) => {
                             app.project_path = Some(path.clone());
-                            app.record_last_arrangement_path(&path);
+                            app.record_last_project_path(&path);
                             app.history.mark_saved();
                             app.status_message = Some(format!("Saved {}", app.project.name));
                             if let Some(act) = follow_up {
                                 match act {
                                     PendingUnsavedAction::Quit => app.shutdown_and_quit(cx),
-                                    PendingUnsavedAction::NewSong => {
-                                        app.reset_to_new_song_state(cx);
+                                    PendingUnsavedAction::NewProject => {
+                                        app.reset_to_new_project_state(cx);
                                     }
-                                    PendingUnsavedAction::OpenSong => {
-                                        app.open_song_dialog(cx);
+                                    PendingUnsavedAction::OpenProject => {
+                                        app.open_project_dialog(cx);
                                     }
                                 }
                             }
@@ -1878,7 +1878,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let pf = ProjectFile::from_project(&self.project, &states);
         match pf.save_to_path(&path) {
             Ok(()) => {
-                self.record_last_arrangement_path(&path);
+                self.record_last_project_path(&path);
                 self.project_path = Some(path);
                 self.history.mark_saved();
                 self.status_message = Some(format!("Saved {}", self.project.name));
@@ -1893,7 +1893,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    fn reset_to_new_song_state(&mut self, cx: &mut Context<Self>) {
+    fn reset_to_new_project_state(&mut self, cx: &mut Context<Self>) {
         self.stop_and_rewind(cx);
         for (_, mut inst) in self.plugin_instances.drain() {
             inst.close_editor();
@@ -1919,17 +1919,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.hovered_arrangement_clip = None;
         self.transport.bpm = self.project.bpm;
         self.sync_engine();
-        self.status_message = Some("Created new song".to_string());
+        self.status_message = Some("Created new project".to_string());
         self.notify_all(cx);
     }
 
-    fn open_song_dialog(&mut self, cx: &mut Context<Self>) {
+    fn open_project_dialog(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
                     let path = rfd::FileDialog::new()
-                        .add_filter("DAW Song", &[PROJECT_FILE_EXTENSION])
+                        .add_filter("DAW Project", &[PROJECT_FILE_EXTENSION])
                         .pick_file()?;
                     let res = ProjectFile::load_from_path(&path)
                         .map(|pf| pf.into_project(load_audio_file));
@@ -1945,7 +1945,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             inst.close_editor();
                         }
                         app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
-                        app.record_last_arrangement_path(&path);
+                        app.record_last_project_path(&path);
                         app.project_path = Some(path);
                         app.history.clear();
                         app.arrangement_view.scroll_x = 0.0;
@@ -1980,10 +1980,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     // Settings Panel (Audio + Plugin Paths / Individual Plugins)
     // -------------------------------------------------------------------------
 
-    fn record_last_arrangement_path(&mut self, path: &Path) {
+    fn record_last_project_path(&mut self, path: &Path) {
         let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if self.settings.general.last_arrangement_path.as_ref() != Some(&normalized) {
-            self.settings.general.last_arrangement_path = Some(normalized);
+        if self.settings.general.last_project_path.as_ref() != Some(&normalized) {
+            self.settings.general.last_project_path = Some(normalized);
             let _ = self.settings.save_default();
         }
     }
@@ -2010,8 +2010,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx.notify();
     }
 
-    pub fn toggle_load_last_arrangement(&mut self, cx: &mut Context<Self>) {
-        self.settings.general.load_last_arrangement = !self.settings.general.load_last_arrangement;
+    pub fn toggle_load_last_project(&mut self, cx: &mut Context<Self>) {
+        self.settings.general.load_last_project = !self.settings.general.load_last_project;
         let _ = self.settings.save_default();
         cx.notify();
     }
@@ -2026,7 +2026,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     fn sync_audio_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.audio_selects_dirty = false;
         let active_sr = self.transport.sample_rate.max(1);
-        let selected_out = self.settings.audio.device_name.clone();
+        let selected_out = self.settings.audio.output_device_name.clone();
         let selected_in = self.settings.audio.input_device_name.clone();
         let selected_sr = self.settings.audio.sample_rate;
         let selected_buf = self.settings.audio.buffer_size;
@@ -2152,7 +2152,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn set_audio_device(&mut self, device_name: Option<String>, cx: &mut Context<Self>) {
-        self.settings.audio.device_name = device_name;
+        self.settings.audio.output_device_name = device_name;
         self.apply_audio_settings(cx);
     }
 
@@ -2192,10 +2192,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         match AudioEngine::start_with_configs(&self.settings.audio, &self.settings.midi) {
             Ok(mut eng) => {
                 let sr = eng.sample_rate();
-                let name = eng.device_name().to_string();
+                let name = eng.output_device_name().to_string();
                 self.project.sample_rate = sr;
                 self.transport.sample_rate = sr;
-                self.device_name = name;
+                self.output_device_name = name;
                 eng.sync_project(&self.project);
                 eng.send(EngineCommand::SeekSamples(saved_pos));
                 self.engine = Some(eng);
@@ -2210,7 +2210,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         eng.send(EngineCommand::Play);
                     }
                 }
-                self.status_message = Some(format!("Audio: {} ({} Hz)", self.device_name, sr));
+                self.status_message = Some(format!("Audio: {} ({} Hz)", self.output_device_name, sr));
             }
             Err(err) => {
                 self.status_message = Some(format!("Audio config failed: {err}"));
@@ -3193,7 +3193,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let dx = f32::from(current_x - start_x) + (self.arrangement_view.scroll_x - start_scroll_x);
         let snap = self.arrangement_snap_beats();
         let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
-        let snapped_anchor = quantize(start_beat + delta_beats, snap).max(0.0);
+        let snapped_anchor = snap_to_grid(start_beat + delta_beats, snap).max(0.0);
         let beat_shift = snapped_anchor - start_beat;
 
         let mut updated = false;
@@ -3639,9 +3639,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let start_beat = clip.start_beat;
 
         let label = match mode {
-            0 => "Edit Audio Clip Start",
-            1 => "Edit Audio Clip End",
-            _ => "Move Audio Clip Region",
+            0 => "Edit Clip Region Start",
+            1 => "Edit Clip Region End",
+            _ => "Move Clip Region",
         };
         self.begin_drag_undo(
             label,
@@ -6372,7 +6372,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                                     .map(|buffer| DecodedDrop::Audio { path, name, buffer }),
                                 TrackKind::Midi => load_midi_file(&path)
                                     .map(|loaded| DecodedDrop::Midi { name, loaded }),
-                                _ => Err("cannot drop clips on bus tracks".into()),
+                                _ => Err("cannot drop clips on Return or Master tracks".into()),
                             }
                         })
                         .collect()
@@ -7094,7 +7094,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let snap = self.arrangement_snap_beats();
                 let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
                 let snapped_len =
-                    quantize(orig_length_beats + delta_beats, snap).max(min_length(snap));
+                    snap_to_grid(orig_length_beats + delta_beats, snap).max(min_length(snap));
                 if self
                     .project
                     .resize_clip(track_id, clip_id, orig_start_beat, snapped_len)
@@ -7118,7 +7118,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let orig_end = orig_start_beat + orig_length_beats;
                 let max_start = (orig_end - min_len).max(0.0);
                 let mut new_start =
-                    quantize(orig_start_beat + delta_beats, snap).clamp(0.0, max_start);
+                    snap_to_grid(orig_start_beat + delta_beats, snap).clamp(0.0, max_start);
                 let is_unlooped_audio = (orig_length_beats - orig_loop_length_beats).abs() < 1e-2
                     && self
                         .project
@@ -7189,7 +7189,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
                 let snap = self.detail_snap_beats();
                 let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
-                let snapped_anchor = quantize(orig_start_beat + delta_beats, snap).max(0.0);
+                let snapped_anchor = snap_to_grid(orig_start_beat + delta_beats, snap).max(0.0);
                 let beat_shift = snapped_anchor - orig_start_beat;
                 let delta_rows = (dy / PIANO_ROW_H).round() as i32;
 
@@ -7258,7 +7258,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let snap = self.detail_snap_beats();
                 let min_len = min_length(snap);
                 let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
-                let new_anchor_dur = quantize(orig_duration_beats + delta_beats, snap).max(min_len);
+                let new_anchor_dur = snap_to_grid(orig_duration_beats + delta_beats, snap).max(min_len);
                 let dur_shift = new_anchor_dur - orig_duration_beats;
 
                 let mut updated = false;
@@ -7381,7 +7381,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.detail_default_note_len()
                 } else {
                     let raw_dur = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
-                    quantize_ceil(raw_dur, snap).max(min_length(snap))
+                    snap_to_grid_ceil(raw_dur, snap).max(min_length(snap))
                 };
                 if self
                     .project

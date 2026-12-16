@@ -9,7 +9,7 @@ use daw_core::{
     MixerParam, PluginHost, PluginInstance as _, PluginParamInfo, Project, Track, TrackId,
     TrackKind, move_automation_ranges,
 };
-use daw_ui::{envelope_value_to_y, envelope_y_to_value, hit_test_envelope_point};
+use daw_ui::{automation_value_to_y, automation_y_to_value, hit_test_automation_point};
 use gpui_kit::*;
 
 use crate::ui::arrangement::{AUTOMATION_LANE_H, arrangement_track_y_range};
@@ -92,7 +92,7 @@ pub struct AutomationParamOption {
 pub fn mixer_param_label(project: &Project, param: MixerParam) -> String {
     match param {
         MixerParam::Volume => "Track Volume".to_string(),
-        MixerParam::Pan => "Track Panning".to_string(),
+        MixerParam::Pan => "Track Pan".to_string(),
         MixerParam::Mute => "Track Mute".to_string(),
         MixerParam::Send(return_id) => project
             .track(return_id)
@@ -438,7 +438,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let ppb = self.arrangement_view.px_per_beat.max(1.0);
         let scroll_x = self.arrangement_view.scroll_x;
         let raw_beat = (((x - origin_x) + scroll_x) / ppb).max(0.0) as f64;
-        if let Some(idx) = hit_test_envelope_point(lane, x, y, origin_x, top, h, ppb, scroll_x) {
+        if let Some(idx) = hit_test_automation_point(lane, x, y, origin_x, top, h, ppb, scroll_x) {
             return Some(LaneHit {
                 hover: LaneHover::Point,
                 index: Some(idx),
@@ -458,7 +458,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
         let fallback = automation_fallback_value(track, lane);
-        let line_y = envelope_value_to_y(lane.display_value_at(raw_beat, fallback), top, h);
+        let line_y = automation_value_to_y(lane.display_value_at(raw_beat, fallback), top, h);
         let hover = if (y - line_y).abs() <= LINE_HIT_PX {
             LaneHover::Line
         } else {
@@ -575,7 +575,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let value = if hover == LaneHover::Line {
                     lane.display_value_at(beat, fallback)
                 } else {
-                    envelope_y_to_value(mouse_y, lane_top, lane_h)
+                    automation_y_to_value(mouse_y, lane_top, lane_h)
                 };
                 self.begin_drag_undo("Add Automation Point", focus);
                 let Some(l) = self
@@ -816,7 +816,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         if mapped.is_empty() {
             self.status_message =
-                Some("Select an automation lane to paste the envelope into".into());
+                Some("Select an automation lane to paste automation into".into());
             cx.notify();
             return;
         }
@@ -935,7 +935,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let lx = self.arrangement_view.local_x(pos.x) - grab_dx;
                 let raw_beat = ((lx + self.arrangement_view.scroll_x) / ppb).max(0.0) as f64;
                 let beat = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
-                let value = envelope_y_to_value(f32::from(pos.y), f32::from(lane_top), lane_h);
+                let value = automation_y_to_value(f32::from(pos.y), f32::from(lane_top), lane_h);
                 let moved = self
                     .project
                     .track_mut(track_id)

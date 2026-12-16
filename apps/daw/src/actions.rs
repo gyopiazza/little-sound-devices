@@ -5,10 +5,10 @@ use gpui_kit::*;
 actions!(
     daw,
     [
-        NewSong,
-        OpenSong,
-        SaveSong,
-        SaveSongAs,
+        NewProject,
+        OpenProject,
+        SaveProject,
+        SaveProjectAs,
         OpenSettings,
         RequestQuit,
         Undo,
@@ -37,10 +37,10 @@ actions!(
 pub fn setup_menus_and_keybindings(cx: &mut App) {
     #[cfg(target_os = "macos")]
     let bindings = vec![
-        KeyBinding::new("cmd-n", NewSong, None),
-        KeyBinding::new("cmd-o", OpenSong, None),
-        KeyBinding::new("cmd-s", SaveSong, None),
-        KeyBinding::new("cmd-shift-s", SaveSongAs, None),
+        KeyBinding::new("cmd-n", NewProject, None),
+        KeyBinding::new("cmd-o", OpenProject, None),
+        KeyBinding::new("cmd-s", SaveProject, None),
+        KeyBinding::new("cmd-shift-s", SaveProjectAs, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-q", RequestQuit, None),
         KeyBinding::new("cmd-z", Undo, Some("!Input")),
@@ -63,10 +63,10 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
 
     #[cfg(not(target_os = "macos"))]
     let bindings = vec![
-        KeyBinding::new("ctrl-n", NewSong, None),
-        KeyBinding::new("ctrl-o", OpenSong, None),
-        KeyBinding::new("ctrl-s", SaveSong, None),
-        KeyBinding::new("ctrl-shift-s", SaveSongAs, None),
+        KeyBinding::new("ctrl-n", NewProject, None),
+        KeyBinding::new("ctrl-o", OpenProject, None),
+        KeyBinding::new("ctrl-s", SaveProject, None),
+        KeyBinding::new("ctrl-shift-s", SaveProjectAs, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-q", RequestQuit, None),
         KeyBinding::new("ctrl-z", Undo, Some("!Input")),
@@ -92,11 +92,11 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
 
     #[allow(unused_mut)]
     let mut file_items = vec![
-        MenuItem::action("New Song", NewSong),
-        MenuItem::action("Open Song...", OpenSong),
+        MenuItem::action("New Project", NewProject),
+        MenuItem::action("Open Project...", OpenProject),
         MenuItem::separator(),
-        MenuItem::action("Save", SaveSong),
-        MenuItem::action("Save As...", SaveSongAs),
+        MenuItem::action("Save", SaveProject),
+        MenuItem::action("Save As...", SaveProjectAs),
     ];
 
     #[cfg(not(target_os = "macos"))]
@@ -158,7 +158,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
             name: "Transport".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Play / Pause", TogglePlay),
+                MenuItem::action("Play / Stop", TogglePlay),
                 MenuItem::action("Record", ToggleRecord),
                 MenuItem::action("Loop", ToggleLoop),
                 MenuItem::action("Stop & Rewind", StopAndRewind),

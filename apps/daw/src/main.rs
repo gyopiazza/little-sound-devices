@@ -5,10 +5,11 @@ mod ui;
 use std::sync::Arc;
 
 use actions::{
-    CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid, NewSong,
-    OpenSettings, OpenSong, OptimizeTrackHeights, PasteSelection, ToggleCollapseAllTracks, PasteWithoutAutomation, Redo, RenameTrack, RequestQuit, SaveSong, SaveSongAs,
-    SplitClip, StopAndRewind, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
-    setup_menus_and_keybindings,
+    CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid, NewProject,
+    OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection, PasteWithoutAutomation, Redo,
+    RenameTrack, RequestQuit, SaveProject, SaveProjectAs, SplitClip, StopAndRewind,
+    ToggleCollapseAllTracks, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo,
+    WidenGrid, setup_menus_and_keybindings,
 };
 use app::{DawApp, DawShell};
 use daw_host::{RackPluginHost, install_ctrl_c_handler, run_scanner_cli};
@@ -63,7 +64,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.0), px(560.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("DAW — Untitled Set".into()),
+                    title: Some("DAW — Untitled Project".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -94,10 +95,10 @@ fn main() {
                 }};
             }
 
-            bind_app_action!(NewSong, |app, cx| app.request_new_song(cx));
-            bind_app_action!(OpenSong, |app, cx| app.request_open_song(cx));
-            bind_app_action!(SaveSong, |app, cx| app.save_project(cx));
-            bind_app_action!(SaveSongAs, |app, cx| app.save_project_as(cx));
+            bind_app_action!(NewProject, |app, cx| app.request_new_project(cx));
+            bind_app_action!(OpenProject, |app, cx| app.request_open_project(cx));
+            bind_app_action!(SaveProject, |app, cx| app.save_project(cx));
+            bind_app_action!(SaveProjectAs, |app, cx| app.save_project_as(cx));
             bind_app_action!(OpenSettings, |app, cx| app.open_settings(cx));
             bind_app_action!(RequestQuit, |app, cx| app.request_quit(cx));
             bind_app_action!(Undo, |app, cx| app.undo(cx));
@@ -133,7 +134,7 @@ fn main() {
 
 fn run_bench_audio_cli(args: &[String]) -> i32 {
     let Some(path) = args.first() else {
-        eprintln!("Usage: daw --bench-audio <song.daw> [--seconds 10] [--block-size 512]");
+        eprintln!("Usage: daw --bench-audio <project.daw> [--seconds 10] [--block-size 512]");
         return 2;
     };
     let mut seconds = 10.0f64;
