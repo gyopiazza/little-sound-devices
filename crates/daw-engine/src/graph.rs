@@ -19,7 +19,7 @@ pub const MAX_TRACKS: usize = 128;
 /// Maximum number of Return tracks pre-allocated in the audio graph.
 pub const MAX_RETURNS: usize = 16;
 /// Maximum number of devices per track chain (stored inline, zero heap allocation).
-pub const MAX_DEVICES_PER_TRACK: usize = 16;
+pub const MAX_DEVICES_PER_TRACK: usize = 64;
 /// Maximum number of MIDI events per track per audio block.
 pub const MAX_MIDI_EVENTS: usize = 512;
 /// Maximum number of concurrent hardware audio input devices supported without RT allocation.
