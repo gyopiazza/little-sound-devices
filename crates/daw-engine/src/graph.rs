@@ -6,7 +6,8 @@ use std::sync::Arc;
 use atomic_float::AtomicF64;
 use daw_core::{
     AudioChannel, AudioInputSource, AudioOutputDest, AudioProcessor, AutomationLane,
-    AutomationTarget, Clip, ClipKind, DeviceId, EngineCommand, MixerParam, MeterLevel, MeterSnapshot, MidiEvent, MidiEventKind, MidiInputSource,
+    AutomationTarget, Clip, ClipKind, DeviceId, EngineCommand, MixerParam, MeterLevel, MeterSnapshot,
+    MidiBuffer, MidiEvent, MidiEventKind, MidiInputSource,
     MidiOutputDest, MonitorMode, Project, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     RecordedMidiEvent, TrackId, TrackKind, TrackRouting, TrackRuntimeState, TrackTapPoint,
     TransportSnapshot, beats_to_samples, samples_to_beats,
@@ -192,17 +193,57 @@ impl DeviceChain {
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
-        midi: &[MidiEvent],
+        midi_buf: &mut Vec<MidiEvent>,
+        midi_out_buf: &mut MidiBuffer,
         bpm: f64,
         is_playing: bool,
         sample_position: u64,
-    ) {
+        flushing_all_notes_off: bool,
+    ) -> bool {
+        let mut midi_replaced = false;
         for node in self.slots[..self.len].iter_mut().flatten() {
             if !node.bypassed {
-                node.processor
-                    .process(left, right, midi, bpm, is_playing, sample_position);
+                midi_out_buf.clear();
+                node.processor.process(
+                    left,
+                    right,
+                    midi_buf,
+                    midi_out_buf,
+                    bpm,
+                    is_playing,
+                    sample_position,
+                );
+                if midi_out_buf.is_replaced() {
+                    midi_replaced = true;
+                    // On a Stop/Seek All-Notes-Off flush, ensure downstream synths
+                    // still receive CC 123 (All Notes Off) even if an upstream MIDI FX
+                    // replaced this block's MIDI stream.
+                    if flushing_all_notes_off
+                        && !midi_out_buf.as_slice().iter().any(|e| {
+                            matches!(
+                                e.kind,
+                                MidiEventKind::ControlChange {
+                                    controller: 123,
+                                    ..
+                                }
+                            )
+                        })
+                    {
+                        midi_out_buf.push(MidiEvent {
+                            sample_offset: 0,
+                            kind: MidiEventKind::ControlChange {
+                                channel: 0,
+                                controller: 123,
+                                value: 0,
+                            },
+                        });
+                    }
+                    midi_out_buf.sort_by_offset();
+                    midi_out_buf.swap_events(midi_buf);
+                }
             }
         }
+        midi_replaced
     }
 
     fn retire_all(&mut self, drop_tx: &mut rtrb::Producer<RetiredResource>) {
@@ -758,6 +799,7 @@ pub struct AudioGraph {
     master_left: Vec<f32>,
     master_right: Vec<f32>,
     midi_buf: Vec<MidiEvent>,
+    midi_out_buf: MidiBuffer,
     rec_midi_buf: Vec<MidiEvent>,
 
     /// Pre-allocated hardware audio input slots (slot 0 = global default `Ext. In`,
@@ -849,6 +891,7 @@ impl AudioGraph {
             master_left: vec![0.0; block],
             master_right: vec![0.0; block],
             midi_buf: Vec::with_capacity(MAX_MIDI_EVENTS),
+            midi_out_buf: MidiBuffer::with_capacity(MAX_MIDI_EVENTS),
             rec_midi_buf: Vec::with_capacity(MAX_MIDI_EVENTS),
             ext_in_slots: std::array::from_fn(|_| AudioInputSlot::new(block, sample_rate.max(1))),
             midi_in_rx: None,
@@ -1709,7 +1752,8 @@ impl AudioGraph {
             self.midi_buf.clear();
             self.rec_midi_buf.clear();
 
-            if self.tracks[track_idx].pending_all_notes_off {
+            let flushed_all_notes_off = self.tracks[track_idx].pending_all_notes_off;
+            if flushed_all_notes_off {
                 self.tracks[track_idx].flush_active_notes_to_midi(&mut self.midi_buf);
             }
 
@@ -1985,15 +2029,6 @@ impl AudioGraph {
                 }
             }
 
-            // Record MIDI events processed on this track only when a downstream track taps `MIDI From`.
-            if track_kind == TrackKind::Midi {
-                if self.midi_tapped[track_idx] {
-                    self.tracks[track_idx].record_last_midi(&self.midi_buf);
-                } else {
-                    self.tracks[track_idx].last_midi_len = 0;
-                }
-            }
-
             // Capture Pre-FX tap before running this track's device chain (only when tapped).
             if self.pre_fx_tapped[track_idx] {
                 if buf_zeroed {
@@ -2010,15 +2045,46 @@ impl AudioGraph {
                     t_l.fill(0.0);
                     t_r.fill(0.0);
                 }
-                self.tracks[track_idx].devices.process_in_place(
+                let midi_replaced = self.tracks[track_idx].devices.process_in_place(
                     t_l,
                     t_r,
-                    &self.midi_buf,
+                    &mut self.midi_buf,
+                    &mut self.midi_out_buf,
                     bpm,
                     is_playing,
                     block_start,
+                    flushed_all_notes_off,
                 );
+                if midi_replaced && track_kind == TrackKind::Midi && !flushed_all_notes_off {
+                    let active = &mut self.tracks[track_idx].active_notes;
+                    for ev in &self.midi_buf {
+                        match ev.kind {
+                            MidiEventKind::NoteOn { note, velocity, .. } if velocity > 0 => {
+                                let p = (note & 0x7F) as usize;
+                                active[p / 64] |= 1u64 << (p % 64);
+                            }
+                            MidiEventKind::NoteOff { note, .. }
+                            | MidiEventKind::NoteOn { note, velocity: 0, .. } => {
+                                let p = (note & 0x7F) as usize;
+                                active[p / 64] &= !(1u64 << (p % 64));
+                            }
+                            MidiEventKind::ControlChange { controller: 123, .. } => {
+                                *active = [0, 0];
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 has_audio = true;
+            }
+
+            // Record post-device MIDI events on this track only when a downstream track taps `MIDI From`.
+            if track_kind == TrackKind::Midi {
+                if self.midi_tapped[track_idx] {
+                    self.tracks[track_idx].record_last_midi(&self.midi_buf);
+                } else {
+                    self.tracks[track_idx].last_midi_len = 0;
+                }
             }
 
             // Capture Post-FX tap after devices, before volume/pan/mute (only when tapped).
@@ -2319,8 +2385,17 @@ impl AudioGraph {
             }
 
             if ret_devices {
-                ret.devices
-                    .process_in_place(r_l, r_r, &[], bpm, is_playing, block_start);
+                self.midi_buf.clear();
+                ret.devices.process_in_place(
+                    r_l,
+                    r_r,
+                    &mut self.midi_buf,
+                    &mut self.midi_out_buf,
+                    bpm,
+                    is_playing,
+                    block_start,
+                    false,
+                );
             }
 
             let mut peak_l = 0.0f32;
@@ -2396,9 +2471,17 @@ impl AudioGraph {
         let m_r = &mut self.master_right[..frames];
 
         if self.master.devices.has_active() {
-            self.master
-                .devices
-                .process_in_place(m_l, m_r, &[], bpm, is_playing, block_start);
+            self.midi_buf.clear();
+            self.master.devices.process_in_place(
+                m_l,
+                m_r,
+                &mut self.midi_buf,
+                &mut self.midi_out_buf,
+                bpm,
+                is_playing,
+                block_start,
+                false,
+            );
         }
 
         let mut master_peak_l = 0.0f32;
@@ -2910,7 +2993,7 @@ fn add_to_hw_out(
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use daw_core::{AudioProcessor, MidiEvent, MidiEventKind};
+    use daw_core::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind};
 
     /// Minimal monophonic sine-wave synthesizer for unit tests only.
     pub struct TestToneSynth {
@@ -2947,6 +3030,7 @@ pub(crate) mod test_support {
             left: &mut [f32],
             right: &mut [f32],
             midi: &[MidiEvent],
+            _midi_out: &mut MidiBuffer,
             _bpm: f64,
             _is_playing: bool,
             _sample_position: u64,
@@ -3004,6 +3088,7 @@ pub(crate) mod test_support {
             left: &mut [f32],
             right: &mut [f32],
             _midi: &[MidiEvent],
+            _midi_out: &mut MidiBuffer,
             _bpm: f64,
             _is_playing: bool,
             _sample_position: u64,
@@ -3154,7 +3239,16 @@ mod tests {
         }
         impl AudioProcessor for ParamProbe {
             fn prepare(&mut self, _sr: f64, _max_block: usize) {}
-            fn process(&mut self, _: &mut [f32], _: &mut [f32], _: &[MidiEvent], _: f64, _: bool, _: u64) {}
+            fn process(
+                &mut self,
+                _: &mut [f32],
+                _: &mut [f32],
+                _: &[MidiEvent],
+                _: &mut MidiBuffer,
+                _: f64,
+                _: bool,
+                _: u64,
+            ) {}
             fn set_parameter(&mut self, param_id: u32, normalized: f64) {
                 assert_eq!(param_id, 7);
                 self.calls.fetch_add(1, Ordering::Relaxed);
@@ -4202,6 +4296,7 @@ mod tests {
                 left: &mut [f32],
                 right: &mut [f32],
                 _midi: &[MidiEvent],
+                _midi_out: &mut MidiBuffer,
                 _bpm: f64,
                 _is_playing: bool,
                 _sample_position: u64,
@@ -4965,5 +5060,506 @@ mod tests {
             (15..=49).contains(&on_67),
             "expected ~32 triggers at 50% over 64 loops, got {on_67}"
         );
+    }
+
+    #[test]
+    fn midi_effects_chain_in_series_with_passthrough_bypass_and_suppression() {
+        use std::sync::Mutex;
+
+        /// MIDI effect that transposes every NoteOn/NoteOff by `semitones` (replaces MIDI stream).
+        struct TransposeFx {
+            semitones: i8,
+        }
+        impl AudioProcessor for TransposeFx {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(
+                &mut self,
+                _left: &mut [f32],
+                _right: &mut [f32],
+                midi_in: &[MidiEvent],
+                midi_out: &mut MidiBuffer,
+                _bpm: f64,
+                _is_playing: bool,
+                _sample_position: u64,
+            ) {
+                midi_out.mark_replaced();
+                for ev in midi_in {
+                    let kind = match ev.kind {
+                        MidiEventKind::NoteOn {
+                            channel,
+                            note,
+                            velocity,
+                        } => MidiEventKind::NoteOn {
+                            channel,
+                            note: (note as i16 + self.semitones as i16).clamp(0, 127) as u8,
+                            velocity,
+                        },
+                        MidiEventKind::NoteOff {
+                            channel,
+                            note,
+                            velocity,
+                        } => MidiEventKind::NoteOff {
+                            channel,
+                            note: (note as i16 + self.semitones as i16).clamp(0, 127) as u8,
+                            velocity,
+                        },
+                        other => other,
+                    };
+                    midi_out.push(MidiEvent {
+                        sample_offset: ev.sample_offset,
+                        kind,
+                    });
+                }
+            }
+        }
+
+        /// MIDI effect that duplicates each NoteOn into root + interval (like a simple chord/arp step).
+        struct IntervalFx {
+            interval: i8,
+        }
+        impl AudioProcessor for IntervalFx {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(
+                &mut self,
+                _left: &mut [f32],
+                _right: &mut [f32],
+                midi_in: &[MidiEvent],
+                midi_out: &mut MidiBuffer,
+                _bpm: f64,
+                _is_playing: bool,
+                _sample_position: u64,
+            ) {
+                midi_out.mark_replaced();
+                for ev in midi_in {
+                    midi_out.push(*ev);
+                    if let MidiEventKind::NoteOn {
+                        channel,
+                        note,
+                        velocity,
+                    } = ev.kind
+                    {
+                        midi_out.push(MidiEvent {
+                            sample_offset: ev.sample_offset,
+                            kind: MidiEventKind::NoteOn {
+                                channel,
+                                note: (note as i16 + self.interval as i16).clamp(0, 127) as u8,
+                                velocity,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
+        /// MIDI effect that swallows input MIDI (like an arpeggiator holding between steps).
+        struct SuppressFx;
+        impl AudioProcessor for SuppressFx {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(
+                &mut self,
+                _left: &mut [f32],
+                _right: &mut [f32],
+                _midi_in: &[MidiEvent],
+                midi_out: &mut MidiBuffer,
+                _bpm: f64,
+                _is_playing: bool,
+                _sample_position: u64,
+            ) {
+                midi_out.mark_replaced();
+            }
+        }
+
+        /// Captures every MidiEvent it receives.
+        struct MidiProbe(Arc<Mutex<Vec<MidiEvent>>>);
+        impl AudioProcessor for MidiProbe {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(
+                &mut self,
+                _left: &mut [f32],
+                _right: &mut [f32],
+                midi_in: &[MidiEvent],
+                _midi_out: &mut MidiBuffer,
+                _bpm: f64,
+                _is_playing: bool,
+                _sample_position: u64,
+            ) {
+                self.0.lock().unwrap().extend_from_slice(midi_in);
+            }
+        }
+
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
+        let received = Arc::new(Mutex::new(Vec::<MidiEvent>::new()));
+
+        let mut track = simple_track(TrackId(1), TrackKind::Midi);
+        track.clips.push(Clip {
+            id: ClipId(1),
+            name: "C4".into(),
+            start_beat: 0.0,
+            length_beats: 1.0,
+            loop_length_beats: 1.0,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 60,
+                start_beat: 0.0,
+                duration_beats: 0.5,
+                velocity: 100,
+                probability: 1.0,
+            }])),
+        });
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![track],
+                returns: vec![],
+                master: simple_track(TrackId(0), TrackKind::Master),
+            })
+            .unwrap();
+
+        // Chain: Transpose(+12) -> pure audio GainFx(pass-through) -> Interval(+7) -> MidiProbe
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(1),
+                device_id: DeviceId(1),
+                processor: Box::new(TransposeFx { semitones: 12 }),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(1),
+                device_id: DeviceId(2),
+                processor: Box::new(GainDevice { gain: 1.0 }),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(1),
+                device_id: DeviceId(3),
+                processor: Box::new(IntervalFx { interval: 7 }),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(1),
+                device_id: DeviceId(4),
+                processor: Box::new(MidiProbe(Arc::clone(&received))),
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let mut out = vec![0.0f32; 256];
+        graph.process_block(&mut out, 2);
+
+        // Input C4 (60) -> +12 => 72 -> pass-through -> +0/+7 => [72, 79]. Raw 60 must NOT leak.
+        let pitches: Vec<u8> = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e.kind {
+                MidiEventKind::NoteOn { note, .. } => Some(note),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pitches, vec![72, 79]);
+
+        // Stopping must flush AllNotesOff (CC 123) through upstream MIDI FX to the downstream probe.
+        received.lock().unwrap().clear();
+        cmd_tx.push(EngineCommand::Stop).unwrap();
+        graph.process_block(&mut out, 2);
+        assert!(
+            received.lock().unwrap().iter().any(|e| matches!(
+                e.kind,
+                MidiEventKind::ControlChange { controller: 123, .. }
+            )),
+            "Stop must still deliver CC 123 (All Notes Off) past upstream MIDI FX"
+        );
+
+        // Bypass TransposeFx -> SeekSamples(0) + Play -> probe should receive [60, 67].
+        received.lock().unwrap().clear();
+        cmd_tx
+            .push(EngineCommand::SetDeviceBypass {
+                track_id: TrackId(1),
+                device_id: DeviceId(1),
+                bypassed: true,
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::SeekSamples(0)).unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+        graph.process_block(&mut out, 2);
+        let bypassed_pitches: Vec<u8> = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e.kind {
+                MidiEventKind::NoteOn { note, .. } => Some(note),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bypassed_pitches, vec![60, 67]);
+
+        // SuppressFx replaces MIDI stream with empty -> downstream probe receives 0 NoteOns.
+        let (mut graph2, mut cmd_tx2, _d2, _m2, _t2) = make_graph(sr, 128);
+        let received2 = Arc::new(Mutex::new(Vec::<MidiEvent>::new()));
+        cmd_tx2
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![simple_track(TrackId(1), TrackKind::Midi)],
+                returns: vec![],
+                master: simple_track(TrackId(0), TrackKind::Master),
+            })
+            .unwrap();
+        cmd_tx2
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(1),
+                device_id: DeviceId(10),
+                processor: Box::new(SuppressFx),
+            })
+            .unwrap();
+        cmd_tx2
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(1),
+                device_id: DeviceId(11),
+                processor: Box::new(MidiProbe(Arc::clone(&received2))),
+            })
+            .unwrap();
+        cmd_tx2
+            .push(EngineCommand::LiveMidiEvent {
+                track_id: TrackId(1),
+                event: MidiEventKind::NoteOn {
+                    channel: 0,
+                    note: 60,
+                    velocity: 100,
+                },
+            })
+            .unwrap();
+        graph2.process_block(&mut out, 2);
+        assert!(
+            received2.lock().unwrap().is_empty(),
+            "MIDI FX that replaces stream with 0 events must suppress raw input"
+        );
+    }
+
+    #[test]
+    fn midi_routing_forwards_post_midi_fx_events() {
+        use std::sync::Mutex;
+
+        struct AddOctaveFx;
+        impl AudioProcessor for AddOctaveFx {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(
+                &mut self,
+                _left: &mut [f32],
+                _right: &mut [f32],
+                midi_in: &[MidiEvent],
+                midi_out: &mut MidiBuffer,
+                _bpm: f64,
+                _is_playing: bool,
+                _sample_position: u64,
+            ) {
+                midi_out.mark_replaced();
+                for ev in midi_in {
+                    if let MidiEventKind::NoteOn {
+                        channel,
+                        note,
+                        velocity,
+                    } = ev.kind
+                    {
+                        midi_out.push(MidiEvent {
+                            sample_offset: ev.sample_offset,
+                            kind: MidiEventKind::NoteOn {
+                                channel,
+                                note: note.saturating_add(12),
+                                velocity,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
+        struct MidiProbe(Arc<Mutex<Vec<u8>>>);
+        impl AudioProcessor for MidiProbe {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(
+                &mut self,
+                _left: &mut [f32],
+                _right: &mut [f32],
+                midi_in: &[MidiEvent],
+                _midi_out: &mut MidiBuffer,
+                _bpm: f64,
+                _is_playing: bool,
+                _sample_position: u64,
+            ) {
+                for ev in midi_in {
+                    if let MidiEventKind::NoteOn { note, .. } = ev.kind {
+                        self.0.lock().unwrap().push(note);
+                    }
+                }
+            }
+        }
+
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
+        let dst_pitches = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        let mut src = simple_track(TrackId(1), TrackKind::Midi);
+        src.routing.midi_out = MidiOutputDest::Track(TrackId(2));
+        let dst = simple_track(TrackId(2), TrackKind::Midi);
+
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![src, dst],
+                returns: vec![],
+                master: simple_track(TrackId(0), TrackKind::Master),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(1),
+                device_id: DeviceId(1),
+                processor: Box::new(AddOctaveFx),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(2),
+                device_id: DeviceId(2),
+                processor: Box::new(MidiProbe(Arc::clone(&dst_pitches))),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::LiveMidiEvent {
+                track_id: TrackId(1),
+                event: MidiEventKind::NoteOn {
+                    channel: 0,
+                    note: 60,
+                    velocity: 100,
+                },
+            })
+            .unwrap();
+
+        let mut out = vec![0.0f32; 256];
+        graph.process_block(&mut out, 2);
+
+        assert_eq!(*dst_pitches.lock().unwrap(), vec![72]);
+    }
+
+    #[test]
+    fn stop_flush_cc123_remains_sorted_before_later_midi_fx_events() {
+        use std::sync::Mutex;
+
+        /// Emits a scheduled NoteOff at `sample_offset: 32` without CC 123 when flushed.
+        struct ScheduledReleaseFx;
+        impl AudioProcessor for ScheduledReleaseFx {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(
+                &mut self,
+                _left: &mut [f32],
+                _right: &mut [f32],
+                midi_in: &[MidiEvent],
+                midi_out: &mut MidiBuffer,
+                _bpm: f64,
+                _is_playing: bool,
+                _sample_position: u64,
+            ) {
+                midi_out.mark_replaced();
+                if midi_in
+                    .iter()
+                    .any(|e| matches!(e.kind, MidiEventKind::ControlChange { controller: 123, .. }))
+                {
+                    midi_out.push(MidiEvent {
+                        sample_offset: 32,
+                        kind: MidiEventKind::NoteOff {
+                            channel: 0,
+                            note: 60,
+                            velocity: 0,
+                        },
+                    });
+                } else {
+                    for &ev in midi_in {
+                        midi_out.push(ev);
+                    }
+                }
+            }
+        }
+
+        struct EventLogProbe(Arc<Mutex<Vec<MidiEvent>>>);
+        impl AudioProcessor for EventLogProbe {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(
+                &mut self,
+                _left: &mut [f32],
+                _right: &mut [f32],
+                midi_in: &[MidiEvent],
+                _midi_out: &mut MidiBuffer,
+                _bpm: f64,
+                _is_playing: bool,
+                _sample_position: u64,
+            ) {
+                self.0.lock().unwrap().extend_from_slice(midi_in);
+            }
+        }
+
+        let sr = 48_000;
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(sr, 128);
+        let log = Arc::new(Mutex::new(Vec::<MidiEvent>::new()));
+
+        let mut track = simple_track(TrackId(1), TrackKind::Midi);
+        track.clips.push(Clip {
+            id: ClipId(1),
+            name: "Note".into(),
+            start_beat: 0.0,
+            length_beats: 1.0,
+            loop_length_beats: 1.0,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 60,
+                start_beat: 0.0,
+                duration_beats: 0.5,
+                velocity: 100,
+                probability: 1.0,
+            }])),
+        });
+
+        cmd_tx
+            .push(EngineCommand::SyncTracks {
+                tracks: vec![track],
+                returns: vec![],
+                master: simple_track(TrackId(0), TrackKind::Master),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(1),
+                device_id: DeviceId(1),
+                processor: Box::new(ScheduledReleaseFx),
+            })
+            .unwrap();
+        cmd_tx
+            .push(EngineCommand::InsertDevice {
+                track_id: TrackId(1),
+                device_id: DeviceId(2),
+                processor: Box::new(EventLogProbe(Arc::clone(&log))),
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let mut out = vec![0.0f32; 256];
+        graph.process_block(&mut out, 2);
+
+        log.lock().unwrap().clear();
+        cmd_tx.push(EngineCommand::Stop).unwrap();
+        graph.process_block(&mut out, 2);
+
+        let flushed = log.lock().unwrap().clone();
+        assert_eq!(flushed.len(), 2, "expected CC 123 + NoteOff, got {flushed:?}");
+        assert_eq!(flushed[0].sample_offset, 0);
+        assert!(matches!(
+            flushed[0].kind,
+            MidiEventKind::ControlChange {
+                controller: 123,
+                ..
+            }
+        ));
+        assert_eq!(flushed[1].sample_offset, 32);
+        assert!(matches!(flushed[1].kind, MidiEventKind::NoteOff { note: 60, .. }));
     }
 }

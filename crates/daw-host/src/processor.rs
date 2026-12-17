@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind, ParamChangeQueue};
+use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
 use daw_core::plugin::PluginParamInfo;
 use truce_rack::core::info::ParameterFlags;
 use parking_lot::Mutex;
@@ -202,6 +202,7 @@ impl AudioProcessor for AuAudioProcessor {
         left: &mut [f32],
         right: &mut [f32],
         midi: &[MidiEvent],
+        midi_out: &mut MidiBuffer,
         bpm: f64,
         is_playing: bool,
         sample_position: u64,
@@ -355,6 +356,53 @@ impl AudioProcessor for AuAudioProcessor {
                     let mono_out = &self.out_buf[..frames];
                     left[..frames].copy_from_slice(mono_out);
                     right[..frames].copy_from_slice(mono_out);
+                }
+                // NOTE: `truce-rack-au` does not yet wire `kAudioUnitProperty_MIDIOutputCallback`
+                // into `context.output_events`, so `self.out_events` is empty for AU MIDI effects.
+                // Do not unconditionally call `midi_out.mark_replaced()` here or AU `aumi`
+                // plugins would swallow all incoming MIDI. If `self.out_events` does contain
+                // events (e.g. once upstream adds callback support), `midi_out.push(...)` marks
+                // the buffer replaced automatically.
+                for ev in self.out_events.iter() {
+                    let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32);
+                    if let EventBody::Midi(data) = ev.body {
+                        let kind = match data {
+                            MidiData::NoteOn {
+                                channel,
+                                note,
+                                velocity,
+                            } => Some(MidiEventKind::NoteOn {
+                                channel: channel & 0x0F,
+                                note: note & 0x7F,
+                                velocity: velocity & 0x7F,
+                            }),
+                            MidiData::NoteOff {
+                                channel,
+                                note,
+                                velocity,
+                            } => Some(MidiEventKind::NoteOff {
+                                channel: channel & 0x0F,
+                                note: note & 0x7F,
+                                velocity: velocity & 0x7F,
+                            }),
+                            MidiData::ControlChange {
+                                channel,
+                                controller,
+                                value,
+                            } => Some(MidiEventKind::ControlChange {
+                                channel: channel & 0x0F,
+                                controller: controller & 0x7F,
+                                value: value & 0x7F,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            midi_out.push(MidiEvent {
+                                sample_offset: offset,
+                                kind,
+                            });
+                        }
+                    }
                 }
             }
         }

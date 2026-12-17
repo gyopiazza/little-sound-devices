@@ -219,6 +219,101 @@ pub struct MidiEvent {
     pub kind: MidiEventKind,
 }
 
+/// Fixed-capacity, zero-allocation MIDI event output buffer for real-time audio processing.
+///
+/// Passed to [`AudioProcessor::process`] alongside `midi_in`:
+/// - Audio effects and instruments that do not emit MIDI leave `midi_out` untouched
+///   (`is_replaced() == false`), so the device chain forwards `midi_in` unchanged.
+/// - MIDI effects (arpeggiators, chord generators, note filters) call [`mark_replaced`](Self::mark_replaced)
+///   and/or [`push`](Self::push) to emit transformed MIDI events. Their output replaces
+///   the MIDI stream for subsequent devices in the chain — even when 0 events are emitted
+///   in a block (e.g., an arpeggiator holding a chord between steps).
+#[derive(Debug, Clone)]
+pub struct MidiBuffer {
+    events: Vec<MidiEvent>,
+    replaced: bool,
+}
+
+impl MidiBuffer {
+    /// Allocate a fixed-capacity buffer on a non-RT thread.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            events: Vec::with_capacity(capacity),
+            replaced: false,
+        }
+    }
+
+    /// Clear events and reset the replaced flag (zero allocation).
+    #[inline]
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.replaced = false;
+    }
+
+    /// Mark that this processor owns/replaces the MIDI stream for this block,
+    /// even if it emits zero events.
+    #[inline]
+    pub fn mark_replaced(&mut self) {
+        self.replaced = true;
+    }
+
+    /// Append a MIDI event without allocating (drops events beyond pre-allocated capacity)
+    /// and mark the buffer as replacing the incoming MIDI stream.
+    #[inline]
+    pub fn push(&mut self, event: MidiEvent) {
+        self.replaced = true;
+        if self.events.len() < self.events.capacity() {
+            self.events.push(event);
+        }
+    }
+
+    /// Whether the processor replaced the incoming MIDI stream this block.
+    #[inline]
+    pub fn is_replaced(&self) -> bool {
+        self.replaced
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[MidiEvent] {
+        &self.events
+    }
+
+    /// Ensure events are ordered by ascending `sample_offset` without allocating.
+    /// Fast O(n) no-op when already sorted; insertion-sorts only if out of order.
+    #[inline]
+    pub fn sort_by_offset(&mut self) {
+        let s = self.events.as_mut_slice();
+        for i in 1..s.len() {
+            if s[i].sample_offset < s[i - 1].sample_offset {
+                let ev = s[i];
+                let mut j = i;
+                while j > 0 && s[j - 1].sample_offset > ev.sample_offset {
+                    s[j] = s[j - 1];
+                    j -= 1;
+                }
+                s[j] = ev;
+            }
+        }
+    }
+
+    /// O(1) swap of the underlying pre-allocated event vector with `other` (zero copy, zero alloc).
+    #[inline]
+    pub fn swap_events(&mut self, other: &mut Vec<MidiEvent>) {
+        std::mem::swap(&mut self.events, other);
+        self.replaced = false;
+    }
+}
+
 /// Information about a host audio input or output device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDeviceInfo {
@@ -295,12 +390,14 @@ pub trait AudioProcessor: Send {
     /// Prepare processor for playback at the given sample rate and maximum block size.
     fn prepare(&mut self, sample_rate: f64, max_block_size: usize);
 
-    /// Process stereo audio in-place with sample-accurate MIDI events for this block.
+    /// Process stereo audio in-place with sample-accurate MIDI input and an optional
+    /// zero-allocation MIDI output buffer for MIDI effects / note generators.
     fn process(
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
-        midi: &[MidiEvent],
+        midi_in: &[MidiEvent],
+        midi_out: &mut MidiBuffer,
         bpm: f64,
         is_playing: bool,
         sample_position: u64,

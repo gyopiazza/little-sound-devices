@@ -16,7 +16,7 @@ pub mod time;
 
 pub use audio::{
     AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES,
-    MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue,
+    MidiBuffer, MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue,
     WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
 };
 pub use automation::{

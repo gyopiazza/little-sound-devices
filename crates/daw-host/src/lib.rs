@@ -92,7 +92,8 @@ mod tests {
                 let mut proc = inst.take_processor().expect("processor");
                 let mut left = vec![0.0f32; 512];
                 let mut right = vec![0.0f32; 512];
-                proc.process(&mut left, &mut right, &[], 120.0, true, 0);
+                let mut midi_out = daw_core::MidiBuffer::with_capacity(64);
+                proc.process(&mut left, &mut right, &[], &mut midi_out, 120.0, true, 0);
             }
         }
     }

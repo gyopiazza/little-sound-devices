@@ -4,14 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use daw_core::audio::{AudioProcessor, MidiEvent, MidiEventKind, ParamChangeQueue};
+use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
 use daw_core::plugin::{
     PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamInfo, looks_bipolar,
 };
 use parking_lot::Mutex;
 use vst3_host::audio::{AudioBusLayout, BusAudioBuffers, BusDirection, MediaType};
 use vst3_host::midi::{MidiChannel, MidiEvent as Vst3MidiEvent};
-use vst3_host::plugin::{Plugin as Vst3Plugin, TransportPosition, WindowHandle};
+use vst3_host::plugin::{
+    OutputEventConsumer, Plugin as Vst3Plugin, TransportPosition, WindowHandle,
+};
 use vst3_host::{Vst3Host, discovery};
 
 use crate::editor::NativeEditorWindow;
@@ -151,12 +153,16 @@ pub(crate) fn instantiate(
         .start_processing()
         .map_err(|e| format!("failed to start VST3 processing: {e}"))?;
 
+    let has_midi_output = plugin.info().has_midi_output;
+    let output_events = plugin.output_event_handle();
     let bus_buffers = BusAudioBuffers::new(&layout, max_block_size.max(64), sample_rate);
     let shared = Arc::new(Mutex::new(plugin));
     let processor = Vst3AudioProcessor {
         plugin: Arc::clone(&shared),
         layout,
         bus_buffers,
+        has_midi_output,
+        output_events,
         sample_rate,
         max_block_size: max_block_size.max(64),
         last_bpm: f64::NAN,
@@ -305,6 +311,8 @@ struct Vst3AudioProcessor {
     plugin: Arc<Mutex<Vst3Plugin>>,
     layout: AudioBusLayout,
     bus_buffers: BusAudioBuffers,
+    has_midi_output: bool,
+    output_events: Option<OutputEventConsumer>,
     sample_rate: f64,
     max_block_size: usize,
     last_bpm: f64,
@@ -356,6 +364,7 @@ impl AudioProcessor for Vst3AudioProcessor {
         left: &mut [f32],
         right: &mut [f32],
         midi: &[MidiEvent],
+        midi_out: &mut MidiBuffer,
         bpm: f64,
         is_playing: bool,
         sample_position: u64,
@@ -460,10 +469,71 @@ impl AudioProcessor for Vst3AudioProcessor {
                         right[..frames].copy_from_slice(&out_bus.channels[0][..frames]);
                     }
                 }
+                if self.has_midi_output {
+                    midi_out.mark_replaced();
+                }
+                if let Some(ref out_events) = self.output_events {
+                    let max_offset = frames.saturating_sub(1) as i32;
+                    while let Some(ev) = out_events.pop() {
+                        let offset = ev.sample_offset.clamp(0, max_offset) as u32;
+                        if let Some(midi_ev) = ev.to_midi() {
+                            let kind = match midi_ev {
+                                Vst3MidiEvent::NoteOn {
+                                    channel,
+                                    note,
+                                    velocity,
+                                } if velocity > 0 => Some(MidiEventKind::NoteOn {
+                                    channel: channel.as_index() & 0x0F,
+                                    note: note & 0x7F,
+                                    velocity: velocity & 0x7F,
+                                }),
+                                Vst3MidiEvent::NoteOn {
+                                    channel,
+                                    note,
+                                    velocity: _,
+                                } => Some(MidiEventKind::NoteOff {
+                                    channel: channel.as_index() & 0x0F,
+                                    note: note & 0x7F,
+                                    velocity: 0,
+                                }),
+                                Vst3MidiEvent::NoteOff {
+                                    channel,
+                                    note,
+                                    velocity,
+                                } => Some(MidiEventKind::NoteOff {
+                                    channel: channel.as_index() & 0x0F,
+                                    note: note & 0x7F,
+                                    velocity: velocity & 0x7F,
+                                }),
+                                Vst3MidiEvent::ControlChange {
+                                    channel,
+                                    controller,
+                                    value,
+                                } => Some(MidiEventKind::ControlChange {
+                                    channel: channel.as_index() & 0x0F,
+                                    controller: controller & 0x7F,
+                                    value: value & 0x7F,
+                                }),
+                                _ => None,
+                            };
+                            if let Some(kind) = kind {
+                                midi_out.push(MidiEvent {
+                                    sample_offset: offset,
+                                    kind,
+                                });
+                            }
+                        }
+                    }
+                }
             }
             Err(_) => {
-                left[..frames].fill(0.0);
-                right[..frames].fill(0.0);
+                if !self.bus_buffers.outputs.is_empty() {
+                    left[..frames].fill(0.0);
+                    right[..frames].fill(0.0);
+                }
+                if let Some(ref out_events) = self.output_events {
+                    while out_events.pop().is_some() {}
+                }
             }
         }
     }
