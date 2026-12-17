@@ -21,10 +21,10 @@ Run from the workspace root:
 
 ## Driving the App (Agent Rules)
 
-When launching, automating, or profiling the DAW desktop app:
+When launching, automating, or profiling the DAW desktop app, **always** pass both `DAW_NO_ACTIVATE=1` and `DAW_SILENT_OUTPUT=1` (e.g. `DAW_NO_ACTIVATE=1 DAW_SILENT_OUTPUT=1 target/release/daw ...`). `scripts/profile-daw.py` sets both by default:
 
-- **Do not take OS focus**: Never activate or foreground the DAW window (or send OS-level focus-stealing events), so the user's concurrent keyboard/mouse actions on the computer are neither disrupted nor inadvertently captured by the app.
-- **Do not emit audible sound while keeping full processing active**: Keep all tracks, routing, plugins, and DSP actively processing as normal, but avoid sending audible signal to the user's speakers/headphones (e.g., silence only the final hardware output / run with silent or offline output rather than muting tracks in a way that prunes DSP) so the user isn't hit with sudden loud noises while listening to something else.
+- **Do not take OS focus (`DAW_NO_ACTIVATE=1`)**: `apps/daw/src/main.rs` skips `cx.activate(true)` whenever `DAW_NO_ACTIVATE` or `DAW_READY` is set. Never foreground the DAW window or send OS-level focus-stealing events (such as `osascript` activate or global clicks), so the user's concurrent keyboard/mouse actions are neither disrupted nor captured by the app.
+- **Do not emit audible sound while keeping full processing active (`DAW_SILENT_OUTPUT=1`)**: `crates/daw-engine/src/backend.rs` runs the full `AudioGraph` callback (all tracks, routing, plugins, metering, and DSP) and then zeroes only the final hardware output buffer before returning to CoreAudio/CPAL. Never mute tracks or bypass plugins to silence output (which prunes DSP and invalidates CPU measurements), and never launch playback without `DAW_SILENT_OUTPUT=1` (or offline `--bench-audio`).
 
 ## Crate Architecture & Boundaries
 

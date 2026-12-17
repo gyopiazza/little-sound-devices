@@ -145,6 +145,8 @@ def main():
     log_path = os.path.join(tmpdir, "app.log")
 
     env = os.environ.copy()
+    env.setdefault("DAW_NO_ACTIVATE", "1")
+    env.setdefault("DAW_SILENT_OUTPUT", "1")
     if song:
         env["DAW_OPEN"] = song
     env["DAW_READY"] = ready_path

@@ -134,8 +134,12 @@ fn main() {
                 app.toggle_collapse_all_tracks(cx)
             });
 
-            // Bring app to foreground on macOS so menus and keyboard shortcuts are active immediately.
-            cx.activate(true);
+            // Bring app to foreground on macOS unless running under non-intrusive profiling/automation.
+            if std::env::var_os("DAW_READY").is_none()
+                && std::env::var_os("DAW_NO_ACTIVATE").is_none()
+            {
+                cx.activate(true);
+            }
         });
 }
 

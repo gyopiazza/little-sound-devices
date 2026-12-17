@@ -13,6 +13,7 @@ pub mod plugin;
 pub mod project_file;
 pub mod settings;
 pub mod time;
+pub mod warp;
 
 pub use audio::{
     AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES,
@@ -49,4 +50,12 @@ pub use settings::{
 pub use time::{
     beats_to_samples, format_bars_beats, format_mm_ss_mmm, nudge_beat_snapped, parse_bars_beats,
     parse_mm_ss_mmm, samples_to_beats,
+};
+pub use warp::{
+    BeatsLoopMode, BeatsPreserve, MAX_CLIP_GAIN_DB, MAX_CLIP_GAIN_LINEAR,
+    MAX_CLIP_TRANSPOSE_SEMITONES, MAX_SEG_BPM, MAX_STRETCH_RATIO, MIN_CLIP_GAIN_DB,
+    MIN_CLIP_TRANSPOSE_SEMITONES, MIN_SEG_BPM, MIN_STRETCH_RATIO, MIN_WARP_MARKER_GAP,
+    RENDER_VERSION, RenderCacheKey, WarpMap, WarpMarker, WarpMode, WarpSegment, WarpSettings,
+    clip_gain_to_db, db_to_clip_gain, default_clip_gain, format_clip_gain_db,
+    format_transpose_semitones, sanitize_clip_gain, sanitize_transpose_semitones,
 };

@@ -22,7 +22,8 @@ use daw_core::{
     samples_to_beats,
 };
 use daw_engine::{
-    AudioEngine, is_audio_file, is_midi_file, load_audio_file, load_midi_file, write_wav_f32,
+    AudioEngine, AudioRenderService, is_audio_file, is_midi_file, load_audio_file, load_midi_file,
+    write_wav_f32,
 };
 use daw_host::{LiveOverlay, OverlayLayout, OverlayRect, SpacebarMonitor};
 use daw_ui::{
@@ -43,6 +44,8 @@ use gpui_kit::{
 mod automation;
 mod profile;
 mod track_height;
+mod warp;
+pub use warp::{ClipParamDragKind, WarpModeMenuState};
 
 pub use automation::{
     AutomationDevice, AutomationMenuKind, AutomationMenuState,
@@ -902,6 +905,22 @@ pub enum DragState {
         travel_px: f32,
         max_scroll_y: f32,
     },
+    DragWarpMarker {
+        track_id: TrackId,
+        clip_id: ClipId,
+        marker_idx: usize,
+        start_x: Pixels,
+        orig_beat: f64,
+        orig_source_sec: f64,
+        shift_slide: bool,
+    },
+    DragClipParam {
+        track_id: TrackId,
+        clip_id: ClipId,
+        kind: ClipParamDragKind,
+        start_y: Pixels,
+        orig_value: f64,
+    },
 }
 
 pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
@@ -923,6 +942,11 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub show_mixer_devices: bool,
     pub open_routing_menu: Option<RoutingMenuState>,
     pub open_automation_menu: Option<AutomationMenuState>,
+    pub open_warp_mode_menu: Option<WarpModeMenuState>,
+    pub(crate) audio_render: AudioRenderService,
+    pub(crate) audio_render_gen: HashMap<(TrackId, ClipId), u64>,
+    pub selected_warp_marker: Option<(TrackId, ClipId, usize)>,
+    pub hovered_warp_marker: Option<(TrackId, ClipId, usize)>,
     /// Per-track automation chooser selection (device + parameter).
     pub automation_picks: HashMap<TrackId, AutomationPick>,
     /// Cached automatable parameters per hosted plugin (refreshed when choosers open).
@@ -1214,6 +1238,22 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         });
         let panel_devices = cx.new(|_| DevicesPanelView { daw: daw_weak });
 
+        let audio_render = AudioRenderService::new();
+        {
+            let (render_wake_tx, render_wake_rx) = async_channel::bounded::<()>(1);
+            audio_render.set_on_complete(Arc::new(move || {
+                let _ = render_wake_tx.try_send(());
+            }));
+            cx.spawn(async move |this, cx| {
+                while render_wake_rx.recv().await.is_ok() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.apply_completed_audio_renders(cx);
+                    });
+                }
+            })
+            .detach();
+        }
+
         let mut app = Self {
             focus_handle,
             project,
@@ -1233,6 +1273,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             show_mixer_devices: true,
             open_routing_menu: None,
             open_automation_menu: None,
+            open_warp_mode_menu: None,
+            audio_render,
+            audio_render_gen: HashMap::new(),
+            selected_warp_marker: None,
+            hovered_warp_marker: None,
             automation_picks: HashMap::new(),
             plugin_param_cache: HashMap::new(),
             automation_hover: None,
@@ -1504,6 +1549,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         new_project.master.automation_expanded = self.project.master.automation_expanded;
         self.project = new_project;
         self.open_automation_menu = None;
+        self.open_warp_mode_menu = None;
+        self.selected_warp_marker = None;
+        self.hovered_warp_marker = None;
         self.transport.bpm = self.project.bpm;
         self.selected_note_indices.clear();
         self.selected_clips.clear();
@@ -1517,6 +1565,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.renaming_track = None;
         self.pending_rename = None;
         self.sync_engine();
+        self.schedule_all_audio_clip_renders(false);
 
         // Forget pending states of devices that are no longer part of the project.
         self.unloaded_device_states
@@ -2743,12 +2792,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     clip_name,
                     rec.start_beat,
                     length_beats,
-                    ClipKind::Audio(AudioClip {
-                        buffer,
-                        file_name,
-                        source_path: saved_path,
-                        offset_secs: 0.0,
-                    }),
+                    ClipKind::Audio(AudioClip::new(buffer, file_name, saved_path)),
                 )?;
                 Some((rec.track_id, clip_id, rec.start_beat))
             }
@@ -4008,8 +4052,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let (content_x, total_content_w) = match &clip.kind {
                 ClipKind::Audio(audio) => {
                     let bpm = self.project.bpm.max(1.0);
-                    let buf_dur_beats = audio.buffer.duration_secs() * bpm / 60.0;
-                    let region_start = (audio.offset_secs * bpm / 60.0).clamp(0.0, buf_dur_beats);
+                    let buf_dur_beats = audio.playback_duration_secs(bpm) * bpm / 60.0;
+                    let region_start =
+                        (audio.playback_offset_secs(bpm) * bpm / 60.0).clamp(0.0, buf_dur_beats);
                     let buf_beat = (region_start + in_loop).clamp(0.0, buf_dur_beats);
                     (
                         (buf_beat as f32) * px_per_beat,
@@ -4086,6 +4131,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::SetBpm(clamped));
         }
+        self.schedule_all_audio_clip_renders(true);
         if let Some(before) = before {
             self.record_undo(
                 "Change BPM",
@@ -4131,8 +4177,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         match &clip.kind {
             ClipKind::Audio(audio) => {
                 let bpm = self.project.bpm.max(1.0);
-                let buf_dur_beats = audio.buffer.duration_secs() * bpm / 60.0;
-                let region_start = (audio.offset_secs * bpm / 60.0).clamp(0.0, buf_dur_beats);
+                let buf_dur_beats = audio.playback_duration_secs(bpm) * bpm / 60.0;
+                let region_start =
+                    (audio.playback_offset_secs(bpm) * bpm / 60.0).clamp(0.0, buf_dur_beats);
                 let ppb = self.detail_view.px_per_beat.max(1.0);
                 let total_w = (buf_dur_beats as f32) * ppb;
                 let view_w = self.detail_view.width();
@@ -4172,11 +4219,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         let (orig_start, orig_end, region_dur) = match &clip.kind {
             ClipKind::Audio(audio) => {
-                let buf_dur = audio.buffer.duration_secs();
+                let buf_dur = audio.playback_duration_secs(bpm);
                 if buf_dur <= 0.0 {
                     return;
                 }
-                let start = audio.offset_secs.clamp(0.0, buf_dur);
+                let start = audio.playback_offset_secs(bpm).clamp(0.0, buf_dur);
                 let dur = (clip.loop_length_beats * 60.0 / bpm).clamp(0.0, buf_dur - start);
                 let end = (start + dur).clamp(start, buf_dur);
                 (start, end, dur)
@@ -4278,7 +4325,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         }
                     }
                     let region_start = match &clip.kind {
-                        ClipKind::Audio(audio) => audio.offset_secs * bpm / 60.0,
+                        ClipKind::Audio(audio) => audio.playback_offset_secs(bpm) * bpm / 60.0,
                         ClipKind::Midi(midi) => midi.offset_beats.max(0.0),
                     };
                     if playhead_beat >= clip.start_beat
@@ -6432,9 +6479,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if self.settings_open || self.pending_unsaved_action.is_some() {
             return;
         }
-        if self.active_panel == ActivePanel::ClipDetail && !self.selected_note_indices.is_empty() {
-            self.delete_selected_midi_note(cx);
-            return;
+        if self.active_panel == ActivePanel::ClipDetail {
+            if let Some((tid, cid, midx)) = self.selected_warp_marker {
+                self.delete_audio_warp_marker(tid, cid, midx, cx);
+                return;
+            }
+            if !self.selected_note_indices.is_empty() {
+                self.delete_selected_midi_note(cx);
+                return;
+            }
         }
         if let Some(sel) = self.time_selection.filter(|s| s.is_range()) {
             if sel.lane.is_some() {
@@ -7614,13 +7667,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             file_name.clone(),
                             start_beat,
                             length_beats,
-                            ClipKind::Audio(AudioClip {
-                                buffer,
-                                file_name,
-                                source_path: Some(path),
-                                offset_secs: 0.0,
-                            }),
+                            ClipKind::Audio(AudioClip::new(buffer, file_name, Some(path))),
                         ) {
+                            app.schedule_audio_clip_render(track_id, cid, Duration::ZERO);
                             app.sync_detail_zoom_limits();
                             app.record_undo(
                                 "Add Audio Clip",
@@ -7871,13 +7920,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                                 name.clone(),
                                 cursor_beat,
                                 len_beats,
-                                ClipKind::Audio(AudioClip {
-                                    buffer: Arc::new(buffer),
-                                    file_name: name,
-                                    source_path: Some(path),
-                                    offset_secs: 0.0,
-                                }),
+                                ClipKind::Audio(AudioClip::new(Arc::new(buffer), name, Some(path))),
                             ) {
+                                app.schedule_audio_clip_render(track_id, cid, Duration::ZERO);
                                 last_clip = Some((cid, cursor_beat));
                             }
                             cursor_beat += len_beats;
@@ -8305,7 +8350,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         layout.occluded = self.settings_open
             || self.pending_unsaved_action.is_some()
             || self.open_routing_menu.is_some()
-            || self.open_automation_menu.is_some();
+            || self.open_automation_menu.is_some()
+            || self.open_warp_mode_menu.is_some();
         layout.needs_ui_tick = self.needs_ui_tick();
         if self
             .editing_transport
@@ -9347,11 +9393,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
                 let ppb = self.detail_view.px_per_beat.max(1.0);
+                let bpm = self.project.bpm.max(1.0);
                 let audio_buf_dur = self
                     .project
                     .clip(track_id, clip_id)
                     .and_then(|c| match &c.kind {
-                        ClipKind::Audio(a) => Some(a.buffer.duration_secs()),
+                        ClipKind::Audio(a) => Some(a.playback_duration_secs(bpm)),
                         ClipKind::Midi(_) => None,
                     });
                 let changed = if let Some(buf_dur) = audio_buf_dur {
@@ -9516,6 +9563,45 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.notify_clip_detail(cx);
                 }
             }
+            DragState::DragWarpMarker {
+                track_id,
+                clip_id,
+                marker_idx,
+                start_x,
+                orig_beat,
+                orig_source_sec,
+                shift_slide,
+            } => {
+                self.update_drag_warp_marker(
+                    track_id,
+                    clip_id,
+                    marker_idx,
+                    start_x,
+                    orig_beat,
+                    orig_source_sec,
+                    shift_slide,
+                    ev.position.x,
+                    cx,
+                );
+            }
+            DragState::DragClipParam {
+                track_id,
+                clip_id,
+                kind,
+                start_y,
+                orig_value,
+            } => {
+                self.update_drag_clip_param(
+                    track_id,
+                    clip_id,
+                    kind,
+                    start_y,
+                    orig_value,
+                    ev.position.y,
+                    ev.modifiers.shift,
+                    cx,
+                );
+            }
         }
     }
 
@@ -9669,6 +9755,27 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.sync_track_clips_only(track_id);
                     self.notify_clip_detail(cx);
                     self.notify_arrangement(cx);
+                }
+                DragState::DragWarpMarker {
+                    track_id, clip_id, ..
+                } => {
+                    self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
+                    self.notify_arrangement(cx);
+                    self.notify_clip_detail(cx);
+                }
+                DragState::DragClipParam {
+                    track_id,
+                    clip_id,
+                    kind,
+                    ..
+                } => {
+                    if kind.requires_render() {
+                        self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
+                    } else {
+                        self.sync_track_clips_only(track_id);
+                    }
+                    self.notify_arrangement(cx);
+                    self.notify_clip_detail(cx);
                 }
                 DragState::MoveMidiNote {
                     has_dragged: false, ..
@@ -9832,6 +9939,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         let offset_changed = match (&a.kind, &b.kind) {
                             (ClipKind::Audio(aa), ClipKind::Audio(bb)) => {
                                 (aa.offset_secs - bb.offset_secs).abs() > 1e-5
+                                    || (aa.offset_beats - bb.offset_beats).abs() > 1e-5
                             }
                             (ClipKind::Midi(aa), ClipKind::Midi(bb)) => {
                                 (aa.offset_beats - bb.offset_beats).abs() > 1e-5
@@ -9842,6 +9950,36 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             || (a.length_beats - b.length_beats).abs() > 1e-4
                             || (a.loop_length_beats - b.loop_length_beats).abs() > 1e-4
                             || offset_changed;
+                        (
+                            changed,
+                            FocusTarget::Clip {
+                                track_id,
+                                clip_id,
+                                start_beat: b.start_beat,
+                            },
+                        )
+                    }
+                    _ => (false, FocusTarget::Track { track_id }),
+                }
+            }
+            DragState::DragWarpMarker {
+                track_id, clip_id, ..
+            }
+            | DragState::DragClipParam {
+                track_id, clip_id, ..
+            } => {
+                let old_c = before.clip(track_id, clip_id);
+                let new_c = self.project.clip(track_id, clip_id);
+                match (old_c, new_c) {
+                    (Some(a), Some(b)) => {
+                        let changed = match (&a.kind, &b.kind) {
+                            (ClipKind::Audio(aa), ClipKind::Audio(bb)) => {
+                                aa.warp != bb.warp
+                                    || (aa.gain - bb.gain).abs() > 1e-5
+                                    || (aa.transpose_semitones - bb.transpose_semitones).abs() > 1e-4
+                            }
+                            _ => false,
+                        };
                         (
                             changed,
                             FocusTarget::Clip {
@@ -10177,6 +10315,9 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                             this.cancel_edit_transport(window, cx);
                         } else if this.renaming_track.is_some() {
                             this.cancel_rename_track(window, cx);
+                        } else if this.open_warp_mode_menu.is_some() {
+                            this.open_warp_mode_menu = None;
+                            cx.notify();
                         } else if this.open_automation_menu.is_some() {
                             this.close_automation_chooser(cx);
                         } else if this.open_routing_menu.is_some() {
@@ -10341,6 +10482,15 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             // Automation device/parameter chooser overlay
             .when_some(self.open_automation_menu, |el, menu| {
                 el.child(render_automation_menu_overlay(
+                    self,
+                    menu,
+                    window.viewport_size(),
+                    cx,
+                ))
+            })
+            // Warp Mode dropdown overlay (anchored at root so it never clips)
+            .when_some(self.open_warp_mode_menu, |el, menu| {
+                el.child(crate::ui::clip_detail::render_warp_mode_dropdown_overlay(
                     self,
                     menu,
                     window.viewport_size(),

@@ -1,6 +1,8 @@
 //! Zero-cost audio and MIDI primitives + backend traits.
 
-use std::sync::Arc;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_AUDIO_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
@@ -111,6 +113,8 @@ pub struct AudioBuffer {
     pub peaks: Arc<[(f32, f32)]>,
     /// Multi-resolution LOD peak pyramid (block sizes 64, 256, 1024, 4096, 16384).
     pub pyramid: WaveformPyramid,
+    /// Deterministic content fingerprint (lazily computed, stable across runs for render caching).
+    content_hash: OnceLock<u64>,
 }
 
 impl AudioBuffer {
@@ -125,7 +129,32 @@ impl AudioBuffer {
             right: right.into(),
             peaks,
             pyramid,
+            content_hash: OnceLock::new(),
         }
+    }
+
+    /// Fast, deterministic content fingerprint for [`crate::RenderCacheKey`].
+    ///
+    /// Hashes sample rate, frame count, and up to 1024 evenly spaced stereo frames.
+    pub fn content_hash(&self) -> u64 {
+        *self.content_hash.get_or_init(|| {
+            let mut h = DefaultHasher::new();
+            self.sample_rate.hash(&mut h);
+            let n = self.frame_count();
+            n.hash(&mut h);
+            if n > 0 {
+                let step = (n / 1024).max(1);
+                let mut i = 0;
+                while i < n {
+                    self.left[i].to_bits().hash(&mut h);
+                    self.right[i].to_bits().hash(&mut h);
+                    i += step;
+                }
+                self.left[n - 1].to_bits().hash(&mut h);
+                self.right[n - 1].to_bits().hash(&mut h);
+            }
+            h.finish()
+        })
     }
 
     #[inline]

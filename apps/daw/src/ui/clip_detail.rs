@@ -12,7 +12,8 @@ use std::rc::Rc;
 
 use daw_core::{
     AudioBuffer, AudioClip, Clip, ClipId, ClipKind, MidiClip, PluginHost, TrackColor, TrackId,
-    format_mm_ss_mmm,
+    WarpMap, WarpMarker, WarpMode, format_clip_gain_db, format_mm_ss_mmm,
+    format_transpose_semitones,
 };
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
@@ -22,7 +23,10 @@ use daw_ui::{
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
-use crate::app::{ActivePanel, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge};
+use crate::app::{
+    ActivePanel, ClipParamDragKind, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge,
+    WarpModeMenuState,
+};
 use crate::ui::widgets::PALETTE;
 
 pub const PIANO_KEY_W: f32 = 44.0;
@@ -32,6 +36,8 @@ pub const MAX_PITCH: u8 = 96; // C7
 const RULER_H: f32 = 20.0;
 const MARKER_LANE_H: f32 = 16.0;
 const SCRUB_AREA_H: f32 = 16.0;
+const WARP_LANE_H: f32 = 18.0;
+const AUDIO_GUTTER_W: f32 = 36.0;
 const MIDI_LANE_H_SINGLE: f32 = 76.0;
 const MIDI_LANE_H_BOTH: f32 = 64.0;
 const MIDI_LANE_TOP_PAD: f32 = 8.0;
@@ -376,8 +382,25 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
     let wraps_loop = clip.length_beats > loop_b + 1e-4;
     let body = match &clip.kind {
         ClipKind::Audio(audio) => {
-            let buf_dur_beats = audio.buffer.duration_secs() * bpm / 60.0;
-            let region_start_beat = (audio.offset_secs * bpm / 60.0).clamp(0.0, buf_dur_beats);
+            let (buf_dur_beats, region_start_beat) = if audio.warp.enabled {
+                let map = audio.warp_map();
+                let dur_b = map.total_beats().max(0.0);
+                let start_b = (audio.offset_beats - map.start_beat()).clamp(0.0, dur_b);
+                (dur_b, start_b)
+            } else {
+                let dur_b = audio.buffer.duration_secs() * bpm / 60.0;
+                let start_b = (audio.playback_offset_secs(bpm) * bpm / 60.0).clamp(0.0, dur_b);
+                (dur_b, start_b)
+            };
+            let is_rendering = app.is_audio_clip_rendering(track_id, clip.id);
+            let selected_warp_marker = app
+                .selected_warp_marker
+                .filter(|&(tid, cid, _)| tid == track_id && cid == clip.id)
+                .map(|(_, _, idx)| idx);
+            let hovered_warp_marker = app
+                .hovered_warp_marker
+                .filter(|&(tid, cid, _)| tid == track_id && cid == clip.id)
+                .map(|(_, _, idx)| idx);
             let audio_playhead_beat = if overlay_active {
                 None
             } else {
@@ -416,6 +439,9 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 audio_playhead_beat,
                 audio_time_sel,
                 audio_insert_marker_beat,
+                is_rendering,
+                selected_warp_marker,
+                hovered_warp_marker,
                 view_bounds_cell,
                 Rc::clone(&overlay_layout),
                 cx,
@@ -1074,6 +1100,9 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     buf_playhead_beat: Option<f64>,
     clip_time_sel: Option<(f64, f64, bool)>,
     audio_insert_marker_beat: f64,
+    is_rendering: bool,
+    selected_warp_marker: Option<usize>,
+    hovered_warp_marker: Option<usize>,
     view_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     overlay_layout: Rc<RefCell<OverlayLayout>>,
     cx: &mut Context<DawApp<H>>,
@@ -1082,9 +1111,21 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     let bpm = bpm.max(1.0);
     let secs_per_beat = 60.0 / bpm;
     let px_per_sec = (px_per_beat as f64) / secs_per_beat;
-    let buf_dur_secs = audio.buffer.duration_secs();
-    let buf_dur_beats = buf_dur_secs / secs_per_beat;
-    let region_start_beat = (audio.offset_secs / secs_per_beat).clamp(0.0, buf_dur_beats);
+    let warp_enabled = audio.warp.enabled;
+    let warp_map = if warp_enabled {
+        Some(audio.warp_map())
+    } else {
+        None
+    };
+    let (buf_dur_beats, region_start_beat) = if let Some(ref map) = warp_map {
+        let dur_b = map.total_beats().max(0.0);
+        let start_b = (audio.offset_beats - map.start_beat()).clamp(0.0, dur_b);
+        (dur_b, start_b)
+    } else {
+        let dur_b = audio.buffer.duration_secs() / secs_per_beat;
+        let start_b = (audio.playback_offset_secs(bpm) / secs_per_beat).clamp(0.0, dur_b);
+        (dur_b, start_b)
+    };
     let region_end_beat = (region_start_beat + clip.loop_length_beats.max(0.01))
         .clamp(region_start_beat, buf_dur_beats);
     // Origin beat so `clip_origin_beat + buf_beat == clip.start_beat + (buf_beat - region_start_beat)`.
@@ -1095,132 +1136,265 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     let buf_end_x = (buf_dur_beats as f32) * px_per_beat - scroll_x;
     let clip_color = clip.color;
     let playhead_x = buf_playhead_beat.map(|b| (b as f32) * px_per_beat - scroll_x);
-    let buffer = std::sync::Arc::clone(&audio.buffer);
+    // When warped, paint directly from immutable `source` through `warp_map` for instant
+    // zero-latency rubber-band waveform feedback while dragging markers.
+    let buffer = if warp_enabled {
+        std::sync::Arc::clone(&audio.source)
+    } else {
+        std::sync::Arc::clone(&audio.buffer)
+    };
+    let warp_markers: Vec<WarpMarker> = if warp_enabled {
+        audio.warp.markers.clone()
+    } else {
+        Vec::new()
+    };
+    let warp_origin_beat = warp_map.as_ref().map_or(0.0, |m| m.start_beat());
     let beats_per_bar = grid_lines.1.max(1);
     let detail_bounds_layout = overlay_layout;
 
+    let warp_controls_bar = render_audio_warp_controls_bar(track_id, clip_id, audio, is_rendering, cx);
+    let p = PALETTE;
+
+    // Left gutter (36 px) keeps beat 0.0 clear of macOS window resize chrome so
+    // Warp Markers at the very start of the clip can be added and dragged freely.
+    let audio_left_gutter = div()
+        .flex_none()
+        .w(px(AUDIO_GUTTER_W))
+        .h_full()
+        .bg(rgb(p.bg_panel))
+        .border_r_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex_none()
+                .h(px(RULER_H))
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(8.0))
+                .text_color(rgb(p.text_muted))
+                .child("BARS"),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h(px(MARKER_LANE_H))
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(8.0))
+                .text_color(rgb(p.text_muted))
+                .child("LOOP"),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h(px(SCRUB_AREA_H))
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(8.0))
+                .text_color(rgb(p.text_muted))
+                .child("SCRUB"),
+        )
+        .when(warp_enabled, |el| {
+            el.child(
+                div()
+                    .id("clip-detail-warp-gutter")
+                    .flex_none()
+                    .h(px(WARP_LANE_H))
+                    .border_b_1()
+                    .border_color(rgb(0x2A2F39))
+                    .bg(rgb(0x181B21))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(8.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xE8A85A))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.insert_audio_warp_marker(track_id, clip_id, 0.0, cx);
+                            }
+                        }),
+                    )
+                    .child("WARP"),
+            )
+        })
+        .child(div().flex_1());
+
     div()
-        .id("clip-detail-audio-view")
-        .relative()
+        .id("clip-detail-audio-root")
         .flex_1()
         .w_full()
         .overflow_hidden()
         .bg(rgb(0x131519))
         .flex()
         .flex_col()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                this.active_panel = ActivePanel::ClipDetail;
-                if is_pan_mod(&ev.modifiers) {
-                    cx.stop_propagation();
-                    this.start_pan(ActivePanel::ClipDetail, ev.position, false, cx);
-                }
-            }),
-        )
-        .child(
-            canvas(
-                move |bounds, _w, _cx| {
-                    detail_bounds_layout.borrow_mut().detail_clip = OverlayRect {
-                        x: f32::from(bounds.origin.x),
-                        y: f32::from(bounds.origin.y),
-                        w: f32::from(bounds.size.width),
-                        h: f32::from(bounds.size.height),
-                    };
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0(),
-        )
-        .child(render_detail_time_ruler(
-            "clip-detail-audio-ruler",
-            false,
-            clip_origin_beat,
-            px_per_beat,
-            px_per_sec,
-            beats_per_bar,
-            scroll_x,
-            view_w,
-            playhead_x,
-            cx,
-        ))
-        .child(render_detail_clip_region_lane(
-            track_id,
-            clip_id,
-            clip_color,
-            false,
-            region_x0,
-            region_x1,
-            view_w,
-            cx,
-        ))
-        .child(render_detail_scrub_area(
-            "clip-detail-audio-scrub-area",
-            false,
-            clip_origin_beat,
-            beats_per_bar,
-            px_per_beat,
-            scroll_x,
-            clip_time_sel,
-            audio_insert_marker_beat,
-            cx,
-        ))
-        // Full-buffer waveform canvas
+        .child(warp_controls_bar)
         .child(
             div()
-                .id("clip-detail-audio-canvas-wrap")
                 .flex_1()
                 .w_full()
-                .relative()
                 .overflow_hidden()
-                .cursor_text()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                        this.active_panel = ActivePanel::ClipDetail;
-                        if is_pan_mod(&ev.modifiers) {
-                            this.start_pan(ActivePanel::ClipDetail, ev.position, false, cx);
-                            return;
-                        }
-                        this.start_time_range_select(
-                            ActivePanel::ClipDetail,
-                            track_id,
-                            clip_origin_beat,
-                            ev.position.x,
-                            cx,
-                        );
-                    }),
-                )
+                .flex()
+                .flex_row()
+                .child(audio_left_gutter)
                 .child(
-                    canvas(
-                        move |bounds, _window, _cx| {
-                            view_bounds_cell.set(bounds);
-                            bounds
-                        },
-                        move |bounds, _prepaint, window, _cx| {
-                            paint_audio_waveform_detail(
-                                bounds,
-                                &buffer,
-                                clip_color,
+                    div()
+                        .id("clip-detail-audio-view")
+                        .relative()
+                        .flex_1()
+                        .h_full()
+                        .overflow_hidden()
+                        .bg(rgb(0x131519))
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                this.active_panel = ActivePanel::ClipDetail;
+                                if is_pan_mod(&ev.modifiers) {
+                                    cx.stop_propagation();
+                                    this.start_pan(ActivePanel::ClipDetail, ev.position, false, cx);
+                                }
+                            }),
+                        )
+                        .child(
+                            canvas(
+                                move |bounds, _w, _cx| {
+                                    detail_bounds_layout.borrow_mut().detail_clip = OverlayRect {
+                                        x: f32::from(bounds.origin.x),
+                                        y: f32::from(bounds.origin.y),
+                                        w: f32::from(bounds.size.width),
+                                        h: f32::from(bounds.size.height),
+                                    };
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(render_detail_time_ruler(
+                            "clip-detail-audio-ruler",
+                            false,
+                            clip_origin_beat,
+                            px_per_beat,
+                            px_per_sec,
+                            beats_per_bar,
+                            scroll_x,
+                            view_w,
+                            playhead_x,
+                            cx,
+                        ))
+                        .child(render_detail_clip_region_lane(
+                            track_id,
+                            clip_id,
+                            clip_color,
+                            false,
+                            region_x0,
+                            region_x1,
+                            view_w,
+                            cx,
+                        ))
+                        .child(render_detail_scrub_area(
+                            "clip-detail-audio-scrub-area",
+                            false,
+                            clip_origin_beat,
+                            beats_per_bar,
+                            px_per_beat,
+                            scroll_x,
+                            clip_time_sel,
+                            audio_insert_marker_beat,
+                            cx,
+                        ))
+                        .when(warp_enabled, |el| {
+                            el.child(render_audio_warp_marker_lane(
+                                track_id,
+                                clip_id,
+                                warp_markers.clone(),
+                                warp_origin_beat,
+                                buf_dur_beats,
                                 px_per_beat,
-                                px_per_sec,
-                                grid_lines,
                                 scroll_x,
-                                region_x0,
-                                region_x1,
-                                buf_end_x,
-                                playhead_x,
-                                clip_time_sel,
-                                window,
-                            );
-                        },
-                    )
-                    .size_full(),
+                                selected_warp_marker,
+                                hovered_warp_marker,
+                                cx,
+                            ))
+                        })
+                        // Full-buffer waveform canvas
+                        .child(
+                            div()
+                                .id("clip-detail-audio-canvas-wrap")
+                                .flex_1()
+                                .w_full()
+                                .relative()
+                                .overflow_hidden()
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.active_panel = ActivePanel::ClipDetail;
+                                        if is_pan_mod(&ev.modifiers) {
+                                            this.start_pan(ActivePanel::ClipDetail, ev.position, false, cx);
+                                            return;
+                                        }
+                                        this.selected_warp_marker = None;
+                                        this.start_time_range_select(
+                                            ActivePanel::ClipDetail,
+                                            track_id,
+                                            clip_origin_beat,
+                                            ev.position.x,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    canvas(
+                                        move |bounds, _window, _cx| {
+                                            view_bounds_cell.set(bounds);
+                                            bounds
+                                        },
+                                        move |bounds, _prepaint, window, _cx| {
+                                            paint_audio_waveform_detail(
+                                                bounds,
+                                                &buffer,
+                                                warp_map.as_ref(),
+                                                &warp_markers,
+                                                selected_warp_marker,
+                                                clip_color,
+                                                px_per_beat,
+                                                px_per_sec,
+                                                grid_lines,
+                                                scroll_x,
+                                                region_x0,
+                                                region_x1,
+                                                buf_end_x,
+                                                playhead_x,
+                                                clip_time_sel,
+                                                window,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        )
+                        .child(render_detail_clip_region_lines(region_x0, region_x1)),
                 ),
         )
-        .child(render_detail_clip_region_lines(region_x0, region_x1))
 }
 
 /// Build adaptive visible ruler ticks for the Clip Detail panel (shared by Audio & MIDI):
@@ -1314,6 +1488,9 @@ fn build_detail_ruler_ticks(
 fn paint_audio_waveform_detail(
     bounds: Bounds<Pixels>,
     buffer: &AudioBuffer,
+    warp_map: Option<&WarpMap>,
+    warp_markers: &[WarpMarker],
+    selected_warp_marker: Option<usize>,
     clip_color: TrackColor,
     px_per_beat: f32,
     px_per_sec: f64,
@@ -1377,62 +1554,157 @@ fn paint_audio_waveform_detail(
     // 5. Full-buffer continuous LOD waveform:
     //    - Greyed out outside [region_x0, region_x1]
     //    - Full clip color inside [region_x0, region_x1]
-    let vis_buf_end = buf_end_x.clamp(0.0, w);
-    if vis_buf_end > 0.0 && px_per_sec > 1e-6 {
-        let scroll_secs = (scroll_x as f64) / px_per_sec;
-        let grey_color: Hsla = rgba(0x7A829058).into();
-        let active_color: Hsla = track_rgb(clip_color).into();
+    //    When warped, paint piecewise-linear segments directly from `source` so dragging
+    //    Warp Markers stretches the waveform smoothly at display refresh rate.
+    let grey_color: Hsla = rgba(0x7A829058).into();
+    let active_color: Hsla = track_rgb(clip_color).into();
 
-        // Left cropped-out (greyed-out) segment
-        let left_end = region_x0.clamp(0.0, vis_buf_end);
-        if left_end > 0.0 {
-            paint_waveform_segment(
-                buffer,
-                ox,
-                wave_oy,
-                wave_h,
-                0.0,
-                left_end,
-                scroll_secs,
-                px_per_sec,
-                grey_color,
-                window,
-            );
+    if let Some(map) = warp_map {
+        let origin_beat = map.start_beat();
+        for pair in map.anchors().windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            let src_dur = b.source_sec - a.source_sec;
+            let beat_dur = b.beat - a.beat;
+            if src_dur <= 1e-9 || beat_dur <= 1e-9 {
+                continue;
+            }
+            let seg_x0 = ((a.beat - origin_beat) as f32) * px_per_beat - scroll_x;
+            let seg_x1 = ((b.beat - origin_beat) as f32) * px_per_beat - scroll_x;
+            let vis_x0 = seg_x0.max(0.0);
+            let vis_x1 = seg_x1.min(w);
+            if vis_x1 <= vis_x0 {
+                continue;
+            }
+            let seg_px_per_sec = (beat_dur * px_per_beat as f64) / src_dur;
+            if seg_px_per_sec <= 1e-6 {
+                continue;
+            }
+            let scroll_secs = a.source_sec - (seg_x0 as f64) / seg_px_per_sec;
+
+            // Left grey part of this segment
+            let l_end = vis_x1.min(region_x0);
+            if l_end > vis_x0 {
+                paint_waveform_segment(
+                    buffer,
+                    ox,
+                    wave_oy,
+                    wave_h,
+                    vis_x0,
+                    l_end,
+                    scroll_secs,
+                    seg_px_per_sec,
+                    grey_color,
+                    window,
+                );
+            }
+            // Active colored part of this segment
+            let act_s = vis_x0.max(region_x0);
+            let act_e = vis_x1.min(region_x1);
+            if act_e > act_s {
+                paint_waveform_segment(
+                    buffer,
+                    ox,
+                    wave_oy,
+                    wave_h,
+                    act_s,
+                    act_e,
+                    scroll_secs,
+                    seg_px_per_sec,
+                    active_color,
+                    window,
+                );
+            }
+            // Right grey part of this segment
+            let r_start = vis_x0.max(region_x1);
+            if vis_x1 > r_start {
+                paint_waveform_segment(
+                    buffer,
+                    ox,
+                    wave_oy,
+                    wave_h,
+                    r_start,
+                    vis_x1,
+                    scroll_secs,
+                    seg_px_per_sec,
+                    grey_color,
+                    window,
+                );
+            }
         }
 
-        // Active playback region segment
-        let act_start = region_x0.clamp(0.0, vis_buf_end);
-        let act_end = region_x1.clamp(act_start, vis_buf_end);
-        if act_end > act_start {
-            paint_waveform_segment(
-                buffer,
-                ox,
-                wave_oy,
-                wave_h,
-                act_start,
-                act_end,
-                scroll_secs,
-                px_per_sec,
-                active_color,
-                window,
-            );
+        // Subtle vertical Warp Marker guide lines through the waveform.
+        for (idx, m) in warp_markers.iter().enumerate() {
+            let mx = ((m.beat - origin_beat) as f32) * px_per_beat - scroll_x;
+            if mx >= -2.0 && mx <= w + 2.0 {
+                let is_sel = selected_warp_marker == Some(idx);
+                let line_color = if is_sel {
+                    rgba(0xF2C94CCC)
+                } else {
+                    rgba(0xF2C94C55)
+                };
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + mx), px(wave_oy)), size(px(1.0), px(wave_h))),
+                    line_color,
+                ));
+            }
         }
+    } else {
+        let vis_buf_end = buf_end_x.clamp(0.0, w);
+        if vis_buf_end > 0.0 && px_per_sec > 1e-6 {
+            let scroll_secs = (scroll_x as f64) / px_per_sec;
 
-        // Right cropped-out (greyed-out) segment
-        let right_start = region_x1.clamp(0.0, vis_buf_end);
-        if vis_buf_end > right_start {
-            paint_waveform_segment(
-                buffer,
-                ox,
-                wave_oy,
-                wave_h,
-                right_start,
-                vis_buf_end,
-                scroll_secs,
-                px_per_sec,
-                grey_color,
-                window,
-            );
+            // Left cropped-out (greyed-out) segment
+            let left_end = region_x0.clamp(0.0, vis_buf_end);
+            if left_end > 0.0 {
+                paint_waveform_segment(
+                    buffer,
+                    ox,
+                    wave_oy,
+                    wave_h,
+                    0.0,
+                    left_end,
+                    scroll_secs,
+                    px_per_sec,
+                    grey_color,
+                    window,
+                );
+            }
+
+            // Active playback region segment
+            let act_start = region_x0.clamp(0.0, vis_buf_end);
+            let act_end = region_x1.clamp(act_start, vis_buf_end);
+            if act_end > act_start {
+                paint_waveform_segment(
+                    buffer,
+                    ox,
+                    wave_oy,
+                    wave_h,
+                    act_start,
+                    act_end,
+                    scroll_secs,
+                    px_per_sec,
+                    active_color,
+                    window,
+                );
+            }
+
+            // Right cropped-out (greyed-out) segment
+            let right_start = region_x1.clamp(0.0, vis_buf_end);
+            if vis_buf_end > right_start {
+                paint_waveform_segment(
+                    buffer,
+                    ox,
+                    wave_oy,
+                    wave_h,
+                    right_start,
+                    vis_buf_end,
+                    scroll_secs,
+                    px_per_sec,
+                    grey_color,
+                    window,
+                );
+            }
         }
     }
 
@@ -3110,6 +3382,771 @@ fn paint_piano_roll_canvas(
             }
         }
     });
+}
+
+// ============================================================================
+// Audio Clip Warp, Pitch & Gain Controls + Warp Marker Lane
+// ============================================================================
+
+/// Helper: compact vertically-draggable numeric pill (`Seg. BPM`, `Pitch`, `Gain`, mode params).
+#[allow(clippy::too_many_arguments)]
+fn render_clip_drag_param_pill<H: PluginHost + Send + Sync + 'static>(
+    id: &'static str,
+    label: &'static str,
+    value_text: String,
+    track_id: TrackId,
+    clip_id: ClipId,
+    kind: ClipParamDragKind,
+    enabled: bool,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(18.0))
+        .px(px(6.0))
+        .rounded(px(3.0))
+        .bg(rgb(p.bg_dark))
+        .border_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .when(enabled, |el| {
+            el.cursor_ns_resize()
+                .hover(|s| s.border_color(rgb(p.accent)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.active_panel = ActivePanel::ClipDetail;
+                        if ev.click_count >= 2 {
+                            this.reset_clip_param(track_id, clip_id, kind, cx);
+                        } else {
+                            this.start_drag_clip_param(track_id, clip_id, kind, ev.position.y, cx);
+                        }
+                    }),
+                )
+        })
+        .when(!enabled, |el| el.opacity(0.45))
+        .child(
+            div()
+                .text_size(px(9.0))
+                .text_color(rgb(p.text_muted))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.text_primary))
+                .child(value_text),
+        )
+}
+
+/// Secondary 26 px Audio Clip controls bar:
+/// `Warp` toggle · `Seg. BPM` (`÷2` / `×2`) · `Warp Mode` + mode params · `Pitch` · `Gain` · Render status.
+fn render_audio_warp_controls_bar<H: PluginHost + Send + Sync + 'static>(
+    track_id: TrackId,
+    clip_id: ClipId,
+    audio: &AudioClip,
+    is_rendering: bool,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let warp_on = audio.warp.enabled;
+    let mode = audio.warp.mode;
+    let repitch_locks_pitch = warp_on && mode.is_repitch();
+    let mode_btn_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
+    let mode_btn_bounds_click = Rc::clone(&mode_btn_bounds);
+
+    let left_group = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        // 1. Warp On/Off toggle
+        .child(
+            div()
+                .id("clip-warp-toggle")
+                .flex_none()
+                .h(px(18.0))
+                .px(px(7.0))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .bg(if warp_on {
+                    rgb(0xE8A85A)
+                } else {
+                    rgb(p.bg_dark)
+                })
+                .border_1()
+                .border_color(if warp_on {
+                    rgb(0xF2C94C)
+                } else {
+                    rgb(p.border)
+                })
+                .flex()
+                .items_center()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if warp_on {
+                    rgb(0x111317)
+                } else {
+                    rgb(p.text_muted)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.active_panel = ActivePanel::ClipDetail;
+                        this.toggle_audio_clip_warp(track_id, clip_id, cx);
+                    }),
+                )
+                .child("Warp"),
+        )
+        // 2. Seg. BPM + ÷2 / ×2
+        .child(render_clip_drag_param_pill(
+            "clip-seg-bpm",
+            "Seg. BPM",
+            format!("{:.1}", audio.warp.seg_bpm),
+            track_id,
+            clip_id,
+            ClipParamDragKind::SegBpm,
+            warp_on,
+            cx,
+        ))
+        .child(
+            div()
+                .id("clip-seg-bpm-half")
+                .flex_none()
+                .h(px(18.0))
+                .px(px(5.0))
+                .rounded(px(3.0))
+                .bg(rgb(p.bg_dark))
+                .border_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .text_size(px(9.0))
+                .text_color(rgb(p.text_primary))
+                .when(warp_on, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.border_color(rgb(p.accent)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.scale_audio_clip_seg_bpm(track_id, clip_id, 0.5, cx);
+                            }),
+                        )
+                })
+                .when(!warp_on, |el| el.opacity(0.45))
+                .child("÷2"),
+        )
+        .child(
+            div()
+                .id("clip-seg-bpm-double")
+                .flex_none()
+                .h(px(18.0))
+                .px(px(5.0))
+                .rounded(px(3.0))
+                .bg(rgb(p.bg_dark))
+                .border_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .text_size(px(9.0))
+                .text_color(rgb(p.text_primary))
+                .when(warp_on, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.border_color(rgb(p.accent)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.scale_audio_clip_seg_bpm(track_id, clip_id, 2.0, cx);
+                            }),
+                        )
+                })
+                .when(!warp_on, |el| el.opacity(0.45))
+                .child("×2"),
+        )
+        // 3. Warp Mode dropdown button
+        .child(
+            div()
+                .id("clip-warp-mode-btn")
+                .relative()
+                .flex_none()
+                .h(px(18.0))
+                .px(px(7.0))
+                .rounded(px(3.0))
+                .bg(rgb(p.bg_dark))
+                .border_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .when(warp_on, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.border_color(rgb(p.accent)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                let b = mode_btn_bounds_click.get();
+                                let anchor = point(b.origin.x, b.origin.y + b.size.height + px(2.0));
+                                this.toggle_warp_mode_menu(track_id, clip_id, anchor, cx);
+                            }),
+                        )
+                })
+                .when(!warp_on, |el| el.opacity(0.45))
+                .child(
+                    canvas(
+                        move |bounds, _w, _cx| {
+                            mode_btn_bounds.set(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text_primary))
+                        .child(mode.label()),
+                )
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(p.text_muted))
+                        .child("▾"),
+                ),
+        )
+        // 4. Mode-specific inline parameters
+        .child(match mode {
+            WarpMode::Beats {
+                preserve,
+                loop_mode,
+                envelope,
+            } => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .id("clip-beats-preserve")
+                        .flex_none()
+                        .h(px(18.0))
+                        .px(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(p.bg_dark))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .text_size(px(9.0))
+                        .text_color(rgb(p.text_primary))
+                        .when(warp_on, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.border_color(rgb(p.accent)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.cycle_audio_clip_beats_preserve(track_id, clip_id, cx);
+                                    }),
+                                )
+                        })
+                        .when(!warp_on, |el| el.opacity(0.45))
+                        .child(format!("Pres: {}", preserve.label())),
+                )
+                .child(
+                    div()
+                        .id("clip-beats-loop")
+                        .flex_none()
+                        .h(px(18.0))
+                        .px(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(p.bg_dark))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .text_size(px(9.0))
+                        .text_color(rgb(p.text_primary))
+                        .when(warp_on, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.border_color(rgb(p.accent)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.cycle_audio_clip_beats_loop_mode(
+                                            track_id, clip_id, cx,
+                                        );
+                                    }),
+                                )
+                        })
+                        .when(!warp_on, |el| el.opacity(0.45))
+                        .child(loop_mode.label()),
+                )
+                .child(render_clip_drag_param_pill(
+                    "clip-beats-env",
+                    "Env",
+                    format!("{}", (envelope * 100.0).round() as i32),
+                    track_id,
+                    clip_id,
+                    ClipParamDragKind::BeatsEnvelope,
+                    warp_on,
+                    cx,
+                ))
+                .into_any_element(),
+            WarpMode::Tones { grain_size_ms } => render_clip_drag_param_pill(
+                "clip-tones-grain",
+                "Grain",
+                format!("{}ms", grain_size_ms.round() as i32),
+                track_id,
+                clip_id,
+                ClipParamDragKind::TonesGrainMs,
+                warp_on,
+                cx,
+            )
+            .into_any_element(),
+            WarpMode::Texture { grain_size, flux } => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(render_clip_drag_param_pill(
+                    "clip-texture-grain",
+                    "Grain",
+                    format!("{}", grain_size.round() as i32),
+                    track_id,
+                    clip_id,
+                    ClipParamDragKind::TextureGrain,
+                    warp_on,
+                    cx,
+                ))
+                .child(render_clip_drag_param_pill(
+                    "clip-texture-flux",
+                    "Flux",
+                    format!("{}", (flux * 100.0).round() as i32),
+                    track_id,
+                    clip_id,
+                    ClipParamDragKind::TextureFlux,
+                    warp_on,
+                    cx,
+                ))
+                .into_any_element(),
+            WarpMode::RePitch => div()
+                .text_size(px(9.0))
+                .text_color(rgb(p.text_muted))
+                .when(!warp_on, |el| el.opacity(0.45))
+                .child("Pitch linked")
+                .into_any_element(),
+            WarpMode::Complex => div().into_any_element(),
+            WarpMode::ComplexPro { formants, envelope } => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(render_clip_drag_param_pill(
+                    "clip-cpro-formants",
+                    "Formants",
+                    format!("{}%", (formants * 100.0).round() as i32),
+                    track_id,
+                    clip_id,
+                    ClipParamDragKind::ComplexProFormants,
+                    warp_on,
+                    cx,
+                ))
+                .child(render_clip_drag_param_pill(
+                    "clip-cpro-env",
+                    "Env",
+                    format!("{}", envelope.round() as i32),
+                    track_id,
+                    clip_id,
+                    ClipParamDragKind::ComplexProEnvelope,
+                    warp_on,
+                    cx,
+                ))
+                .into_any_element(),
+        })
+        // Separator
+        .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(p.border)))
+        // 5. Clip Pitch (Transpose)
+        .child(render_clip_drag_param_pill(
+            "clip-pitch-transpose",
+            "Pitch",
+            format_transpose_semitones(audio.effective_transpose_semitones()),
+            track_id,
+            clip_id,
+            ClipParamDragKind::Transpose,
+            !repitch_locks_pitch,
+            cx,
+        ))
+        // 6. Clip Gain (RT zero-cost)
+        .child(render_clip_drag_param_pill(
+            "clip-gain-db",
+            "Gain",
+            format_clip_gain_db(audio.effective_gain()),
+            track_id,
+            clip_id,
+            ClipParamDragKind::GainDb,
+            true,
+            cx,
+        ));
+
+    div()
+        .flex_none()
+        .h(px(26.0))
+        .px(px(10.0))
+        .bg(rgb(p.bg_panel))
+        .border_b_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(left_group)
+        .when(is_rendering, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(rgba(0xE8A85A26))
+                    .border_1()
+                    .border_color(rgb(0xE8A85A))
+                    .text_size(px(9.0))
+                    .text_color(rgb(0xF2C94C))
+                    .child("Rendering…"),
+            )
+        })
+}
+
+/// Mathematical hit-test for Warp Markers in the Warp Marker lane (`±8 px` horizontal radius).
+fn hit_test_warp_marker(
+    markers: &[WarpMarker],
+    origin_beat: f64,
+    local_x: f32,
+    px_per_beat: f32,
+    scroll_x: f32,
+) -> Option<usize> {
+    const HIT_RADIUS_PX: f32 = 8.0;
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, m) in markers.iter().enumerate() {
+        let mx = ((m.beat - origin_beat) as f32) * px_per_beat - scroll_x;
+        let dist = (local_x - mx).abs();
+        if dist <= HIT_RADIUS_PX && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((idx, dist));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+/// Single-canvas interactive Warp Marker lane mounted above the waveform when `warp.enabled == true`.
+#[allow(clippy::too_many_arguments)]
+fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
+    track_id: TrackId,
+    clip_id: ClipId,
+    markers: Vec<WarpMarker>,
+    origin_beat: f64,
+    total_beats: f64,
+    px_per_beat: f32,
+    scroll_x: f32,
+    selected_marker: Option<usize>,
+    hovered_marker: Option<usize>,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let lane_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
+    let lane_bounds_down = Rc::clone(&lane_bounds);
+    let lane_bounds_right = Rc::clone(&lane_bounds);
+    let lane_bounds_move = Rc::clone(&lane_bounds);
+    let markers_down = markers.clone();
+    let markers_right = markers.clone();
+    let markers_move = markers.clone();
+
+    div()
+        .id("clip-detail-warp-lane")
+        .flex_none()
+        .h(px(WARP_LANE_H))
+        .w_full()
+        .bg(rgb(0x181B21))
+        .border_b_1()
+        .border_color(rgb(0x2A2F39))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                cx.stop_propagation();
+                this.active_panel = ActivePanel::ClipDetail;
+                let b = lane_bounds_down.get();
+                let local_x = f32::from(ev.position.x - b.origin.x);
+                if let Some(idx) = hit_test_warp_marker(
+                    &markers_down,
+                    origin_beat,
+                    local_x,
+                    px_per_beat,
+                    scroll_x,
+                ) {
+                    if ev.click_count >= 2 {
+                        this.delete_audio_warp_marker(track_id, clip_id, idx, cx);
+                    } else {
+                        this.start_drag_warp_marker(
+                            track_id,
+                            clip_id,
+                            idx,
+                            ev.position.x,
+                            ev.modifiers.shift,
+                            cx,
+                        );
+                    }
+                } else if ev.click_count >= 2 {
+                    let abs_x = local_x + scroll_x;
+                    let end_x = (total_beats as f32) * px_per_beat;
+                    let beat = if abs_x <= 8.0 {
+                        0.0
+                    } else if (abs_x - end_x).abs() <= 8.0 {
+                        origin_beat + total_beats
+                    } else {
+                        origin_beat + (abs_x as f64) / (px_per_beat.max(1.0) as f64)
+                    };
+                    this.insert_audio_warp_marker(track_id, clip_id, beat, cx);
+                } else {
+                    this.selected_warp_marker = None;
+                    this.notify_clip_detail(cx);
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                cx.stop_propagation();
+                let b = lane_bounds_right.get();
+                let local_x = f32::from(ev.position.x - b.origin.x);
+                if let Some(idx) = hit_test_warp_marker(
+                    &markers_right,
+                    origin_beat,
+                    local_x,
+                    px_per_beat,
+                    scroll_x,
+                ) {
+                    this.delete_audio_warp_marker(track_id, clip_id, idx, cx);
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
+            let b = lane_bounds_move.get();
+            let local_x = f32::from(ev.position.x - b.origin.x);
+            let next_hover = hit_test_warp_marker(
+                &markers_move,
+                origin_beat,
+                local_x,
+                px_per_beat,
+                scroll_x,
+            )
+            .map(|idx| (track_id, clip_id, idx));
+            if this.hovered_warp_marker != next_hover {
+                this.hovered_warp_marker = next_hover;
+                this.notify_clip_detail(cx);
+            }
+        }))
+        .child(
+            canvas(
+                move |bounds, _w, _cx| {
+                    lane_bounds.set(bounds);
+                    bounds
+                },
+                move |bounds, _, window, cx| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let w = f32::from(bounds.size.width).max(1.0);
+                    let h = f32::from(bounds.size.height).max(1.0);
+
+                    if markers.is_empty() {
+                        let hint = SharedString::from(
+                            "Double-click to add Warp Marker · Drag to stretch · Shift+Drag to slide",
+                        );
+                        paint_text_cached(
+                            window,
+                            cx,
+                            &hint,
+                            9.0,
+                            0x636B7A,
+                            rgb(0x636B7A).into(),
+                            point(px(ox + 8.0), px(oy + 3.0)),
+                            11.0,
+                            TextAlign::Left,
+                            None,
+                        );
+                    }
+
+                    for (idx, m) in markers.iter().enumerate() {
+                        let mx = ((m.beat - origin_beat) as f32) * px_per_beat - scroll_x;
+                        if mx < -12.0 || mx > w + 12.0 {
+                            continue;
+                        }
+                        let is_sel = selected_marker == Some(idx);
+                        let is_hov = hovered_marker == Some(idx);
+                        let fill_col = if is_sel {
+                            rgb(0xFFD54F)
+                        } else if is_hov {
+                            rgb(0xFFE082)
+                        } else {
+                            rgb(0xE8A85A)
+                        };
+                        // Top rectangular handle + downward pointer tip (Ableton-style warp marker flag).
+                        let handle_w = 10.0f32;
+                        let handle_h = 10.0f32;
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(ox + mx - handle_w * 0.5), px(oy + 2.0)),
+                                size(px(handle_w), px(handle_h)),
+                            ),
+                            fill_col,
+                        ));
+                        // Downward stem to bottom of lane
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(ox + mx - 1.0), px(oy + 2.0 + handle_h)),
+                                size(px(2.0), px((h - 2.0 - handle_h).max(2.0))),
+                            ),
+                            fill_col,
+                        ));
+                        if is_sel {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(ox + mx - handle_w * 0.5), px(oy + 1.0)),
+                                    size(px(handle_w), px(1.5)),
+                                ),
+                                rgb(0xFFFFFF),
+                            ));
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Root-anchored floating dropdown overlay for selecting any of the 6 Ableton Warp Modes.
+pub fn render_warp_mode_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    menu: WarpModeMenuState,
+    viewport: Size<Pixels>,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement + use<H> {
+    let p = PALETTE;
+    let current_kind = app
+        .project
+        .clip(menu.track_id, menu.clip_id)
+        .and_then(|c| match &c.kind {
+            ClipKind::Audio(a) => Some(a.warp.mode.kind_index()),
+            _ => None,
+        });
+
+    let menu_w = 136.0f32;
+    let menu_h = (WarpMode::KIND_LABELS.len() as f32) * 24.0 + 8.0;
+    let vw = f32::from(viewport.width).max(320.0);
+    let vh = f32::from(viewport.height).max(240.0);
+    let left = f32::from(menu.anchor.x).clamp(6.0, (vw - menu_w - 6.0).max(6.0));
+    let raw_top = f32::from(menu.anchor.y);
+    let top = if raw_top + menu_h > vh - 6.0 {
+        (raw_top - menu_h - 24.0).max(6.0)
+    } else {
+        raw_top.max(6.0)
+    };
+
+    div()
+        .id("warp-mode-dropdown-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
+                this.open_warp_mode_menu = None;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .id("warp-mode-dropdown-card")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(menu_w))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(rgb(p.bg_panel))
+                .border_1()
+                .border_color(rgb(p.border))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(WarpMode::KIND_LABELS.iter().enumerate().map(|(idx, &label)| {
+                    let is_active = current_kind == Some(idx);
+                    div()
+                        .id(("warp-mode-opt", idx))
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .bg(if is_active {
+                            rgba(0xE8A85A2A)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(|s| s.bg(rgb(p.bg_elevated)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.set_audio_clip_warp_mode(
+                                    menu.track_id,
+                                    menu.clip_id,
+                                    WarpMode::default_for_kind(idx),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    rgb(0xF2C94C)
+                                } else {
+                                    rgb(p.text_primary)
+                                })
+                                .child(label),
+                        )
+                        .when(is_active, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(0xF2C94C))
+                                    .child("✓"),
+                            )
+                        })
+                })),
+        )
 }
 
 #[cfg(test)]

@@ -17,6 +17,9 @@ use crate::model::{
     TrackColor, TrackId, TrackKind, TrackRouting,
 };
 use crate::plugin::{PluginDescriptor, PluginFormat};
+use crate::warp::{
+    WarpSettings, default_clip_gain, sanitize_clip_gain, sanitize_transpose_semitones,
+};
 
 /// Current `.daw` project file schema version.
 pub const PROJECT_FORMAT_VERSION: u32 = 1;
@@ -94,7 +97,15 @@ pub enum SavedClipKind {
         file_name: String,
         source_path: Option<PathBuf>,
         offset_secs: f64,
+        #[serde(default)]
+        offset_beats: f64,
         sample_rate: u32,
+        #[serde(default = "default_clip_gain")]
+        gain: f32,
+        #[serde(default)]
+        transpose_semitones: f32,
+        #[serde(default, skip_serializing_if = "WarpSettings::is_default")]
+        warp: WarpSettings,
     },
     Midi(MidiClip),
 }
@@ -356,7 +367,11 @@ impl SavedClip {
                 file_name: audio.file_name.clone(),
                 source_path: audio.source_path.clone(),
                 offset_secs: audio.offset_secs,
-                sample_rate: audio.buffer.sample_rate,
+                offset_beats: audio.offset_beats,
+                sample_rate: audio.source.sample_rate,
+                gain: audio.effective_gain(),
+                transpose_semitones: audio.transpose_semitones,
+                warp: audio.warp.clone(),
             },
             ClipKind::Midi(midi) => SavedClipKind::Midi(midi.clone()),
         };
@@ -387,9 +402,13 @@ impl SavedClip {
                 file_name,
                 source_path,
                 offset_secs,
+                offset_beats,
                 sample_rate,
+                gain,
+                transpose_semitones,
+                mut warp,
             } => {
-                let buffer = match &source_path {
+                let source = match &source_path {
                     Some(path) => {
                         if let Some(cached) = audio_cache.get(path) {
                             Arc::clone(cached)
@@ -423,11 +442,17 @@ impl SavedClip {
                         ))
                     }
                 };
+                warp.sanitize(source.duration_secs());
                 ClipKind::Audio(AudioClip {
-                    buffer,
+                    buffer: Arc::clone(&source),
+                    source,
                     file_name,
                     source_path,
                     offset_secs,
+                    offset_beats,
+                    gain: sanitize_clip_gain(gain),
+                    transpose_semitones: sanitize_transpose_semitones(transpose_semitones),
+                    warp,
                 })
             }
         };
@@ -568,12 +593,11 @@ mod tests {
                 "Loop",
                 0.0,
                 8.0,
-                ClipKind::Audio(AudioClip {
-                    buffer: buf,
-                    file_name: "shared_loop.wav".into(),
-                    source_path: Some(path.clone()),
-                    offset_secs: 0.0,
-                }),
+                ClipKind::Audio(AudioClip::new(
+                    buf,
+                    "shared_loop.wav".into(),
+                    Some(path.clone()),
+                )),
             )
             .unwrap();
         let (left_id, right_id) = p.split_clip(audio_tid, cid, 4.0).unwrap();
@@ -637,5 +661,64 @@ mod tests {
             (legacy_loaded.project.loop_length_beats - Project::DEFAULT_LOOP_LENGTH_BEATS).abs()
                 < 1e-9
         );
+    }
+
+    #[test]
+    fn project_file_roundtrips_audio_warp_pitch_and_gain() {
+        use crate::warp::{WarpMarker, WarpMode, WarpSettings};
+
+        let mut p = Project::new_default(48_000);
+        let audio_tid = p.tracks[1].id;
+        let path = PathBuf::from("/tmp/warped_loop.wav");
+        let buf = Arc::new(AudioBuffer::from_stereo(
+            48_000,
+            vec![0.4; 48_000 * 4],
+            vec![0.4; 48_000 * 4],
+        ));
+        let mut clip = AudioClip::new(buf, "warped_loop.wav".into(), Some(path.clone()));
+        clip.gain = 0.5;
+        clip.transpose_semitones = -3.5;
+        clip.offset_beats = 2.0;
+        clip.warp = WarpSettings {
+            enabled: true,
+            seg_bpm: 128.0,
+            mode: WarpMode::ComplexPro {
+                formants: 0.75,
+                envelope: 96.0,
+            },
+            markers: vec![WarpMarker::new(0.0, 0.0), WarpMarker::new(2.0, 4.0)],
+        };
+        let cid = p
+            .add_clip(audio_tid, "Warped", 0.0, 8.0, ClipKind::Audio(clip))
+            .unwrap();
+
+        let pf = ProjectFile::from_project(&p, &HashMap::new());
+        let json = serde_json::to_string(&pf).expect("serialize");
+        let parsed: ProjectFile = serde_json::from_str(&json).expect("deserialize");
+        let loaded = parsed.into_project(|_| {
+            Ok(AudioBuffer::from_stereo(
+                48_000,
+                vec![0.4; 48_000 * 4],
+                vec![0.4; 48_000 * 4],
+            ))
+        });
+
+        let c = loaded.project.clip(audio_tid, cid).unwrap();
+        let ClipKind::Audio(a) = &c.kind else {
+            panic!("expected audio clip");
+        };
+        assert!(a.warp.enabled);
+        assert!((a.warp.seg_bpm - 128.0).abs() < 1e-6);
+        assert_eq!(a.warp.markers.len(), 2);
+        assert_eq!(
+            a.warp.mode,
+            WarpMode::ComplexPro {
+                formants: 0.75,
+                envelope: 96.0,
+            }
+        );
+        assert!((a.gain - 0.5).abs() < 1e-5);
+        assert!((a.transpose_semitones - (-3.5)).abs() < 1e-4);
+        assert!((a.offset_beats - 2.0).abs() < 1e-6);
     }
 }

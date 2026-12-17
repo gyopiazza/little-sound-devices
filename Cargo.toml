@@ -42,6 +42,8 @@ image = { version = "0.25", default-features = false }
 smallvec = "1"
 rfd = "0.15"
 rtrb = "0.4"
+rubato = "0.16"
+signalsmith-stretch = "0.1"
 symphonia = { version = "0.5", default-features = false, features = [
     "aac",
     "aiff",

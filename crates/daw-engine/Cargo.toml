@@ -18,6 +18,8 @@ daw-core.workspace = true
 midir.workspace = true
 parking_lot.workspace = true
 rtrb.workspace = true
+rubato.workspace = true
+signalsmith-stretch.workspace = true
 symphonia.workspace = true
 triple_buffer.workspace = true
 

@@ -179,6 +179,7 @@ pub enum PaintClipKind {
     Audio {
         buffer: Arc<AudioBuffer>,
         offset_secs: f64,
+        warped_offset_beats: Option<f64>,
     },
     Midi {
         notes: SharedNotes,
@@ -212,7 +213,16 @@ pub fn collect_visible_paint_clips(
         let kind = match &clip.kind {
             ClipKind::Audio(audio) => PaintClipKind::Audio {
                 buffer: Arc::clone(&audio.buffer),
-                offset_secs: audio.offset_secs,
+                offset_secs: if audio.warp.enabled {
+                    0.0
+                } else {
+                    audio.playback_offset_secs(120.0)
+                },
+                warped_offset_beats: if audio.warp.enabled {
+                    Some((audio.offset_beats - audio.warp.start_beat(audio.source.duration_secs())).max(0.0))
+                } else {
+                    None
+                },
             },
             ClipKind::Midi(midi) => PaintClipKind::Midi {
                 notes: midi.notes.clone(),
@@ -357,8 +367,13 @@ pub fn paint_track_clips_in_canvas(
                 PaintClipKind::Audio {
                     buffer,
                     offset_secs,
+                    warped_offset_beats,
                 } => {
                     let px_per_sec = (px_per_beat as f64) * bpm.max(1.0) / 60.0;
+                    let eff_offset_secs = match warped_offset_beats {
+                        Some(rel_b) => rel_b * 60.0 / bpm.max(1.0),
+                        None => *offset_secs,
+                    };
                     for tile_idx in first_tile..last_tile {
                         let tile_left = (tile_idx as f32) * loop_w;
                         let tile_right = (tile_left + loop_w).min(vis_x1);
@@ -374,7 +389,7 @@ pub fn paint_track_clips_in_canvas(
                             body_h,
                             seg_x0,
                             seg_x1,
-                            *offset_secs,
+                            eff_offset_secs,
                             px_per_sec,
                             wave_color,
                             window,
@@ -1955,11 +1970,14 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                             start_beat,
                                         },
                                     );
+                                    let bpm = this.project.bpm.max(1.0);
                                     let orig_offset = this
                                         .project
                                         .clip(track_id, clip_id)
                                         .and_then(|c| match &c.kind {
-                                            ClipKind::Audio(a) => Some(a.offset_secs),
+                                            ClipKind::Audio(a) => {
+                                                Some(a.playback_offset_secs(bpm))
+                                            }
                                             ClipKind::Midi(m) => Some(m.offset_beats),
                                         })
                                         .unwrap_or(0.0);

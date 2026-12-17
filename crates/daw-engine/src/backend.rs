@@ -54,6 +54,7 @@ impl CpalBackend {
         let requested_buf = audio_cfg.buffer_size.map(BufferSize::Fixed).unwrap_or(BufferSize::Default);
 
         let ch_usize = channels as usize;
+        let silent_output = std::env::var("DAW_SILENT_OUTPUT").is_ok_and(|v| v == "1");
         let config = StreamConfig {
             channels,
             sample_rate,
@@ -64,6 +65,9 @@ impl CpalBackend {
                 config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     render_callback(data, ch_usize);
+                    if silent_output {
+                        data.fill(0.0);
+                    }
                 },
                 |err| {
                     eprintln!("[daw-engine] audio stream error: {err}");
@@ -475,11 +479,15 @@ impl AudioBackend for CpalBackend {
         };
 
         let ch_usize = channels as usize;
+        let silent_output = std::env::var("DAW_SILENT_OUTPUT").is_ok_and(|v| v == "1");
         let stream = device
             .build_output_stream(
                 config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     render_callback(data, ch_usize);
+                    if silent_output {
+                        data.fill(0.0);
+                    }
                 },
                 |err| {
                     eprintln!("[daw-engine] audio stream error: {err}");

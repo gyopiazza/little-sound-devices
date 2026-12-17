@@ -2616,7 +2616,13 @@ fn mix_audio_clips(
             continue;
         }
 
-        let offset_secs = audio.offset_secs.max(0.0);
+        let gain = audio.effective_gain();
+        if gain <= 1e-6 {
+            continue;
+        }
+        let unity_gain = (gain - 1.0).abs() < 1e-6;
+
+        let offset_secs = audio.playback_offset_secs(bpm);
         let offset_engine_f64 = offset_secs * sr_f64;
         let offset_engine_round = offset_engine_f64.round();
         let exact_one_to_one = buf.sample_rate == engine_sr
@@ -2656,11 +2662,20 @@ fn mix_audio_clips(
                 wrote_any = true;
                 let src_l = &buf.left[src_idx..src_idx + span];
                 let src_r = &buf.right[src_idx..src_idx + span];
-                for (d, &s) in out_l[f..f + span].iter_mut().zip(src_l) {
-                    *d += s;
-                }
-                for (d, &s) in out_r[f..f + span].iter_mut().zip(src_r) {
-                    *d += s;
+                if unity_gain {
+                    for (d, &s) in out_l[f..f + span].iter_mut().zip(src_l) {
+                        *d += s;
+                    }
+                    for (d, &s) in out_r[f..f + span].iter_mut().zip(src_r) {
+                        *d += s;
+                    }
+                } else {
+                    for (d, &s) in out_l[f..f + span].iter_mut().zip(src_l) {
+                        *d += s * gain;
+                    }
+                    for (d, &s) in out_r[f..f + span].iter_mut().zip(src_r) {
+                        *d += s * gain;
+                    }
                 }
                 f += span;
             }
@@ -2709,8 +2724,8 @@ fn mix_audio_clips(
                     }
                     let frac = (src_pos - idx0 as f64) as f32;
                     let idx1 = (idx0 + 1).min(last_idx);
-                    out_l[dst_idx] += buf_l[idx0] + (buf_l[idx1] - buf_l[idx0]) * frac;
-                    out_r[dst_idx] += buf_r[idx0] + (buf_r[idx1] - buf_r[idx0]) * frac;
+                    out_l[dst_idx] += (buf_l[idx0] + (buf_l[idx1] - buf_l[idx0]) * frac) * gain;
+                    out_r[dst_idx] += (buf_r[idx0] + (buf_r[idx1] - buf_r[idx0]) * frac) * gain;
                     src_pos += ratio;
                 }
                 f += span;
@@ -3115,16 +3130,15 @@ mod tests {
             length_beats: 64.0,
             loop_length_beats: 64.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: Arc::new(AudioBuffer::from_stereo(
+            kind: ClipKind::Audio(AudioClip::new(
+                Arc::new(AudioBuffer::from_stereo(
                     sr,
                     vec![level; frames],
                     vec![level; frames],
                 )),
-                file_name: "dc.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+                "dc.wav".into(),
+                None,
+            )),
         }
     }
 
@@ -3383,12 +3397,7 @@ mod tests {
             length_beats: 4.0,
             loop_length_beats: 4.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: audio_buf,
-                file_name: "dc.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+            kind: ClipKind::Audio(AudioClip::new(audio_buf, "dc.wav".into(), None)),
         };
 
         let midi_clip = Clip {
@@ -3524,12 +3533,7 @@ mod tests {
             length_beats: 1.0,
             loop_length_beats: 1.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: buf,
-                file_name: "ramp.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+            kind: ClipKind::Audio(AudioClip::new(buf, "ramp.wav".into(), None)),
         };
 
         cmd_tx
@@ -3567,12 +3571,7 @@ mod tests {
             length_beats: 0.5,
             loop_length_beats: 0.25,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: audio_buf,
-                file_name: "loop.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+            kind: ClipKind::Audio(AudioClip::new(audio_buf, "loop.wav".into(), None)),
         };
 
         let midi_clip = Clip {
@@ -3690,12 +3689,7 @@ mod tests {
             length_beats: 4.0,
             loop_length_beats: 4.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: audio_buf,
-                file_name: "dc.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+            kind: ClipKind::Audio(AudioClip::new(audio_buf, "dc.wav".into(), None)),
         };
 
         let ret_id = TrackId(20);
@@ -3940,12 +3934,7 @@ mod tests {
             length_beats: 4.0,
             loop_length_beats: 4.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: clip_buf,
-                file_name: "take.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+            kind: ClipKind::Audio(AudioClip::new(clip_buf, "take.wav".into(), None)),
         });
 
         cmd_tx
@@ -4217,16 +4206,15 @@ mod tests {
             length_beats: 4.0,
             loop_length_beats: 4.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: Arc::new(AudioBuffer::from_stereo(
+            kind: ClipKind::Audio(AudioClip::new(
+                Arc::new(AudioBuffer::from_stereo(
                     sr,
                     vec![val; 4096],
                     vec![val; 4096],
                 )),
-                file_name: "tone.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+                "tone.wav".into(),
+                None,
+            )),
         };
 
         // Chain A: T1 -> T2 -> T3 (soloed)
@@ -4325,16 +4313,15 @@ mod tests {
             length_beats: 4.0,
             loop_length_beats: 4.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: Arc::new(AudioBuffer::from_stereo(
+            kind: ClipKind::Audio(AudioClip::new(
+                Arc::new(AudioBuffer::from_stereo(
                     sr,
                     vec![0.2; 4096],
                     vec![0.2; 4096],
                 )),
-                file_name: "dry.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+                "dry.wav".into(),
+                None,
+            )),
         });
 
         let mut dst_pre = simple_track(TrackId(20), TrackKind::Audio);
@@ -4413,12 +4400,11 @@ mod tests {
             length_beats: 4.0,
             loop_length_beats: 4.0,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: Arc::new(AudioBuffer::from_stereo(sr, vec![0.4; 256], vec![0.4; 256])),
-                file_name: "rep.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+            kind: ClipKind::Audio(AudioClip::new(
+                Arc::new(AudioBuffer::from_stereo(sr, vec![0.4; 256], vec![0.4; 256])),
+                "rep.wav".into(),
+                None,
+            )),
         }];
         cmd_tx
             .push(EngineCommand::SyncTrackClips {
@@ -4449,11 +4435,10 @@ mod tests {
             length_beats: 0.1,
             loop_length_beats: 0.01, // 240 samples @ 48kHz 120 BPM
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: Arc::clone(&buf_1_to_1),
-                file_name: "loop.wav".into(),
-                source_path: None,
-                offset_secs,
+            kind: ClipKind::Audio({
+                let mut c = AudioClip::new(Arc::clone(&buf_1_to_1), "loop.wav".into(), None);
+                c.offset_secs = offset_secs;
+                c
             }),
         };
         let mut out_l = vec![0.0f32; 512];
@@ -4488,15 +4473,18 @@ mod tests {
             length_beats: 0.1,
             loop_length_beats: 0.01,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: Arc::new(AudioBuffer::from_stereo(
-                    44_100,
-                    (0..1000).map(|i| i as f32 * 0.001).collect(),
-                    (0..1000).map(|i| i as f32 * 0.001).collect(),
-                )),
-                file_name: "resamp.wav".into(),
-                source_path: None,
-                offset_secs: 0.0025,
+            kind: ClipKind::Audio({
+                let mut c = AudioClip::new(
+                    Arc::new(AudioBuffer::from_stereo(
+                        44_100,
+                        (0..1000).map(|i| i as f32 * 0.001).collect(),
+                        (0..1000).map(|i| i as f32 * 0.001).collect(),
+                    )),
+                    "resamp.wav".into(),
+                    None,
+                );
+                c.offset_secs = 0.0025;
+                c
             }),
         };
         out_l.fill(0.0);
@@ -4599,12 +4587,11 @@ mod tests {
             length_beats: 0.01, // 240 samples @ 48kHz 120 BPM
             loop_length_beats: 0.01,
             color: TrackColor::PALETTE[0],
-            kind: ClipKind::Audio(AudioClip {
-                buffer: Arc::new(AudioBuffer::from_stereo(sr, vec![0.8; 256], vec![0.8; 256])),
-                file_name: "hit.wav".into(),
-                source_path: None,
-                offset_secs: 0.0,
-            }),
+            kind: ClipKind::Audio(AudioClip::new(
+                Arc::new(AudioBuffer::from_stereo(sr, vec![0.8; 256], vec![0.8; 256])),
+                "hit.wav".into(),
+                None,
+            )),
         });
         let midi_silent = simple_track(TrackId(2), TrackKind::Midi);
         cmd_tx
@@ -4790,12 +4777,7 @@ mod tests {
                 length_beats: 1.0,
                 loop_length_beats: 1.0,
                 color: TrackColor::PALETTE[0],
-                kind: ClipKind::Audio(AudioClip {
-                    buffer: buf,
-                    file_name: "ramp.wav".into(),
-                    source_path: None,
-                    offset_secs: 0.0,
-                }),
+                kind: ClipKind::Audio(AudioClip::new(buf, "ramp.wav".into(), None)),
             }],
             sends: Vec::new(),
             automation: Vec::new(),
@@ -4878,12 +4860,7 @@ mod tests {
                 length_beats: 2.0,
                 loop_length_beats: 2.0,
                 color: TrackColor::PALETTE[0],
-                kind: ClipKind::Audio(AudioClip {
-                    buffer: buf,
-                    file_name: "const.wav".into(),
-                    source_path: None,
-                    offset_secs: 0.0,
-                }),
+                kind: ClipKind::Audio(AudioClip::new(buf, "const.wav".into(), None)),
             }],
             sends: Vec::new(),
             automation: Vec::new(),
