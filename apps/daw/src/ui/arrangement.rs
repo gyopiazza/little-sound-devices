@@ -579,24 +579,48 @@ pub fn build_arrangement_rows(project: &Project, view_h: f32) -> (Vec<ArrRowSpec
 }
 
 /// Locate `(top, main_height, total_height_with_lanes)` for any User, Return, or Master track.
+/// Zero heap allocations (mirrors `build_arrangement_rows` geometry on the stack).
 pub fn arrangement_track_y_range(
     project: &Project,
     track_id: TrackId,
     view_h: f32,
 ) -> Option<(f32, f32, f32)> {
-    let (rows, _, _) = build_arrangement_rows(project, view_h);
-    for spec in rows {
-        let track = match spec.kind {
-            ArrRowKind::Track(idx) => project.tracks.get(idx),
-            ArrRowKind::Return(idx) => project.returns.get(idx),
-            ArrRowKind::Master => Some(&project.master),
-            ArrRowKind::ReturnGap | ArrRowKind::ReturnDivider | ArrRowKind::Automation { .. } => None,
-        };
-        if let Some(track) = track
-            && track.id == track_id
-        {
-            return Some((spec.top, spec.height, track_total_height(track)));
+    let mut y = 0.0f32;
+    for track in &project.tracks {
+        let mh = track_main_height(track);
+        let th = track_total_height(track);
+        if track.id == track_id {
+            return Some((y, mh, th));
         }
+        y += th;
+    }
+
+    let natural_content_h = arrangement_natural_content_height(project);
+    let gap_h = if view_h > 1.0 {
+        (view_h - natural_content_h).max(0.0)
+    } else {
+        0.0
+    };
+    if gap_h > 0.5 {
+        y += gap_h;
+    }
+    y += RETURN_DIVIDER_H;
+
+    for ret in &project.returns {
+        let mh = track_main_height(ret);
+        let th = track_total_height(ret);
+        if ret.id == track_id {
+            return Some((y, mh, th));
+        }
+        y += th;
+    }
+
+    if project.master.id == track_id {
+        return Some((
+            y,
+            track_main_height(&project.master),
+            track_total_height(&project.master),
+        ));
     }
     None
 }
@@ -1274,13 +1298,7 @@ fn render_loop_region_row<H: PluginHost + Send + Sync + 'static>(
     let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
     let visible_bars = ((view_w + 160.0) / px_per_bar).ceil() as usize + bar_step;
     let end_bar = first_bar + visible_bars;
-    let mut bar_ticks: Vec<f32> = Vec::new();
-    let mut bar = first_bar;
-    while bar <= end_bar {
-        let beat = (bar * beats_per_bar as usize) as f32;
-        bar_ticks.push(beat * px_per_beat - scroll_x);
-        bar += bar_step;
-    }
+    let bpb_usize = beats_per_bar as usize;
 
     let brace_left = loop_x0.max(0.0);
     let brace_right = loop_x1.min(view_w + 40.0);
@@ -1329,7 +1347,9 @@ fn render_loop_region_row<H: PluginHost + Send + Sync + 'static>(
                             }
                             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                                 let tick_color = rgb(0x252830);
-                                for &tx in &bar_ticks {
+                                let mut bar = first_bar;
+                                while bar <= end_bar {
+                                    let tx = ((bar * bpb_usize) as f32) * px_per_beat - scroll_x;
                                     if tx > bw + 4.0 {
                                         break;
                                     }
@@ -1342,6 +1362,7 @@ fn render_loop_region_row<H: PluginHost + Send + Sync + 'static>(
                                             tick_color,
                                         ));
                                     }
+                                    bar += bar_step;
                                 }
 
                                 let vis_l = loop_x0.clamp(0.0, bw);

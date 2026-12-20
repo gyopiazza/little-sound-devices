@@ -171,16 +171,21 @@ struct ImageTileKey {
 /// Replaces up to 256 per-column GPUI `Quad`s with a single `PolychromeSprite` per
 /// tile, slashing scene primitive counts by ~256× on large/4K displays while sharing
 /// one atlas entry across all looped repeats and duplicated clips.
+struct WaveformImageEntry {
+    img: Arc<RenderImage>,
+    last_used: u64,
+}
+
 struct WaveformImageCache {
-    map: HashMap<ImageTileKey, Arc<RenderImage>>,
-    order: VecDeque<ImageTileKey>,
+    map: HashMap<ImageTileKey, WaveformImageEntry>,
+    clock: u64,
 }
 
 impl WaveformImageCache {
     fn new() -> Self {
         Self {
             map: HashMap::with_capacity(128),
-            order: VecDeque::with_capacity(MAX_IMAGE_TILES),
+            clock: 0,
         }
     }
 
@@ -189,17 +194,14 @@ impl WaveformImageCache {
         &mut self,
         buffer: &AudioBuffer,
         px_per_sec: f64,
+        px_per_sec_q: u64,
         tile_idx: u32,
         logical_h: f32,
-        scale_factor: f32,
-        color: Hsla,
-        evicted: &mut Vec<Arc<RenderImage>>,
+        tex_h: u16,
+        scale_q: u16,
+        color_bgra: [u8; 4],
+        evicted: &mut smallvec::SmallVec<[Arc<RenderImage>; 8]>,
     ) -> Arc<RenderImage> {
-        let px_per_sec_q = (px_per_sec * 100.0).round().max(1.0) as u64;
-        let tex_h = (logical_h * scale_factor).round().clamp(4.0, 512.0) as u16;
-        let scale_y = (tex_h as f32) / logical_h.max(1.0);
-        let scale_q = (scale_y * 100.0).round().clamp(1.0, 65535.0) as u16;
-        let color_bgra = hsla_to_bgra8(color);
         let key = ImageTileKey {
             buffer_id: buffer.id,
             px_per_sec_q,
@@ -208,8 +210,11 @@ impl WaveformImageCache {
             scale_q,
             color_bgra,
         };
-        if let Some(img) = self.map.get(&key) {
-            return Arc::clone(img);
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.last_used = now;
+            return Arc::clone(&entry.img);
         }
 
         let peaks = WAVEFORM_TILE_CACHE.with(|cache| {
@@ -227,18 +232,29 @@ impl WaveformImageCache {
             color_bgra,
         );
 
+        // Incremental LRU eviction (8 coldest tiles instead of 128 at once) to avoid frame spikes.
         if self.map.len() >= MAX_IMAGE_TILES {
-            let evict_count = MAX_IMAGE_TILES / 4;
-            for _ in 0..evict_count {
-                if let Some(old_key) = self.order.pop_front() {
-                    if let Some(old_img) = self.map.remove(&old_key) {
-                        evicted.push(old_img);
-                    }
+            for _ in 0..8 {
+                let oldest_key = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| *k);
+                let Some(old_key) = oldest_key else {
+                    break;
+                };
+                if let Some(old_entry) = self.map.remove(&old_key) {
+                    evicted.push(old_entry.img);
                 }
             }
         }
-        self.order.push_back(key);
-        self.map.insert(key, Arc::clone(&img));
+        self.map.insert(
+            key,
+            WaveformImageEntry {
+                img: Arc::clone(&img),
+                last_used: now,
+            },
+        );
         img
     }
 }
@@ -434,43 +450,53 @@ fn paint_waveform_tiled_envelope(
         return;
     }
 
-    let mut evicted: Vec<Arc<RenderImage>> = Vec::new();
-    for tile_idx in first_tile..=last_tile {
-        let tile_base_col = tile_idx * TILE_COLS;
-        let tile_x0 = (tile_base_col as f64 - buf_x_at_zero) as f32;
-        let tile_w = TILE_COLS as f32;
-        let vis_x0 = tile_x0.max(draw_x0);
-        let vis_x1 = (tile_x0 + tile_w).min(clamped_draw_x1);
-        if vis_x1 - vis_x0 <= 0.1 {
-            continue;
-        }
+    let px_per_sec_q = (px_per_sec * 100.0).round().max(1.0) as u64;
+    let tex_h = (h * scale_factor).round().clamp(4.0, 512.0) as u16;
+    let scale_y = (tex_h as f32) / h.max(1.0);
+    let scale_q = (scale_y * 100.0).round().clamp(1.0, 65535.0) as u16;
+    let color_bgra = hsla_to_bgra8(color);
 
-        let img = WAVEFORM_IMAGE_CACHE.with(|cache| {
-            cache.borrow_mut().get_or_build(
+    let mut evicted: smallvec::SmallVec<[Arc<RenderImage>; 8]> = smallvec::SmallVec::new();
+    WAVEFORM_IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for tile_idx in first_tile..=last_tile {
+            let tile_base_col = tile_idx * TILE_COLS;
+            let tile_x0 = (tile_base_col as f64 - buf_x_at_zero) as f32;
+            let tile_w = TILE_COLS as f32;
+            let vis_x0 = tile_x0.max(draw_x0);
+            let vis_x1 = (tile_x0 + tile_w).min(clamped_draw_x1);
+            if vis_x1 - vis_x0 <= 0.1 {
+                continue;
+            }
+
+            let img = cache.get_or_build(
                 buffer,
                 px_per_sec,
+                px_per_sec_q,
                 tile_idx as u32,
                 h,
-                scale_factor,
-                color,
+                tex_h,
+                scale_q,
+                color_bgra,
                 &mut evicted,
-            )
-        });
+            );
 
-        let image_bounds = Bounds::new(point(px(ox + tile_x0), px(oy)), size(px(tile_w), px(h)));
-        let clip_bounds = Bounds::new(
-            point(px(ox + vis_x0), px(oy)),
-            size(px(vis_x1 - vis_x0), px(h)),
-        );
-        let _ = window.paint_image(
-            clip_bounds,
-            image_bounds,
-            Corners::default(),
-            img,
-            0,
-            false,
-        );
-    }
+            let image_bounds =
+                Bounds::new(point(px(ox + tile_x0), px(oy)), size(px(tile_w), px(h)));
+            let clip_bounds = Bounds::new(
+                point(px(ox + vis_x0), px(oy)),
+                size(px(vis_x1 - vis_x0), px(h)),
+            );
+            let _ = window.paint_image(
+                clip_bounds,
+                image_bounds,
+                Corners::default(),
+                img,
+                0,
+                false,
+            );
+        }
+    });
 
     for old_img in evicted {
         let _ = window.drop_image(old_img);
@@ -502,62 +528,70 @@ fn paint_waveform_vector_envelope(
         return;
     }
 
-    let mut cols: Vec<(f32, f32, f32)> = Vec::with_capacity(capacity);
-    let min_half_stroke = 0.7f32;
+    ENVELOPE_SCRATCH.with(|scratch| {
+        let mut cols = scratch.borrow_mut();
+        cols.clear();
+        let min_half_stroke = 0.7f32;
+        let inv_px_per_sec = 1.0 / px_per_sec;
 
-    for xi in x_start..x_end {
-        let x0 = (xi as f32).max(draw_x0);
-        let x1 = ((xi + 1) as f32).min(draw_x1);
-        if x1 - x0 <= 0.01 {
-            continue;
+        for xi in x_start..x_end {
+            let x0 = (xi as f32).max(draw_x0);
+            let x1 = ((xi + 1) as f32).min(draw_x1);
+            if x1 - x0 <= 0.01 {
+                continue;
+            }
+            let t0 = start_secs + (x0 as f64) * inv_px_per_sec;
+            let t1 = start_secs + (x1 as f64) * inv_px_per_sec;
+            if t1 <= 0.0 || t0 >= buf_dur {
+                continue;
+            }
+            let f0 = (t0.max(0.0) * sr).floor() as usize;
+            if f0 >= total_frames {
+                continue;
+            }
+            let f1 = ((t1.min(buf_dur) * sr).ceil() as usize).clamp(f0 + 1, total_frames);
+            let (min_v, max_v) = buffer.query_min_max(f0, f1);
+            let mut top_y = mid_y - max_v.clamp(-1.0, 1.0) * half_h;
+            let mut bot_y = mid_y - min_v.clamp(-1.0, 1.0) * half_h;
+            if bot_y - top_y < min_half_stroke * 2.0 {
+                let cy = 0.5 * (top_y + bot_y);
+                top_y = cy - min_half_stroke;
+                bot_y = cy + min_half_stroke;
+            }
+            cols.push((ox + 0.5 * (x0 + x1), top_y, bot_y));
         }
-        let t0 = start_secs + (x0 as f64) / px_per_sec;
-        let t1 = start_secs + (x1 as f64) / px_per_sec;
-        if t1 <= 0.0 || t0 >= buf_dur {
-            continue;
-        }
-        let f0 = (t0.max(0.0) * sr).floor() as usize;
-        if f0 >= total_frames {
-            continue;
-        }
-        let f1 = ((t1.min(buf_dur) * sr).ceil() as usize).clamp(f0 + 1, total_frames);
-        let (min_v, max_v) = buffer.query_min_max(f0, f1);
-        let mut top_y = mid_y - max_v.clamp(-1.0, 1.0) * half_h;
-        let mut bot_y = mid_y - min_v.clamp(-1.0, 1.0) * half_h;
-        if bot_y - top_y < min_half_stroke * 2.0 {
-            let cy = 0.5 * (top_y + bot_y);
-            top_y = cy - min_half_stroke;
-            bot_y = cy + min_half_stroke;
-        }
-        cols.push((ox + 0.5 * (x0 + x1), top_y, bot_y));
-    }
 
-    if cols.len() < 2 {
-        if let Some(&(cx, top_y, bot_y)) = cols.first() {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(cx - 0.5), px(top_y)),
-                    size(px(1.0), px(bot_y - top_y)),
-                ),
-                color,
-            ));
+        if cols.len() < 2 {
+            if let Some(&(cx, top_y, bot_y)) = cols.first() {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(cx - 0.5), px(top_y)),
+                        size(px(1.0), px(bot_y - top_y)),
+                    ),
+                    color,
+                ));
+            }
+            return;
         }
-        return;
-    }
 
-    let mut builder = PathBuilder::fill();
-    builder.move_to(point(px(cols[0].0), px(cols[0].1)));
-    for &(x, top_y, _) in &cols[1..] {
-        builder.line_to(point(px(x), px(top_y)));
-    }
-    for &(x, _, bot_y) in cols.iter().rev() {
-        builder.line_to(point(px(x), px(bot_y)));
-    }
-    builder.close();
+        let mut builder = PathBuilder::fill();
+        builder.move_to(point(px(cols[0].0), px(cols[0].1)));
+        for &(x, top_y, _) in &cols[1..] {
+            builder.line_to(point(px(x), px(top_y)));
+        }
+        for &(x, _, bot_y) in cols.iter().rev() {
+            builder.line_to(point(px(x), px(bot_y)));
+        }
+        builder.close();
 
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+    });
+}
+
+thread_local! {
+    static ENVELOPE_SCRATCH: RefCell<Vec<(f32, f32, f32)>> = RefCell::new(Vec::with_capacity(512));
 }
 
 #[inline]
@@ -609,12 +643,12 @@ fn paint_waveform_samples(
     builder.move_to(point(px(ox + x_start), px(y_start)));
 
     let px_per_sample = px_per_sec / sr;
+    let start_px = start_secs * px_per_sec;
     let draw_dots = px_per_sample >= 8.0;
 
     if first_int <= last_int {
         for frame in first_int..=last_int {
-            let t = (frame as f64) / sr;
-            let lx = ((t - start_secs) * px_per_sec) as f32;
+            let lx = ((frame as f64) * px_per_sample - start_px) as f32;
             let s = buffer.sample_mono(frame).clamp(-1.0, 1.0);
             let sy = mid_y - s * half_h;
             builder.line_to(point(px(ox + lx), px(sy)));
@@ -855,11 +889,12 @@ mod tests {
     fn image_tile_cache_rasterizes_bgra_and_evicts_cleanly() {
         let buf = AudioBuffer::from_stereo(48_000, vec![0.5; 48_000 * 2], vec![0.5; 48_000 * 2]);
         let mut cache = WaveformImageCache::new();
-        let mut evicted = Vec::new();
+        let mut evicted = smallvec::SmallVec::new();
         let color: Hsla = gpui_kit::rgb(0xE8A85A).into();
+        let color_bgra = hsla_to_bgra8(color);
 
-        let img1 = cache.get_or_build(&buf, 128.0, 0, 40.0, 2.0, color, &mut evicted);
-        let img2 = cache.get_or_build(&buf, 128.0, 0, 40.0, 2.0, color, &mut evicted);
+        let img1 = cache.get_or_build(&buf, 128.0, 12800, 0, 40.0, 80, 200, color_bgra, &mut evicted);
+        let img2 = cache.get_or_build(&buf, 128.0, 12800, 0, 40.0, 80, 200, color_bgra, &mut evicted);
         assert!(Arc::ptr_eq(&img1, &img2));
         assert!(evicted.is_empty());
 
@@ -877,7 +912,18 @@ mod tests {
 
         // Eviction returns dropped images so callers can release GPU atlas slots.
         for i in 0..(MAX_IMAGE_TILES + 16) {
-            let _ = cache.get_or_build(&buf, 60.0 + i as f64, 0, 40.0, 2.0, color, &mut evicted);
+            let pps = 60.0 + i as f64;
+            let _ = cache.get_or_build(
+                &buf,
+                pps,
+                (pps * 100.0).round() as u64,
+                0,
+                40.0,
+                80,
+                200,
+                color_bgra,
+                &mut evicted,
+            );
         }
         assert!(cache.map.len() <= MAX_IMAGE_TILES);
         assert!(!evicted.is_empty());

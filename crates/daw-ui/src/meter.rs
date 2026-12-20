@@ -74,16 +74,11 @@ impl RenderOnce for PeakMeter {
         let level = self.level;
         let overlay_active = self.overlay_active;
         let on_bounds = self.on_bounds;
-        let on_bounds_paint = on_bounds.clone();
 
         canvas(
-            move |bounds, _w, _cx| {
-                if let Some(ref cb) = on_bounds {
-                    cb(bounds);
-                }
-            },
+            |_bounds, _w, _cx| {},
             move |bounds, _, window, _cx| {
-                if let Some(ref cb) = on_bounds_paint {
+                if let Some(ref cb) = on_bounds {
                     cb(bounds);
                 }
                 let ox = f32::from(bounds.origin.x);

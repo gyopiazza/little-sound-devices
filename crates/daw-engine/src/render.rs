@@ -49,11 +49,7 @@ pub fn render_audio_clip(
         let pitch_factor = 2.0_f64.powf(transpose as f64 / 12.0);
         let ratio = (engine_sr as f64 / source.sample_rate.max(1) as f64) / pitch_factor;
         if (ratio - 1.0).abs() < 1e-6 && source.sample_rate == engine_sr {
-            return Some(AudioBuffer::from_stereo(
-                engine_sr,
-                source.left.to_vec(),
-                source.right.to_vec(),
-            ));
+            return Some(source.clone());
         }
         let (out_l, out_r) = resample_stereo(
             &source.left,
@@ -240,29 +236,62 @@ fn resample_stereo(
     };
 
     let delay = resampler.output_delay();
-    let mut out_l = Vec::with_capacity(target_len + delay + chunk);
-    let mut out_r = Vec::with_capacity(target_len + delay + chunk);
+    let mut out_l = Vec::with_capacity(target_len + chunk);
+    let mut out_r = Vec::with_capacity(target_len + chunk);
+    let mut skip_remaining = delay;
 
     let mut pos = 0usize;
     let mut in_buf_l = vec![0.0f32; chunk];
     let mut in_buf_r = vec![0.0f32; chunk];
+    let mut scratch_out = resampler.output_buffer_allocate(true);
     let mut chunks_done = 0usize;
 
-    while pos < in_len {
+    #[inline]
+    fn append_resampled(
+        l: &[f32],
+        r: &[f32],
+        skip_remaining: &mut usize,
+        out_l: &mut Vec<f32>,
+        out_r: &mut Vec<f32>,
+        target_len: usize,
+    ) {
+        if *skip_remaining >= l.len() {
+            *skip_remaining -= l.len();
+            return;
+        }
+        let s = *skip_remaining;
+        *skip_remaining = 0;
+        let rem = target_len.saturating_sub(out_l.len());
+        let take = (l.len() - s).min(rem);
+        if take > 0 {
+            out_l.extend_from_slice(&l[s..s + take]);
+            out_r.extend_from_slice(&r[s..s + take]);
+        }
+    }
+
+    while pos < in_len && out_l.len() < target_len {
         if chunks_done % 16 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
         }
         let take = (in_len - pos).min(chunk);
-        in_buf_l[..take].copy_from_slice(&in_l[pos..pos + take]);
-        in_buf_r[..take].copy_from_slice(&in_r[pos..pos + take]);
-        if take < chunk {
+        let waves: [&[f32]; 2] = if take == chunk {
+            [&in_l[pos..pos + chunk], &in_r[pos..pos + chunk]]
+        } else {
+            in_buf_l[..take].copy_from_slice(&in_l[pos..pos + take]);
+            in_buf_r[..take].copy_from_slice(&in_r[pos..pos + take]);
             in_buf_l[take..].fill(0.0);
             in_buf_r[take..].fill(0.0);
-        }
-        let waves = [&in_buf_l[..], &in_buf_r[..]];
-        if let Ok(res) = resampler.process(&waves, None) {
-            out_l.extend_from_slice(&res[0]);
-            out_r.extend_from_slice(&res[1]);
+            [&in_buf_l[..], &in_buf_r[..]]
+        };
+        if let Ok((_, out_n)) = resampler.process_into_buffer(&waves, &mut scratch_out, None) {
+            append_resampled(
+                &scratch_out[0][..out_n],
+                &scratch_out[1][..out_n],
+                &mut skip_remaining,
+                &mut out_l,
+                &mut out_r,
+                target_len,
+            );
         }
         pos += take;
         chunks_done += 1;
@@ -272,27 +301,29 @@ fn resample_stereo(
     in_buf_l.fill(0.0);
     in_buf_r.fill(0.0);
     let waves = [&in_buf_l[..], &in_buf_r[..]];
-    while out_l.len() < delay + target_len {
+    while out_l.len() < target_len {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let Ok(res) = resampler.process(&waves, None) else {
+        let Ok((_, out_n)) = resampler.process_into_buffer(&waves, &mut scratch_out, None) else {
             break;
         };
-        if res[0].is_empty() {
+        if out_n == 0 {
             break;
         }
-        out_l.extend_from_slice(&res[0]);
-        out_r.extend_from_slice(&res[1]);
+        append_resampled(
+            &scratch_out[0][..out_n],
+            &scratch_out[1][..out_n],
+            &mut skip_remaining,
+            &mut out_l,
+            &mut out_r,
+            target_len,
+        );
     }
 
-    let start = delay.min(out_l.len());
-    let end = (start + target_len).min(out_l.len());
-    let mut final_l = out_l[start..end].to_vec();
-    let mut final_r = out_r[start..end].to_vec();
-    final_l.resize(target_len, 0.0);
-    final_r.resize(target_len, 0.0);
-    Some((final_l, final_r))
+    out_l.resize(target_len, 0.0);
+    out_r.resize(target_len, 0.0);
+    Some((out_l, out_r))
 }
 
 /// Catmull-Rom cubic stereo resampler for tiny spans or fallback.
@@ -628,10 +659,40 @@ fn render_signalsmith(
     stretch.seek(&pre_roll, first_rate);
     pre_roll.clear();
 
-    // Collect full interleaved output (including `output_latency` leading delay), then trim.
-    let mut raw_interleaved = Vec::with_capacity((total_out_frames + out_lat + 1024) * 2);
+    // De-interleave directly into final planar output buffers while skipping `out_lat` frames,
+    // avoiding a second full-clip interleaved allocation.
+    let mut out_l = vec![0.0f32; total_out_frames];
+    let mut out_r = vec![0.0f32; total_out_frames];
+    let mut skip_remaining = out_lat;
+    let mut write_pos = 0usize;
     let mut in_chunk = Vec::<f32>::new();
     let mut out_chunk = Vec::<f32>::new();
+
+    #[inline]
+    fn drain_interleaved(
+        interleaved: &[f32],
+        skip_remaining: &mut usize,
+        write_pos: &mut usize,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        total_out_frames: usize,
+    ) {
+        let frames = interleaved.len() / 2;
+        if *skip_remaining >= frames {
+            *skip_remaining -= frames;
+            return;
+        }
+        let start_f = *skip_remaining;
+        *skip_remaining = 0;
+        let rem = total_out_frames.saturating_sub(*write_pos);
+        let take = (frames - start_f).min(rem);
+        for i in 0..take {
+            let idx = (start_f + i) * 2;
+            out_l[*write_pos + i] = interleaved[idx];
+            out_r[*write_pos + i] = interleaved[idx + 1];
+        }
+        *write_pos += take;
+    }
 
     for seg in segments {
         if cancel.load(Ordering::Relaxed) {
@@ -670,30 +731,33 @@ fn render_signalsmith(
 
             out_chunk.resize(out_step * 2, 0.0);
             stretch.process(&in_chunk, &mut out_chunk);
-            raw_interleaved.extend_from_slice(&out_chunk);
+            drain_interleaved(
+                &out_chunk,
+                &mut skip_remaining,
+                &mut write_pos,
+                &mut out_l,
+                &mut out_r,
+                total_out_frames,
+            );
 
             in_done += in_step;
             out_done += out_step;
         }
     }
 
-    // Flush remaining `output_latency` frames from the stretcher.
-    if out_lat > 0 {
-        let mut tail = vec![0.0f32; out_lat * 2];
-        stretch.flush(&mut tail);
-        raw_interleaved.extend_from_slice(&tail);
-    }
-
-    // De-interleave skipping the leading `out_lat` frames.
-    let total_raw_frames = raw_interleaved.len() / 2;
-    let start_frame = out_lat.min(total_raw_frames);
-    let mut out_l = vec![0.0f32; total_out_frames];
-    let mut out_r = vec![0.0f32; total_out_frames];
-    let avail = total_raw_frames.saturating_sub(start_frame).min(total_out_frames);
-    for i in 0..avail {
-        let idx = (start_frame + i) * 2;
-        out_l[i] = raw_interleaved[idx];
-        out_r[i] = raw_interleaved[idx + 1];
+    // Flush remaining `output_latency` frames from the stretcher, reusing `out_chunk`.
+    if out_lat > 0 && write_pos < total_out_frames {
+        out_chunk.resize(out_lat * 2, 0.0);
+        out_chunk.fill(0.0);
+        stretch.flush(&mut out_chunk);
+        drain_interleaved(
+            &out_chunk,
+            &mut skip_remaining,
+            &mut write_pos,
+            &mut out_l,
+            &mut out_r,
+            total_out_frames,
+        );
     }
 
     Some((out_l, out_r))

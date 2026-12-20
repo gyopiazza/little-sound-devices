@@ -1,7 +1,8 @@
 //! Global snapshot-based Undo/Redo history with focus targets so the UI can
 //! automatically switch views and scroll to the affected track, clip, note, or device.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::model::{ClipId, DeviceId, Project, TrackId};
 
@@ -37,20 +38,21 @@ pub enum FocusTarget {
     },
 }
 
-/// A single reversible edit captured as before/after `Project` snapshots.
+/// A single reversible edit captured as before/after `Arc<Project>` snapshots.
 ///
-/// Cloning `Project` is lightweight because `AudioBuffer` payloads are `Arc`-shared.
+/// Adjacent history entries share unchanged `Arc<Project>` and plugin state blobs,
+/// avoiding duplicated RAM across the undo stack.
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
     pub label: String,
-    pub before: Project,
-    pub after: Project,
+    pub before: Arc<Project>,
+    pub after: Arc<Project>,
     pub focus_before: FocusTarget,
     pub focus_after: FocusTarget,
     /// Optional serialized plugin state blobs keyed by `DeviceId` captured
     /// before/after an edit so undoing a device removal can restore its patch.
-    pub device_states_before: HashMap<DeviceId, Vec<u8>>,
-    pub device_states_after: HashMap<DeviceId, Vec<u8>>,
+    pub device_states_before: Arc<HashMap<DeviceId, Vec<u8>>>,
+    pub device_states_after: Arc<HashMap<DeviceId, Vec<u8>>>,
     /// Monotonic revision ID of the `before` state.
     pub rev_before: u64,
     /// Monotonic revision ID of the `after` state.
@@ -69,7 +71,7 @@ pub struct HistoryRestore {
 /// Global DAW undo/redo manager with clean/dirty revision tracking.
 #[derive(Debug, Clone)]
 pub struct UndoHistory {
-    undo_stack: Vec<HistoryEntry>,
+    undo_stack: VecDeque<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
     max_entries: usize,
     next_rev: u64,
@@ -90,7 +92,7 @@ impl UndoHistory {
 
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_entries: max_entries.max(1),
             next_rev: 1,
@@ -130,7 +132,7 @@ impl UndoHistory {
     }
 
     pub fn undo_label(&self) -> Option<&str> {
-        self.undo_stack.last().map(|e| e.label.as_str())
+        self.undo_stack.back().map(|e| e.label.as_str())
     }
 
     pub fn redo_label(&self) -> Option<&str> {
@@ -154,32 +156,32 @@ impl UndoHistory {
         self.current_rev = rev_after;
 
         self.redo_stack.clear();
-        self.undo_stack.push(HistoryEntry {
+        self.undo_stack.push_back(HistoryEntry {
             label: label.into(),
-            before,
-            after,
+            before: Arc::new(before),
+            after: Arc::new(after),
             focus_before,
             focus_after,
-            device_states_before,
-            device_states_after,
+            device_states_before: Arc::new(device_states_before),
+            device_states_after: Arc::new(device_states_after),
             rev_before,
             rev_after,
         });
 
         if self.undo_stack.len() > self.max_entries {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
     }
 
     /// Pop the most recent edit and return the project state + focus target to restore.
     pub fn undo(&mut self) -> Option<HistoryRestore> {
-        let entry = self.undo_stack.pop()?;
+        let entry = self.undo_stack.pop_back()?;
         self.current_rev = entry.rev_before;
         let restore = HistoryRestore {
             label: entry.label.clone(),
-            project: entry.before.clone(),
+            project: (*entry.before).clone(),
             focus: entry.focus_before.clone(),
-            device_states: entry.device_states_before.clone(),
+            device_states: (*entry.device_states_before).clone(),
         };
         self.redo_stack.push(entry);
         Some(restore)
@@ -191,11 +193,11 @@ impl UndoHistory {
         self.current_rev = entry.rev_after;
         let restore = HistoryRestore {
             label: entry.label.clone(),
-            project: entry.after.clone(),
+            project: (*entry.after).clone(),
             focus: entry.focus_after.clone(),
-            device_states: entry.device_states_after.clone(),
+            device_states: (*entry.device_states_after).clone(),
         };
-        self.undo_stack.push(entry);
+        self.undo_stack.push_back(entry);
         Some(restore)
     }
 }

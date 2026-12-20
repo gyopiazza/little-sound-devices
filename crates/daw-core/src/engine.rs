@@ -2,13 +2,140 @@
 
 use crate::audio::{AudioProcessor, MidiEventKind};
 use crate::automation::AutomationLane;
-use crate::model::{Clip, DeviceId, MonitorMode, SendLevel, TrackId, TrackKind, TrackRouting};
+use crate::model::{
+    AudioChannel, AudioInputSource, AudioOutputDest, Clip, DeviceId, MidiChannelFilter,
+    MidiInputSource, MidiOutputDest, MonitorMode, SendLevel, TrackId, TrackKind, TrackRouting,
+    TrackTapPoint,
+};
 
 /// Stereo peak meter level (linear amplitude `0.0..=2.0+`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeterLevel {
     pub left: f32,
     pub right: f32,
+}
+
+/// Real-time (`Copy`, zero-heap) mirror of [`AudioInputSource`].
+/// Device names are pre-resolved to `TrackRuntimeState::audio_in_slot` on the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtAudioInputSource {
+    NoInput,
+    #[default]
+    ExtIn,
+    Device,
+    Track(TrackId),
+}
+
+impl From<&AudioInputSource> for RtAudioInputSource {
+    #[inline]
+    fn from(src: &AudioInputSource) -> Self {
+        match src {
+            AudioInputSource::NoInput => Self::NoInput,
+            AudioInputSource::ExtIn => Self::ExtIn,
+            AudioInputSource::Device(_) => Self::Device,
+            AudioInputSource::Track(id) => Self::Track(*id),
+        }
+    }
+}
+
+/// Real-time (`Copy`, zero-heap) mirror of [`MidiInputSource`].
+/// Device names are pre-resolved to `TrackRuntimeState::midi_in_port` on the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtMidiInputSource {
+    NoInput,
+    #[default]
+    AllIns,
+    Device,
+    Track(TrackId),
+}
+
+impl From<&MidiInputSource> for RtMidiInputSource {
+    #[inline]
+    fn from(src: &MidiInputSource) -> Self {
+        match src {
+            MidiInputSource::NoInput => Self::NoInput,
+            MidiInputSource::AllIns => Self::AllIns,
+            MidiInputSource::Device(_) => Self::Device,
+            MidiInputSource::Track(id) => Self::Track(*id),
+        }
+    }
+}
+
+/// Real-time (`Copy`, zero-heap) mirror of [`MidiOutputDest`].
+/// Device names are pre-resolved to `TrackRuntimeState::midi_out_port` on the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtMidiOutputDest {
+    #[default]
+    NoOutput,
+    Device,
+    Track(TrackId),
+}
+
+impl From<&MidiOutputDest> for RtMidiOutputDest {
+    #[inline]
+    fn from(dst: &MidiOutputDest) -> Self {
+        match dst {
+            MidiOutputDest::NoOutput => Self::NoOutput,
+            MidiOutputDest::Device(_) => Self::Device,
+            MidiOutputDest::Track(id) => Self::Track(*id),
+        }
+    }
+}
+
+/// Real-time (`Copy`, zero-heap) mirror of [`TrackRouting`].
+/// Never owns heap `String`s, so replacing routing on the audio thread never calls `free()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtTrackRouting {
+    pub monitor: MonitorMode,
+    pub audio_in: RtAudioInputSource,
+    pub audio_in_channel: AudioChannel,
+    pub audio_in_tap: TrackTapPoint,
+    pub audio_out: AudioOutputDest,
+    pub audio_out_channel: AudioChannel,
+    pub midi_in: RtMidiInputSource,
+    pub midi_in_channel: MidiChannelFilter,
+    pub midi_out: RtMidiOutputDest,
+    pub midi_out_channel: u8,
+}
+
+impl From<&TrackRouting> for RtTrackRouting {
+    #[inline]
+    fn from(r: &TrackRouting) -> Self {
+        Self {
+            monitor: r.monitor,
+            audio_in: RtAudioInputSource::from(&r.audio_in),
+            audio_in_channel: r.audio_in_channel,
+            audio_in_tap: r.audio_in_tap,
+            audio_out: r.audio_out.clone(),
+            audio_out_channel: r.audio_out_channel,
+            midi_in: RtMidiInputSource::from(&r.midi_in),
+            midi_in_channel: r.midi_in_channel,
+            midi_out: RtMidiOutputDest::from(&r.midi_out),
+            midi_out_channel: r.midi_out_channel,
+        }
+    }
+}
+
+impl Default for RtTrackRouting {
+    fn default() -> Self {
+        Self::from(&TrackRouting::default())
+    }
+}
+
+impl RtTrackRouting {
+    #[inline]
+    pub fn default_for(kind: TrackKind) -> Self {
+        Self::from(&TrackRouting::default_for(kind))
+    }
+
+    #[inline]
+    pub fn has_input(&self, kind: TrackKind) -> bool {
+        match kind {
+            TrackKind::Audio => self.audio_in != RtAudioInputSource::NoInput,
+            TrackKind::Midi => self.midi_in != RtMidiInputSource::NoInput,
+            TrackKind::Return | TrackKind::Master => false,
+        }
+    }
 }
 
 /// Runtime state of a track sent from UI to audio thread when tracks are added/synced.
@@ -21,7 +148,7 @@ pub struct TrackRuntimeState {
     pub muted: bool,
     pub soloed: bool,
     pub armed: bool,
-    pub routing: TrackRouting,
+    pub routing: RtTrackRouting,
     /// Resolved 0-based hardware audio input slot index (for `AudioInputSource::ExtIn` / `Device`).
     pub audio_in_slot: Option<usize>,
     /// Resolved 0-based external MIDI input port index (for `MidiInputSource::Device`).
@@ -32,6 +159,15 @@ pub struct TrackRuntimeState {
     pub sends: Vec<SendLevel>,
     /// Active automation envelopes (lanes with at least one breakpoint).
     pub automation: Vec<AutomationLane>,
+}
+
+/// Boxed payload for [`EngineCommand::SyncTracks`] so the command enum stays compact
+/// and fits in L1 cache inside the lock-free `rtrb` ring buffer.
+#[derive(Debug, Clone)]
+pub struct SyncTracksPayload {
+    pub tracks: Vec<TrackRuntimeState>,
+    pub returns: Vec<TrackRuntimeState>,
+    pub master: TrackRuntimeState,
 }
 
 /// Fixed inline frame count per lock-free recorded audio chunk sent from RT -> UI thread.
@@ -75,11 +211,7 @@ pub enum EngineCommand {
     },
     /// Replace track/return/master layout & clips (built on UI thread, swapped on RT thread;
     /// old buffers are pushed back to the drop queue so the RT thread never deallocates).
-    SyncTracks {
-        tracks: Vec<TrackRuntimeState>,
-        returns: Vec<TrackRuntimeState>,
-        master: TrackRuntimeState,
-    },
+    SyncTracks(Box<SyncTracksPayload>),
     /// Replace only a single track's clips (preserving device chains, routing plan, and ramp state;
     /// old clip vector is pushed back to the drop queue so the RT thread never deallocates).
     SyncTrackClips {
@@ -112,7 +244,7 @@ pub enum EngineCommand {
     },
     SetTrackRouting {
         track_id: TrackId,
-        routing: TrackRouting,
+        routing: RtTrackRouting,
         audio_in_slot: Option<usize>,
         midi_in_port: Option<usize>,
         midi_out_port: Option<usize>,
@@ -157,11 +289,30 @@ pub enum EngineCommand {
 }
 
 /// Snapshot published lock-free via `triple_buffer` from Audio thread -> UI thread.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MeterSnapshot {
     pub track_meters: Vec<(TrackId, MeterLevel)>,
     pub return_meters: Vec<(TrackId, MeterLevel)>,
     pub master_meter: MeterLevel,
+}
+
+impl Clone for MeterSnapshot {
+    fn clone(&self) -> Self {
+        Self {
+            track_meters: self.track_meters.clone(),
+            return_meters: self.return_meters.clone(),
+            master_meter: self.master_meter,
+        }
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        self.track_meters.clear();
+        self.track_meters.extend_from_slice(&source.track_meters);
+        self.return_meters.clear();
+        self.return_meters.extend_from_slice(&source.return_meters);
+        self.master_meter = source.master_meter;
+    }
 }
 
 impl Default for MeterSnapshot {

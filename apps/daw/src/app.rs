@@ -3668,7 +3668,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             additive,
             has_dragged: false,
         });
-        cx.notify();
+        self.notify_arrangement(cx);
     }
 
     /// Apply a horizontal clip drag update using content-space delta (including any auto-scroll).
@@ -4131,7 +4131,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::SetBpm(clamped));
         }
-        self.schedule_all_audio_clip_renders(true);
+        let debounce = if self.pending_drag_undo.is_some() {
+            Duration::from_millis(150)
+        } else {
+            Duration::ZERO
+        };
+        self.schedule_all_audio_clip_renders_with_debounce(true, debounce);
         if let Some(before) = before {
             self.record_undo(
                 "Change BPM",
@@ -4276,7 +4281,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_x,
             },
         });
-        cx.notify();
+        self.notify_clip_detail(cx);
     }
 
     pub fn zoom_panel_selection(
@@ -4756,9 +4761,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let scroll_x = self.detail_view.scroll_x;
         let has_sel = !self.selected_note_indices.is_empty();
 
-        let origs = self.drag_orig_notes.clone();
         let mut changed = false;
-        for (idx, orig_note) in origs {
+        for &(idx, orig_note) in &self.drag_orig_notes {
             if has_sel && !self.selected_note_indices.contains(&idx) {
                 continue;
             }
@@ -6638,7 +6642,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_beat,
                 start_x,
             });
-            cx.notify();
+            self.notify_clip_detail(cx);
         } else {
             self.pending_drag_undo = None;
         }
@@ -7236,6 +7240,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     pub fn set_track_volume(&mut self, track_id: TrackId, volume: f32, cx: &mut Context<Self>) {
         let clamped = volume.clamp(0.0, MAX_VOLUME);
         if let Some(track) = self.project.track_mut(track_id) {
+            if (track.volume - clamped).abs() < 1e-6 {
+                return;
+            }
             track.volume = clamped;
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::SetVolume {
@@ -7271,6 +7278,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     pub fn set_track_pan(&mut self, track_id: TrackId, pan: f32, cx: &mut Context<Self>) {
         let clamped = pan.clamp(-1.0, 1.0);
         if let Some(track) = self.project.track_mut(track_id) {
+            if (track.pan - clamped).abs() < 1e-6 {
+                return;
+            }
             track.pan = clamped;
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::SetPan {
@@ -7507,7 +7517,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let midi_out_port = eng.resolve_midi_out_port(&routing.midi_out);
                 eng.send(EngineCommand::SetTrackRouting {
                     track_id,
-                    routing,
+                    routing: daw_core::RtTrackRouting::from(&routing),
                     audio_in_slot,
                     midi_in_port,
                     midi_out_port,
@@ -7591,7 +7601,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let clamped = amount.clamp(0.0, 1.0);
         if let Some(track) = self.project.track_mut(track_id) {
             if let Some(send) = track.sends.iter_mut().find(|s| s.return_id == return_id) {
+                if (send.amount - clamped).abs() < 1e-6 {
+                    return;
+                }
                 send.amount = clamped;
+            } else {
+                return;
             }
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::SetSend {
@@ -8407,7 +8422,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.update_overlay_layout_state();
         if let Some(ref ov) = *self.overlay.borrow() {
             ov.set_monitoring_active(self.has_any_monitoring_track());
-            ov.sync_layout(self.overlay_layout.borrow().clone());
+            ov.sync_layout(&self.overlay_layout.borrow());
             ov.wake();
         }
     }
@@ -8416,7 +8431,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.update_overlay_layout_state();
         if let Some(ref ov) = *self.overlay.borrow() {
             ov.set_monitoring_active(self.has_any_monitoring_track());
-            ov.sync_layout(self.overlay_layout.borrow().clone());
+            ov.sync_layout(&self.overlay_layout.borrow());
             ov.wake_at_sample(start_sample);
         }
     }
@@ -8425,7 +8440,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.update_overlay_layout_state();
         if let Some(ref ov) = *self.overlay.borrow() {
             ov.set_monitoring_active(self.has_any_monitoring_track());
-            ov.sync_layout(self.overlay_layout.borrow().clone());
+            ov.sync_layout(&self.overlay_layout.borrow());
             ov.wake_for_stop(stop_sample);
         }
     }
@@ -8489,8 +8504,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             |_, _, _| {},
             move |_bounds, _, _w, _cx| {
                 if let Some(ref ov) = *overlay.borrow() {
-                    let layout = layout_rc.borrow().clone();
-                    ov.sync_layout(layout);
+                    let layout = layout_rc.borrow();
+                    ov.sync_layout(&layout);
                 }
                 if let Some(ref sink) = sink {
                     sink.finish_paint(is_root);
@@ -9047,9 +9062,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     current_norm: next_norm,
                 });
 
-                let origs = self.drag_orig_notes.clone();
                 let mut changed = false;
-                for (idx, orig_note) in origs {
+                for &(idx, orig_note) in &self.drag_orig_notes {
                     match lane {
                         MidiLaneKind::Velocity => {
                             let delta_vel = (delta_norm * 126.0).round() as i32;

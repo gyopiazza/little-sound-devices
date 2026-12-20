@@ -141,11 +141,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if expanded {
             track.collapsed = false;
         }
-        self.open_automation_menu = None;
+        let had_menu = self.open_automation_menu.take().is_some();
         if expanded {
             self.ensure_arrangement_track_visible(track_id, true);
         }
-        cx.notify();
+        if had_menu {
+            cx.notify();
+        } else {
+            self.notify_arrangement(cx);
+        }
     }
 
     /// The track's chooser selection, falling back to Mixer/Volume when the chosen device
@@ -1006,11 +1010,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         target: AutomationTarget,
         before: &Project,
     ) -> bool {
-        let lane_of = |p: &Project| {
-            p.track(track_id)
-                .and_then(|t| t.automation_lane(target))
-                .cloned()
-        };
-        lane_of(before) != lane_of(&self.project)
+        let before_lane = before
+            .track(track_id)
+            .and_then(|t| t.automation_lane(target));
+        let after_lane = self
+            .project
+            .track(track_id)
+            .and_then(|t| t.automation_lane(target));
+        before_lane != after_lane
     }
 }

@@ -622,12 +622,18 @@ impl AudioProcessor for ClapAudioProcessor {
             let Some(cid) = ClapId::from_raw(id) else {
                 continue;
             };
+            if self.in_events.len() >= 256 {
+                break;
+            }
             let plain = self.param_ranges[pos].to_plain(value);
             self.in_events
                 .push(&ParamValueEvent::new(0, cid, Pckn::match_all(), plain));
         }
         self.param_queue.clear();
         for ev in midi {
+            if self.in_events.len() >= 256 {
+                break;
+            }
             let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32);
             match ev.kind {
                 MidiEventKind::NoteOn {

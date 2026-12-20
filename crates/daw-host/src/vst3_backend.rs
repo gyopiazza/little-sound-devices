@@ -322,16 +322,15 @@ struct Vst3AudioProcessor {
 }
 
 impl Vst3AudioProcessor {
-    fn resize_buffers_for_frames(&mut self, frames: usize) {
-        if self.bus_buffers.block_size == frames {
+    fn resize_buffers_for_frames(bus_buffers: &mut BusAudioBuffers, frames: usize) {
+        if bus_buffers.block_size == frames {
             return;
         }
-        self.bus_buffers.block_size = frames;
-        for bus in self
-            .bus_buffers
+        bus_buffers.block_size = frames;
+        for bus in bus_buffers
             .inputs
             .iter_mut()
-            .chain(self.bus_buffers.outputs.iter_mut())
+            .chain(bus_buffers.outputs.iter_mut())
         {
             for ch in &mut bus.channels {
                 ch.resize(frames, 0.0);
@@ -374,22 +373,36 @@ impl AudioProcessor for Vst3AudioProcessor {
             return;
         }
 
-        self.resize_buffers_for_frames(frames);
-        self.bus_buffers.clear();
-
         let Some(mut plugin) = self.plugin.try_lock() else {
             return;
         };
 
-        // Copy stereo input into main input bus (if the plugin has one)
-        if let Some(in_bus) = self.bus_buffers.inputs.first_mut() {
-            if in_bus.channels.len() >= 2 {
-                in_bus.channels[0][..frames].copy_from_slice(&left[..frames]);
-                in_bus.channels[1][..frames].copy_from_slice(&right[..frames]);
-            } else if in_bus.channels.len() == 1 {
-                let mono = &mut in_bus.channels[0][..frames];
-                for i in 0..frames {
-                    mono[i] = 0.5 * (left[i] + right[i]);
+        Self::resize_buffers_for_frames(&mut self.bus_buffers, frames);
+
+        // Zero output buses and any auxiliary/unused input channels without redundantly
+        // clearing the main stereo input channels we are about to overwrite below.
+        for out_bus in &mut self.bus_buffers.outputs {
+            for ch in &mut out_bus.channels {
+                ch[..frames].fill(0.0);
+            }
+        }
+        for (bus_idx, in_bus) in self.bus_buffers.inputs.iter_mut().enumerate() {
+            if bus_idx == 0 {
+                if in_bus.channels.len() >= 2 {
+                    in_bus.channels[0][..frames].copy_from_slice(&left[..frames]);
+                    in_bus.channels[1][..frames].copy_from_slice(&right[..frames]);
+                    for ch in &mut in_bus.channels[2..] {
+                        ch[..frames].fill(0.0);
+                    }
+                } else if in_bus.channels.len() == 1 {
+                    let mono = &mut in_bus.channels[0][..frames];
+                    for i in 0..frames {
+                        mono[i] = 0.5 * (left[i] + right[i]);
+                    }
+                }
+            } else {
+                for ch in &mut in_bus.channels {
+                    ch[..frames].fill(0.0);
                 }
             }
         }

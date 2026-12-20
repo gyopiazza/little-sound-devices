@@ -53,17 +53,24 @@ pub fn hit_test_automation_point(
     px_per_beat: f32,
     scroll_x: f32,
 ) -> Option<usize> {
+    if px_per_beat <= 0.0 || lane.points.is_empty() {
+        return None;
+    }
     let r2 = AUTOMATION_POINT_HIT_RADIUS * AUTOMATION_POINT_HIT_RADIUS;
+    let min_beat = (((x - AUTOMATION_POINT_HIT_RADIUS - origin_x) + scroll_x) / px_per_beat)
+        .max(0.0) as f64;
+    let max_x = x + AUTOMATION_POINT_HIT_RADIUS;
+    let start = lane.points.partition_point(|p| p.beat < min_beat);
     let mut best: Option<(usize, f32)> = None;
-    for (i, p) in lane.points.iter().enumerate() {
+    for (offset, p) in lane.points[start..].iter().enumerate() {
         let px_x = origin_x + (p.beat as f32) * px_per_beat - scroll_x;
-        if (px_x - x).abs() > AUTOMATION_POINT_HIT_RADIUS {
-            continue;
+        if px_x > max_x {
+            break;
         }
         let px_y = automation_value_to_y(p.value, top, height);
         let d2 = (px_x - x).powi(2) + (px_y - y).powi(2);
         if d2 <= r2 && best.is_none_or(|(_, bd)| d2 < bd) {
-            best = Some((i, d2));
+            best = Some((start + offset, d2));
         }
     }
     best.map(|(i, _)| i)
@@ -129,13 +136,17 @@ pub fn paint_automation_lane(
                        seg: Option<(AutomationPoint, AutomationPoint)>| {
         match seg {
             Some((p0, p1)) if !discrete && p0.curve.abs() > 1e-3 => {
-                let steps = (((to_x - *cur_x) / CURVE_SAMPLE_PX).ceil() as usize).clamp(1, 2048);
+                let dx = to_x - *cur_x;
+                let steps = ((dx / CURVE_SAMPLE_PX).ceil() as usize).clamp(1, 2048);
+                let inv_steps = 1.0 / (steps as f32);
+                let mut last_v = *cur_v;
                 for s in 1..=steps {
-                    let x = *cur_x + (to_x - *cur_x) * (s as f32 / steps as f32);
+                    let x = *cur_x + dx * (s as f32 * inv_steps);
                     let v = lane.segment_value(p0, p1, beat_of(x).clamp(p0.beat, p1.beat));
                     builder.line_to(point(px(x), px(y_of(v))));
+                    last_v = v;
                 }
-                *cur_v = lane.segment_value(p0, p1, beat_of(to_x).clamp(p0.beat, p1.beat));
+                *cur_v = last_v;
             }
             Some((p0, p1)) if !discrete => {
                 let v = lane.segment_value(p0, p1, beat_of(to_x).clamp(p0.beat, p1.beat));
@@ -150,7 +161,6 @@ pub fn paint_automation_lane(
     };
 
     let start = points.partition_point(|p| p.beat <= b_left);
-    let mut visible_points: Vec<(f32, f32)> = Vec::new();
     let mut idx = start;
     while idx < points.len() && points[idx].beat <= b_right {
         let p = points[idx];
@@ -160,7 +170,6 @@ pub fn paint_automation_lane(
         // Vertical jump to the breakpoint value (steps, or coincident breakpoints).
         builder.line_to(point(px(px_x), px(y_of(p.value))));
         cur_v = p.value;
-        visible_points.push((px_x, y_of(p.value)));
         idx += 1;
     }
     let tail_seg = (idx > 0 && idx < points.len()).then(|| (points[idx - 1], points[idx]));
@@ -171,7 +180,9 @@ pub fn paint_automation_lane(
     }
 
     let half = POINT_SIZE * 0.5;
-    for (x, y) in visible_points {
+    for p in &points[start..idx] {
+        let x = x_of(p.beat).clamp(left, right);
+        let y = y_of(p.value);
         window.paint_quad(
             fill(
                 Bounds::new(point(px(x - half), px(y - half)), size(px(POINT_SIZE), px(POINT_SIZE))),

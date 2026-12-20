@@ -2,7 +2,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_AUDIO_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
@@ -20,7 +20,7 @@ pub const WAVEFORM_PYRAMID_BLOCKS: [usize; 5] = [64, 256, 1024, 4096, 16384];
 /// Multi-resolution min/max peak pyramid built once at audio load time.
 #[derive(Debug, Clone)]
 pub struct WaveformPyramid {
-    pub levels: [Arc<[(f32, f32)]>; 5],
+    pub levels: [Box<[(f32, f32)]>; 5],
 }
 
 impl WaveformPyramid {
@@ -28,6 +28,8 @@ impl WaveformPyramid {
     /// hierarchical 4-to-1 reductions (~16% of raw stereo PCM memory total).
     pub fn build(left: &[f32], right: &[f32]) -> Self {
         let len = left.len().min(right.len());
+        let left = &left[..len];
+        let right = &right[..len];
 
         // Level 0: 64 frames/peak directly from mono-mixed stereo PCM.
         let b0 = WAVEFORM_PYRAMID_BLOCKS[0];
@@ -37,8 +39,8 @@ impl WaveformPyramid {
             let end = (i + b0).min(len);
             let mut min_v = f32::INFINITY;
             let mut max_v = f32::NEG_INFINITY;
-            for j in i..end {
-                let s = 0.5 * (left[j] + right[j]);
+            for (&l, &r) in left[i..end].iter().zip(&right[i..end]) {
+                let s = 0.5 * (l + r);
                 if s < min_v {
                     min_v = s;
                 }
@@ -49,7 +51,7 @@ impl WaveformPyramid {
             l0.push((min_v.min(0.0), max_v.max(0.0)));
             i = end;
         }
-        let l0: Arc<[(f32, f32)]> = l0.into();
+        let l0 = l0.into_boxed_slice();
         let l1 = Self::downsample_4x(&l0);
         let l2 = Self::downsample_4x(&l1);
         let l3 = Self::downsample_4x(&l2);
@@ -60,7 +62,7 @@ impl WaveformPyramid {
         }
     }
 
-    fn downsample_4x(src: &[(f32, f32)]) -> Arc<[(f32, f32)]> {
+    fn downsample_4x(src: &[(f32, f32)]) -> Box<[(f32, f32)]> {
         let mut out = Vec::with_capacity(src.len().div_ceil(4));
         let mut i = 0;
         while i < src.len() {
@@ -78,7 +80,7 @@ impl WaveformPyramid {
             out.push((min_v, max_v));
             i = end;
         }
-        out.into()
+        out.into_boxed_slice()
     }
 
     /// Select the coarsest pyramid level index whose block size is `<= span_frames`.
@@ -88,15 +90,8 @@ impl WaveformPyramid {
         if span_frames < WAVEFORM_PYRAMID_BLOCKS[0] {
             return None;
         }
-        let mut chosen = 0usize;
-        for (idx, &blk) in WAVEFORM_PYRAMID_BLOCKS.iter().enumerate().skip(1) {
-            if blk <= span_frames {
-                chosen = idx;
-            } else {
-                break;
-            }
-        }
-        Some(chosen)
+        let log2 = (usize::BITS - 1 - span_frames.leading_zeros()) as usize;
+        Some(((log2 - 6) / 2).min(4))
     }
 }
 
@@ -107,10 +102,8 @@ pub struct AudioBuffer {
     /// Process-unique monotonic ID for ABA-safe waveform tile caching.
     pub id: u64,
     pub sample_rate: u32,
-    pub left: Arc<[f32]>,
-    pub right: Arc<[f32]>,
-    /// Downsampled min/max peak pairs (every `PEAK_BLOCK_SIZE` = 256 frames).
-    pub peaks: Arc<[(f32, f32)]>,
+    pub left: Box<[f32]>,
+    pub right: Box<[f32]>,
     /// Multi-resolution LOD peak pyramid (block sizes 64, 256, 1024, 4096, 16384).
     pub pyramid: WaveformPyramid,
     /// Deterministic content fingerprint (lazily computed, stable across runs for render caching).
@@ -121,16 +114,20 @@ impl AudioBuffer {
     pub fn from_stereo(sample_rate: u32, left: Vec<f32>, right: Vec<f32>) -> Self {
         let id = NEXT_AUDIO_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
         let pyramid = WaveformPyramid::build(&left, &right);
-        let peaks = Arc::clone(&pyramid.levels[1]);
         Self {
             id,
             sample_rate,
-            left: left.into(),
-            right: right.into(),
-            peaks,
+            left: left.into_boxed_slice(),
+            right: right.into_boxed_slice(),
             pyramid,
             content_hash: OnceLock::new(),
         }
+    }
+
+    /// Downsampled min/max peak pairs (every `PEAK_BLOCK_SIZE` = 256 frames).
+    #[inline]
+    pub fn peaks(&self) -> &[(f32, f32)] {
+        &self.pyramid.levels[1]
     }
 
     /// Fast, deterministic content fingerprint for [`crate::RenderCacheKey`].
@@ -219,8 +216,11 @@ impl AudioBuffer {
             let s0 = 0.5 * (self.left[f0] + self.right[f0]);
             let mut min_v = s0;
             let mut max_v = s0;
-            for i in f0 + 1..f1 {
-                let s = 0.5 * (self.left[i] + self.right[i]);
+            for (&l, &r) in self.left[f0 + 1..f1]
+                .iter()
+                .zip(&self.right[f0 + 1..f1])
+            {
+                let s = 0.5 * (l + r);
                 if s < min_v {
                     min_v = s;
                 }
@@ -543,7 +543,7 @@ mod tests {
         right[30_000] = 0.95;
 
         let buf = AudioBuffer::from_stereo(48_000, left, right);
-        assert_eq!(buf.peaks.len(), 40_000usize.div_ceil(PEAK_BLOCK_SIZE));
+        assert_eq!(buf.peaks().len(), 40_000usize.div_ceil(PEAK_BLOCK_SIZE));
         assert_eq!(buf.pyramid.levels[4].len(), 40_000usize.div_ceil(16384));
 
         // Raw PCM query (< 64 frames)

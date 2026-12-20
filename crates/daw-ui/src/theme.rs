@@ -1,7 +1,8 @@
 //! Swappable studio color palette and audio formatting utilities.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use daw_core::TrackColor;
 use gpui_kit::{
@@ -20,16 +21,23 @@ struct TextCacheKey {
     color_hex: u32,
 }
 
+struct TextCacheEntry {
+    line: Rc<ShapedLine>,
+    last_used: u64,
+}
+
 struct TextCache {
-    map: HashMap<TextCacheKey, ShapedLine>,
-    order: VecDeque<TextCacheKey>,
+    map: HashMap<TextCacheKey, TextCacheEntry>,
+    clock: u64,
 }
 
 impl TextCache {
     fn new() -> Self {
         Self {
-            map: HashMap::with_capacity(MAX_CACHED_TEXT_LINES),
-            order: VecDeque::with_capacity(MAX_CACHED_TEXT_LINES),
+            // Start modest (~256 entries) rather than pre-allocating 2048 slots upfront.
+            // Storing `Rc<ShapedLine>` avoids ~3 KB value copies on every cache hit.
+            map: HashMap::with_capacity(256),
+            clock: 0,
         }
     }
 
@@ -40,25 +48,32 @@ impl TextCache {
         font_size: f32,
         color_hex: u32,
         color: Hsla,
-    ) -> ShapedLine {
+    ) -> Rc<ShapedLine> {
         let font_size_q = (font_size.max(4.0) * 100.0).round() as u32;
         let key = TextCacheKey {
             text: text.clone(),
             font_size_q,
             color_hex,
         };
-        if let Some(line) = self.map.get(&key) {
-            return line.clone();
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.last_used = now;
+            return Rc::clone(&entry.line);
         }
         if self.map.len() >= MAX_CACHED_TEXT_LINES {
-            let evict = MAX_CACHED_TEXT_LINES / 4;
-            for _ in 0..evict {
-                if let Some(old) = self.order.pop_front() {
-                    self.map.remove(&old);
-                }
+            // True recency-based eviction: drop cold entries incrementally (64 at a time).
+            let target_len = MAX_CACHED_TEXT_LINES - 64;
+            let cutoff = now.saturating_sub(MAX_CACHED_TEXT_LINES as u64);
+            self.map.retain(|_, e| e.last_used > cutoff);
+            if self.map.len() > target_len {
+                let mut stamps: Vec<u64> = self.map.values().map(|e| e.last_used).collect();
+                let nth = self.map.len() - target_len;
+                let (_, &mut thresh, _) = stamps.select_nth_unstable(nth);
+                self.map.retain(|_, e| e.last_used > thresh);
             }
         }
-        let line = window.text_system().shape_line(
+        let line = Rc::new(window.text_system().shape_line(
             text.clone(),
             px(font_size),
             &[TextRun {
@@ -70,9 +85,14 @@ impl TextCache {
                 strikethrough: None,
             }],
             None,
+        ));
+        self.map.insert(
+            key,
+            TextCacheEntry {
+                line: Rc::clone(&line),
+                last_used: now,
+            },
         );
-        self.map.insert(key.clone(), line.clone());
-        self.order.push_back(key);
         line
     }
 }
@@ -88,7 +108,7 @@ pub fn shape_line_cached(
     font_size: f32,
     color_hex: u32,
     color: Hsla,
-) -> ShapedLine {
+) -> Rc<ShapedLine> {
     TEXT_LINE_CACHE.with(|c| {
         c.borrow_mut()
             .get_or_shape(window, text, font_size, color_hex, color)

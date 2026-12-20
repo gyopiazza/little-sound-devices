@@ -19,8 +19,6 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
     let sr = app.transport.sample_rate.max(1) as f64;
     let secs = app.playhead_samples / sr;
     let beats = app.current_playhead_beat();
-    let time_mm_ss = format_mm_ss_mmm(secs);
-    let bars_beats = format_bars_beats(beats, app.project.beats_per_bar);
     let is_playing = app.transport.is_playing;
     let is_recording = app.is_recording();
     let is_looping = app.project.loop_enabled;
@@ -52,12 +50,12 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
     let time_display = if show_time_overlay {
         String::new()
     } else {
-        time_mm_ss
+        format_mm_ss_mmm(secs)
     };
     let bars_display = if show_bars_overlay {
         String::new()
     } else {
-        bars_beats
+        format_bars_beats(beats, app.project.beats_per_bar)
     };
     let time_layout_rc = Rc::clone(&overlay_layout);
     let bars_layout_rc = Rc::clone(&overlay_layout);

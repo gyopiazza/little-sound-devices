@@ -279,11 +279,7 @@ fn build_input_stream_for_format(
             .build_input_stream(
                 config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    for &s in data {
-                        if tx.push(s).is_err() {
-                            break;
-                        }
-                    }
+                    push_input_samples_f32(&mut tx, data);
                 },
                 err_fn,
                 None,
@@ -293,11 +289,7 @@ fn build_input_stream_for_format(
             .build_input_stream(
                 config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    for &s in data {
-                        if tx.push(s.to_sample::<f32>()).is_err() {
-                            break;
-                        }
-                    }
+                    push_input_samples_map(&mut tx, data, |s| s.to_sample::<f32>());
                 },
                 err_fn,
                 None,
@@ -307,11 +299,7 @@ fn build_input_stream_for_format(
             .build_input_stream(
                 config,
                 move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                    for &s in data {
-                        if tx.push(s.to_sample::<f32>()).is_err() {
-                            break;
-                        }
-                    }
+                    push_input_samples_map(&mut tx, data, |s| s.to_sample::<f32>());
                 },
                 err_fn,
                 None,
@@ -321,11 +309,7 @@ fn build_input_stream_for_format(
             .build_input_stream(
                 config,
                 move |data: &[i32], _: &cpal::InputCallbackInfo| {
-                    for &s in data {
-                        if tx.push(s.to_sample::<f32>()).is_err() {
-                            break;
-                        }
-                    }
+                    push_input_samples_map(&mut tx, data, |s| s.to_sample::<f32>());
                 },
                 err_fn,
                 None,
@@ -335,11 +319,7 @@ fn build_input_stream_for_format(
             .build_input_stream(
                 config,
                 move |data: &[f64], _: &cpal::InputCallbackInfo| {
-                    for &s in data {
-                        if tx.push(s as f32).is_err() {
-                            break;
-                        }
-                    }
+                    push_input_samples_map(&mut tx, data, |s| s as f32);
                 },
                 err_fn,
                 None,
@@ -349,16 +329,56 @@ fn build_input_stream_for_format(
             .build_input_stream(
                 config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    for &s in data {
-                        if tx.push(s).is_err() {
-                            break;
-                        }
-                    }
+                    push_input_samples_f32(&mut tx, data);
                 },
                 err_fn,
                 None,
             )
             .map_err(|e| e.to_string()),
+    }
+}
+
+/// Bulk-copy `f32` audio input samples into `rtrb` with a single atomic commit.
+#[inline]
+fn push_input_samples_f32(tx: &mut rtrb::Producer<f32>, data: &[f32]) {
+    let n = data.len().min(tx.slots());
+    if n == 0 {
+        return;
+    }
+    if let Ok(mut chunk) = tx.write_chunk_uninit(n) {
+        let (first, second) = chunk.as_mut_slices();
+        let n1 = first.len();
+        for (dst, &src) in first.iter_mut().zip(&data[..n1]) {
+            dst.write(src);
+        }
+        for (dst, &src) in second.iter_mut().zip(&data[n1..n]) {
+            dst.write(src);
+        }
+        unsafe { chunk.commit_all() };
+    }
+}
+
+/// Bulk-convert and copy audio input samples into `rtrb` with a single atomic commit.
+#[inline]
+fn push_input_samples_map<T: Copy>(
+    tx: &mut rtrb::Producer<f32>,
+    data: &[T],
+    convert: impl Fn(T) -> f32,
+) {
+    let n = data.len().min(tx.slots());
+    if n == 0 {
+        return;
+    }
+    if let Ok(mut chunk) = tx.write_chunk_uninit(n) {
+        let (first, second) = chunk.as_mut_slices();
+        let n1 = first.len();
+        for (dst, &src) in first.iter_mut().zip(&data[..n1]) {
+            dst.write(convert(src));
+        }
+        for (dst, &src) in second.iter_mut().zip(&data[n1..n]) {
+            dst.write(convert(src));
+        }
+        unsafe { chunk.commit_all() };
     }
 }
 

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use daw_core::{
     AudioBackend, AudioConfig, AudioDeviceInfo, AudioInputSource, AutomationLane, Clip, ClipKind,
     EngineCommand, MeterSnapshot, MidiConfig, MidiInputSource, MidiOutputDest, MonitorMode,
-    Project, RecordedAudioChunk, RecordedMidiEvent, Track, TrackId, TrackKind, TrackRuntimeState,
-    TransportSnapshot,
+    Project, RecordedAudioChunk, RecordedMidiEvent, RtTrackRouting, SyncTracksPayload, Track,
+    TrackId, TrackKind, TrackRuntimeState, TransportSnapshot,
 };
 use parking_lot::Mutex;
 
@@ -241,8 +241,16 @@ impl AudioEngine {
     }
 
     /// Push a lock-free command to the audio thread and drain any retired resources.
-    pub fn send(&mut self, cmd: EngineCommand) {
+    pub fn send(&mut self, mut cmd: EngineCommand) {
         self.drain_retired();
+        // Prepare newly inserted plugin processors on the UI thread (may lock/allocate/activate)
+        // so the real-time audio thread never calls `processor.prepare()`.
+        if let EngineCommand::InsertDevice {
+            ref mut processor, ..
+        } = cmd
+        {
+            processor.prepare(self.sample_rate as f64, self.max_block_size);
+        }
         let _ = self.cmd_tx.push(cmd);
     }
 
@@ -508,11 +516,11 @@ impl AudioEngine {
             .map(|t| self.track_to_runtime_state(t))
             .collect();
         let master = self.track_to_runtime_state(&project.master);
-        self.send(EngineCommand::SyncTracks {
+        self.send(EngineCommand::SyncTracks(Box::new(SyncTracksPayload {
             tracks,
             returns,
             master,
-        });
+        })));
     }
 
     /// Update the arrangement loop enable flag and beat boundaries on the audio thread.
@@ -619,7 +627,7 @@ impl AudioEngine {
                         let midi_out_port = self.resolve_midi_out_port(&track.routing.midi_out);
                         self.send(EngineCommand::SetTrackRouting {
                             track_id: track.id,
-                            routing: track.routing.clone(),
+                            routing: RtTrackRouting::from(&track.routing),
                             audio_in_slot: Some(slot_idx),
                             midi_in_port,
                             midi_out_port,
@@ -697,7 +705,7 @@ impl AudioEngine {
             muted: track.muted,
             soloed: track.soloed,
             armed: track.armed,
-            routing: track.routing.clone(),
+            routing: RtTrackRouting::from(&track.routing),
             audio_in_slot: self.resolve_audio_in_slot(&track.routing.audio_in),
             midi_in_port: self.resolve_midi_in_port(&track.routing.midi_in),
             midi_out_port: self.resolve_midi_out_port(&track.routing.midi_out),

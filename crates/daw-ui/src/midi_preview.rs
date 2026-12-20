@@ -86,8 +86,43 @@ pub(crate) fn build_loop_runs(
             });
         }
     }
-    // Stable: keeps start order within each pitch.
-    out.sort_by_key(|r| r.pitch);
+    // Zero-allocation stable counting sort by pitch (0..=127), preserving start order within
+    // each pitch without triggering `slice::sort_by_key`'s heap scratch buffer.
+    if out.len() > 1 {
+        let mut counts = [0u32; 128];
+        for r in out.iter() {
+            counts[(r.pitch & 0x7F) as usize] += 1;
+        }
+        let mut offsets = [0usize; 128];
+        let mut acc = 0usize;
+        for p in 0..128 {
+            offsets[p] = acc;
+            acc += counts[p] as usize;
+        }
+        SORT_SCRATCH.with(|scratch| {
+            let mut tmp = scratch.borrow_mut();
+            tmp.resize(
+                out.len(),
+                NoteRun {
+                    pitch: 0,
+                    start: 0.0,
+                    end: 0.0,
+                },
+            );
+            for &r in out.iter() {
+                let p = (r.pitch & 0x7F) as usize;
+                let dst = offsets[p];
+                offsets[p] = dst + 1;
+                tmp[dst] = r;
+            }
+            let n = out.len();
+            out.copy_from_slice(&tmp[..n]);
+        });
+    }
+}
+
+thread_local! {
+    static SORT_SCRATCH: RefCell<Vec<NoteRun>> = RefCell::new(Vec::with_capacity(256));
 }
 
 /// Paint MIDI clip note bars inside `clip_bounds` (where `clip_bounds.origin.x` corresponds
@@ -160,17 +195,14 @@ pub fn paint_midi_clip_preview(
 
         let vis_x0 = beat_to_x(draw_start).max(clip_ox);
         let vis_x1 = beat_to_x(draw_end).min(clip_max_x);
-        let paint_bar = |pitch: u8, x0: f32, x1: f32, window: &mut Window| {
+        let paint_bar_at_y = |y: f32, x0: f32, x1: f32, window: &mut Window| {
             let cx0 = x0.max(vis_x0);
             let cx1 = x1.min(vis_x1);
             if cx1 - cx0 <= 0.1 {
                 return;
             }
             window.paint_quad(fill(
-                Bounds::new(
-                    point(px(cx0), px(pitch_to_y(pitch))),
-                    size(px(cx1 - cx0), px(note_h)),
-                ),
+                Bounds::new(point(px(cx0), px(y)), size(px(cx1 - cx0), px(note_h))),
                 color,
             ));
         };
@@ -181,7 +213,7 @@ pub fn paint_midi_clip_preview(
             for run in runs.iter() {
                 if last_pitch != Some(run.pitch) {
                     last_pitch = Some(run.pitch);
-                    paint_bar(run.pitch, vis_x0, vis_x1, window);
+                    paint_bar_at_y(pitch_to_y(run.pitch), vis_x0, vis_x1, window);
                 }
             }
             return;
@@ -190,6 +222,7 @@ pub fn paint_midi_clip_preview(
         let mut group_start = 0usize;
         while group_start < runs.len() {
             let pitch = runs[group_start].pitch;
+            let y = pitch_to_y(pitch);
             let mut group_end = group_start + 1;
             while group_end < runs.len() && runs[group_end].pitch == pitch {
                 group_end += 1;
@@ -221,7 +254,7 @@ pub fn paint_midi_clip_preview(
                         }
                         slot => {
                             if let Some((ox0, ox1)) = slot.take() {
-                                paint_bar(pitch, ox0, ox1, window);
+                                paint_bar_at_y(y, ox0, ox1, window);
                             }
                             *slot = Some((x0, x1));
                         }
@@ -229,7 +262,7 @@ pub fn paint_midi_clip_preview(
                 }
             }
             if let Some((ox0, ox1)) = open {
-                paint_bar(pitch, ox0, ox1, window);
+                paint_bar_at_y(y, ox0, ox1, window);
             }
         }
     });

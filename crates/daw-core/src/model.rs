@@ -339,8 +339,11 @@ impl AudioClip {
             let rel_beats = (self.offset_beats - start_beat).max(0.0);
             rel_beats * 60.0 / project_bpm.max(1.0)
         } else {
-            let pitch_factor =
-                2.0_f64.powf(self.effective_transpose_semitones() as f64 / 12.0);
+            let st = self.effective_transpose_semitones();
+            if st.abs() < 1e-6 {
+                return self.offset_secs.max(0.0);
+            }
+            let pitch_factor = (st as f64 / 12.0).exp2();
             (self.offset_secs.max(0.0) / pitch_factor).max(0.0)
         }
     }
@@ -555,7 +558,7 @@ pub enum AudioInputSource {
 }
 
 /// Audio output destination for an Audio, MIDI (with instrument), Return, or Master track.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AudioOutputDest {
     #[default]
     Master,
@@ -1509,13 +1512,13 @@ impl Project {
         let ClipKind::Midi(midi) = &mut clip.kind else {
             return false;
         };
+        let v = velocity.clamp(1, 127);
+        if midi.notes.get(note_idx).is_none_or(|n| n.velocity == v) {
+            return false;
+        }
         let Some(note) = midi.notes.get_mut(note_idx) else {
             return false;
         };
-        let v = velocity.clamp(1, 127);
-        if note.velocity == v {
-            return false;
-        }
         note.velocity = v;
         true
     }
@@ -1533,13 +1536,17 @@ impl Project {
         let ClipKind::Midi(midi) = &mut clip.kind else {
             return false;
         };
+        let p = sanitize_note_probability(probability);
+        if midi
+            .notes
+            .get(note_idx)
+            .is_none_or(|n| (n.probability - p).abs() < 1e-4)
+        {
+            return false;
+        }
         let Some(note) = midi.notes.get_mut(note_idx) else {
             return false;
         };
-        let p = sanitize_note_probability(probability);
-        if (note.probability - p).abs() < 1e-4 {
-            return false;
-        }
         note.probability = p;
         true
     }
@@ -1610,8 +1617,11 @@ impl Project {
             .filter_map(|lane| {
                 let points = lane.extract_range(start, end);
                 (!points.is_empty()).then(|| AutomationLane {
+                    target: lane.target,
+                    param_name: lane.param_name.clone(),
+                    kind: lane.kind,
+                    default_value: lane.default_value,
                     points,
-                    ..lane.clone()
                 })
             })
             .collect()
@@ -1661,9 +1671,11 @@ impl Project {
                 };
                 let current = param.current_normalized(track);
                 track.automation.push(AutomationLane {
+                    target: section.target,
+                    param_name: section.param_name.clone(),
+                    kind: section.kind,
                     default_value: current,
                     points: Vec::new(),
-                    ..section.clone()
                 });
             }
             if let Some(lane) = track.automation_lane_mut(section.target) {

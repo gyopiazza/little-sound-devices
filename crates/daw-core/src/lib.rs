@@ -26,7 +26,8 @@ pub use automation::{
 };
 pub use engine::{
     EngineCommand, MeterLevel, MeterSnapshot, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
-    RecordedMidiEvent, TrackRuntimeState, TransportSnapshot,
+    RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
+    SyncTracksPayload, TrackRuntimeState, TransportSnapshot,
 };
 pub use history::{FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
 pub use model::{

@@ -135,6 +135,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     /// Schedule renders for all Audio Clips in the project that need SRC / warping / pitch.
     /// When `only_warped == true` (e.g. after a Project BPM change), unwarped clips are skipped.
     pub fn schedule_all_audio_clip_renders(&mut self, only_warped: bool) {
+        self.schedule_all_audio_clip_renders_with_debounce(only_warped, Duration::ZERO);
+    }
+
+    /// Schedule renders for all Audio Clips in the project with an explicit debounce delay.
+    pub fn schedule_all_audio_clip_renders_with_debounce(
+        &mut self,
+        only_warped: bool,
+        debounce: Duration,
+    ) {
         let engine_sr = self.engine_sample_rate();
         let targets: Vec<(TrackId, ClipId)> = self
             .project
@@ -156,7 +165,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .collect();
 
         for (tid, cid) in targets {
-            self.schedule_audio_clip_render(tid, cid, Duration::ZERO);
+            self.schedule_audio_clip_render(tid, cid, debounce);
         }
     }
 

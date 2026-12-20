@@ -273,8 +273,9 @@ impl PluginHost for RackPluginHost {
 
         descriptors.sort_by(|a, b| {
             a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b.name.chars().flat_map(char::to_lowercase))
                 .then_with(|| a.format.badge().cmp(b.format.badge()))
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -418,9 +419,12 @@ fn scan_single_bundle_records(path: &Path) -> Result<Vec<ScannedPluginRecord>, H
             let matched: Vec<ScannedPluginRecord> = all
                 .iter()
                 .filter(|info| {
-                    let canon = std::fs::canonicalize(&info.path)
-                        .unwrap_or_else(|_| info.path.clone());
-                    (!info.path.as_os_str().is_empty() && canon == canonical_target)
+                    let path_match = !info.path.as_os_str().is_empty()
+                        && (info.path == path
+                            || info.path == canonical_target
+                            || std::fs::canonicalize(&info.path)
+                                .is_ok_and(|c| c == canonical_target));
+                    path_match
                         || (!stem.is_empty() && info.name.to_ascii_lowercase().contains(&stem))
                 })
                 .map(ScannedPluginRecord::from_au_info)

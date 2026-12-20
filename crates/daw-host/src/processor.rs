@@ -300,6 +300,10 @@ impl AudioProcessor for AuAudioProcessor {
                     value: value & 0x7F,
                 },
             };
+            // Cap at inline SmallVec capacity (32) so the RT audio thread never spills to the heap.
+            if self.in_events.len() >= 32 {
+                break;
+            }
             self.in_events.push(Event {
                 sample_offset: ev.sample_offset.min(frames.saturating_sub(1) as u32),
                 body: EventBody::Midi(data),

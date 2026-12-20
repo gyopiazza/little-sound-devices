@@ -74,6 +74,33 @@ pub struct OverlayLayout {
     pub needs_ui_tick: bool,
 }
 
+impl OverlayLayout {
+    /// Copy all fields from `other`, reusing `self.meter_slots` heap capacity.
+    #[inline]
+    pub fn copy_from(&mut self, other: &Self) {
+        self.arr_clip = other.arr_clip;
+        self.arr_px_per_beat = other.arr_px_per_beat;
+        self.arr_scroll_x = other.arr_scroll_x;
+        self.detail_clip = other.detail_clip;
+        self.detail_open = other.detail_open;
+        self.detail_clip_start_beat = other.detail_clip_start_beat;
+        self.detail_clip_length_beats = other.detail_clip_length_beats;
+        self.detail_clip_loop_beats = other.detail_clip_loop_beats;
+        self.detail_wrap_loop = other.detail_wrap_loop;
+        self.detail_px_per_beat = other.detail_px_per_beat;
+        self.detail_scroll_x = other.detail_scroll_x;
+        self.time_rect = other.time_rect;
+        self.bars_rect = other.bars_rect;
+        self.beats_per_bar = other.beats_per_bar;
+        self.mixer_scroll_clip = other.mixer_scroll_clip;
+        self.mixer_pinned_clip = other.mixer_pinned_clip;
+        self.meter_slots.clear();
+        self.meter_slots.extend_from_slice(&other.meter_slots);
+        self.occluded = other.occluded;
+        self.needs_ui_tick = other.needs_ui_tick;
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::cell::RefCell;
@@ -672,7 +699,7 @@ mod macos {
             }
         }
 
-        pub fn sync_layout(&self, layout: OverlayLayout) {
+        pub fn sync_layout(&self, layout: &OverlayLayout) {
             let Some(ref inner) = self.inner else {
                 return;
             };
@@ -682,8 +709,8 @@ mod macos {
             if let Ok(mut guard) = inner.try_borrow_mut() {
                 let p_bounds = guard.parent_layer.bounds();
                 let root_resized = guard.root_frame != Some(p_bounds);
-                if root_resized || guard.layout != layout {
-                    guard.layout = layout;
+                if root_resized || guard.layout != *layout {
+                    guard.layout.copy_from(layout);
                     guard.layout_dirty = true;
                     guard.tick_with_bounds(true, Some(p_bounds));
                 }
@@ -2113,7 +2140,7 @@ mod stub {
 
         pub fn set_monitoring_active(&self, _active: bool) {}
 
-        pub fn sync_layout(&self, _layout: OverlayLayout) {}
+        pub fn sync_layout(&self, _layout: &OverlayLayout) {}
 
         pub fn ticks(&self) -> u64 {
             self.ticks.load(Ordering::Relaxed)
