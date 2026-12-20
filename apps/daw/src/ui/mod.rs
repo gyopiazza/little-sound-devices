@@ -1,6 +1,7 @@
 pub mod arrangement;
 pub mod automation;
 pub mod clip_detail;
+pub mod command_palette;
 pub mod devices;
 pub mod dialogs;
 pub mod mixer;

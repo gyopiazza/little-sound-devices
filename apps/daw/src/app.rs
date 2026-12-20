@@ -33,6 +33,7 @@ use daw_ui::{
 };
 use gpui_kit::{
     component::{
+        command::CommandState,
         input::{Escape as InputEscape, InputEvent, InputState},
         resizable::{resizable_panel, v_resizable},
         select::{SearchableVec, SelectEvent, SelectItem, SelectState},
@@ -62,6 +63,7 @@ use crate::ui::{
     clip_detail::{
         MAX_PITCH, MIN_PITCH, PIANO_ROW_H, PianoNoteHoverZone, render_clip_detail_panel,
     },
+    command_palette::render_command_palette,
     devices::render_devices_panel,
     dialogs::render_unsaved_changes_dialog,
     mixer::{render_mixer_panel, render_routing_dropdown_overlay},
@@ -936,6 +938,10 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub midi_output_ports: Vec<String>,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
+    pub command_palette_open: bool,
+    command_palette_focus_pending: bool,
+    command_palette_restore_focus_pending: bool,
+    pub command_palette_state: Entity<CommandState>,
     pub audio_selects: AudioSettingsSelects,
     audio_selects_dirty: bool,
     pub show_mixer_io: bool,
@@ -1254,6 +1260,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .detach();
         }
 
+        let command_palette_state = cx.new(|cx| CommandState::new(window, cx));
+
         let mut app = Self {
             focus_handle,
             project,
@@ -1267,6 +1275,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             midi_output_ports,
             settings_open: false,
             settings_tab: SettingsTab::General,
+            command_palette_open: false,
+            command_palette_focus_pending: false,
+            command_palette_restore_focus_pending: false,
+            command_palette_state,
             audio_selects,
             audio_selects_dirty: true,
             show_mixer_io: true,
@@ -1931,6 +1943,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     // -------------------------------------------------------------------------
 
     pub fn request_new_project(&mut self, cx: &mut Context<Self>) {
+        self.close_command_palette(cx);
         if self.history.is_dirty() {
             self.pending_unsaved_action = Some(PendingUnsavedAction::NewProject);
             cx.notify();
@@ -1940,6 +1953,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn request_open_project(&mut self, cx: &mut Context<Self>) {
+        self.close_command_palette(cx);
         if self.history.is_dirty() {
             self.pending_unsaved_action = Some(PendingUnsavedAction::OpenProject);
             cx.notify();
@@ -1952,6 +1966,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if self.force_quit || !self.history.is_dirty() {
             self.shutdown_and_quit(cx);
         } else {
+            self.close_command_palette(cx);
             self.pending_unsaved_action = Some(PendingUnsavedAction::Quit);
             cx.notify();
         }
@@ -1963,6 +1978,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             cx.quit();
             true
         } else {
+            if self.command_palette_open {
+                self.close_command_palette_with_window(window, cx);
+            }
             self.pending_unsaved_action = Some(PendingUnsavedAction::Quit);
             self.sync_window_title(window);
 
@@ -2235,6 +2253,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     pub fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.commit_rename_track_without_window(cx);
+        self.commit_edit_transport_without_window(cx);
+        self.close_command_palette(cx);
         self.audio_devices = AudioEngine::list_output_devices();
         self.audio_input_devices = AudioEngine::list_input_devices();
         self.midi_input_ports = AudioEngine::list_midi_input_ports();
@@ -2248,6 +2268,52 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
+        cx.notify();
+    }
+
+    pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette_open {
+            self.close_command_palette(cx);
+        } else {
+            self.open_command_palette(cx);
+        }
+    }
+
+    pub fn open_command_palette(&mut self, cx: &mut Context<Self>) {
+        if self.pending_unsaved_action.is_some() {
+            return;
+        }
+        self.commit_rename_track_without_window(cx);
+        self.commit_edit_transport_without_window(cx);
+        self.open_routing_menu = None;
+        self.open_automation_menu = None;
+        self.open_warp_mode_menu = None;
+        self.settings_open = false;
+        self.command_palette_open = true;
+        self.command_palette_focus_pending = true;
+        self.command_palette_restore_focus_pending = false;
+        cx.notify();
+    }
+
+    pub fn close_command_palette(&mut self, cx: &mut Context<Self>) {
+        if !self.command_palette_open {
+            return;
+        }
+        self.command_palette_open = false;
+        self.command_palette_focus_pending = false;
+        self.command_palette_restore_focus_pending = true;
+        cx.notify();
+    }
+
+    pub fn close_command_palette_with_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_palette_open = false;
+        self.command_palette_focus_pending = false;
+        self.command_palette_restore_focus_pending = false;
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -3384,8 +3450,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx.notify();
     }
 
-    /// Commit the active inline transport edit (if any) and restore focus to the DAW workspace.
-    pub fn commit_edit_transport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn commit_edit_transport_without_window(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.editing_transport.take() else {
             return;
         };
@@ -3415,6 +3480,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
             }
         }
+    }
+
+    /// Commit the active inline transport edit (if any) and restore focus to the DAW workspace.
+    pub fn commit_edit_transport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_transport.is_none() {
+            return;
+        }
+        self.commit_edit_transport_without_window(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -8363,6 +8436,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             layout.detail_clip = OverlayRect::default();
         }
         layout.occluded = self.settings_open
+            || self.command_palette_open
             || self.pending_unsaved_action.is_some()
             || self.open_routing_menu.is_some()
             || self.open_automation_menu.is_some()
@@ -10197,6 +10271,19 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             self.begin_rename_track(track_id, location, window, cx);
         }
 
+        if self.command_palette_focus_pending {
+            self.command_palette_focus_pending = false;
+            // Create a fresh CommandState so query, scroll offset, and default
+            // first-item selection (preserve_no_selection = false) reset cleanly.
+            self.command_palette_state = cx.new(|cx| CommandState::new(window, cx));
+            self.command_palette_state.update(cx, |state, cx| {
+                state.focus(window, cx);
+            });
+        } else if self.command_palette_restore_focus_pending {
+            self.command_palette_restore_focus_pending = false;
+            window.focus(&self.focus_handle, cx);
+        }
+
         if self.settings_open && self.settings_tab == SettingsTab::Audio && self.audio_selects_dirty
         {
             self.sync_audio_selects(window, cx);
@@ -10259,6 +10346,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
         }
 
         let settings_open = self.settings_open;
+        let command_palette_open = self.command_palette_open;
         let pending_unsaved = self.pending_unsaved_action;
         let drag_entity = cx.entity().downgrade();
 
@@ -10273,7 +10361,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             .flex_col()
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                this.cancel_rename_track(window, cx);
+                if this.renaming_track.is_some() {
+                    this.cancel_rename_track(window, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             // Track the snap-inversion modifier before any child mouse-down handler runs.
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _w, _cx| {
@@ -10338,6 +10430,8 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                             this.close_routing_dropdown(cx);
                         } else if this.pending_unsaved_action.is_some() {
                             this.cancel_pending_unsaved_action(cx);
+                        } else if this.command_palette_open {
+                            this.close_command_palette_with_window(window, cx);
                         } else if this.settings_open {
                             this.close_settings(cx);
                         } else if this.time_selection.is_some() {
@@ -10350,6 +10444,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     "enter"
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
+                            && !this.command_palette_open
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none() =>
                     {
@@ -10358,6 +10453,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     "+" | "="
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
+                            && !this.command_palette_open
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none() =>
                     {
@@ -10366,6 +10462,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     "-" | "_"
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
+                            && !this.command_palette_open
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none() =>
                     {
@@ -10374,6 +10471,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     "left" | "right"
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
+                            && !this.command_palette_open
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none()
                             && this.open_routing_menu.is_none()
@@ -10404,6 +10502,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     "up" | "down"
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
+                            && !this.command_palette_open
                             && !this.settings_open
                             && this.pending_unsaved_action.is_none()
                             && this.open_routing_menu.is_none()
@@ -10510,6 +10609,10 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     window.viewport_size(),
                     cx,
                 ))
+            })
+            // Command Palette Modal Overlay
+            .when(command_palette_open, |el| {
+                el.child(render_command_palette(self, cx))
             })
             // Settings Modal Overlay
             .when(settings_open, |el| {
@@ -11589,6 +11692,261 @@ mod tests {
             assert!(!a.show_mixer_devices);
             assert!(!a.mixer_devices_visible());
             assert_eq!(a.mixer_strip_w(false), 82.0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_smart_prioritization_and_plugin_ordering(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::ui::command_palette::{PaletteCommand, build_palette_model};
+        use daw_core::{MidiNote, PluginDescriptor, PluginFormat, PluginKind, TrackKind};
+
+        let (_handle, app) = open_test_daw(cx);
+        app.update(cx, |a, _cx| {
+            a.project.tracks.clear();
+            let audio_id = a.project.add_track(TrackKind::Audio, Some("Vocals".into()));
+            let midi_id = a.project.add_track(TrackKind::Midi, Some("Lead".into()));
+
+            let fx_desc = PluginDescriptor {
+                id: "fx.alpha".into(),
+                name: "Alpha EQ".into(),
+                vendor: "Acme".into(),
+                format: PluginFormat::Vst3,
+                kind: PluginKind::Effect,
+                uri: "test://alpha-eq".into(),
+            };
+            let inst_desc = PluginDescriptor {
+                id: "inst.zebra".into(),
+                name: "Zebra Synth".into(),
+                vendor: "Acme".into(),
+                format: PluginFormat::Clap,
+                kind: PluginKind::Instrument,
+                uri: "test://zebra".into(),
+            };
+            a.scanned_plugins = Arc::from([fx_desc.clone(), inst_desc.clone()]);
+
+            // 1. MIDI track without an instrument: Instruments rank ahead of Effects
+            a.project.selected_track = midi_id;
+            a.project.selected_clip = None;
+            a.selected_clips.clear();
+            a.active_panel = ActivePanel::Arrangement;
+            let model = build_palette_model(a);
+            assert_eq!(model.groups[0].heading().unwrap().as_ref(), "Track — Lead");
+            let plugin_cmds: Vec<&PluginDescriptor> = model
+                .commands
+                .iter()
+                .flatten()
+                .filter_map(|c| match c {
+                    PaletteCommand::InsertPlugin(_, d) => Some(d),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(plugin_cmds.len(), 2);
+            assert_eq!(plugin_cmds[0].kind, PluginKind::Instrument);
+            assert_eq!(plugin_cmds[1].kind, PluginKind::Effect);
+
+            // 2. Audio track: Effects rank ahead of Instruments
+            a.project.selected_track = audio_id;
+            let model = build_palette_model(a);
+            assert_eq!(
+                model.groups[0].heading().unwrap().as_ref(),
+                "Track — Vocals"
+            );
+            let plugin_cmds: Vec<&PluginDescriptor> = model
+                .commands
+                .iter()
+                .flatten()
+                .filter_map(|c| match c {
+                    PaletteCommand::InsertPlugin(_, d) => Some(d),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(plugin_cmds[0].kind, PluginKind::Effect);
+            assert_eq!(plugin_cmds[1].kind, PluginKind::Instrument);
+
+            // 3. MIDI Clip in Piano Roll with selected notes: Piano Roll group promoted to #1
+            a.project.selected_track = midi_id;
+            let notes = vec![MidiNote {
+                pitch: 60,
+                velocity: 100,
+                probability: 1.0,
+                start_beat: 0.0,
+                duration_beats: 1.0,
+            }];
+            let clip_id = a
+                .project
+                .add_clip(
+                    midi_id,
+                    "Hook",
+                    0.0,
+                    4.0,
+                    ClipKind::Midi(MidiClip {
+                        notes: SharedNotes::from(notes),
+                        offset_beats: 0.0,
+                    }),
+                )
+                .expect("add midi clip");
+            a.project.selected_clip = Some((midi_id, clip_id));
+            a.selected_clips.insert((midi_id, clip_id));
+            a.active_panel = ActivePanel::ClipDetail;
+            a.selected_note_indices.insert(0);
+
+            let model = build_palette_model(a);
+            assert!(
+                model.groups[0]
+                    .heading()
+                    .unwrap()
+                    .as_ref()
+                    .starts_with("Piano Roll")
+            );
+            assert!(
+                model.commands[0]
+                    .iter()
+                    .any(|c| matches!(c, PaletteCommand::TransposeNotes(12)))
+            );
+
+            // 4. Master track selected: non-deletable/non-soloable commands omitted
+            a.project.selected_track = a.project.master.id;
+            a.project.selected_clip = None;
+            a.selected_clips.clear();
+            a.active_panel = ActivePanel::Arrangement;
+            let model = build_palette_model(a);
+            assert!(
+                !model
+                    .commands
+                    .iter()
+                    .flatten()
+                    .any(|c| matches!(c, PaletteCommand::DeleteTrack(_) | PaletteCommand::ToggleSolo(_)))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_open_close_occlusion_and_execution(cx: &mut gpui_kit::TestAppContext) {
+        use crate::ui::command_palette::{PaletteCommand, execute_palette_command};
+        use daw_core::TrackKind;
+
+        let (handle, app) = open_test_daw(cx);
+        handle
+            .update(cx, |_, window, cx| {
+                app.update(cx, |a, cx| {
+                    a.project.tracks.clear();
+                    let t0 = a.project.add_track(TrackKind::Midi, Some("Keys".into()));
+                    a.project.selected_track = t0;
+
+                    assert!(!a.command_palette_open);
+                    a.update_overlay_layout_state();
+                    assert!(!a.overlay_layout.borrow().occluded);
+
+                    // Toggle open occludes LiveOverlay
+                    a.toggle_command_palette(cx);
+                    assert!(a.command_palette_open);
+                    a.update_overlay_layout_state();
+                    assert!(a.overlay_layout.borrow().occluded);
+
+                    // Execute Mute Track and Add Audio Track via palette executor
+                    execute_palette_command(a, PaletteCommand::ToggleMute(t0), window, cx);
+                    assert!(a.project.track(t0).unwrap().muted);
+
+                    let before_tracks = a.project.tracks.len();
+                    execute_palette_command(
+                        a,
+                        PaletteCommand::AddTrack(TrackKind::Audio),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(a.project.tracks.len(), before_tracks + 1);
+
+                    // Close palette clears occlusion
+                    a.close_command_palette_with_window(window, cx);
+                    assert!(!a.command_palette_open);
+                    a.update_overlay_layout_state();
+                    assert!(!a.overlay_layout.borrow().occluded);
+                });
+            })
+            .expect("window update");
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_focus_selection_escape_and_modal_transitions(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{PendingUnsavedAction, TransportEditField};
+
+        let (handle, app) = open_test_daw(cx);
+        let mut visual_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+
+        // 1. Opening palette while editing transport commits transport without stealing focus,
+        //    and selects the first command immediately.
+        visual_cx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.begin_edit_transport(TransportEditField::Bpm, window, cx);
+                assert!(a.editing_transport.is_some());
+                a.open_command_palette(cx);
+                assert!(a.editing_transport.is_none());
+                assert!(a.command_palette_open);
+            });
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.read(|cx| {
+            let a = app.read(cx);
+            assert!(a.command_palette_open);
+            assert!(
+                a.command_palette_state.read(cx).selected_index().is_some(),
+                "first command should be selected on open"
+            );
+        });
+
+        // 2. Pressing Escape closes the palette without clearing an active time selection.
+        visual_cx.update(|_window, cx| {
+            app.update(cx, |a, cx| {
+                a.time_selection = Some(TimeSelection::point(a.project.selected_track, 4.0));
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.simulate_keystrokes("escape");
+        visual_cx.run_until_parked();
+
+        visual_cx.read(|cx| {
+            let a = app.read(cx);
+            assert!(
+                !a.command_palette_open,
+                "Escape should close the command palette"
+            );
+            assert!(
+                a.time_selection.is_some(),
+                "Escape closing the palette must not clear the active time selection"
+            );
+        });
+
+        // 3. Triggering Unsaved Changes modals while palette is open closes the palette
+        //    and schedules focus restoration.
+        visual_cx.update(|_window, cx| {
+            app.update(cx, |a, cx| {
+                a.add_track(daw_core::TrackKind::Audio, cx);
+                assert!(a.history.is_dirty());
+
+                a.open_command_palette(cx);
+                assert!(a.command_palette_open);
+                a.request_new_project(cx);
+                assert!(!a.command_palette_open);
+                assert!(a.command_palette_restore_focus_pending);
+                assert_eq!(
+                    a.pending_unsaved_action,
+                    Some(PendingUnsavedAction::NewProject)
+                );
+
+                a.cancel_pending_unsaved_action(cx);
+                a.open_command_palette(cx);
+                assert!(a.command_palette_open);
+                a.request_quit(cx);
+                assert!(!a.command_palette_open);
+                assert!(a.command_palette_restore_focus_pending);
+                assert_eq!(a.pending_unsaved_action, Some(PendingUnsavedAction::Quit));
+            });
         });
     }
 }
