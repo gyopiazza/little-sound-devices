@@ -3003,7 +3003,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         self.playhead_clock.snap_to(start_samples, now);
         self.playhead_samples = start_samples as f64;
-        self.wake_overlay_at_sample(start_samples);
+        self.wake_overlay_at_sample(start_samples, stop_at_sample);
         self.notify_transport(cx);
         if !self.overlay_active() {
             self.notify_arrangement(cx);
@@ -3383,7 +3383,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return;
         }
         if self.transport.is_playing {
-            self.wake_overlay_at_sample(samples);
+            self.wake_overlay_at_sample(samples, self.play_selection_stop_sample);
         } else {
             self.wake_overlay();
         }
@@ -8501,12 +8501,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    pub fn wake_overlay_at_sample(&self, start_sample: u64) {
+    pub fn wake_overlay_at_sample(&self, start_sample: u64, stop_at_sample: Option<u64>) {
         self.update_overlay_layout_state();
         if let Some(ref ov) = *self.overlay.borrow() {
             ov.set_monitoring_active(self.has_any_monitoring_track());
             ov.sync_layout(&self.overlay_layout.borrow());
-            ov.wake_at_sample(start_sample);
+            ov.wake_at_sample(start_sample, stop_at_sample);
         }
     }
 
@@ -8555,6 +8555,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             notify_det = self.project.selected_clip.is_some();
         }
         self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
+        if let Some(stop_sample) = self.play_selection_stop_sample {
+            self.playhead_samples = self.playhead_samples.min(stop_sample as f64);
+        }
         if self.follow_clip_detail_playhead() {
             notify_det = true;
         }
@@ -10314,6 +10317,9 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                         self.drain_recording_buffers();
                     }
                     self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
+                    if let Some(stop_sample) = self.play_selection_stop_sample {
+                        self.playhead_samples = self.playhead_samples.min(stop_sample as f64);
+                    }
                     self.follow_clip_detail_playhead();
                     self.schedule_next_playback_frame(window, cx);
                 }
