@@ -1,2 +1,5 @@
 [sonomori]
 name = "Sonomori"
+
+[arpeggiator]
+name = "Arpeggiator"

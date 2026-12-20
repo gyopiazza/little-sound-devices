@@ -318,6 +318,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arpeggiator"
+version = "0.1.0"
+dependencies = [
+ "nice-plug",
+ "nice-plug-iced",
+ "parking_lot",
+ "rtrb 0.4.1",
+ "triple_buffer",
+ "ui",
+]
+
+[[package]]
 name = "arraydeque"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
