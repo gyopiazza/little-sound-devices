@@ -2755,7 +2755,7 @@ fn mix_audio_clips(
 
         if exact_one_to_one {
             // Span-split 1:1 copy path (zero `%` modulo per sample, vectorizes across slices).
-            let offset_samples = offset_engine_round as usize;
+            let offset_samples = offset_engine_round as i64;
             let mut f = start_frame;
             while f < end_frame {
                 let rel = block_start + f as u64 - clip_start;
@@ -2765,8 +2765,18 @@ fn mix_audio_clips(
                 } else {
                     (rel as usize, usize::MAX)
                 };
-                let src_idx = offset_samples.saturating_add(rel_loop);
                 let remaining = end_frame - f;
+                let src_i64 = offset_samples + rel_loop as i64;
+                if src_i64 < 0 {
+                    let lead_silence = (-src_i64) as usize;
+                    let skip = remaining.min(max_loop_span).min(lead_silence);
+                    if skip == 0 {
+                        break;
+                    }
+                    f += skip;
+                    continue;
+                }
+                let src_idx = src_i64 as usize;
                 if src_idx >= buf_frames {
                     if looped && max_loop_span > 0 {
                         f += remaining.min(max_loop_span);
@@ -2829,6 +2839,12 @@ fn mix_audio_clips(
                     break;
                 }
                 let mut src_pos = offset_src + (rel_loop as f64) * ratio;
+                if src_pos < 0.0 {
+                    let lead_frames = ((-src_pos) / ratio).ceil().max(1.0) as usize;
+                    let skip = span.min(lead_frames);
+                    f += skip;
+                    continue;
+                }
                 if (src_pos as usize) >= buf_frames {
                     if looped {
                         f += span;
@@ -5668,5 +5684,58 @@ mod tests {
         ));
         assert_eq!(flushed[1].sample_offset, 32);
         assert!(matches!(flushed[1].kind, MidiEventKind::NoteOff { note: 60, .. }));
+    }
+
+    #[test]
+    fn warped_audio_clip_leading_silence_plays_after_start_beat() {
+        // 1.0s buffer at 48 kHz = 48_000 frames, shifted so warp.start_beat() == 1.0 (0.5s at 120 BPM)
+        // while offset_beats == 0.0 => playback_offset_secs == -0.5s (-24_000 frames leading silence).
+        let sr = 48_000u32;
+        let bpm = 120.0;
+        let src = Arc::new(AudioBuffer::from_stereo(
+            sr,
+            vec![0.75; sr as usize],
+            vec![-0.5; sr as usize],
+        ));
+        let mut audio = AudioClip::new(src, "shifted.wav".into(), None);
+        audio.warp.enabled = true;
+        audio.warp.seg_bpm = 120.0;
+        audio.warp.markers = vec![daw_core::WarpMarker::new(0.0, 1.0)];
+        audio.offset_beats = 0.0;
+        assert!((audio.playback_offset_secs(bpm) - (-0.5)).abs() < 1e-9);
+
+        let clip = Clip {
+            id: ClipId(1),
+            name: "Shifted".into(),
+            start_beat: 0.0,
+            length_beats: 4.0,
+            loop_length_beats: 4.0,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Audio(audio),
+        };
+
+        // Block spanning frames 23_900..24_100 crosses the exact 24_000 boundary!
+        let mut out_l = vec![0.0f32; 200];
+        let mut out_r = vec![0.0f32; 200];
+        let mut zeroed = true;
+        let wrote = mix_audio_clips(
+            &[clip],
+            &mut out_l,
+            &mut out_r,
+            &mut zeroed,
+            23_900,
+            24_100,
+            sr,
+            bpm,
+        );
+        assert!(wrote);
+        for i in 0..100 {
+            assert_eq!(out_l[i], 0.0, "expected leading silence at frame {}", 23_900 + i);
+            assert_eq!(out_r[i], 0.0);
+        }
+        for i in 100..200 {
+            assert!((out_l[i] - 0.75).abs() < 1e-6, "expected audio at frame {}", 23_900 + i);
+            assert!((out_r[i] - (-0.5)).abs() < 1e-6);
+        }
     }
 }

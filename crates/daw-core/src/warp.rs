@@ -380,10 +380,13 @@ pub struct WarpSettings {
     /// Whether warping is active. When `false`, zero time-stretching runs.
     #[serde(default)]
     pub enabled: bool,
-    /// Base tempo of the source audio when fewer than 2 markers define a span
-    /// (also used to extrapolate before the first / after the last marker).
+    /// Base tempo of the source audio (also used to extrapolate after the last marker).
     #[serde(default = "default_seg_bpm")]
     pub seg_bpm: f64,
+    /// Optional leading tempo (BPM) used to extrapolate *before* the first marker when
+    /// `markers.len() >= 2` and `markers[0].source_sec > 0`. Defaults to `seg_bpm` when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_bpm: Option<f64>,
     #[serde(default)]
     pub mode: WarpMode,
     /// Strictly increasing in both `source_sec` and `beat`.
@@ -400,6 +403,7 @@ impl Default for WarpSettings {
         Self {
             enabled: false,
             seg_bpm: 120.0,
+            lead_bpm: None,
             mode: WarpMode::default(),
             markers: Vec::new(),
         }
@@ -411,6 +415,7 @@ impl WarpSettings {
     pub fn is_default(&self) -> bool {
         !self.enabled
             && self.markers.is_empty()
+            && self.lead_bpm.is_none()
             && (self.seg_bpm - 120.0).abs() < 1e-6
             && self.mode == WarpMode::default()
     }
@@ -443,6 +448,30 @@ impl WarpSettings {
             clean.push(m);
         }
         self.markers = clean;
+        if self.markers.len() <= 1 {
+            self.lead_bpm = None;
+        } else {
+            self.lead_bpm = self
+                .lead_bpm
+                .filter(|b| b.is_finite())
+                .map(|b| b.clamp(MIN_SEG_BPM, MAX_SEG_BPM));
+        }
+    }
+
+    /// Ensure a newly warped (or legacy empty-marker warped) clip has Ableton Live's default
+    /// boundary anchors: Start `(0.0, 0.0)` and End `(source_dur_secs, end_beat)`.
+    /// Returns `true` if markers were populated.
+    pub fn ensure_default_markers(&mut self, source_dur_secs: f64) -> bool {
+        if !self.markers.is_empty() || !source_dur_secs.is_finite() || source_dur_secs <= MIN_WARP_MARKER_GAP {
+            return false;
+        }
+        let bpm = self.seg_bpm.clamp(MIN_SEG_BPM, MAX_SEG_BPM);
+        let end_beat = source_dur_secs * (bpm / 60.0);
+        self.markers.push(WarpMarker::new(0.0, 0.0));
+        if end_beat > MIN_WARP_MARKER_GAP {
+            self.markers.push(WarpMarker::new(source_dur_secs, end_beat));
+        }
+        true
     }
 
     /// Insert a new marker at `(source_sec, beat)` maintaining strict monotonicity.
@@ -472,11 +501,11 @@ impl WarpSettings {
         Some(idx)
     }
 
-    /// Move marker `idx`'s beat position while keeping `source_sec` fixed (stretches adjacent segments).
-    /// Clamped between neighboring markers so monotonicity is preserved.
-    pub fn move_marker_beat(&mut self, idx: usize, new_beat: f64, _source_dur_secs: f64) -> bool {
-        if idx >= self.markers.len() || !new_beat.is_finite() {
-            return false;
+    /// Valid inclusive beat bounds `(min_beat, max_beat)` for moving marker `idx`
+    /// while preserving strict monotonicity with its immediate neighbors.
+    pub fn marker_beat_bounds(&self, idx: usize) -> Option<(f64, f64)> {
+        if idx >= self.markers.len() {
+            return None;
         }
         let min_b = if idx > 0 {
             self.markers[idx - 1].beat + MIN_WARP_MARKER_GAP
@@ -489,8 +518,30 @@ impl WarpSettings {
             1e6
         };
         if min_b >= max_b {
+            None
+        } else {
+            Some((min_b, max_b))
+        }
+    }
+
+    /// Move marker `idx`'s beat position while keeping `source_sec` fixed (stretches adjacent segments).
+    ///
+    /// Ableton Live rules:
+    /// - Between two markers (`0 < idx < len - 1`): stretches ONLY `[idx-1, idx]` and `[idx, idx+1]`;
+    ///   everything outside those anchors (including before the first and after the last marker) stays locked.
+    /// - Last marker with a predecessor (`idx == len - 1 && len >= 2`): stretches ONLY `[idx-1, idx]`;
+    ///   trailing audio after `idx` preserves `seg_bpm` (no stretching, shifts rigidly with `idx`) and
+    ///   everything before `idx-1` stays locked.
+    /// - First marker with a successor (`idx == 0 && len >= 2`): stretches ONLY `[0, 1]` while `markers[1..]`
+    ///   and trailing audio stay locked; audio before marker 0 shifts rigidly at `lead_bpm`.
+    /// - Only marker (`len == 1`): shifts the entire waveform rigidly at `seg_bpm`.
+    pub fn move_marker_beat(&mut self, idx: usize, new_beat: f64, _source_dur_secs: f64) -> bool {
+        if !new_beat.is_finite() {
             return false;
         }
+        let Some((min_b, max_b)) = self.marker_beat_bounds(idx) else {
+            return false;
+        };
         let clamped = new_beat.clamp(min_b, max_b);
         if (self.markers[idx].beat - clamped).abs() < 1e-9 {
             return false;
@@ -528,10 +579,77 @@ impl WarpSettings {
     /// Remove marker at `idx`.
     pub fn remove_marker(&mut self, idx: usize) -> Option<WarpMarker> {
         if idx < self.markers.len() {
-            Some(self.markers.remove(idx))
+            let removed = self.markers.remove(idx);
+            if self.markers.len() <= 1 {
+                self.lead_bpm = None;
+            }
+            Some(removed)
         } else {
             None
         }
+    }
+
+    /// Effective Segment BPM displayed for `selected_marker` (the segment following that marker,
+    /// or `seg_bpm` when no marker is selected or the last marker is selected).
+    pub fn segment_bpm_for_marker(&self, selected_marker: Option<usize>) -> f64 {
+        if let Some(idx) = selected_marker
+            && idx + 1 < self.markers.len()
+        {
+            let a = self.markers[idx];
+            let b = self.markers[idx + 1];
+            let ds = (b.source_sec - a.source_sec).max(1e-9);
+            let db = (b.beat - a.beat).max(1e-9);
+            return (db / ds * 60.0).clamp(MIN_SEG_BPM, MAX_SEG_BPM);
+        }
+        self.seg_bpm.clamp(MIN_SEG_BPM, MAX_SEG_BPM)
+    }
+
+    /// Set the BPM of the segment starting at `selected_marker` (Ableton Live's `Seg. BPM` field):
+    /// - Interior marker (`idx + 1 < len`): rescales segment `[idx, idx+1]` and shifts subsequent
+    ///   markers so later segments keep their exact tempos.
+    /// - Last marker (`idx == len - 1 && len >= 2`): updates trailing `seg_bpm` after `idx`
+    ///   without moving earlier markers.
+    /// - No marker selected (or `len <= 1`): scales the whole clip tempo via [`Self::set_seg_bpm`].
+    pub fn set_segment_bpm_for_marker(
+        &mut self,
+        selected_marker: Option<usize>,
+        new_bpm: f64,
+    ) -> bool {
+        if !new_bpm.is_finite() {
+            return false;
+        }
+        let clamped = new_bpm.clamp(MIN_SEG_BPM, MAX_SEG_BPM);
+        if let Some(idx) = selected_marker {
+            if idx + 1 < self.markers.len() {
+                let a = self.markers[idx];
+                let b = self.markers[idx + 1];
+                let ds = (b.source_sec - a.source_sec).max(1e-9);
+                let old_db = b.beat - a.beat;
+                let new_db = (ds * (clamped / 60.0)).max(MIN_WARP_MARKER_GAP);
+                let delta = new_db - old_db;
+                if delta.abs() < 1e-9 {
+                    return false;
+                }
+                for m in &mut self.markers[idx + 1..] {
+                    m.beat += delta;
+                }
+                return true;
+            } else if idx + 1 == self.markers.len() && self.markers.len() >= 2 {
+                if (self.seg_bpm - clamped).abs() < 1e-6 {
+                    return false;
+                }
+                if self.markers[0].source_sec > MIN_WARP_MARKER_GAP && self.lead_bpm.is_none() {
+                    self.lead_bpm = Some(self.seg_bpm);
+                }
+                self.seg_bpm = clamped;
+                return true;
+            }
+        }
+        if (self.seg_bpm - clamped).abs() < 1e-6 {
+            return false;
+        }
+        self.set_seg_bpm(clamped);
+        true
     }
 
     /// Scale all marker beats and `seg_bpm` by `factor` (e.g. `0.5` for `÷2`, `2.0` for `×2`).
@@ -542,13 +660,15 @@ impl WarpSettings {
         let new_bpm = (self.seg_bpm * factor).clamp(MIN_SEG_BPM, MAX_SEG_BPM);
         let actual_factor = new_bpm / self.seg_bpm.max(1e-6);
         self.seg_bpm = new_bpm;
+        if let Some(ref mut lb) = self.lead_bpm {
+            *lb = (*lb * actual_factor).clamp(MIN_SEG_BPM, MAX_SEG_BPM);
+        }
         for m in &mut self.markers {
             m.beat *= actual_factor;
         }
     }
 
-    /// Set `seg_bpm` directly, scaling marker beats proportionally if markers exist
-    /// (or updating a single segment when `selected_marker` is provided).
+    /// Set `seg_bpm` directly, scaling marker beats proportionally if markers exist.
     pub fn set_seg_bpm(&mut self, new_bpm: f64) {
         if !new_bpm.is_finite() {
             return;
@@ -556,6 +676,9 @@ impl WarpSettings {
         let clamped = new_bpm.clamp(MIN_SEG_BPM, MAX_SEG_BPM);
         let factor = clamped / self.seg_bpm.max(1e-6);
         self.seg_bpm = clamped;
+        if let Some(ref mut lb) = self.lead_bpm {
+            *lb = (*lb * factor).clamp(MIN_SEG_BPM, MAX_SEG_BPM);
+        }
         for m in &mut self.markers {
             m.beat *= factor;
         }
@@ -568,9 +691,16 @@ impl WarpSettings {
         if dur <= 1e-9 {
             return 0.0;
         }
-        let base_bps = self.seg_bpm.clamp(MIN_SEG_BPM, MAX_SEG_BPM) / 60.0;
+        let base_bpm = self.seg_bpm.clamp(MIN_SEG_BPM, MAX_SEG_BPM);
+        let base_bps = base_bpm / 60.0;
+        let lead_bps = self
+            .lead_bpm
+            .filter(|b| b.is_finite())
+            .unwrap_or(base_bpm)
+            .clamp(MIN_SEG_BPM, MAX_SEG_BPM)
+            / 60.0;
         let mut first: Option<WarpMarker> = None;
-        let mut second: Option<WarpMarker> = None;
+        let mut has_second = false;
         for &m in &self.markers {
             if !m.source_sec.is_finite()
                 || !m.beat.is_finite()
@@ -589,26 +719,17 @@ impl WarpSettings {
                     {
                         continue;
                     }
-                    second = Some(WarpMarker::new(s, b));
+                    has_second = true;
                     break;
                 }
             }
         }
-        match (first, second) {
-            (None, _) => 0.0,
-            (Some(m0), None) => {
+        match first {
+            None => 0.0,
+            Some(m0) => {
                 if m0.source_sec > MIN_WARP_MARKER_GAP {
-                    m0.beat - m0.source_sec * base_bps
-                } else {
-                    m0.beat
-                }
-            }
-            (Some(m0), Some(m1)) => {
-                if m0.source_sec > MIN_WARP_MARKER_GAP {
-                    let first_bps = ((m1.beat - m0.beat)
-                        / (m1.source_sec - m0.source_sec).max(1e-9))
-                    .clamp(MIN_SEG_BPM / 60.0, MAX_SEG_BPM / 60.0);
-                    m0.beat - m0.source_sec * first_bps
+                    let bps = if has_second { lead_bps } else { base_bps };
+                    m0.beat - m0.source_sec * bps
                 } else {
                     m0.beat
                 }
@@ -696,8 +817,16 @@ impl WarpMap {
         // Ableton Live extrapolation rules:
         // - 0 markers: single segment across [0, dur] at `seg_bpm`.
         // - 1 marker (s0, b0): single tempo `seg_bpm` anchored through (s0, b0).
-        // - >= 2 markers: piecewise-linear between consecutive markers; spans before the first
-        //   marker and after the last marker extrapolate using the adjacent segment's BPM.
+        // - >= 2 markers: piecewise-linear between consecutive markers; span before the first
+        //   marker extrapolates at `lead_bpm` (default `seg_bpm`), and span after the last
+        //   marker extrapolates at `seg_bpm` so dragging an interior marker NEVER perturbs
+        //   audio outside its two neighboring anchors.
+        let lead_bps = settings
+            .lead_bpm
+            .filter(|b| b.is_finite())
+            .unwrap_or(base_bpm)
+            .clamp(MIN_SEG_BPM, MAX_SEG_BPM)
+            / 60.0;
         let mut anchors = Vec::with_capacity(inner.len() + 2);
         match inner.as_slice() {
             [] => {
@@ -718,23 +847,15 @@ impl WarpMap {
             }
             slice => {
                 let first = slice[0];
-                let second = slice[1];
                 if first.source_sec > MIN_WARP_MARKER_GAP {
-                    let first_bps = ((second.beat - first.beat)
-                        / (second.source_sec - first.source_sec).max(1e-9))
-                    .clamp(MIN_SEG_BPM / 60.0, MAX_SEG_BPM / 60.0);
-                    anchors.push(WarpMarker::new(0.0, first.beat - first.source_sec * first_bps));
+                    anchors.push(WarpMarker::new(0.0, first.beat - first.source_sec * lead_bps));
                 }
                 anchors.extend_from_slice(slice);
-                let prev = slice[slice.len() - 2];
                 let last = slice[slice.len() - 1];
                 if last.source_sec < dur - MIN_WARP_MARKER_GAP {
-                    let last_bps = ((last.beat - prev.beat)
-                        / (last.source_sec - prev.source_sec).max(1e-9))
-                    .clamp(MIN_SEG_BPM / 60.0, MAX_SEG_BPM / 60.0);
                     anchors.push(WarpMarker::new(
                         dur,
-                        last.beat + (dur - last.source_sec) * last_bps,
+                        last.beat + (dur - last.source_sec) * base_bps,
                     ));
                 }
             }
@@ -857,6 +978,7 @@ impl WarpMap {
         let mut grooved = WarpSettings {
             enabled: true,
             seg_bpm: project_bpm,
+            lead_bpm: None,
             mode: WarpMode::Complex,
             markers: Vec::new(),
         };
@@ -902,6 +1024,10 @@ impl RenderCacheKey {
         if warp.enabled {
             warp.mode.hash_quantized(&mut hasher);
             ((warp.seg_bpm * 100.0).round() as i64).hash(&mut hasher);
+            warp.lead_bpm
+                .filter(|b| b.is_finite())
+                .map(|b| (b * 100.0).round() as i64)
+                .hash(&mut hasher);
             warp.markers.len().hash(&mut hasher);
             for m in &warp.markers {
                 ((m.source_sec * 100_000.0).round() as i64).hash(&mut hasher);
@@ -1026,8 +1152,9 @@ mod tests {
         assert!((s_end.start_beat(2.0) - map_end.start_beat()).abs() < 1e-9);
         assert!((map_end.total_beats() - 4.0).abs() < 1e-6);
 
-        // >= 2 markers (0.5, 2.0), (1.5, 3.0) => inner segment is 60 BPM (1 bps);
-        // leading and trailing spans extrapolate at adjacent 60 BPM.
+        // >= 2 markers (0.5, 2.0), (1.5, 3.0) with seg_bpm = 120:
+        // inner segment is 60 BPM (1 bps), while leading and trailing spans preserve `lead_bpm` / `seg_bpm` (120 BPM)
+        // so interior markers never distort audio outside their anchor bounds.
         let s2 = WarpSettings {
             enabled: true,
             seg_bpm: 120.0,
@@ -1035,11 +1162,95 @@ mod tests {
             ..Default::default()
         };
         let map2 = WarpMap::from_settings(&s2, 2.0);
-        assert!((map2.start_beat() - 1.5).abs() < 1e-6);
+        assert!((map2.start_beat() - 1.0).abs() < 1e-6);
         assert!((s2.start_beat(2.0) - map2.start_beat()).abs() < 1e-9);
-        assert!((map2.end_beat() - 3.5).abs() < 1e-6);
-        for seg in map2.segments(48_000, 120.0) {
-            assert!((seg.seg_bpm - 60.0).abs() < 1e-6);
+        assert!((map2.end_beat() - 4.0).abs() < 1e-6);
+        let segs2 = map2.segments(48_000, 120.0);
+        assert_eq!(segs2.len(), 3);
+        assert!((segs2[0].seg_bpm - 120.0).abs() < 1e-6);
+        assert!((segs2[1].seg_bpm - 60.0).abs() < 1e-6);
+        assert!((segs2[2].seg_bpm - 120.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dragging_interior_marker_isolates_adjacent_segments_only() {
+        // 3 interior markers on a 4.0s (8-beat) clip at 120 BPM.
+        let mut settings = WarpSettings {
+            enabled: true,
+            seg_bpm: 120.0,
+            markers: vec![
+                WarpMarker::new(0.5, 1.0),
+                WarpMarker::new(1.5, 3.0),
+                WarpMarker::new(2.5, 5.0),
+            ],
+            ..Default::default()
+        };
+        let before = WarpMap::from_settings(&settings, 4.0);
+        assert!((before.start_beat() - 0.0).abs() < 1e-6);
+        assert!((before.end_beat() - 8.0).abs() < 1e-6);
+
+        // Drag middle marker M1 from beat 3.0 to beat 4.0.
+        assert!(settings.move_marker_beat(1, 4.0, 4.0));
+        let after = WarpMap::from_settings(&settings, 4.0);
+        // Audio before M0 and after M2 MUST stay 100% locked!
+        assert!((after.start_beat() - 0.0).abs() < 1e-6);
+        assert!((after.source_sec_to_beat(0.25) - 0.5).abs() < 1e-6);
+        assert!((after.source_sec_to_beat(0.5) - 1.0).abs() < 1e-6);
+        assert!((after.source_sec_to_beat(2.5) - 5.0).abs() < 1e-6);
+        assert!((after.source_sec_to_beat(3.5) - 7.0).abs() < 1e-6);
+        assert!((after.end_beat() - 8.0).abs() < 1e-6);
+        // Only [M0, M1] (180 BPM) and [M1, M2] (60 BPM) stretched!
+        assert!((after.source_sec_to_beat(1.5) - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dragging_last_marker_keeps_trailing_audio_unstretched() {
+        let mut settings = WarpSettings {
+            enabled: true,
+            seg_bpm: 120.0,
+            markers: vec![WarpMarker::new(0.5, 1.0), WarpMarker::new(1.5, 3.0)],
+            ..Default::default()
+        };
+        // Drag last marker M1 from beat 3.0 to beat 4.0 (segment [M0, M1] stretches to 180 BPM).
+        assert!(settings.move_marker_beat(1, 4.0, 3.0));
+        // Trailing tempo stays 120 BPM (does NOT stretch audio after M1).
+        assert!((settings.seg_bpm - 120.0).abs() < 1e-6);
+        let map = WarpMap::from_settings(&settings, 3.0);
+        // Leading audio before M0 stays locked at 120 BPM (start_beat = 0.0).
+        assert!((map.start_beat() - 0.0).abs() < 1e-6);
+        assert!((settings.start_beat(3.0) - 0.0).abs() < 1e-9);
+        // Trailing audio after M1 (1.5s..3.0s = 1.5s) stays unstretched at 120 BPM (+3.0 beats -> 7.0).
+        assert!((map.end_beat() - 7.0).abs() < 1e-6);
+        let segs = map.segments(48_000, 120.0);
+        assert_eq!(segs.len(), 3);
+        assert!((segs[0].seg_bpm - 120.0).abs() < 1e-6);
+        assert!((segs[1].seg_bpm - 180.0).abs() < 1e-6);
+        assert!((segs[2].seg_bpm - 120.0).abs() < 1e-6);
+        assert!((segs[2].stretch_ratio - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inserting_marker_on_existing_map_is_exact_identity() {
+        let mut settings = WarpSettings {
+            enabled: true,
+            seg_bpm: 120.0,
+            lead_bpm: Some(90.0),
+            markers: vec![WarpMarker::new(0.5, 1.0), WarpMarker::new(1.5, 4.0)],
+            ..Default::default()
+        };
+        let dur = 3.0;
+        let before = WarpMap::from_settings(&settings, dur);
+        for &target_beat in &[0.6, 2.5, 5.5] {
+            let s = before.beat_to_source_sec(target_beat);
+            assert!(settings.insert_marker(s, target_beat, dur).is_some());
+        }
+        let after = WarpMap::from_settings(&settings, dur);
+        for i in 0..=30 {
+            let t = (i as f64) * 0.1;
+            assert!(
+                (before.source_sec_to_beat(t) - after.source_sec_to_beat(t)).abs() < 1e-6,
+                "mismatch at t={t}"
+            );
         }
     }
 

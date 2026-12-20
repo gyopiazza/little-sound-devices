@@ -1156,6 +1156,7 @@ mod tests {
             let warp = WarpSettings {
                 enabled: true,
                 seg_bpm: 120.0,
+                lead_bpm: None,
                 mode,
                 markers: vec![WarpMarker::new(0.0, 0.0), WarpMarker::new(1.0, 2.0)],
             };
@@ -1192,6 +1193,7 @@ mod tests {
         let warp = WarpSettings {
             enabled: true,
             seg_bpm: 120.0,
+            lead_bpm: None,
             mode: WarpMode::Complex,
             markers: Vec::new(),
         };

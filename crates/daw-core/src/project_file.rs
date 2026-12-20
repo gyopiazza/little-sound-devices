@@ -443,6 +443,9 @@ impl SavedClip {
                     }
                 };
                 warp.sanitize(source.duration_secs());
+                if warp.enabled {
+                    warp.ensure_default_markers(source.duration_secs());
+                }
                 ClipKind::Audio(AudioClip {
                     buffer: Arc::clone(&source),
                     source,
@@ -682,6 +685,7 @@ mod tests {
         clip.warp = WarpSettings {
             enabled: true,
             seg_bpm: 128.0,
+            lead_bpm: None,
             mode: WarpMode::ComplexPro {
                 formants: 0.75,
                 envelope: 96.0,

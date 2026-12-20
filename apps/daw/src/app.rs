@@ -913,8 +913,8 @@ pub enum DragState {
         marker_idx: usize,
         start_x: Pixels,
         orig_beat: f64,
-        orig_source_sec: f64,
         shift_slide: bool,
+        has_changed: bool,
     },
     DragClipParam {
         track_id: TrackId,
@@ -953,6 +953,8 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub(crate) audio_render_gen: HashMap<(TrackId, ClipId), u64>,
     pub selected_warp_marker: Option<(TrackId, ClipId, usize)>,
     pub hovered_warp_marker: Option<(TrackId, ClipId, usize)>,
+    pub(crate) drag_orig_warp: Option<daw_core::WarpSettings>,
+    pub(crate) drag_orig_warp_map: Option<daw_core::WarpMap>,
     /// Per-track automation chooser selection (device + parameter).
     pub automation_picks: HashMap<TrackId, AutomationPick>,
     /// Cached automatable parameters per hosted plugin (refreshed when choosers open).
@@ -1290,6 +1292,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             audio_render_gen: HashMap::new(),
             selected_warp_marker: None,
             hovered_warp_marker: None,
+            drag_orig_warp: None,
+            drag_orig_warp_map: None,
             automation_picks: HashMap::new(),
             plugin_param_cache: HashMap::new(),
             automation_hover: None,
@@ -4125,9 +4129,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let (content_x, total_content_w) = match &clip.kind {
                 ClipKind::Audio(audio) => {
                     let bpm = self.project.bpm.max(1.0);
-                    let buf_dur_beats = audio.playback_duration_secs(bpm) * bpm / 60.0;
-                    let region_start =
-                        (audio.playback_offset_secs(bpm) * bpm / 60.0).clamp(0.0, buf_dur_beats);
+                    let region_start = audio.region_start_beat(bpm);
+                    let buf_dur_beats = audio
+                        .timeline_end_beat(bpm)
+                        .max(region_start + loop_beats);
                     let buf_beat = (region_start + in_loop).clamp(0.0, buf_dur_beats);
                     (
                         (buf_beat as f32) * px_per_beat,
@@ -4177,7 +4182,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let total_w = match &clip.kind {
             ClipKind::Audio(audio) => {
                 let bpm = self.project.bpm.max(1.0);
-                ((audio.buffer.duration_secs() * bpm / 60.0) as f32) * ppb
+                let total_beats = audio
+                    .timeline_end_beat(bpm)
+                    .max(audio.region_start_beat(bpm) + clip.loop_length_beats);
+                (total_beats as f32) * ppb
             }
             ClipKind::Midi(midi) => {
                 let total_beats =
@@ -4255,9 +4263,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         match &clip.kind {
             ClipKind::Audio(audio) => {
                 let bpm = self.project.bpm.max(1.0);
-                let buf_dur_beats = audio.playback_duration_secs(bpm) * bpm / 60.0;
-                let region_start =
-                    (audio.playback_offset_secs(bpm) * bpm / 60.0).clamp(0.0, buf_dur_beats);
+                let region_start = audio.region_start_beat(bpm);
+                let buf_dur_beats = audio
+                    .timeline_end_beat(bpm)
+                    .max(region_start + clip.loop_length_beats);
                 let ppb = self.detail_view.px_per_beat.max(1.0);
                 let total_w = (buf_dur_beats as f32) * ppb;
                 let view_w = self.detail_view.width();
@@ -4297,12 +4306,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         let (orig_start, orig_end, region_dur) = match &clip.kind {
             ClipKind::Audio(audio) => {
-                let buf_dur = audio.playback_duration_secs(bpm);
+                let start = audio.region_start_secs(bpm);
+                let loop_secs = clip.loop_length_beats.max(0.01) * 60.0 / bpm;
+                let buf_dur = audio.timeline_duration_secs(bpm).max(start + loop_secs);
                 if buf_dur <= 0.0 {
                     return;
                 }
-                let start = audio.playback_offset_secs(bpm).clamp(0.0, buf_dur);
-                let dur = (clip.loop_length_beats * 60.0 / bpm).clamp(0.0, buf_dur - start);
+                let start = start.clamp(0.0, buf_dur);
+                let dur = loop_secs.clamp(0.0, (buf_dur - start).max(0.0));
                 let end = (start + dur).clamp(start, buf_dur);
                 (start, end, dur)
             }
@@ -4403,7 +4414,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         }
                     }
                     let region_start = match &clip.kind {
-                        ClipKind::Audio(audio) => audio.playback_offset_secs(bpm) * bpm / 60.0,
+                        ClipKind::Audio(audio) => audio.region_start_beat(bpm),
                         ClipKind::Midi(midi) => midi.offset_beats.max(0.0),
                     };
                     if playhead_beat >= clip.start_beat
@@ -9489,7 +9500,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .project
                     .clip(track_id, clip_id)
                     .and_then(|c| match &c.kind {
-                        ClipKind::Audio(a) => Some(a.playback_duration_secs(bpm)),
+                        ClipKind::Audio(a) => Some(
+                            a.timeline_duration_secs(bpm)
+                                .max(a.region_start_secs(bpm) + region_dur),
+                        ),
                         ClipKind::Midi(_) => None,
                     });
                 let changed = if let Some(buf_dur) = audio_buf_dur {
@@ -9660,8 +9674,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 marker_idx,
                 start_x,
                 orig_beat,
-                orig_source_sec,
                 shift_slide,
+                ..
             } => {
                 self.update_drag_warp_marker(
                     track_id,
@@ -9669,7 +9683,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     marker_idx,
                     start_x,
                     orig_beat,
-                    orig_source_sec,
                     shift_slide,
                     ev.position.x,
                     cx,
@@ -9821,6 +9834,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.drag_orig_clips.clear();
             self.drag_marquee_orig_notes.clear();
             self.drag_marquee_orig_clips.clear();
+            self.drag_orig_warp = None;
+            self.drag_orig_warp_map = None;
 
             match drag {
                 DragState::ResizeClipRight { track_id, .. }
@@ -9848,10 +9863,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.notify_arrangement(cx);
                 }
                 DragState::DragWarpMarker {
-                    track_id, clip_id, ..
+                    track_id,
+                    clip_id,
+                    has_changed,
+                    ..
                 } => {
-                    self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
-                    self.notify_arrangement(cx);
+                    if has_changed {
+                        self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
+                        self.notify_arrangement(cx);
+                    }
                     self.notify_clip_detail(cx);
                 }
                 DragState::DragClipParam {
@@ -9953,6 +9973,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.drag_orig_clips.clear();
             self.drag_marquee_orig_notes.clear();
             self.drag_marquee_orig_clips.clear();
+            self.drag_orig_warp = None;
+            self.drag_orig_warp_map = None;
         }
     }
 
@@ -11952,6 +11974,235 @@ mod tests {
                 assert!(!a.command_palette_open);
                 assert!(a.command_palette_restore_focus_pending);
                 assert_eq!(a.pending_unsaved_action, Some(PendingUnsavedAction::Quit));
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn warp_markers_snap_drag_isolation_and_shift_slide(cx: &mut gpui_kit::TestAppContext) {
+        use daw_core::{AudioBuffer, AudioClip, ClipKind, TrackKind};
+        use daw_ui::{FixedGrid, GridMode, GridSettings};
+        use gpui_kit::Modifiers;
+
+        let (handle, app) = open_test_daw(cx);
+        let mut visual_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+
+        let primary_mod = || {
+            #[cfg(target_os = "macos")]
+            {
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                }
+            }
+        };
+
+        visual_cx.update(|_window, cx| {
+            app.update(cx, |a, cx| {
+                a.project.bpm = 120.0;
+                // 4.0 seconds = 8.0 beats at 120 BPM.
+                let tid = a.project.add_track(TrackKind::Audio, Some("Audio".into()));
+                let src = Arc::new(AudioBuffer::from_stereo(
+                    48_000,
+                    vec![0.5; 48_000 * 4],
+                    vec![0.5; 48_000 * 4],
+                ));
+                let cid = a
+                    .project
+                    .add_clip(
+                        tid,
+                        "Loop",
+                        0.0,
+                        8.0,
+                        ClipKind::Audio(AudioClip::new(src, "loop.wav".into(), None)),
+                    )
+                    .unwrap();
+                a.select_clip(tid, cid, cx);
+                a.detail_view.px_per_beat = 100.0;
+                a.detail_grid = GridSettings {
+                    mode: GridMode::Fixed(FixedGrid::Quarter),
+                    snap: true,
+                };
+
+                // 1. Enabling Warp creates Ableton's default Start (0.0s -> 0.0b) & End (4.0s -> 8.0b) markers.
+                a.toggle_audio_clip_warp(tid, cid, cx);
+                {
+                    let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                        panic!("audio");
+                    };
+                    assert!(audio.warp.enabled);
+                    assert_eq!(audio.warp.markers.len(), 2);
+                    assert!((audio.warp.markers[0].source_sec - 0.0).abs() < 1e-9);
+                    assert!((audio.warp.markers[0].beat - 0.0).abs() < 1e-9);
+                    assert!((audio.warp.markers[1].source_sec - 4.0).abs() < 1e-9);
+                    assert!((audio.warp.markers[1].beat - 8.0).abs() < 1e-9);
+                }
+
+                // 2. Snap ON + no modifier -> snaps to 1.0 beat grid; Snap ON + Cmd/Ctrl -> free.
+                a.update_snap_bypass(&Modifiers::default());
+                let snap = a.detail_snap_beats();
+                assert!((snap - 1.0).abs() < 1e-9);
+                let raw_beat = 2.37;
+                let snapped_beat = daw_ui::snap_to_grid(raw_beat, snap);
+                a.insert_audio_warp_marker(tid, cid, snapped_beat, raw_beat, cx);
+
+                // Cmd/Ctrl inverts snap (ON -> OFF), placing at exact raw beat 4.37.
+                a.update_snap_bypass(&primary_mod());
+                assert_eq!(a.detail_snap_beats(), 0.0);
+                a.insert_audio_warp_marker(tid, cid, 4.37, 4.37, cx);
+
+                // Snap OFF + Cmd/Ctrl inverts snap (OFF -> ON), placing at snapped beat 6.0.
+                a.detail_grid.snap = false;
+                a.update_snap_bypass(&primary_mod());
+                let snap_inv = a.detail_snap_beats();
+                assert!((snap_inv - 1.0).abs() < 1e-9);
+                let snapped_6 = daw_ui::snap_to_grid(5.82, snap_inv);
+                a.insert_audio_warp_marker(tid, cid, snapped_6, 5.82, cx);
+                a.detail_grid.snap = true;
+                a.update_snap_bypass(&Modifiers::default());
+
+                // Markers are now: [Start(0.0), M1(2.0), M2(4.37), M3(6.0), End(8.0)].
+                {
+                    let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                        panic!("audio");
+                    };
+                    assert_eq!(audio.warp.markers.len(), 5);
+                    assert!((audio.warp.markers[0].beat - 0.0).abs() < 1e-6);
+                    assert!((audio.warp.markers[1].beat - 2.0).abs() < 1e-6);
+                    assert!((audio.warp.markers[2].beat - 4.37).abs() < 1e-6);
+                    assert!((audio.warp.markers[3].beat - 6.0).abs() < 1e-6);
+                    assert!((audio.warp.markers[4].beat - 8.0).abs() < 1e-6);
+                }
+
+                // 3. Drag middle marker (idx 2, between 2.0 and 6.0) with grid snap ON:
+                //    +80 px = +0.80 beats from 4.37 -> raw 5.17 -> snaps to 5.0.
+                //    Outer segments, clip start/end, and clip region MUST remain 100% locked!
+                a.start_drag_warp_marker(tid, cid, 2, px(500.0), false, cx);
+                a.update_drag_warp_marker(tid, cid, 2, px(500.0), 4.37, false, px(580.0), cx);
+                {
+                    let clip = a.project.clip(tid, cid).unwrap();
+                    let ClipKind::Audio(audio) = &clip.kind else {
+                        panic!("audio");
+                    };
+                    let map = audio.warp_map();
+                    assert!((audio.warp.markers[2].beat - 5.0).abs() < 1e-6);
+                    assert!((audio.warp.markers[1].beat - 2.0).abs() < 1e-6);
+                    assert!((audio.warp.markers[3].beat - 6.0).abs() < 1e-6);
+                    assert!((map.start_beat() - 0.0).abs() < 1e-6);
+                    assert!((map.end_beat() - 8.0).abs() < 1e-6);
+                    assert!((audio.offset_beats - 0.0).abs() < 1e-6);
+                    assert!((clip.loop_length_beats - 8.0).abs() < 1e-6);
+                }
+
+                // 4. Mid-drag Cmd/Ctrl bypasses snap -> exact unsnapped 5.17 beats.
+                a.update_snap_bypass(&primary_mod());
+                a.update_drag_warp_marker(tid, cid, 2, px(500.0), 4.37, false, px(580.0), cx);
+                {
+                    let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                        panic!("audio");
+                    };
+                    assert!((audio.warp.markers[2].beat - 5.17).abs() < 1e-6);
+                }
+
+                // 5. Dragging into neighbor marker (6.0) with snap ON stops cleanly on grid 5.0
+                //    instead of crushing the segment to 5.999.
+                a.update_snap_bypass(&Modifiers::default());
+                a.update_drag_warp_marker(tid, cid, 2, px(500.0), 4.37, false, px(750.0), cx);
+                {
+                    let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                        panic!("audio");
+                    };
+                    assert!((audio.warp.markers[2].beat - 5.0).abs() < 1e-6);
+                }
+                a.handle_mouse_up(cx);
+
+                // 6. Dragging M1 (idx 1 at 2.0) left compresses [Start, M1] instead of pushing audio before 0.0.
+                a.start_drag_warp_marker(tid, cid, 1, px(200.0), false, cx);
+                a.update_drag_warp_marker(tid, cid, 1, px(200.0), 2.0, false, px(100.0), cx);
+                {
+                    let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                        panic!("audio");
+                    };
+                    let map = audio.warp_map();
+                    assert!((audio.warp.markers[1].beat - 1.0).abs() < 1e-6);
+                    assert!((map.start_beat() - 0.0).abs() < 1e-6);
+                    assert!((map.end_beat() - 8.0).abs() < 1e-6);
+                }
+                a.handle_mouse_up(cx);
+
+                // 7. After deleting the End marker (idx 4), dragging the new last marker (idx 3 at 6.0)
+                //    stretches ONLY [idx 2 -> idx 3]; trailing audio stays unstretched at 120 BPM.
+                a.delete_audio_warp_marker(tid, cid, 4, cx);
+                a.start_drag_warp_marker(tid, cid, 3, px(600.0), false, cx);
+                a.update_drag_warp_marker(tid, cid, 3, px(600.0), 6.0, false, px(700.0), cx);
+                {
+                    let clip = a.project.clip(tid, cid).unwrap();
+                    let ClipKind::Audio(audio) = &clip.kind else {
+                        panic!("audio");
+                    };
+                    let map = audio.warp_map();
+                    assert!((audio.warp.markers[3].beat - 7.0).abs() < 1e-6);
+                    assert!((audio.warp.seg_bpm - 120.0).abs() < 1e-6);
+                    assert!((map.end_beat() - 9.0).abs() < 1e-6);
+                    assert!((audio.offset_beats - 0.0).abs() < 1e-6);
+                    assert!((clip.loop_length_beats - 8.0).abs() < 1e-6);
+                }
+                a.handle_mouse_up(cx);
+
+                // 8. Shift+Drag right pulls earlier audio rightward under the fixed marker beat.
+                let before_src = match &a.project.clip(tid, cid).unwrap().kind {
+                    ClipKind::Audio(audio) => audio.warp.markers[1].source_sec,
+                    _ => unreachable!(),
+                };
+                a.start_drag_warp_marker(tid, cid, 1, px(100.0), true, cx);
+                a.update_drag_warp_marker(tid, cid, 1, px(100.0), 1.0, true, px(150.0), cx);
+                {
+                    let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                        panic!("audio");
+                    };
+                    assert!((audio.warp.markers[1].beat - 1.0).abs() < 1e-6);
+                    assert!(
+                        audio.warp.markers[1].source_sec < before_src,
+                        "Shift+dragging right should pull earlier audio under the fixed beat"
+                    );
+                }
+                a.handle_mouse_up(cx);
+
+                // 9. Deleting down to 1 marker stops at 1 (cannot delete the last remaining marker),
+                //    and dragging that sole marker translates rigidly without touching the Clip Region.
+                while let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind {
+                    if audio.warp.markers.len() <= 1 {
+                        break;
+                    }
+                    a.delete_audio_warp_marker(tid, cid, audio.warp.markers.len() - 1, cx);
+                }
+                a.delete_audio_warp_marker(tid, cid, 0, cx);
+                {
+                    let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                        panic!("audio");
+                    };
+                    assert_eq!(audio.warp.markers.len(), 1, "last remaining marker cannot be deleted");
+                }
+                a.start_drag_warp_marker(tid, cid, 0, px(0.0), false, cx);
+                a.update_drag_warp_marker(tid, cid, 0, px(0.0), 0.0, false, px(100.0), cx);
+                {
+                    let clip = a.project.clip(tid, cid).unwrap();
+                    let ClipKind::Audio(audio) = &clip.kind else {
+                        panic!("audio");
+                    };
+                    assert!((audio.warp.markers[0].beat - 1.0).abs() < 1e-6);
+                    assert!((audio.offset_beats - 0.0).abs() < 1e-6);
+                    assert!((clip.loop_length_beats - 8.0).abs() < 1e-6);
+                    assert!((audio.playback_offset_secs(120.0) - (-0.5)).abs() < 1e-6);
+                }
+                a.handle_mouse_up(cx);
             });
         });
     }

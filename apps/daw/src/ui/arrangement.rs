@@ -219,7 +219,7 @@ pub fn collect_visible_paint_clips(
                     audio.playback_offset_secs(120.0)
                 },
                 warped_offset_beats: if audio.warp.enabled {
-                    Some((audio.offset_beats - audio.warp.start_beat(audio.source.duration_secs())).max(0.0))
+                    Some(audio.offset_beats - audio.warp.start_beat(audio.source.duration_secs()))
                 } else {
                     None
                 },
@@ -1997,7 +1997,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                         .clip(track_id, clip_id)
                                         .and_then(|c| match &c.kind {
                                             ClipKind::Audio(a) => {
-                                                Some(a.playback_offset_secs(bpm))
+                                                Some(a.region_start_secs(bpm))
                                             }
                                             ClipKind::Midi(m) => Some(m.offset_beats),
                                         })

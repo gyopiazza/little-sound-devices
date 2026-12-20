@@ -331,12 +331,14 @@ impl AudioClip {
     }
 
     /// Playback trim offset in seconds into `self.buffer` at `project_bpm`.
+    /// When `warp.enabled == true`, may be negative if `offset_beats < warp.start_beat`
+    /// (indicating leading silence before the audio buffer begins).
     /// Allocation-free so it is safe to call from the real-time audio callback.
     #[inline]
     pub fn playback_offset_secs(&self, project_bpm: f64) -> f64 {
         if self.warp.enabled {
             let start_beat = self.warp.start_beat(self.source.duration_secs());
-            let rel_beats = (self.offset_beats - start_beat).max(0.0);
+            let rel_beats = self.offset_beats - start_beat;
             rel_beats * 60.0 / project_bpm.max(1.0)
         } else {
             let st = self.effective_transpose_semitones();
@@ -345,6 +347,45 @@ impl AudioClip {
             }
             let pitch_factor = (st as f64 / 12.0).exp2();
             (self.offset_secs.max(0.0) / pitch_factor).max(0.0)
+        }
+    }
+
+    /// Clip Region start position in Clip Detail timeline beats (from beat `0.0` = `1.1.1`).
+    #[inline]
+    pub fn region_start_beat(&self, project_bpm: f64) -> f64 {
+        if self.warp.enabled {
+            self.offset_beats.max(0.0)
+        } else {
+            let bpm = project_bpm.max(1.0);
+            self.playback_offset_secs(bpm).max(0.0) * bpm / 60.0
+        }
+    }
+
+    /// Clip Region start position in timeline seconds from beat `0.0`.
+    #[inline]
+    pub fn region_start_secs(&self, project_bpm: f64) -> f64 {
+        if self.warp.enabled {
+            self.offset_beats.max(0.0) * 60.0 / project_bpm.max(1.0)
+        } else {
+            self.playback_offset_secs(project_bpm).max(0.0)
+        }
+    }
+
+    /// End of the audio waveform in Clip Detail timeline beats (from beat `0.0`).
+    pub fn timeline_end_beat(&self, project_bpm: f64) -> f64 {
+        if self.warp.enabled {
+            self.warp_map().end_beat().max(0.0)
+        } else {
+            self.buffer.duration_secs() * project_bpm.max(1.0) / 60.0
+        }
+    }
+
+    /// End of the audio waveform in timeline seconds from beat `0.0`.
+    pub fn timeline_duration_secs(&self, project_bpm: f64) -> f64 {
+        if self.warp.enabled {
+            self.warp_map().end_beat().max(0.0) * 60.0 / project_bpm.max(1.0)
+        } else {
+            self.buffer.duration_secs()
         }
     }
 
@@ -388,11 +429,15 @@ impl AudioClip {
             return false;
         }
         if enabled {
-            if self.warp.markers.is_empty() && (self.warp.seg_bpm - 120.0).abs() < 1e-6 {
-                self.warp.seg_bpm = project_bpm.clamp(
-                    crate::warp::MIN_SEG_BPM,
-                    crate::warp::MAX_SEG_BPM,
-                );
+            if self.warp.markers.is_empty() {
+                if (self.warp.seg_bpm - 120.0).abs() < 1e-6 {
+                    self.warp.seg_bpm = project_bpm.clamp(
+                        crate::warp::MIN_SEG_BPM,
+                        crate::warp::MAX_SEG_BPM,
+                    );
+                }
+                // Ableton Live default: anchor clip Start (0.0 -> 0.0) and End (dur -> total_beats).
+                self.warp.ensure_default_markers(self.source.duration_secs());
             }
             let map = self.warp_map();
             self.offset_beats = map.source_sec_to_beat(self.offset_secs.max(0.0));
@@ -1376,7 +1421,13 @@ impl Project {
         let ClipKind::Audio(audio) = &mut clip.kind else {
             return false;
         };
-        let buf_dur = audio.playback_duration_secs(bpm);
+        let buf_dur = if audio.warp.enabled {
+            audio
+                .timeline_duration_secs(bpm)
+                .max((audio.offset_beats.max(0.0) + clip.loop_length_beats) * 60.0 / bpm)
+        } else {
+            audio.playback_duration_secs(bpm)
+        };
         if buf_dur <= 0.0 {
             return false;
         }
@@ -1387,7 +1438,7 @@ impl Project {
 
         if audio.warp.enabled {
             let map = audio.warp_map();
-            let new_offset_beats = map.start_beat() + start * bpm / 60.0;
+            let new_offset_beats = start * bpm / 60.0;
             audio.offset_beats = new_offset_beats;
             audio.offset_secs = map.beat_to_source_sec(new_offset_beats);
         } else {
@@ -2080,6 +2131,9 @@ fn slice_clip_segment(
                             t_secs
                         };
                         let src_pos = (base_offset_secs + in_loop) * sr_f;
+                        if src_pos < 0.0 {
+                            continue;
+                        }
                         let idx = src_pos as usize;
                         if idx < buf_frames {
                             left[i] = buf.left[idx] * gain;
@@ -2210,6 +2264,9 @@ fn join_audio_segments(
         for f in seg_start_frame..seg_end_frame {
             let rel = (f - seg_start_frame) as f64;
             let src_pos = offset_src + rel * ratio;
+            if src_pos < 0.0 {
+                continue;
+            }
             let idx0 = src_pos as usize;
             if idx0 >= buf_frames {
                 break;

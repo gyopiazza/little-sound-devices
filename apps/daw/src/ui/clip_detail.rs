@@ -19,7 +19,7 @@ use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
     GridSelect, GridSettings, TogglePill, is_pan_mod, paint_region_marker_triangle,
     paint_scrub_area_canvas, paint_text_cached, paint_time_selection_overlay, paint_timeline_grid,
-    paint_waveform_segment, snap_to_grid_floor, track_rgb,
+    paint_waveform_segment, snap_to_grid, snap_to_grid_floor, track_rgb,
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
@@ -393,9 +393,9 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
     let body = match &clip.kind {
         ClipKind::Audio(audio) => {
             let (buf_dur_beats, region_start_beat) = if audio.warp.enabled {
-                let map = audio.warp_map();
-                let dur_b = map.total_beats().max(0.0);
-                let start_b = (audio.offset_beats - map.start_beat()).clamp(0.0, dur_b);
+                let start_b = audio.region_start_beat(bpm);
+                let end_b = start_b + clip.loop_length_beats.max(0.01);
+                let dur_b = audio.timeline_end_beat(bpm).max(end_b);
                 (dur_b, start_b)
             } else {
                 let dur_b = audio.buffer.duration_secs() * bpm / 60.0;
@@ -1127,17 +1127,17 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     } else {
         None
     };
-    let (buf_dur_beats, region_start_beat) = if let Some(ref map) = warp_map {
-        let dur_b = map.total_beats().max(0.0);
-        let start_b = (audio.offset_beats - map.start_beat()).clamp(0.0, dur_b);
-        (dur_b, start_b)
+    let (buf_dur_beats, region_start_beat, region_end_beat) = if let Some(ref map) = warp_map {
+        let start_b = audio.region_start_beat(bpm);
+        let end_b = start_b + clip.loop_length_beats.max(0.01);
+        let dur_b = map.end_beat().max(end_b).max(0.0);
+        (dur_b, start_b, end_b)
     } else {
         let dur_b = audio.buffer.duration_secs() / secs_per_beat;
         let start_b = (audio.playback_offset_secs(bpm) / secs_per_beat).clamp(0.0, dur_b);
-        (dur_b, start_b)
+        let end_b = (start_b + clip.loop_length_beats.max(0.01)).clamp(start_b, dur_b);
+        (dur_b, start_b, end_b)
     };
-    let region_end_beat = (region_start_beat + clip.loop_length_beats.max(0.01))
-        .clamp(region_start_beat, buf_dur_beats);
     // Origin beat so `clip_origin_beat + buf_beat == clip.start_beat + (buf_beat - region_start_beat)`.
     let clip_origin_beat = clip.start_beat - region_start_beat;
 
@@ -1158,11 +1158,17 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     } else {
         Vec::new()
     };
-    let warp_origin_beat = warp_map.as_ref().map_or(0.0, |m| m.start_beat());
     let beats_per_bar = grid_lines.1.max(1);
     let detail_bounds_layout = overlay_layout;
 
-    let warp_controls_bar = render_audio_warp_controls_bar(track_id, clip_id, audio, is_rendering, cx);
+    let warp_controls_bar = render_audio_warp_controls_bar(
+        track_id,
+        clip_id,
+        audio,
+        selected_warp_marker,
+        is_rendering,
+        cx,
+    );
     let p = PALETTE;
 
     // Left gutter (36 px) keeps beat 0.0 clear of macOS window resize chrome so
@@ -1236,7 +1242,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                         cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                             cx.stop_propagation();
                             if ev.click_count >= 2 {
-                                this.insert_audio_warp_marker(track_id, clip_id, 0.0, cx);
+                                this.insert_audio_warp_marker(track_id, clip_id, 0.0, 0.0, cx);
                             }
                         }),
                     )
@@ -1335,9 +1341,8 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                                 track_id,
                                 clip_id,
                                 warp_markers.clone(),
-                                warp_origin_beat,
-                                buf_dur_beats,
                                 px_per_beat,
+                                grid_lines,
                                 scroll_x,
                                 selected_warp_marker,
                                 hovered_warp_marker,
@@ -1570,7 +1575,6 @@ fn paint_audio_waveform_detail(
     let active_color: Hsla = track_rgb(clip_color).into();
 
     if let Some(map) = warp_map {
-        let origin_beat = map.start_beat();
         for pair in map.anchors().windows(2) {
             let a = pair[0];
             let b = pair[1];
@@ -1579,8 +1583,8 @@ fn paint_audio_waveform_detail(
             if src_dur <= 1e-9 || beat_dur <= 1e-9 {
                 continue;
             }
-            let seg_x0 = ((a.beat - origin_beat) as f32) * px_per_beat - scroll_x;
-            let seg_x1 = ((b.beat - origin_beat) as f32) * px_per_beat - scroll_x;
+            let seg_x0 = (a.beat as f32) * px_per_beat - scroll_x;
+            let seg_x1 = (b.beat as f32) * px_per_beat - scroll_x;
             let vis_x0 = seg_x0.max(0.0);
             let vis_x1 = seg_x1.min(w);
             if vis_x1 <= vis_x0 {
@@ -1645,7 +1649,7 @@ fn paint_audio_waveform_detail(
 
         // Subtle vertical Warp Marker guide lines through the waveform.
         for (idx, m) in warp_markers.iter().enumerate() {
-            let mx = ((m.beat - origin_beat) as f32) * px_per_beat - scroll_x;
+            let mx = (m.beat as f32) * px_per_beat - scroll_x;
             if mx >= -2.0 && mx <= w + 2.0 {
                 let is_sel = selected_warp_marker == Some(idx);
                 let line_color = if is_sel {
@@ -3462,6 +3466,7 @@ fn render_audio_warp_controls_bar<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
     clip_id: ClipId,
     audio: &AudioClip,
+    selected_warp_marker: Option<usize>,
     is_rendering: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -3520,7 +3525,7 @@ fn render_audio_warp_controls_bar<H: PluginHost + Send + Sync + 'static>(
         .child(render_clip_drag_param_pill(
             "clip-seg-bpm",
             "Seg. BPM",
-            format!("{:.1}", audio.warp.seg_bpm),
+            format!("{:.1}", audio.warp.segment_bpm_for_marker(selected_warp_marker)),
             track_id,
             clip_id,
             ClipParamDragKind::SegBpm,
@@ -3843,19 +3848,30 @@ fn render_audio_warp_controls_bar<H: PluginHost + Send + Sync + 'static>(
         })
 }
 
+/// Visual handle left X for a Warp Marker at `mx` (keeps the `1.1.1` handle unclipped at `x = 0`).
+#[inline]
+fn warp_marker_handle_left(mx: f32, handle_w: f32) -> f32 {
+    if mx >= -1.0 && mx < handle_w * 0.5 {
+        0.0
+    } else {
+        mx - handle_w * 0.5
+    }
+}
+
 /// Mathematical hit-test for Warp Markers in the Warp Marker lane (`±8 px` horizontal radius).
 fn hit_test_warp_marker(
     markers: &[WarpMarker],
-    origin_beat: f64,
     local_x: f32,
     px_per_beat: f32,
     scroll_x: f32,
 ) -> Option<usize> {
     const HIT_RADIUS_PX: f32 = 8.0;
+    const HANDLE_W: f32 = 10.0;
     let mut best: Option<(usize, f32)> = None;
     for (idx, m) in markers.iter().enumerate() {
-        let mx = ((m.beat - origin_beat) as f32) * px_per_beat - scroll_x;
-        let dist = (local_x - mx).abs();
+        let mx = (m.beat as f32) * px_per_beat - scroll_x;
+        let handle_center = warp_marker_handle_left(mx, HANDLE_W) + HANDLE_W * 0.5;
+        let dist = (local_x - mx).abs().min((local_x - handle_center).abs());
         if dist <= HIT_RADIUS_PX && best.is_none_or(|(_, d)| dist < d) {
             best = Some((idx, dist));
         }
@@ -3869,9 +3885,8 @@ fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
     clip_id: ClipId,
     markers: Vec<WarpMarker>,
-    origin_beat: f64,
-    total_beats: f64,
     px_per_beat: f32,
+    grid_lines: (f64, u32),
     scroll_x: f32,
     selected_marker: Option<usize>,
     hovered_marker: Option<usize>,
@@ -3899,11 +3914,15 @@ fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                 cx.stop_propagation();
                 this.active_panel = ActivePanel::ClipDetail;
+                this.update_snap_bypass(&ev.modifiers);
+                if is_pan_mod(&ev.modifiers) {
+                    this.start_pan(ActivePanel::ClipDetail, ev.position, false, cx);
+                    return;
+                }
                 let b = lane_bounds_down.get();
                 let local_x = f32::from(ev.position.x - b.origin.x);
                 if let Some(idx) = hit_test_warp_marker(
                     &markers_down,
-                    origin_beat,
                     local_x,
                     px_per_beat,
                     scroll_x,
@@ -3922,15 +3941,14 @@ fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
                     }
                 } else if ev.click_count >= 2 {
                     let abs_x = local_x + scroll_x;
-                    let end_x = (total_beats as f32) * px_per_beat;
-                    let beat = if abs_x <= 8.0 {
-                        0.0
-                    } else if (abs_x - end_x).abs() <= 8.0 {
-                        origin_beat + total_beats
+                    let raw_beat = (abs_x as f64) / (px_per_beat.max(1.0) as f64);
+                    let snap = this.detail_snap_beats();
+                    let beat = if snap > 0.0 {
+                        snap_to_grid(raw_beat, snap)
                     } else {
-                        origin_beat + (abs_x as f64) / (px_per_beat.max(1.0) as f64)
+                        raw_beat
                     };
-                    this.insert_audio_warp_marker(track_id, clip_id, beat, cx);
+                    this.insert_audio_warp_marker(track_id, clip_id, beat, raw_beat, cx);
                 } else {
                     this.selected_warp_marker = None;
                     this.notify_clip_detail(cx);
@@ -3945,7 +3963,6 @@ fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
                 let local_x = f32::from(ev.position.x - b.origin.x);
                 if let Some(idx) = hit_test_warp_marker(
                     &markers_right,
-                    origin_beat,
                     local_x,
                     px_per_beat,
                     scroll_x,
@@ -3959,7 +3976,6 @@ fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
             let local_x = f32::from(ev.position.x - b.origin.x);
             let next_hover = hit_test_warp_marker(
                 &markers_move,
-                origin_beat,
                 local_x,
                 px_per_beat,
                 scroll_x,
@@ -3982,7 +3998,50 @@ fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
                     let w = f32::from(bounds.size.width).max(1.0);
                     let h = f32::from(bounds.size.height).max(1.0);
 
-                    if markers.is_empty() {
+                    // Subtle grid ticks aligned with the waveform below so snap targets are visible.
+                    let (grid_step, bpb) = grid_lines;
+                    if grid_step > 1e-6 && px_per_beat > 0.5 {
+                        let first_idx = ((scroll_x as f64 / px_per_beat as f64) / grid_step)
+                            .floor()
+                            .max(0.0) as u64;
+                        let last_idx = ((((scroll_x + w) as f64) / px_per_beat as f64) / grid_step)
+                            .ceil()
+                            .max(0.0) as u64;
+                        let bar_beats = (bpb.max(1)) as f64;
+                        for idx in first_idx..=last_idx.min(first_idx + 512) {
+                            let beat = (idx as f64) * grid_step;
+                            let gx = (beat as f32) * px_per_beat - scroll_x;
+                            if gx < 0.0 || gx > w {
+                                continue;
+                            }
+                            let is_bar = (beat % bar_beats).abs() < 1e-5
+                                || (bar_beats - (beat % bar_beats)).abs() < 1e-5;
+                            let is_beat = (beat - beat.round()).abs() < 1e-5;
+                            let tick_h = if is_bar {
+                                h
+                            } else if is_beat {
+                                6.0
+                            } else {
+                                3.0
+                            };
+                            let tick_col = if is_bar {
+                                rgba(0xFFFFFF1C)
+                            } else if is_beat {
+                                rgba(0xFFFFFF14)
+                            } else {
+                                rgba(0xFFFFFF0D)
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(ox + gx), px(oy + h - tick_h)),
+                                    size(px(1.0), px(tick_h)),
+                                ),
+                                tick_col,
+                            ));
+                        }
+                    }
+
+                    if markers.len() <= 2 {
                         let hint = SharedString::from(
                             "Double-click to add Warp Marker · Drag to stretch · Shift+Drag to slide",
                         );
@@ -3993,15 +4052,17 @@ fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
                             9.0,
                             0x636B7A,
                             rgb(0x636B7A).into(),
-                            point(px(ox + 8.0), px(oy + 3.0)),
+                            point(px(ox + 16.0), px(oy + 3.0)),
                             11.0,
                             TextAlign::Left,
                             None,
                         );
                     }
 
+                    const HANDLE_W: f32 = 10.0;
+                    const HANDLE_H: f32 = 10.0;
                     for (idx, m) in markers.iter().enumerate() {
-                        let mx = ((m.beat - origin_beat) as f32) * px_per_beat - scroll_x;
+                        let mx = (m.beat as f32) * px_per_beat - scroll_x;
                         if mx < -12.0 || mx > w + 12.0 {
                             continue;
                         }
@@ -4014,29 +4075,29 @@ fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
                         } else {
                             rgb(0xE8A85A)
                         };
+                        let handle_left = warp_marker_handle_left(mx, HANDLE_W);
                         // Top rectangular handle + downward pointer tip (Ableton-style warp marker flag).
-                        let handle_w = 10.0f32;
-                        let handle_h = 10.0f32;
                         window.paint_quad(fill(
                             Bounds::new(
-                                point(px(ox + mx - handle_w * 0.5), px(oy + 2.0)),
-                                size(px(handle_w), px(handle_h)),
+                                point(px(ox + handle_left), px(oy + 2.0)),
+                                size(px(HANDLE_W), px(HANDLE_H)),
                             ),
                             fill_col,
                         ));
-                        // Downward stem to bottom of lane
+                        // Downward stem to bottom of lane aligned strictly at `mx`
+                        let stem_left = if mx >= -1.0 && mx < 1.0 { 0.0 } else { mx - 1.0 };
                         window.paint_quad(fill(
                             Bounds::new(
-                                point(px(ox + mx - 1.0), px(oy + 2.0 + handle_h)),
-                                size(px(2.0), px((h - 2.0 - handle_h).max(2.0))),
+                                point(px(ox + stem_left), px(oy + 2.0 + HANDLE_H)),
+                                size(px(2.0), px((h - 2.0 - HANDLE_H).max(2.0))),
                             ),
                             fill_col,
                         ));
                         if is_sel {
                             window.paint_quad(fill(
                                 Bounds::new(
-                                    point(px(ox + mx - handle_w * 0.5), px(oy + 1.0)),
-                                    size(px(handle_w), px(1.5)),
+                                    point(px(ox + handle_left), px(oy + 1.0)),
+                                    size(px(HANDLE_W), px(1.5)),
                                 ),
                                 rgb(0xFFFFFF),
                             ));
