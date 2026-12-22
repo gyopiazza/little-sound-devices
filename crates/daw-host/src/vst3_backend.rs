@@ -109,6 +109,31 @@ pub(crate) fn scan_bundle(bundle: &Path) -> Vec<ScannedPluginRecord> {
     }]
 }
 
+/// Keep a loaded plugin's code in memory until the app quits. Some plugins do not count their
+/// instances, so closing one copy would unload the code another copy is still running.
+#[cfg(target_os = "macos")]
+fn keep_module_loaded(bundle: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(entries) = std::fs::read_dir(bundle.join("Contents/MacOS")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Ok(path) = std::ffi::CString::new(entry.path().as_os_str().as_bytes()) {
+            // SAFETY: `RTLD_NOLOAD` only looks up images that are already loaded.
+            unsafe {
+                libc::dlopen(
+                    path.as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_NOLOAD | libc::RTLD_NODELETE,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keep_module_loaded(_bundle: &Path) {}
+
 /// Instantiate a VST3 plugin via `vst3-host` prepared for `(sample_rate, max_block_size)`.
 pub(crate) fn instantiate(
     descriptor: &PluginDescriptor,
@@ -130,6 +155,7 @@ pub(crate) fn instantiate(
             .or_else(|_| host.load_plugin(path))
     }
     .map_err(|e| format!("failed to load VST3 '{}': {e}", path.display()))?;
+    keep_module_loaded(path);
 
     let layout = plugin
         .audio_bus_layout()
