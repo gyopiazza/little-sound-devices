@@ -239,6 +239,7 @@ impl RenderOnce for HorizontalSlider {
                 )
                 .size_full(),
             )
+            .test_support()
     }
 }
 

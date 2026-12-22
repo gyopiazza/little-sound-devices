@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::{AudioConfig, MidiConfig};
 use crate::identity::app_config_dir;
+use crate::metronome::MetronomeConfig;
 use crate::plugin::PluginScanConfig;
 
 /// Standard buffer sizes offered in the Audio Settings UI (in frames).
@@ -50,7 +51,7 @@ pub struct ControlConfig {
 }
 
 /// Root persistent settings for DAW.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DawSettings {
     #[serde(default)]
     pub general: GeneralConfig,
@@ -62,6 +63,8 @@ pub struct DawSettings {
     pub plugins: PluginScanConfig,
     #[serde(default)]
     pub control: ControlConfig,
+    #[serde(default)]
+    pub metronome: MetronomeConfig,
 }
 
 impl Default for DawSettings {
@@ -72,6 +75,7 @@ impl Default for DawSettings {
             midi: MidiConfig::default(),
             plugins: default_plugin_scan_config(),
             control: ControlConfig::default(),
+            metronome: MetronomeConfig::default(),
         }
     }
 }
@@ -283,6 +287,7 @@ mod tests {
         assert!(parsed.general.load_last_project);
         assert!(parsed.general.last_project_path.is_none());
         assert!(!parsed.control.enabled, "agent control must be opt-in");
+        assert_eq!(parsed.metronome, MetronomeConfig::default());
 
         // Legacy field names (`load_last_arrangement`, `last_arrangement_path`, `device_name`)
         // remain readable via serde aliases.

@@ -4,6 +4,7 @@ pub mod clip_detail;
 pub mod command_palette;
 pub mod devices;
 pub mod dialogs;
+pub mod metronome;
 pub mod mixer;
 pub mod settings;
 pub mod transport;

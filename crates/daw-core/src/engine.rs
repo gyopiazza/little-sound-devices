@@ -2,6 +2,7 @@
 
 use crate::audio::{AudioProcessor, MidiEventKind};
 use crate::automation::AutomationLane;
+use crate::metronome::MetronomeConfig;
 use crate::model::{
     AudioChannel, AudioInputSource, AudioOutputDest, Clip, DeviceId, MidiChannelFilter,
     MidiInputSource, MidiOutputDest, MonitorMode, SendLevel, TrackId, TrackKind, TrackRouting,
@@ -207,6 +208,10 @@ pub struct SetTrackRoutingPayload {
 /// Commands sent lock-free over `rtrb` from UI thread -> Audio thread.
 pub enum EngineCommand {
     Play,
+    /// Click for `bars` bars with the transport held at its position, then play.
+    PlayAfterCountIn {
+        bars: u32,
+    },
     Stop,
     /// Optional sample-accurate auto-stop position (used by Play Selection).
     /// Cleared automatically when reached or on `Stop`.
@@ -214,6 +219,8 @@ pub enum EngineCommand {
     SetRecording(bool),
     SeekSamples(u64),
     SetBpm(f64),
+    SetBeatsPerBar(u32),
+    SetMetronome(MetronomeConfig),
     SetLoop {
         enabled: bool,
         start_beat: f64,
@@ -333,6 +340,8 @@ impl Default for MeterSnapshot {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TransportSnapshot {
     pub is_playing: bool,
+    /// The count-in is clicking; playback has not started and `sample_position` holds still.
+    pub counting_in: bool,
     pub is_recording: bool,
     pub sample_position: u64,
     pub sample_rate: u32,

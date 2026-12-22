@@ -62,6 +62,7 @@ pub struct TogglePill {
     inactive_fg: u32,
     width: Option<f32>,
     height: f32,
+    join_right: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -78,6 +79,7 @@ impl TogglePill {
             inactive_fg: p.text_primary,
             width: None,
             height: 18.0,
+            join_right: false,
             on_click: None,
         }
     }
@@ -99,6 +101,12 @@ impl TogglePill {
 
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
+        self
+    }
+
+    /// Square off the right side, to continue into the button placed directly after it.
+    pub fn join_right(mut self) -> Self {
+        self.join_right = true;
         self
     }
 
@@ -131,6 +139,7 @@ impl RenderOnce for TogglePill {
             .when_some(self.width, |el, w| el.w(px(w)))
             .when(self.width.is_none(), |el| el.px(px(6.0)))
             .rounded(px(2.0))
+            .when(self.join_right, |el| el.rounded_r(px(0.0)))
             .bg(rgb(bg))
             .text_size(px(10.0))
             .text_color(rgb(fg))
@@ -140,6 +149,7 @@ impl RenderOnce for TogglePill {
             .cursor_pointer()
             .when_some(self.on_click, |el, handler| el.on_click(handler))
             .child(self.label)
+            .test_support()
     }
 }
 

@@ -10,6 +10,7 @@ pub mod device_history;
 pub mod engine;
 pub mod history;
 pub mod identity;
+pub mod metronome;
 pub mod model;
 pub mod plugin;
 pub mod project_file;
@@ -36,6 +37,7 @@ pub use engine::{
 };
 pub use history::{DeviceParamChange, FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
 pub use identity::{APP_ID, APP_NAME, app_config_dir};
+pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
     DeviceSlot, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiNoteStats,

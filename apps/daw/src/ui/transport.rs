@@ -1,4 +1,4 @@
-//! Fixed 38px top transport bar (Play/Stop, Rewind, BPM, Time Sig,
+//! Fixed 38px top transport bar (Play/Stop, Rewind, BPM, Time Sig, Metronome,
 //! MM:SS.mmm + Bar.Beat.16th readouts, horizontal zoom, audio device readout).
 
 use std::rc::Rc;
@@ -9,6 +9,7 @@ use daw_ui::{EditableReadout, TogglePill};
 use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::app::{DawApp, DragState, SettingsTab, TransportEditField};
+use crate::ui::metronome::render_metronome_button;
 use crate::ui::widgets::PALETTE;
 
 pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
@@ -199,7 +200,8 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                         .text_size(px(11.0))
                         .text_color(rgb(p.text_muted))
                         .child(format!("{}/4", app.project.beats_per_bar)),
-                ),
+                )
+                .child(render_metronome_button(app, cx)),
         )
         // Center cluster: Dual time display (MM:SS.mmm & Bar.Beat.16th)
         .child(

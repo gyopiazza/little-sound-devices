@@ -44,6 +44,7 @@ use gpui_kit::{
 
 mod automation;
 mod control;
+mod metronome;
 mod plugins;
 mod profile;
 #[cfg(test)]
@@ -688,6 +689,11 @@ pub enum DragState {
         start_bpm: f64,
         start_y: Pixels,
     },
+    MetronomeVolume {
+        start_val: f32,
+        start_x: Pixels,
+        length: f32,
+    },
     MoveClip {
         track_id: TrackId,
         clip_id: ClipId,
@@ -1121,10 +1127,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let project = Project::new_default(sample_rate);
         if let Some(ref mut eng) = engine {
             eng.sync_project(&project);
+            eng.send(EngineCommand::SetMetronome(settings.metronome));
         }
 
         let transport = TransportSnapshot {
             is_playing: false,
+            counting_in: false,
             is_recording: false,
             sample_position: 0,
             sample_rate,
@@ -2375,6 +2383,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 eng.sync_project(&self.project);
                 eng.send(EngineCommand::SeekSamples(saved_pos));
                 self.engine = Some(eng);
+                self.sync_metronome_to_engine();
 
                 // Re-instantiate plugins prepared for the new sample rate / block size.
                 let project_clone = self.project.clone();
@@ -2630,11 +2639,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.transport.is_recording = true;
 
         if !self.transport.is_playing {
-            self.transport.is_playing = true;
             if let Some(ref mut eng) = self.engine {
                 eng.send(EngineCommand::SetRecording(true));
-                eng.send(EngineCommand::Play);
             }
+            self.start_engine_playback();
             self.playhead_clock.snap_to(start_sample, now);
             self.playhead_samples = self.playhead_clock.sync(&self.transport, now);
         } else if let Some(ref mut eng) = self.engine {
@@ -2864,12 +2872,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let now = Instant::now();
         self.play_selection_stop_sample = stop_at_sample;
         self.transport.sample_position = start_samples;
-        self.transport.is_playing = true;
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::SetStopAtSample(stop_at_sample));
             eng.send(EngineCommand::SeekSamples(start_samples));
-            eng.send(EngineCommand::Play);
         }
+        self.start_engine_playback();
         self.playhead_clock.snap_to(start_samples, now);
         self.playhead_samples = start_samples as f64;
         self.wake_overlay_at_sample(start_samples, stop_at_sample);
@@ -2911,6 +2918,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             eng.send(EngineCommand::SeekSamples(stop_sample));
             self.transport = snap;
             self.transport.is_playing = false;
+            self.transport.counting_in = false;
             self.transport.is_recording = false;
             eng.drain_retired();
         }
@@ -3246,6 +3254,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 eng.send(EngineCommand::SetStopAtSample(None));
             }
             eng.send(EngineCommand::SeekSamples(samples));
+            self.transport.counting_in = eng.transport().counting_in;
         }
         if was_recording && self.transport.is_playing {
             self.toggle_record(cx);
@@ -8215,7 +8224,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if let Some(ref ov) = *self.overlay.borrow() {
             ov.set_monitoring_active(self.has_any_monitoring_track());
             ov.sync_layout(&self.overlay_layout.borrow());
-            ov.wake_at_sample(start_sample, stop_at_sample);
+            ov.wake_at_sample(start_sample, stop_at_sample, self.transport.counting_in);
         }
     }
 
@@ -8351,6 +8360,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let dx: f32 = (ev.position.x - start_x).into();
                 let new_amt = (start_val + dx / 68.0).clamp(0.0, 1.0);
                 self.set_send(track_id, return_id, new_amt, cx);
+            }
+            DragState::MetronomeVolume {
+                start_val,
+                start_x,
+                length,
+            } => {
+                let dx = f32::from(ev.position.x - start_x);
+                self.drag_metronome_volume(start_val + dx / length, cx);
             }
             DragState::Bpm { start_bpm, start_y } => {
                 let dy: f32 = (start_y - ev.position.y).into();
@@ -9664,6 +9681,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 DragState::ScrollMixerX { .. } => {
                     self.notify_mixer(cx);
                 }
+                DragState::MetronomeVolume { .. } => self.save_settings(),
                 _ => {}
             }
         } else {
@@ -9963,6 +9981,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 )
             }
             DragState::PanViewport { .. }
+            | DragState::MetronomeVolume { .. }
             | DragState::ScrubPlayhead { .. }
             | DragState::SelectTimeRange { .. }
             | DragState::MarqueeSelectNotes { .. }

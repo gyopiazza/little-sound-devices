@@ -93,7 +93,7 @@ agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
 - The user's selection is kept, unless what was selected is gone. An edit of notes says which it removed (`Draft::edited_notes`), so the selected ones are found again; after a split they are found by pitch and position.
 - Clips an edit places may not overlap others. This is checked after all edits of a call, so clips can trade places. Automation follows moved and duplicated clips, as far as they still reach if the same call shortens them; on another track, plugin automation stays behind.
 
-Playing, stopping and seeking are not undo steps. Seeking clears the user's time selection, as playback would start there instead.
+Playing, stopping and seeking are not undo steps. If the user has a metronome count-in, `transport` reports `playing` at once, but the playhead moves only after the count-in. Seeking clears the user's time selection, as playback would start there instead.
 
 While the user drags something, edits wait up to 10 seconds, then fail with a request to try again. While the user records, edits are refused. Reading always works.
 

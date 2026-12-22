@@ -161,6 +161,8 @@ pub struct OverlayLayout {
 
     /// True when modal dialogs/popups/settings occlude the main DAW workspace.
     pub occluded: bool,
+    /// Area of an open popover, where nothing is drawn so that it stays readable.
+    pub cutout: OverlayRect,
     /// True when GPUI needs an 8 Hz UI tick (recording live preview, follow-scroll, or expanded automation).
     pub needs_ui_tick: bool,
 }
@@ -188,6 +190,7 @@ impl OverlayLayout {
         self.meter_slots.clear();
         self.meter_slots.extend_from_slice(&other.meter_slots);
         self.occluded = other.occluded;
+        self.cutout = other.cutout;
         self.needs_ui_tick = other.needs_ui_tick;
     }
 }
@@ -369,7 +372,7 @@ mod macos {
             &mut self,
             transport: &SharedTransport,
             now: Instant,
-        ) -> (bool, bool, f64, u64, f64, f64) {
+        ) -> (bool, bool, bool, f64, u64, f64, f64) {
             let snap = transport.snapshot();
             let sr = snap.sample_rate.max(1) as f64;
             let bpm = snap.bpm.max(1.0);
@@ -398,6 +401,7 @@ mod macos {
 
             (
                 snap.is_playing,
+                snap.counting_in,
                 snap.is_recording,
                 effective_sample,
                 snap.sample_position,
@@ -469,6 +473,8 @@ mod macos {
         root: Retained<CALayer>,
         root_hidden: Option<bool>,
         root_frame: Option<CGRect>,
+        /// Cutout and root size the present mask was made for.
+        masked: (OverlayRect, CGSize),
 
         arr_clip: Retained<CALayer>,
         arr_clip_cache: CachedLayerState,
@@ -626,6 +632,7 @@ mod macos {
                     root,
                     root_hidden: Some(true),
                     root_frame: Some(p_bounds),
+                    masked: (OverlayRect::default(), p_bounds.size),
                 arr_clip,
                 arr_clip_cache: CachedLayerState {
                     hidden: Some(true),
@@ -743,8 +750,14 @@ mod macos {
         /// snaps the playhead immediately to `start_sample`, flushes that snap so
         /// Core Animation never animates from the previous position, then starts a
         /// 1x-velocity linear glide to `start_sample + OVERLAY_TICK_SECS` (clamped
-        /// to `stop_at_sample` when playing a bounded selection).
-        pub fn wake_at_sample(&self, start_sample: u64, stop_at_sample: Option<u64>) {
+        /// to `stop_at_sample` when playing a bounded selection). While `counting_in`, the
+        /// playhead waits at `start_sample` instead.
+        pub fn wake_at_sample(
+            &self,
+            start_sample: u64,
+            stop_at_sample: Option<u64>,
+            counting_in: bool,
+        ) {
             let Some(ref inner) = self.inner else {
                 return;
             };
@@ -764,7 +777,9 @@ mod macos {
                 // Flush the snapped transaction so Core Animation commits `start_sample`
                 // before the subsequent glide transaction begins (no backward animation).
                 CATransaction::flush();
-                guard.start_initial_playhead_glide(start_sample);
+                if !counting_in {
+                    guard.start_initial_playhead_glide(start_sample);
+                }
             }
         }
 
@@ -988,15 +1003,22 @@ mod macos {
                 self.initial_glide_active = false;
             }
             let now = Instant::now();
-            let (mut is_playing, is_recording, mut effective_sample, snap_sample, sr, bpm) =
-                self.tracker.current_state(&self.transport, now);
+            let (
+                mut is_playing,
+                counting_in,
+                is_recording,
+                mut effective_sample,
+                snap_sample,
+                sr,
+                bpm,
+            ) = self.tracker.current_state(&self.transport, now);
             let in_grace = self.wake_grace_until.is_some_and(|until| now < until);
             let mut force_stop_snap = false;
             let auto_stop_reached = !is_playing
                 && self
                     .stop_at_sample
                     .is_some_and(|stop| snap_sample >= stop);
-            if auto_stop_reached || (!is_playing && !in_grace) {
+            if auto_stop_reached || (!is_playing && !counting_in && !in_grace) {
                 self.stop_at_sample = None;
             }
             let use_pending = if let Some(stop_sample) = self.pending_stop_sample {
@@ -1030,6 +1052,7 @@ mod macos {
 
             // Only advance stats/meters when active, monitoring, in wake grace, or a layout update arrived.
             let active_now = is_playing
+                || counting_in
                 || is_recording
                 || self.meters_active
                 || self.monitoring_active
@@ -1059,6 +1082,7 @@ mod macos {
 
             let keep_timer = !self.layout.occluded
                 && (is_playing
+                    || counting_in
                     || is_recording
                     || self.meters_active
                     || self.monitoring_active
@@ -1108,6 +1132,18 @@ mod macos {
                 self.root.setHidden(false);
                 CATransaction::setDisableActions(false);
                 self.root_hidden = Some(false);
+            }
+
+            let masked = (self.layout.cutout, self.root.bounds().size);
+            if self.masked != masked {
+                let (cutout, size) = masked;
+                let mask = (!cutout.is_empty())
+                    .then(|| make_cutout_mask(cutout, size, &self.colors.accent));
+                begin_tx(&mut tx_open, linear);
+                CATransaction::setDisableActions(true);
+                unsafe { self.root.setMask(mask.as_deref()) };
+                CATransaction::setDisableActions(false);
+                self.masked = masked;
             }
 
             let snap_keys_pos: [&NSString; 1] = [ns_string!("position")];
@@ -1771,6 +1807,28 @@ mod macos {
         layer
     }
 
+    /// Mask showing everything in `size` but `cutout`: four opaque layers around it.
+    fn make_cutout_mask(cutout: OverlayRect, size: CGSize, opaque: &CGColor) -> Retained<CALayer> {
+        let (x, y) = (cutout.x as f64, cutout.y as f64);
+        let (right, bottom) = (x + cutout.w as f64, y + cutout.h as f64);
+        let mask = CALayer::new();
+        mask.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), size));
+        for (left, top, w, h) in [
+            (0.0, 0.0, size.width, y),
+            (0.0, bottom, size.width, size.height - bottom),
+            (0.0, y, x, bottom - y),
+            (right, y, size.width - right, bottom - y),
+        ] {
+            let side = make_solid_layer(Some(opaque), false);
+            side.setFrame(CGRect::new(
+                CGPoint::new(left, top),
+                CGSize::new(w.max(0.0), h.max(0.0)),
+            ));
+            mask.addSublayer(&side);
+        }
+        mask
+    }
+
     fn make_digit_slots(parent: &CALayer, count: usize, scale: f64) -> Vec<DigitSlotLayer> {
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
@@ -2322,7 +2380,13 @@ mod stub {
 
         pub fn wake(&self) {}
 
-        pub fn wake_at_sample(&self, _start_sample: u64, _stop_at_sample: Option<u64>) {}
+        pub fn wake_at_sample(
+            &self,
+            _start_sample: u64,
+            _stop_at_sample: Option<u64>,
+            _counting_in: bool,
+        ) {
+        }
 
         pub fn wake_for_stop(&self, _stop_sample: u64) {}
 
@@ -2479,6 +2543,12 @@ mod tests {
                 clipped_to_scroll: true,
             }],
             occluded: true,
+            cutout: OverlayRect {
+                x: 5.0,
+                y: 6.0,
+                w: 7.0,
+                h: 8.0,
+            },
             ..OverlayLayout::default()
         };
         dst.copy_from(&src);
@@ -2486,5 +2556,6 @@ mod tests {
         assert_eq!(dst.meter_slots.as_ptr(), ptr);
         assert_eq!(dst.meter_slots.len(), 1);
         assert!(dst.occluded);
+        assert_eq!(dst.cutout, src.cutout);
     }
 }

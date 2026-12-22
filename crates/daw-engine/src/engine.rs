@@ -510,6 +510,7 @@ impl AudioEngine {
     pub fn sync_project(&mut self, project: &Project) {
         self.reconcile_audio_inputs(&project.tracks);
         self.send(EngineCommand::SetBpm(project.bpm));
+        self.send(EngineCommand::SetBeatsPerBar(project.beats_per_bar));
         self.set_loop(
             project.loop_enabled,
             project.loop_start_beat,

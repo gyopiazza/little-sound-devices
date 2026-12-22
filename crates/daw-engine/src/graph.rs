@@ -1,6 +1,6 @@
 //! Lock-free, zero-allocation real-time audio graph and mixer.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use atomic_float::AtomicF64;
@@ -13,6 +13,7 @@ use daw_core::{
     TrackTapPoint, TransportSnapshot, beats_to_samples, samples_to_beats,
 };
 
+use crate::metronome::Metronome;
 use crate::midi::{IncomingMidiEvent, OutgoingMidiEvent};
 
 /// Maximum number of Audio/MIDI tracks supported without RT allocation.
@@ -54,10 +55,16 @@ fn retire_track_state_vecs(state: TrackRuntimeState, drop_tx: &mut rtrb::Produce
     }
 }
 
+const STOPPED: u8 = 0;
+const COUNTING_IN: u8 = 1;
+const PLAYING: u8 = 2;
+
 /// Lock-free atomic transport telemetry shared between audio and UI threads.
 #[derive(Debug)]
 pub struct SharedTransport {
-    is_playing: AtomicBool,
+    /// `STOPPED`, `COUNTING_IN` or `PLAYING`. One value, so that readers never see a stopped
+    /// transport between the count-in and playback.
+    phase: AtomicU8,
     is_recording: AtomicBool,
     sample_position: AtomicU64,
     sample_rate: AtomicU32,
@@ -67,7 +74,7 @@ pub struct SharedTransport {
 impl SharedTransport {
     pub fn new(sample_rate: u32, bpm: f64) -> Self {
         Self {
-            is_playing: AtomicBool::new(false),
+            phase: AtomicU8::new(STOPPED),
             is_recording: AtomicBool::new(false),
             sample_position: AtomicU64::new(0),
             sample_rate: AtomicU32::new(sample_rate),
@@ -79,6 +86,7 @@ impl SharedTransport {
     pub fn store(
         &self,
         is_playing: bool,
+        counting_in: bool,
         is_recording: bool,
         sample_position: u64,
         sample_rate: u32,
@@ -88,14 +96,20 @@ impl SharedTransport {
         self.sample_rate.store(sample_rate, Ordering::Relaxed);
         self.bpm.store(bpm, Ordering::Relaxed);
         self.is_recording.store(is_recording, Ordering::Relaxed);
-        self.is_playing.store(is_playing, Ordering::Release);
+        let phase = match (is_playing, counting_in) {
+            (true, _) => PLAYING,
+            (false, true) => COUNTING_IN,
+            (false, false) => STOPPED,
+        };
+        self.phase.store(phase, Ordering::Release);
     }
 
     #[inline]
     pub fn snapshot(&self) -> TransportSnapshot {
-        let is_playing = self.is_playing.load(Ordering::Acquire);
+        let phase = self.phase.load(Ordering::Acquire);
         TransportSnapshot {
-            is_playing,
+            is_playing: phase == PLAYING,
+            counting_in: phase == COUNTING_IN,
             is_recording: self.is_recording.load(Ordering::Relaxed),
             sample_position: self.sample_position.load(Ordering::Relaxed),
             sample_rate: self.sample_rate.load(Ordering::Relaxed),
@@ -819,6 +833,9 @@ pub struct AudioGraph {
     max_block_size: usize,
     bpm: f64,
     is_playing: bool,
+    /// Samples of count-in still to click before playback starts at `sample_position`.
+    count_in_left: u64,
+    metronome: Metronome,
     is_recording: bool,
     sample_position: u64,
     stop_at_sample: Option<u64>,
@@ -922,6 +939,8 @@ impl AudioGraph {
             max_block_size: block,
             bpm: 120.0,
             is_playing: false,
+            count_in_left: 0,
+            metronome: Metronome::new(),
             is_recording: false,
             sample_position: 0,
             stop_at_sample: None,
@@ -975,9 +994,7 @@ impl AudioGraph {
             meter_tx,
             transport,
         };
-        graph
-            .transport
-            .store(false, false, 0, graph.sample_rate, graph.bpm);
+        graph.publish_transport();
         graph
     }
 
@@ -1077,13 +1094,26 @@ impl AudioGraph {
             r.devices.prepare_all(sr_f64, block);
         }
         self.master.devices.prepare_all(sr_f64, block);
+        self.publish_transport();
+    }
+
+    #[inline]
+    fn publish_transport(&self) {
         self.transport.store(
             self.is_playing,
+            self.count_in_left > 0,
             self.is_recording,
             self.sample_position,
             self.sample_rate,
             self.bpm,
         );
+    }
+
+    fn start_playing(&mut self) {
+        self.is_playing = true;
+        self.count_in_left = 0;
+        self.midi_rng_generation = self.midi_rng_generation.wrapping_add(1);
+        self.idle_zero_meter_publishes = 0;
     }
 
     #[inline]
@@ -1327,12 +1357,24 @@ impl AudioGraph {
     fn drain_commands(&mut self) {
         while let Ok(cmd) = self.cmd_rx.pop() {
             match cmd {
-                EngineCommand::Play => {
-                    self.is_playing = true;
-                    self.midi_rng_generation = self.midi_rng_generation.wrapping_add(1);
-                    self.idle_zero_meter_publishes = 0;
+                EngineCommand::Play => self.start_playing(),
+                EngineCommand::PlayAfterCountIn { bars } => {
+                    if self.is_playing {
+                        self.is_playing = false;
+                        self.mark_all_midi_notes_off();
+                    }
+                    self.count_in_left = self.metronome.count_in_samples(
+                        bars,
+                        self.sample_position,
+                        self.sample_rate as f64,
+                        self.bpm,
+                    );
+                    if self.count_in_left == 0 {
+                        self.start_playing();
+                    }
                 }
                 EngineCommand::Stop => {
+                    self.count_in_left = 0;
                     self.is_recording = false;
                     self.stop_at_sample = None;
                     if self.is_playing {
@@ -1354,8 +1396,19 @@ impl AudioGraph {
                 }
                 EngineCommand::SetBpm(bpm) => {
                     if bpm.is_finite() && bpm > 0.0 {
+                        let previous = self.bpm;
                         self.bpm = bpm.clamp(20.0, 999.0);
+                        if self.count_in_left > 0 && self.bpm != previous {
+                            let left = self.count_in_left as f64 * previous / self.bpm;
+                            self.count_in_left = (left.round() as u64).max(1);
+                        }
                     }
+                }
+                EngineCommand::SetBeatsPerBar(beats) => {
+                    self.metronome.beats_per_bar = beats.max(1);
+                }
+                EngineCommand::SetMetronome(config) => {
+                    self.metronome.config = config;
                 }
                 EngineCommand::SetLoop {
                     enabled,
@@ -1527,18 +1580,14 @@ impl AudioGraph {
         self.drain_commands();
 
         if channels == 0 || out_interleaved.is_empty() {
-            self.transport.store(
-                self.is_playing,
-                self.is_recording,
-                self.sample_position,
-                self.sample_rate,
-                self.bpm,
-            );
+            self.publish_transport();
             return;
         }
 
         // Fast idle path: near-0% CPU when stopped and no active devices or monitoring tracks.
         if !self.is_playing
+            && self.count_in_left == 0
+            && !self.metronome.is_sounding()
             && !self.has_any_active_device()
             && !self.has_any_monitoring_track()
         {
@@ -1563,20 +1612,14 @@ impl AudioGraph {
                 self.publish_zero_meters();
                 self.idle_zero_meter_publishes += 1;
             }
-            self.transport.store(
-                false,
-                self.is_recording,
-                self.sample_position,
-                self.sample_rate,
-                self.bpm,
-            );
+            self.publish_transport();
             return;
         }
 
         let total_frames = out_interleaved.len() / channels;
         let mut frame_offset = 0;
 
-        let loop_bounds = if self.is_playing
+        let loop_bounds = if (self.is_playing || self.count_in_left > 0)
             && self.stop_at_sample.is_none()
             && self.loop_enabled
             && self.loop_end_beat > self.loop_start_beat
@@ -1628,12 +1671,22 @@ impl AudioGraph {
                 }
             }
 
+            let counting_in = self.count_in_left > 0;
+            if counting_in {
+                frames = frames.min(self.count_in_left as usize);
+            }
+
             let slice_start = frame_offset * channels;
             let slice_end = (frame_offset + frames) * channels;
             self.process_chunk(&mut out_interleaved[slice_start..slice_end], frames, channels);
             frame_offset += frames;
 
-            if stop_after_chunk {
+            if counting_in {
+                self.count_in_left -= frames as u64;
+                if self.count_in_left == 0 {
+                    self.start_playing();
+                }
+            } else if stop_after_chunk {
                 self.is_playing = false;
                 self.is_recording = false;
                 self.stop_at_sample = None;
@@ -1645,13 +1698,7 @@ impl AudioGraph {
             }
         }
 
-        self.transport.store(
-            self.is_playing,
-            self.is_recording,
-            self.sample_position,
-            self.sample_rate,
-            self.bpm,
-        );
+        self.publish_transport();
     }
 
     fn process_chunk(&mut self, out_interleaved: &mut [f32], frames: usize, channels: usize) {
@@ -2652,6 +2699,26 @@ impl AudioGraph {
                 self.master.state.routing.audio_out_channel,
                 m_l,
                 m_r,
+                frames,
+            );
+        }
+
+        // Metronome: straight to the output, so the master fader, effects and meters ignore it.
+        let config = self.metronome.config;
+        let counting_in = self.count_in_left > 0;
+        let ticking = config.enabled
+            && (counting_in
+                || (is_playing && (self.is_recording || !config.only_while_recording)));
+        if ticking || self.metronome.is_sounding() {
+            let start = ticking.then(|| block_start as i64 - self.count_in_left as i64);
+            let click = &mut self.track_left[..frames];
+            self.metronome.render(click, start, sr, bpm);
+            add_to_hw_out(
+                out_interleaved,
+                channels,
+                self.master.state.routing.audio_out_channel,
+                click,
+                click,
                 frames,
             );
         }
@@ -4969,6 +5036,191 @@ mod tests {
             .unwrap();
         graph.process_block(&mut out, 2);
         assert_eq!(transport.snapshot().sample_position, 316 + 256);
+    }
+
+    /// Render `blocks` stereo blocks of 256 frames and return the left channel.
+    fn render_left(graph: &mut AudioGraph, blocks: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; 256 * 2];
+        let mut left = Vec::with_capacity(blocks * 256);
+        for _ in 0..blocks {
+            graph.process_block(&mut out, 2);
+            left.extend(out.iter().step_by(2));
+        }
+        left
+    }
+
+    /// First sample of every click in `left`: sound after at least 10 ms of silence.
+    fn click_starts(left: &[f32]) -> Vec<usize> {
+        let mut starts = Vec::new();
+        let mut silent = 480;
+        for (i, s) in left.iter().enumerate() {
+            if *s == 0.0 {
+                silent += 1;
+            } else {
+                if silent >= 480 {
+                    // A click starts with the zero crossing before its first audible sample.
+                    starts.push(i - 1);
+                }
+                silent = 0;
+            }
+        }
+        starts
+    }
+
+    fn metronome(only_while_recording: bool) -> EngineCommand {
+        EngineCommand::SetMetronome(daw_core::MetronomeConfig {
+            enabled: true,
+            only_while_recording,
+            volume: 0.5,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn metronome_clicks_on_beats_past_the_master_fader_and_meters() {
+        let (mut graph, mut cmd_tx, _drop_rx, mut meter_rx, _transport) = make_graph(48_000, 256);
+        let mut master = simple_master();
+        master.volume = 0.0;
+        cmd_tx
+            .push(EngineCommand::SyncTracks(Box::new(SyncTracksPayload {
+                tracks: Vec::new(),
+                returns: Vec::new(),
+                master,
+            })))
+            .unwrap();
+        cmd_tx.push(metronome(false)).unwrap();
+        cmd_tx.push(EngineCommand::SetBeatsPerBar(3)).unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let left = render_left(&mut graph, 400);
+        assert_eq!(click_starts(&left), [0, 24_000, 48_000, 72_000, 96_000]);
+        let peak = left.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+        assert!((0.4..=0.5).contains(&peak), "peak {peak}");
+        assert_eq!(meter_rx.read().master_meter.left, 0.0);
+
+        // The first beat of each 3-beat bar is higher: more zero crossings.
+        let crossings = |start: usize| {
+            left[start + 1..start + 960]
+                .windows(2)
+                .filter(|w| w[0].signum() != w[1].signum())
+                .count()
+        };
+        assert!(crossings(0) > crossings(24_000));
+        assert_eq!(crossings(0), crossings(72_000));
+        assert_eq!(crossings(24_000), crossings(48_000));
+    }
+
+    #[test]
+    fn metronome_can_be_limited_to_recording() {
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(48_000, 256);
+        cmd_tx.push(metronome(true)).unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+        assert!(click_starts(&render_left(&mut graph, 100)).is_empty());
+        cmd_tx.push(EngineCommand::SetRecording(true)).unwrap();
+        assert!(!click_starts(&render_left(&mut graph, 100)).is_empty());
+    }
+
+    #[test]
+    fn count_in_holds_the_transport_then_plays_sample_accurately() {
+        // 130 BPM: a beat is not a whole number of samples (22_153.8).
+        let bpm = 130.0;
+        for beat in [0.0, 5.0] {
+            let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, transport) = make_graph(48_000, 256);
+            let mut track = simple_track(TrackId(1), TrackKind::Audio);
+            track.clips = vec![dc_audio_clip(0.25, 48_000 * 8, 48_000)];
+            cmd_tx
+                .push(EngineCommand::SyncTracks(Box::new(SyncTracksPayload {
+                    tracks: vec![track],
+                    returns: Vec::new(),
+                    master: simple_master(),
+                })))
+                .unwrap();
+            let start = beats_to_samples(beat, 48_000.0, bpm);
+            cmd_tx.push(EngineCommand::SetBpm(bpm)).unwrap();
+            cmd_tx.push(metronome(false)).unwrap();
+            cmd_tx.push(EngineCommand::SeekSamples(start)).unwrap();
+            cmd_tx
+                .push(EngineCommand::PlayAfterCountIn { bars: 1 })
+                .unwrap();
+
+            let count_in = beats_to_samples(4.0, 48_000.0, bpm) as usize;
+            let held = render_left(&mut graph, count_in / 256);
+            let snap = transport.snapshot();
+            assert!(snap.counting_in && !snap.is_playing);
+            assert_eq!(snap.sample_position, start);
+            let starts = click_starts(&held);
+            assert_eq!(starts.len(), 4, "beat {beat}: {starts:?}");
+            assert_eq!(starts[0], 0);
+            // Nothing but clicks: the clip is silent between them.
+            assert_eq!(held[starts[1] - 1], 0.0);
+
+            render_left(&mut graph, 1);
+            let snap = transport.snapshot();
+            assert!(snap.is_playing && !snap.counting_in);
+            let played = (held.len() + 256).abs_diff(count_in) as i64;
+            let moved = (snap.sample_position - start) as i64;
+            assert!((played - moved).abs() <= 1, "played {played}, moved {moved}");
+        }
+    }
+
+    #[test]
+    fn count_in_records_nothing_and_can_be_stopped() {
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, transport) = make_graph(48_000, 256);
+        let (audio_tx, mut audio_rx) = rtrb::RingBuffer::new(1024);
+        let (midi_tx, _midi_rx) = rtrb::RingBuffer::new(16);
+        graph.set_recording_outputs(audio_tx, midi_tx);
+        let mut track = simple_track(TrackId(1), TrackKind::Audio);
+        track.armed = true;
+        cmd_tx
+            .push(EngineCommand::SyncTracks(Box::new(SyncTracksPayload {
+                tracks: vec![track],
+                returns: Vec::new(),
+                master: simple_master(),
+            })))
+            .unwrap();
+        cmd_tx.push(metronome(true)).unwrap();
+        cmd_tx.push(EngineCommand::SeekSamples(24_000)).unwrap();
+        cmd_tx.push(EngineCommand::SetRecording(true)).unwrap();
+        cmd_tx
+            .push(EngineCommand::PlayAfterCountIn { bars: 1 })
+            .unwrap();
+
+        // 96_000 samples of count-in = 375 blocks.
+        assert_eq!(click_starts(&render_left(&mut graph, 375)).len(), 4);
+        assert!(audio_rx.pop().is_err());
+        render_left(&mut graph, 1);
+        assert_eq!(audio_rx.pop().unwrap().start_sample, 24_000);
+
+        cmd_tx
+            .push(EngineCommand::PlayAfterCountIn { bars: 1 })
+            .unwrap();
+        render_left(&mut graph, 10);
+        assert!(transport.snapshot().counting_in);
+        cmd_tx.push(EngineCommand::Stop).unwrap();
+        render_left(&mut graph, 400);
+        let snap = transport.snapshot();
+        assert!(!snap.counting_in && !snap.is_playing);
+        assert_eq!(snap.sample_position, 24_256);
+    }
+
+    #[test]
+    fn count_in_follows_tempo_changes_and_keeps_its_length_on_sync() {
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, transport) = make_graph(48_000, 256);
+        cmd_tx.push(metronome(false)).unwrap();
+        cmd_tx
+            .push(EngineCommand::PlayAfterCountIn { bars: 1 })
+            .unwrap();
+        render_left(&mut graph, 175);
+        for _ in 0..10 {
+            cmd_tx.push(EngineCommand::SetBpm(120.0)).unwrap();
+        }
+        // 200 blocks were left; at double tempo, 100.
+        cmd_tx.push(EngineCommand::SetBpm(240.0)).unwrap();
+        render_left(&mut graph, 99);
+        assert!(transport.snapshot().counting_in);
+        render_left(&mut graph, 2);
+        assert!(transport.snapshot().is_playing);
+        assert_eq!(transport.snapshot().sample_position, 256);
     }
 
     #[test]

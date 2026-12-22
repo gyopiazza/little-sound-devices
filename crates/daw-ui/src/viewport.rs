@@ -330,7 +330,7 @@ impl PlayheadClock {
 
     /// Compute the smooth interpolated playhead position in samples for the current frame.
     pub fn sync(&mut self, transport: &TransportSnapshot, now: Instant) -> f64 {
-        if !transport.is_playing {
+        if !transport.is_playing || transport.counting_in {
             let pos = transport.sample_position as f64;
             self.active = false;
             self.pending_seek = None;
@@ -510,6 +510,7 @@ mod tests {
         let t0 = Instant::now();
         let mut snap = TransportSnapshot {
             is_playing: true,
+            counting_in: false,
             is_recording: false,
             sample_position: 0,
             sample_rate: 48_000,
@@ -540,10 +541,20 @@ mod tests {
             "expected seek position >= 96000 even with stale engine snapshot, got {p3}"
         );
 
+        // The playhead holds still during a count-in
+        let waiting = TransportSnapshot {
+            counting_in: true,
+            sample_position: 24_000,
+            ..snap
+        };
+        for ms in [30, 60, 90] {
+            assert_eq!(clock.sync(&waiting, t0 + Duration::from_millis(ms)), 24_000.0);
+        }
+
         // Stopped returns exact engine sample position
         snap.is_playing = false;
         snap.sample_position = 48_000;
-        let p4 = clock.sync(&snap, t0 + Duration::from_millis(40));
+        let p4 = clock.sync(&snap, t0 + Duration::from_millis(100));
         assert_eq!(p4, 48_000.0);
     }
 

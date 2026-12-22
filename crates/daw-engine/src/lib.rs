@@ -5,6 +5,7 @@ pub mod backend;
 pub mod engine;
 pub mod graph;
 pub mod loader;
+mod metronome;
 pub mod midi;
 pub mod render;
 
