@@ -1,6 +1,6 @@
 # AGENTS.md — Little Sound Devices
 
-Cargo workspace for CLAP/VST3/standalone audio plugins (`crates/ui`, `apps/sonomori`, `apps/arpeggiator`) and a GPUI desktop DAW (`crates/daw-*`, `apps/daw`). Crate-specific notes: [crates/ui/AGENTS.md](crates/ui/AGENTS.md), [apps/sonomori/AGENTS.md](apps/sonomori/AGENTS.md), [apps/daw/AGENTS.md](apps/daw/AGENTS.md).
+Cargo workspace for CLAP/VST3/standalone audio plugins (`crates/ui`, `apps/sonomori`, `apps/arpeggiator`) and a GPUI desktop DAW (`crates/daw-*`, `apps/daw`, controllable by AI agents over MCP). Crate-specific notes: [crates/ui/AGENTS.md](crates/ui/AGENTS.md), [apps/sonomori/AGENTS.md](apps/sonomori/AGENTS.md), [apps/daw/AGENTS.md](apps/daw/AGENTS.md).
 
 ## Commands
 - `cargo test --workspace` (includes architecture, dependency, `Copy`, and RT size invariant tests)

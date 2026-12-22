@@ -384,6 +384,9 @@ fn rendering_hears_plugin_settings(cx: &mut TestAppContext) {
     };
     let difference = peak(0.5, cx) - peak(0.05, cx);
     assert!((difference - 20.0).abs() < 0.2, "{difference}");
+    ok(&app, "track_edit", json!({ "edits": [{ "action": "delete", "track": midi }] }), cx);
+    let out = ok(&app, "render_analyze", json!({ "to": 4 }), cx);
+    assert_eq!(out["silent"], json!(true));
 
     let too_long = err(&app, "render_analyze", json!({ "to": 1000 }), cx);
     assert!(too_long.contains("At most 120 seconds"), "{too_long}");

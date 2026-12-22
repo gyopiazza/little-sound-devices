@@ -36,6 +36,7 @@ struct Bridge;
 /// Serve MCP on stdio until the agent disconnects; returns the process exit code.
 pub fn run() -> i32 {
     let served = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .map_err(|e| e.to_string())
         .and_then(|runtime| {

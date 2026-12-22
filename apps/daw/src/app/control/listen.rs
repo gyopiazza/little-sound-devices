@@ -22,6 +22,9 @@ use crate::app::plugins::{OFFLINE_BLOCK_SIZE, device_slots};
 const CLIP_POLL: Duration = Duration::from_millis(100);
 const CLIP_POLLS: usize = 300;
 
+/// Peaks below this are reported as silence.
+const SILENCE_DB: f64 = -90.0;
+
 /// Whether tracks feed each other, so one track's sound can depend on another's plugins.
 fn tracks_are_connected(project: &Project) -> bool {
     project.tracks.iter().any(|t| {
@@ -95,19 +98,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let analysis = cx.background_executor().spawn(render).await;
             drop(plugins);
 
-            let bands = BANDS.iter().zip(analysis.bands_db);
             let mut out = json!({
                 "from": num(from),
                 "to": num(to),
                 "seconds": one_decimal(secs),
-                "lufs": analysis.lufs.map(one_decimal),
-                "peak_db": one_decimal(analysis.peak_db),
-                "rms_db": one_decimal(analysis.rms_db),
-                "stereo_correlation": num((analysis.correlation * 100.0).round() / 100.0),
-                "band_share_db": bands
-                    .map(|((name, ..), db)| (name.to_string(), one_decimal(db)))
-                    .collect::<serde_json::Map<_, _>>(),
             });
+            if analysis.peak_db <= SILENCE_DB {
+                out["silent"] = json!(true);
+            } else {
+                let bands = BANDS.iter().zip(analysis.bands_db);
+                out["lufs"] = json!(analysis.lufs.map(one_decimal));
+                out["peak_db"] = one_decimal(analysis.peak_db);
+                out["rms_db"] = one_decimal(analysis.rms_db);
+                out["stereo_correlation"] = num((analysis.correlation * 100.0).round() / 100.0);
+                out["band_share_db"] = bands
+                    .map(|((name, ..), db)| (name.to_string(), one_decimal(db)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+            }
             if analysis.clipped > 0 {
                 out["clipped_samples"] = json!(analysis.clipped);
             }
