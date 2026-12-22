@@ -7,7 +7,7 @@ use std::sync::Arc;
 use daw_core::{
     AutomationLane, AutomationTarget, AutomationValueKind, ClipId, DeviceId, FocusTarget,
     MixerParam, PluginHost, PluginInstance as _, PluginParamInfo, Project, Track, TrackId,
-    TrackKind, move_automation_ranges,
+    TrackKind,
 };
 use daw_ui::{automation_value_to_y, automation_y_to_value, hit_test_automation_point};
 use gpui_kit::*;
@@ -639,46 +639,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.notify_arrangement(cx);
     }
 
-    /// Re-place the envelope sections under clips that moved since `before` (automation
-    /// follows its clips, like Live with "Lock Envelopes" off). Recomputed from `before`
-    /// so repeated calls during a drag never accumulate.
+    /// Automation follows clips moved since `before`.
     pub(super) fn carry_clip_automation(&mut self, before: &Project, clips: &[(TrackId, ClipId)]) {
-        let mut tracks: Vec<TrackId> = clips.iter().map(|&(tid, _)| tid).collect();
-        tracks.sort();
-        tracks.dedup();
-        for tid in tracks {
-            let Some(orig) = before.track(tid) else {
-                continue;
-            };
-            if !orig.automation.iter().any(AutomationLane::is_active) {
-                continue;
-            }
-            let moves: Vec<(f64, f64, f64)> = clips
-                .iter()
-                .filter(|&&(t, _)| t == tid)
-                .filter_map(|&(_, cid)| {
-                    let was = before.clip(tid, cid)?;
-                    let now = self.project.clip(tid, cid)?;
-                    ((now.start_beat - was.start_beat).abs() > 1e-9).then_some((
-                        was.start_beat,
-                        was.length_beats,
-                        now.start_beat,
-                    ))
-                })
-                .collect();
-            let mut lanes = orig.automation.clone();
-            move_automation_ranges(&mut lanes, &moves);
-            let changed = self
-                .project
-                .track_mut(tid)
-                .is_some_and(|t| {
-                    let changed = t.automation != lanes;
-                    t.automation = lanes;
-                    changed
-                });
-            if changed {
-                self.sync_track_automation(tid);
-            }
+        for track_id in self.project.carry_clip_automation(before, clips) {
+            self.sync_track_automation(track_id);
         }
     }
 

@@ -21,13 +21,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// One command waiting to be carried out.
 pub struct Call {
     pub command: Command,
-    answer: mpsc::Sender<ToolResult>,
+    pub answer: Answer,
 }
 
-impl Call {
-    pub fn answer(self, result: ToolResult) {
+/// Where the result of one command goes.
+pub struct Answer(mpsc::Sender<ToolResult>);
+
+impl Answer {
+    pub fn send(self, result: ToolResult) {
         // The agent may have given up waiting.
-        let _ = self.answer.send(result);
+        let _ = self.0.send(result);
     }
 }
 
@@ -99,7 +102,10 @@ fn serve(stream: &UnixStream, calls: &Sender<Call>) -> ToolResult {
     let (answer, answered) = mpsc::channel();
     let closed = "The app is shutting down.";
     calls
-        .send_blocking(Call { command, answer })
+        .send_blocking(Call {
+            command,
+            answer: Answer(answer),
+        })
         .map_err(|_| closed)?;
     answered.recv().map_err(|_| closed)?
 }

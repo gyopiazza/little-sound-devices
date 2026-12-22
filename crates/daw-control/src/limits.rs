@@ -24,7 +24,7 @@ pub const SEARCH_PAGE: usize = 20;
 pub const MAX_SEARCH_PAGE: usize = 50;
 /// Parameter groups returned.
 pub const MAX_GROUPS: usize = 40;
-/// Parameters with at most this many choices list them by name.
+/// Parameters with at most this many choices list them all.
 pub const MAX_CHOICES: u32 = 12;
 /// Matches quoted when a name is ambiguous.
 pub const MAX_CANDIDATES: usize = 8;

@@ -1,5 +1,5 @@
 //! Settings Panel Modal:
-//! - General tab: Startup preferences (Load last arrangement on startup).
+//! - General tab: Startup preferences (Load last arrangement on startup) and agent control.
 //! - Audio tab: Output Interface, Input Interface, Sample Rate, and Buffer Size (`gpui-kit` `Select`).
 //! - MIDI tab: MIDI input/output port track toggles.
 //! - Plugins tab: VST3, CLAP, and AU search paths (with OS defaults), Individual Plugins
@@ -207,13 +207,64 @@ fn render_general_settings_tab<H: PluginHost + Send + Sync + 'static>(
             .to_string(),
     };
 
-    render_general_settings_content(
-        desc,
-        load_last,
-        cx.listener(|this, _, _w, cx| {
-            this.toggle_load_last_project(cx);
-        }),
-    )
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(render_general_settings_content(
+            desc,
+            load_last,
+            cx.listener(|this, _, _w, cx| {
+                this.toggle_load_last_project(cx);
+            }),
+        ))
+        .child(render_agent_settings(app.settings.control.enabled, cx))
+}
+
+fn render_agent_settings<H: PluginHost + Send + Sync + 'static>(
+    enabled: bool,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(SectionHeader::new("AI Agents"))
+        .child(
+            SettingRow::new("Allow agent control")
+                .description(
+                    "Let AI agents on this computer read and edit the open project. \
+                     Every change they make can be undone.",
+                )
+                .control(
+                    Switch::new("setting-agent-control")
+                        .small()
+                        .checked(enabled)
+                        .accessibility_label("Allow agent control")
+                        .on_change(cx.listener(|this, _, _w, cx| this.toggle_agent_control(cx))),
+                ),
+        )
+        .when(enabled, |section| {
+            section.child(
+                SettingRow::new("Connect an agent")
+                    .description("Add this entry to your agent's MCP server configuration.")
+                    .control(
+                        Button::new("copy-agent-config")
+                            .secondary()
+                            .small()
+                            .label("Copy Configuration")
+                            .on_click(|_, _w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    daw_control::bridge::client_config(),
+                                ));
+                            }),
+                    ),
+            )
+        })
 }
 
 fn render_general_settings_content(

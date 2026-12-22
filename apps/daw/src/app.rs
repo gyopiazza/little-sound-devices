@@ -43,6 +43,7 @@ use gpui_kit::{
 };
 
 mod automation;
+mod control;
 mod plugins;
 mod profile;
 #[cfg(test)]
@@ -1052,6 +1053,8 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     last_playback_frame: Instant,
     last_window_title: String,
     _plugin_window_monitor: Option<PluginWindowMonitor>,
+    /// Listens for agents while the user allows it.
+    control_server: Option<daw_control::server::ControlServer>,
     pub profile: Option<Box<ProfileState>>,
 }
 
@@ -1376,6 +1379,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             last_playback_frame: Instant::now(),
             last_window_title: String::new(),
             _plugin_window_monitor: plugin_window_monitor,
+            control_server: None,
             profile: ProfileState::from_env(),
         };
 
@@ -1383,6 +1387,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
             // Started first so devices of a reopened arrangement are retried once it completes.
             app.rescan_plugins(cx);
+            app.apply_control_setting(cx);
 
             if let Some(open_path) = profile::env_open_path() {
                 if let Ok(pf) = ProjectFile::load_from_path(&open_path) {
@@ -1908,6 +1913,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     fn cleanup_before_exit(&mut self) {
+        self.control_server = None;
         self.transport.is_playing = false;
         self.profile = None;
         if let Some(ref mut overlay) = *self.overlay.borrow_mut() {
@@ -4056,7 +4062,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     pub fn set_bpm(&mut self, bpm: f64, cx: &mut Context<Self>) {
-        let clamped = bpm.clamp(30.0, 300.0);
+        let clamped = bpm.clamp(Project::MIN_BPM, Project::MAX_BPM);
         if (self.project.bpm - clamped).abs() < 1e-6 {
             return;
         }

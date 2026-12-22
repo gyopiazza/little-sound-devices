@@ -12,7 +12,7 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::endpoint;
 use crate::tools::TOOLS;
@@ -20,6 +20,16 @@ use crate::wire::{self, PROTOCOL_VERSION, Request, ToolResult};
 
 /// Longest a single command may run (rendering is the slow one).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Command-line flag that makes the app's executable run as the bridge.
+pub const FLAG: &str = "--mcp";
+
+/// Configuration entry that connects an MCP client to this executable.
+pub fn client_config() -> String {
+    let executable = std::env::current_exe().unwrap_or_default();
+    let server = json!({ "command": executable, "args": [FLAG] });
+    format!("{:#}", json!({ "mcpServers": { APP_ID: server } }))
+}
 
 struct Bridge;
 

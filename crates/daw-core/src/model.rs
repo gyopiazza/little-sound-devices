@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioBuffer;
-use crate::automation::{AutomationLane, AutomationTarget, MixerParam};
+use crate::automation::{AutomationLane, AutomationTarget, MixerParam, move_automation_ranges};
 use crate::plugin::{PluginDescriptor, PluginFormat};
 use crate::warp::{
     RenderCacheKey, WarpMap, WarpSettings, default_clip_gain, sanitize_clip_gain,
@@ -892,6 +892,8 @@ impl Project {
     pub const MASTER_ID: TrackId = TrackId(1);
     pub const MIN_LOOP_LENGTH_BEATS: f64 = 0.0625;
     pub const DEFAULT_LOOP_LENGTH_BEATS: f64 = 16.0;
+    pub const MIN_BPM: f64 = 30.0;
+    pub const MAX_BPM: f64 = 300.0;
 
     pub fn new_default(sample_rate: u32) -> Self {
         let mut project = Self {
@@ -1147,6 +1149,34 @@ impl Project {
         let track = self.tracks.remove(from_idx);
         self.tracks.insert(to_idx, track);
         true
+    }
+
+    /// Every track: Audio and MIDI, then Returns, then Master.
+    pub fn all_tracks(&self) -> impl Iterator<Item = &Track> {
+        let returns_and_master = self.returns.iter().chain(std::iter::once(&self.master));
+        self.tracks.iter().chain(returns_and_master)
+    }
+
+    /// Track holding the clip `id`.
+    pub fn track_of_clip(&self, id: ClipId) -> Option<&Track> {
+        self.tracks
+            .iter()
+            .find(|t| t.clips.iter().any(|c| c.id == id))
+    }
+
+    /// Track holding the device `id`.
+    pub fn track_of_device(&self, id: DeviceId) -> Option<&Track> {
+        self.all_tracks()
+            .find(|t| t.devices.iter().any(|d| d.id == id))
+    }
+
+    /// End of the last clip in beats.
+    pub fn content_end_beat(&self) -> f64 {
+        self.tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .map(|c| c.start_beat + c.length_beats)
+            .fold(0.0, f64::max)
     }
 
     /// Lookup any track (Audio, MIDI, Return, or Master) by ID.
@@ -1676,6 +1706,48 @@ impl Project {
                 })
             })
             .collect()
+    }
+
+    /// Re-place the envelope sections under `clips` that moved along their track since `before`
+    /// (automation follows its clips, like Live with "Lock Envelopes" off). Recomputed from
+    /// `before`, so repeated calls during a drag never accumulate. Returns the changed tracks.
+    pub fn carry_clip_automation(
+        &mut self,
+        before: &Project,
+        clips: &[(TrackId, ClipId)],
+    ) -> Vec<TrackId> {
+        let mut tracks: Vec<TrackId> = clips.iter().map(|&(tid, _)| tid).collect();
+        tracks.sort();
+        tracks.dedup();
+        tracks.retain(|&tid| {
+            let Some(orig) = before.track(tid) else {
+                return false;
+            };
+            if !orig.automation.iter().any(AutomationLane::is_active) {
+                return false;
+            }
+            let moves: Vec<(f64, f64, f64)> = clips
+                .iter()
+                .filter(|&&(t, _)| t == tid)
+                .filter_map(|&(_, cid)| {
+                    let was = before.clip(tid, cid)?;
+                    let now = self.clip(tid, cid)?;
+                    ((now.start_beat - was.start_beat).abs() > 1e-9).then_some((
+                        was.start_beat,
+                        was.length_beats,
+                        now.start_beat,
+                    ))
+                })
+                .collect();
+            let mut lanes = orig.automation.clone();
+            move_automation_ranges(&mut lanes, &moves);
+            self.track_mut(tid).is_some_and(|t| {
+                let changed = t.automation != lanes;
+                t.automation = lanes;
+                changed
+            })
+        });
+        tracks
     }
 
     /// Clear every envelope of `track_id` inside `[start, end]`.

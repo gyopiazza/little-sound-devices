@@ -113,7 +113,10 @@ impl PluginInstance for TestPlugin {
     fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
         let mut patch = self.patch.lock();
         for &(id, value) in values {
-            *patch.params.get_mut(id as usize).ok_or("unknown parameter")? = value;
+            *patch
+                .params
+                .get_mut(id as usize)
+                .ok_or("unknown parameter")? = value;
         }
         Ok(())
     }

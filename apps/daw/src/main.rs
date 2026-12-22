@@ -13,6 +13,7 @@ use actions::{
     setup_menus_and_keybindings,
 };
 use app::{DawApp, DawShell};
+use daw_control::bridge;
 use daw_core::APP_NAME;
 use daw_host::{RackPluginHost, install_ctrl_c_handler, run_scanner_cli};
 use gpui_kit::{
@@ -32,6 +33,11 @@ fn main() {
     }
     if args.get(1).is_some_and(|a| a == "--bench-audio") {
         std::process::exit(run_bench_audio_cli(&args[2..]));
+    }
+
+    // Agent connection: a small process between an MCP client and the running app.
+    if args.get(1).is_some_and(|a| a == bridge::FLAG) {
+        std::process::exit(bridge::run());
     }
 
     // Ensure Ctrl+C (SIGINT) in the terminal always terminates the app cleanly.

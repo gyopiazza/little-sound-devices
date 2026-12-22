@@ -22,7 +22,7 @@ fn calls_reach_the_app_and_answers_come_back() {
                 Command::ProjectGet(args) => args.track,
                 other => panic!("unexpected {other:?}"),
             };
-            call.answer(match track {
+            call.answer.send(match track {
                 Some(track) => Ok(json!({ "track": track })),
                 None => Err("pick a track".into()),
             });

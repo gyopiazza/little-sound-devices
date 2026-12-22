@@ -2002,6 +2002,7 @@ name = "daw"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "daw-control",
  "daw-core",
  "daw-engine",
  "daw-host",
@@ -2009,6 +2010,7 @@ dependencies = [
  "gpui-kit",
  "parking_lot",
  "rfd",
+ "serde_json",
 ]
 
 [[package]]

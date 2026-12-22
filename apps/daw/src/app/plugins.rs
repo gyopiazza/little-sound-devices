@@ -6,8 +6,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use daw_core::{
-    DeviceHistory, DeviceId, DeviceParamChange, DeviceRestore, DeviceSlot, DeviceSnapshot, EditorWindowId,
-    EngineCommand, FocusTarget, PARAM_EPSILON, ParamChange, PluginDescriptor, PluginHost, PluginInstance, Project, TrackId,
+    DeviceHistory, DeviceId, DeviceParamChange, DeviceRestore, DeviceSlot, DeviceSnapshot,
+    EditorWindowId, EngineCommand, FocusTarget, PARAM_EPSILON, ParamChange, PluginDescriptor,
+    PluginHost, PluginInstance, Project, TrackId,
 };
 use daw_host::PluginWindowEvent;
 use gpui_kit::Context;
@@ -18,8 +19,8 @@ use super::DawApp;
 /// gives the audio thread time to hand new values to the plugin's saved state.
 const SETTLE_TIME: Duration = Duration::from_millis(200);
 
-/// Block size plugins are prepared for while no audio engine is running.
-const FALLBACK_BLOCK_SIZE: usize = 512;
+/// Block size plugins are prepared for when they do not feed an audio interface.
+pub(super) const OFFLINE_BLOCK_SIZE: usize = 512;
 
 pub(super) type DeviceStates = HashMap<DeviceId, Vec<u8>>;
 
@@ -51,12 +52,9 @@ fn state_hash(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn device_slots(project: &Project) -> impl Iterator<Item = (TrackId, &DeviceSlot)> {
+pub(super) fn device_slots(project: &Project) -> impl Iterator<Item = (TrackId, &DeviceSlot)> {
     project
-        .tracks
-        .iter()
-        .chain(&project.returns)
-        .chain(std::iter::once(&project.master))
+        .all_tracks()
         .flat_map(|t| t.devices.iter().map(move |d| (t.id, d)))
 }
 
@@ -67,10 +65,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     /// `(sample rate, maximum block size)` plugins must be prepared for.
     pub(super) fn plugin_audio_format(&self) -> (f64, usize) {
-        self.engine.as_ref().map_or(
-            (self.project.sample_rate as f64, FALLBACK_BLOCK_SIZE),
-            |e| (e.sample_rate() as f64, e.max_block_size()),
-        )
+        self.engine
+            .as_ref()
+            .map_or((self.project.sample_rate as f64, OFFLINE_BLOCK_SIZE), |e| {
+                (e.sample_rate() as f64, e.max_block_size())
+            })
     }
 
     /// Bring one project device to life, restoring `state` if given.
@@ -80,6 +79,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         slot: &DeviceSlot,
         state: Option<&[u8]>,
     ) -> Result<(), String> {
+        let instance = self.load_device(slot, state)?;
+        self.attach_device(track_id, slot.id, instance);
+        Ok(())
+    }
+
+    /// Create the plugin of one device, restoring `state` if given, without using it yet.
+    pub(super) fn load_device(
+        &mut self,
+        slot: &DeviceSlot,
+        state: Option<&[u8]>,
+    ) -> Result<H::Instance, String> {
         let (sample_rate, max_block) = self.plugin_audio_format();
         let mut instance = self
             .host
@@ -88,9 +98,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if let Some(bytes) = state
             && let Err(err) = instance.load_state(bytes)
         {
-            self.plugin_edits
-                .issues
-                .push(format!("{} could not restore its settings ({err})", slot.name));
+            self.plugin_edits.issues.push(format!(
+                "{} could not restore its settings ({err})",
+                slot.name
+            ));
         }
         if let Ok(bytes) = instance.save_state() {
             self.plugin_edits
@@ -98,16 +109,25 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .entry(slot.id)
                 .or_insert_with(|| state_hash(&bytes));
         }
+        Ok(instance)
+    }
+
+    /// Put a loaded plugin to work. The engine must already know the track.
+    pub(super) fn attach_device(
+        &mut self,
+        track_id: TrackId,
+        device_id: DeviceId,
+        mut instance: H::Instance,
+    ) {
         if let (Some(eng), Some(processor)) = (self.engine.as_mut(), instance.take_processor()) {
             eng.send(EngineCommand::InsertDevice {
                 track_id,
-                device_id: slot.id,
+                device_id,
                 processor,
             });
         }
-        self.plugin_instances.insert(slot.id, instance);
-        self.unloaded_device_states.remove(&slot.id);
-        Ok(())
+        self.plugin_instances.insert(device_id, instance);
+        self.unloaded_device_states.remove(&device_id);
     }
 
     /// Shut one device down and return its final settings.
@@ -251,7 +271,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.history.mark_saved();
         self.plugin_edits.unsaved = !self.plugin_edits.issues.is_empty();
         for (id, bytes) in states {
-            self.plugin_edits.saved_hashes.insert(*id, state_hash(bytes));
+            self.plugin_edits
+                .saved_hashes
+                .insert(*id, state_hash(bytes));
         }
     }
 
@@ -282,9 +304,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.has_unsaved_changes()
     }
 
-    fn automated_params(&self, device_id: DeviceId) -> HashSet<u32> {
-        let all = self.project.tracks.iter().chain(&self.project.returns);
-        all.chain(std::iter::once(&self.project.master))
+    pub(super) fn automated_params(&self, device_id: DeviceId) -> HashSet<u32> {
+        self.project
+            .all_tracks()
             .flat_map(|t| &t.automation)
             .filter(|lane| lane.is_active())
             .filter_map(|lane| match lane.target {
@@ -580,13 +602,7 @@ mod tests {
     }
 
     /// The user drags a knob in the plugin window and lets go.
-    fn turn_knob(
-        app: &TestApp,
-        device: DeviceId,
-        id: usize,
-        value: f64,
-        cx: &mut TestAppContext,
-    ) {
+    fn turn_knob(app: &TestApp, device: DeviceId, id: usize, value: f64, cx: &mut TestAppContext) {
         app.update(cx, |a, cx| {
             let instance = &a.plugin_instances[&device];
             instance.patch.lock().params[id] = value;

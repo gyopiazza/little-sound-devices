@@ -41,23 +41,27 @@ impl MixerParam {
 
     /// Current (non-automated) value of this parameter on `track`, normalized to `0.0..=1.0`.
     pub fn current_normalized(self, track: &Track) -> f32 {
-        match self {
-            Self::Volume => (track.volume / MAX_TRACK_VOLUME).clamp(0.0, 1.0),
-            Self::Pan => ((track.pan + 1.0) * 0.5).clamp(0.0, 1.0),
-            Self::Mute => {
-                if track.muted {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
+        self.normalize(match self {
+            Self::Volume => track.volume,
+            Self::Pan => track.pan,
+            Self::Mute => f32::from(track.muted),
             Self::Send(return_id) => track
                 .sends
                 .iter()
                 .find(|s| s.return_id == return_id)
-                .map(|s| s.amount.clamp(0.0, 1.0))
-                .unwrap_or(0.0),
+                .map_or(0.0, |s| s.amount),
+        })
+    }
+
+    /// Map this parameter's plain value to a normalized lane value (see [`Self::denormalize`]).
+    #[inline]
+    pub fn normalize(self, plain: f32) -> f32 {
+        match self {
+            Self::Volume => plain / MAX_TRACK_VOLUME,
+            Self::Pan => (plain + 1.0) * 0.5,
+            Self::Mute | Self::Send(_) => plain,
         }
+        .clamp(0.0, 1.0)
     }
 
     /// Map a normalized `0.0..=1.0` lane value to this parameter's plain value

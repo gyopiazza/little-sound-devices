@@ -44,7 +44,11 @@ fn main() {
             p.value_normalized,
             inst.parameter_text(p.id, now)
         );
-        assert!((now - target).abs() < 0.02, "{} ignored the new value", desc.name);
+        assert!(
+            (now - target).abs() < 0.02,
+            "{} ignored the new value",
+            desc.name
+        );
 
         let reload = |state: &[u8]| {
             let mut copy = host.instantiate(&desc, 48_000.0, 512).unwrap();
@@ -54,10 +58,22 @@ fn main() {
         let unprocessed = reload(&inst.save_state().unwrap());
         let mut processor = inst.take_processor().unwrap();
         let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
-        processor.process(&mut l, &mut r, &[], &mut MidiBuffer::with_capacity(64), 120.0, false, 0);
+        processor.process(
+            &mut l,
+            &mut r,
+            &[],
+            &mut MidiBuffer::with_capacity(64),
+            120.0,
+            false,
+            0,
+        );
         let processed = reload(&inst.save_state().unwrap());
         println!("    reloaded: {unprocessed:.3} before processing, {processed:.3} after");
-        assert!((processed - target).abs() < 0.02, "{} lost the value", desc.name);
+        assert!(
+            (processed - target).abs() < 0.02,
+            "{} lost the value",
+            desc.name
+        );
         let _ = DeviceSnapshot::capture(&inst);
     }
 }

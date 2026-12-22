@@ -10,13 +10,13 @@
 //!
 //! The app implements the commands; this crate knows nothing about how it does.
 
-#[cfg(unix)]
+#[cfg_attr(not(unix), path = "unsupported/bridge.rs")]
 pub mod bridge;
 #[cfg(unix)]
 mod endpoint;
 pub mod limits;
 pub mod params;
-#[cfg(unix)]
+#[cfg_attr(not(unix), path = "unsupported/server.rs")]
 pub mod server;
 pub mod tools;
 mod wire;

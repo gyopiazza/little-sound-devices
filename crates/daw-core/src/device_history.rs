@@ -62,7 +62,11 @@ impl DeviceSnapshot {
             .iter()
             .filter_map(|&(id, after)| {
                 let before = self.value(id)?;
-                ((before - after).abs() > PARAM_EPSILON).then_some(ParamChange { id, before, after })
+                ((before - after).abs() > PARAM_EPSILON).then_some(ParamChange {
+                    id,
+                    before,
+                    after,
+                })
             })
             .collect()
     }
@@ -104,8 +108,8 @@ pub struct DeviceHistory {
 impl DeviceHistory {
     pub fn new(instance: &impl PluginInstance) -> Self {
         let baseline = DeviceSnapshot::capture(instance);
-        let state_is_stable = !baseline.state.is_empty()
-            && DeviceSnapshot::capture(instance).state == baseline.state;
+        let state_is_stable =
+            !baseline.state.is_empty() && DeviceSnapshot::capture(instance).state == baseline.state;
         Self {
             baseline,
             state_is_stable,

@@ -9,11 +9,56 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, generate::SchemaSettings, js
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::limits::{
+    DEFAULT_RENDER_SECS, MAX_EDITS, MAX_NOTES_WRITTEN, MAX_POINTS_WRITTEN, MAX_RENDER_SECS,
+    MAX_SEARCH_PAGE, SEARCH_PAGE,
+};
 use crate::wire::ToolError;
 
 // -----------------------------------------------------------------------------
 // Shared argument types
 // -----------------------------------------------------------------------------
+
+/// A list whose allowed size is both announced to the agent and enforced.
+#[derive(Debug)]
+pub struct Batch<T, const MIN: usize, const MAX: usize>(Vec<T>);
+
+impl<T, const MIN: usize, const MAX: usize> std::ops::Deref for Batch<T, MIN, MAX> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const MIN: usize, const MAX: usize> Deserialize<'de>
+    for Batch<T, MIN, MAX>
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let items = Vec::<T>::deserialize(deserializer)?;
+        if (MIN..=MAX).contains(&items.len()) {
+            return Ok(Self(items));
+        }
+        Err(serde::de::Error::custom(format!(
+            "got a list of {}, but one call takes {MIN} to {MAX}",
+            items.len()
+        )))
+    }
+}
+
+impl<T: JsonSchema, const MIN: usize, const MAX: usize> JsonSchema for Batch<T, MIN, MAX> {
+    fn schema_name() -> Cow<'static, str> {
+        format!("{}Batch", T::schema_name()).into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "array",
+            "items": generator.subschema_for::<T>(),
+            "maxItems": MAX,
+        })
+    }
+}
 
 /// `[pitch, start, length, velocity?, probability?]`, the compact form notes travel in.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,7 +218,7 @@ pub struct TrackEdit {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrackEdits {
-    pub edits: Vec<TrackEdit>,
+    pub edits: Batch<TrackEdit, 1, MAX_EDITS>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -202,7 +247,7 @@ pub struct MixerChange {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MixerSet {
-    pub changes: Vec<MixerChange>,
+    pub changes: Batch<MixerChange, 1, MAX_EDITS>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -260,7 +305,7 @@ pub enum ClipAction {
     Delete,
     Duplicate,
     Split,
-    /// Change any of name, track, start, length, db, transpose.
+    /// Change any of name, track, start, length, loop_length, db, transpose.
     Set,
 }
 
@@ -277,6 +322,8 @@ pub struct ClipEdit {
     pub start: Option<f64>,
     /// Longer than the content repeats it.
     pub length: Option<f64>,
+    /// Length of a MIDI clip's content; raise it with length to make room for more notes.
+    pub loop_length: Option<f64>,
     /// Audio clip gain, up to 24.
     pub db: Option<f32>,
     /// Audio clip pitch in semitones, -48 to 48.
@@ -286,7 +333,7 @@ pub struct ClipEdit {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClipEdits {
-    pub edits: Vec<ClipEdit>,
+    pub edits: Batch<ClipEdit, 1, MAX_EDITS>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -305,7 +352,7 @@ pub struct NotesWrite {
     pub clip: u64,
     /// Each [pitch, start, length, velocity=100, probability=1]; start is in beats from the
     /// start of the clip, pitch 60 is middle C.
-    pub notes: Vec<Note>,
+    pub notes: Batch<Note, 0, MAX_NOTES_WRITTEN>,
     /// First remove the notes starting between from and to.
     #[serde(default)]
     pub replace: bool,
@@ -361,7 +408,7 @@ pub struct AutomationWrite {
     pub param: Option<ParamRef>,
     /// Each [beat, value, curve=0]. Values: volume and send in dB, pan -1 to 1, mute 0 or 1,
     /// param 0 to 1. Curve -1 to 1 bends the line to the next point.
-    pub points: Vec<Point>,
+    pub points: Batch<Point, 0, MAX_POINTS_WRITTEN>,
     /// Replace existing points from here (default: first new point).
     pub from: Option<f64>,
     /// Replace existing points up to here (default: last new point).
@@ -417,7 +464,7 @@ pub struct DeviceEdit {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceEdits {
-    pub edits: Vec<DeviceEdit>,
+    pub edits: Batch<DeviceEdit, 1, MAX_EDITS>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -438,7 +485,7 @@ pub struct ParamsFind {
     /// Only parameters that are not at their default.
     #[serde(default)]
     pub changed: bool,
-    /// Default 20, at most 50.
+    #[schemars(description = format!("Default {SEARCH_PAGE}, at most {MAX_SEARCH_PAGE}."))]
     pub limit: Option<usize>,
     #[serde(default)]
     pub offset: usize,
@@ -457,7 +504,7 @@ pub struct ParamValue {
 #[serde(deny_unknown_fields)]
 pub struct ParamsSet {
     pub device: u64,
-    pub changes: Vec<ParamValue>,
+    pub changes: Batch<ParamValue, 1, MAX_EDITS>,
 }
 
 // -----------------------------------------------------------------------------
@@ -472,7 +519,10 @@ pub struct RenderAnalyze {
     pub track: Option<u64>,
     #[serde(default)]
     pub from: f64,
-    /// Default: end of the project, at most 30 seconds. The limit is 120 seconds.
+    #[schemars(description = format!(
+        "Default: end of the project, or {DEFAULT_RENDER_SECS} seconds after from. At most \
+         {MAX_RENDER_SECS} seconds."
+    ))]
     pub to: Option<f64>,
 }
 
