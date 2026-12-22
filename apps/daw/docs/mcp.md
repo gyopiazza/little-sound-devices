@@ -90,10 +90,10 @@ agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
 
 - **All or nothing**: everything that can fail, including loading new plugins, happens before the project changes.
 - **One call, one undo step**, labelled `Agent: …`.
-- The user's selection is kept, unless what was selected is gone.
-- Clips an edit places may not overlap others. This is checked after all edits of a call, so clips can trade places. Automation follows moved and duplicated clips.
+- The user's selection is kept, unless what was selected is gone. An edit of notes says which it removed (`Draft::edited_notes`), so the selected ones are found again.
+- Clips an edit places may not overlap others. This is checked after all edits of a call, so clips can trade places. Automation follows moved and duplicated clips; on another track, plugin automation stays behind.
 
-Playing, stopping and seeking are not undo steps.
+Playing, stopping and seeking are not undo steps. Seeking clears the user's time selection, as playback would start there instead.
 
 While the user drags something, edits wait up to 10 seconds, then fail with a request to try again. While the user records, edits are refused. Reading always works.
 
@@ -108,7 +108,7 @@ Two kinds of history are kept apart:
 
 - A plugin's history survives closing its window. When it is empty, Cmd+Z there does nothing; it never falls through to the project.
 - `params_set` does not go through `edit_project`. It records the values the plugin reports back, and undo skips any parameter changed since.
-- Anything the DAW changes in a live plugin must call `plugin_changed_by_daw`, so it is not recorded as a user gesture.
+- Anything the DAW changes in a live plugin must call `plugin_changed_by_daw`, so it is not recorded as a user gesture. A plugin's saved state may follow only with the next audio block; until then (`DeviceHistory::settle`), a different state alone is not a gesture.
 - Agent changes to plugins mark the project as unsaved, and saving stores the plugins' full state.
 
 ## Listening

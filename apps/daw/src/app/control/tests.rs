@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use daw_core::{DeviceId, MidiNote};
+use daw_core::{DeviceId, MidiNote, PluginKind};
 use gpui_kit::{Entity, TestAppContext};
 
 use super::*;
-use crate::app::DragState;
+use crate::app::{DragState, TimeSelection};
 use crate::app::test_support::{LEVEL, PARAM_COUNT, TestPluginHost, synth_descriptor};
 use crate::app::tests::open_test_daw;
 
@@ -256,6 +256,214 @@ fn clips_may_trade_places_but_not_overlap(cx: &mut TestAppContext) {
     assert!(err(&app, "clip_edit", wrong, cx).contains("does not take MIDI"));
 }
 
+fn volume_points(app: &TestApp, track: u64, cx: &mut TestAppContext) -> Value {
+    let args = json!({ "track": track, "points": true });
+    ok(app, "project_get", args, cx)["automation"][0]["points"].clone()
+}
+
+#[gpui_kit::test]
+fn automation_follows_clips_to_other_places_and_tracks(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let first = track_id(&app, 0, cx);
+    let add = json!({ "edits": [{ "action": "add", "kind": "midi" }] });
+    let second = ok(&app, "track_edit", add, cx)["new"][0]["id"].as_u64();
+    let second = second.unwrap();
+    let clip = add_clip(&app, first, 0.0, 4.0, cx);
+    let volume = json!({ "track": first, "target": "volume", "points": [[0, -20], [4, -10]] });
+    ok(&app, "automation_write", volume, cx);
+
+    // The copy sounds like the clip did before the call moved it.
+    let edits = json!({ "edits": [
+        { "action": "set", "clip": clip, "start": 16 },
+        { "action": "duplicate", "clip": clip, "start": 32 },
+    ] });
+    ok(&app, "clip_edit", edits, cx);
+    let points = volume_points(&app, first, cx);
+    let points = points.as_array().unwrap();
+    for point in [json!([32, -20]), json!([36, -10])] {
+        assert!(points.contains(&point), "{point} not in {points:?}");
+    }
+    ok(&app, "history", json!({ "action": "undo" }), cx);
+
+    let other_track =
+        json!({ "edits": [{ "action": "set", "clip": clip, "track": second, "start": 8 }] });
+    ok(&app, "clip_edit", other_track, cx);
+    assert_eq!(volume_points(&app, second, cx), json!([[8, -20], [12, -10]]));
+}
+
+#[gpui_kit::test]
+fn rewriting_automation_leaves_no_old_points_at_its_edges(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let midi = track_id(&app, 0, cx);
+    for points in [json!([[0, -30], [8, 0]]), json!([[0, -20], [8, -6]])] {
+        let args = json!({ "track": midi, "target": "volume", "points": points });
+        assert_eq!(ok(&app, "automation_write", args, cx)["points"], json!(2));
+        assert_eq!(volume_points(&app, midi, cx), points);
+    }
+}
+
+#[gpui_kit::test]
+fn long_lists_say_where_they_continue(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let midi = track_id(&app, 0, cx);
+    let points: Vec<_> = (0..100).map(|i| json!([i as f64 / 3.0, 0.5])).collect();
+    let args = json!({ "track": midi, "target": "pan", "points": points });
+    ok(&app, "automation_write", args, cx);
+    let page = |from: Value, cx: &mut TestAppContext| {
+        let args = json!({ "track": midi, "points": true, "from": from });
+        ok(&app, "project_get", args, cx)["automation"][0].clone()
+    };
+    let first = page(json!(0), cx);
+    let second = page(first["next_from"].clone(), cx);
+    let count = |page: &Value| page["points"].as_array().unwrap().len();
+    assert_eq!((count(&first), count(&second)), (64, 36));
+    assert_eq!(second.get("next_from"), None);
+
+    for bpm in 100..111 {
+        ok(&app, "transport", json!({ "bpm": bpm }), cx);
+    }
+    let list = ok(&app, "history", json!({ "action": "list" }), cx);
+    assert_eq!(list["next_offset"], json!(10));
+    let rest = json!({ "action": "list", "offset": 10 });
+    let rest = ok(&app, "history", rest, cx);
+    assert_eq!(rest["undo"], json!(["Agent: Change Tempo", "Agent: Automation"]));
+    assert_eq!(rest.get("next_offset"), None);
+}
+
+#[gpui_kit::test]
+fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let first = track_id(&app, 0, cx);
+    let add = json!({ "edits": [{ "action": "add", "kind": "midi" }] });
+    let second = ok(&app, "track_edit", add, cx)["new"][0]["id"].as_u64();
+    let second = second.unwrap();
+    let clip = add_clip(&app, first, 0.0, 4.0, cx);
+    let notes = json!({ "clip": clip, "notes": [[60, 0, 1], [62, 1, 1], [64, 2, 1]] });
+    ok(&app, "notes_write", notes, cx);
+    app.update(cx, |a, _| {
+        let key = (TrackId(first), ClipId(clip));
+        a.project.selected_clip = Some(key);
+        a.selected_clips = [key].into();
+        a.selected_note_indices = [0, 2].into();
+    });
+    let selected = |cx: &mut TestAppContext| {
+        app.read_with(cx, |a, _| {
+            a.selected_note_indices.iter().copied().collect::<Vec<_>>()
+        })
+    };
+
+    ok(&app, "notes_write", json!({ "clip": clip, "notes": [[65, 3, 1]] }), cx);
+    ok(&app, "notes_transform", json!({ "clip": clip, "transpose": 1 }), cx);
+    assert_eq!(selected(cx), [0, 2]);
+    // The first note is replaced, so the third becomes the second.
+    let replace = json!({ "clip": clip, "notes": [[48, 0, 1]], "replace": true, "to": 1 });
+    ok(&app, "notes_write", replace, cx);
+    assert_eq!(selected(cx), [1]);
+
+    let other_track = json!({ "edits": [{ "action": "set", "clip": clip, "track": second }] });
+    ok(&app, "clip_edit", other_track, cx);
+    assert_eq!(selected(cx), [1]);
+    app.read_with(cx, |a, _| {
+        let key = (TrackId(second), ClipId(clip));
+        assert_eq!(a.project.selected_clip, Some(key));
+        assert!(a.selected_clips.iter().eq([&key]));
+    });
+}
+
+#[gpui_kit::test]
+fn plugins_are_found_by_words_and_kind(cx: &mut TestAppContext) {
+    let app = open(cx);
+    app.update(cx, |a, _| {
+        let effects = (0..25).map(|i| {
+            let mut effect = synth_descriptor();
+            effect.id = format!("test:delay{i}");
+            effect.name = format!("Delay {i}");
+            effect.kind = PluginKind::Effect;
+            effect
+        });
+        a.scanned_plugins = effects.chain([synth_descriptor()]).collect();
+    });
+    let out = ok(&app, "plugin_find", json!({ "query": "synth tests" }), cx);
+    let synth = json!({ "id": "test:synth", "name": "Test Synth", "vendor": "Tests",
+                        "kind": "instrument", "format": "NATIVE" });
+    assert_eq!(out, json!({ "total": 1, "plugins": [synth] }));
+
+    let page = ok(&app, "plugin_find", json!({ "kind": "effect" }), cx);
+    assert_eq!((&page["total"], &page["next_offset"]), (&json!(25), &json!(20)));
+    let rest = ok(&app, "plugin_find", json!({ "kind": "effect", "offset": 20 }), cx);
+    assert_eq!(rest["plugins"].as_array().unwrap().len(), 5);
+    let exact = ok(&app, "plugin_find", json!({ "query": "delay 7" }), cx);
+    assert_eq!(exact["plugins"][0]["id"], json!("test:delay7"));
+
+    app.update(cx, |a, _| a.scanning_plugins = true);
+    let none = ok(&app, "plugin_find", json!({ "query": "reverb" }), cx);
+    assert_eq!(none["total"], json!(0));
+    assert!(none["note"].as_str().unwrap().contains("still being scanned"));
+    let wrong = err(&app, "plugin_find", json!({ "kind": "synth" }), cx);
+    assert!(wrong.contains("`instrument`"), "{wrong}");
+}
+
+#[gpui_kit::test]
+fn likely_mistakes_are_explained(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let midi = track_id(&app, 0, cx);
+    let clip = add_clip(&app, midi, 0.0, 4.0, cx);
+    ok(&app, "notes_write", json!({ "clip": clip, "notes": [[120, 0, 1]] }), cx);
+    ok(&app, "history", json!({ "action": "undo" }), cx);
+    ok(&app, "history", json!({ "action": "redo" }), cx);
+    let send = json!([{ "to": 999, "db": -6 }]);
+    let many_sends: Vec<_> = (0..65).map(|_| json!({ "to": 1, "db": 0 })).collect();
+    for (tool, args, expected) in [
+        ("project_get", json!({ "track": 999 }), "no track 999"),
+        ("clip_get", json!({ "clip": 999 }), "no clip 999"),
+        ("params_inspect", json!({ "device": 999 }), "no device 999"),
+        ("params_find", json!({ "device": 999 }), "no device 999"),
+        ("history", json!({ "action": "redo" }), "nothing to redo"),
+        (
+            "mixer_set",
+            json!({ "changes": [{ "track": midi, "sends": send }] }),
+            "has no send to 999",
+        ),
+        (
+            "mixer_set",
+            json!({ "changes": [{ "track": midi, "sends": many_sends }] }),
+            "a list of 65",
+        ),
+        (
+            "notes_transform",
+            json!({ "clip": clip, "pitches": [61], "transpose": 1 }),
+            "No notes match",
+        ),
+        (
+            "notes_transform",
+            json!({ "clip": clip, "transpose": 12 }),
+            "outside the pitch range",
+        ),
+        (
+            "notes_transform",
+            json!({ "clip": clip, "pitches": vec![60; 129] }),
+            "a list of 129",
+        ),
+        (
+            "automation_write",
+            json!({ "track": midi, "target": "volume", "points": [] }),
+            "Give `points`",
+        ),
+        (
+            "automation_write",
+            json!({ "track": midi, "target": "send", "to_track": 999, "points": [[0, 0]] }),
+            "has no send to 999",
+        ),
+    ] {
+        let message = err(&app, tool, args, cx);
+        assert!(message.contains(expected), "{tool}: {message}");
+    }
+    while undo_steps(&app, cx) > 0 {
+        ok(&app, "history", json!({ "action": "undo" }), cx);
+    }
+    assert!(err(&app, "history", json!({ "action": "undo" }), cx).contains("nothing to undo"));
+}
+
 #[gpui_kit::test]
 fn automation_uses_the_same_units_both_ways(cx: &mut TestAppContext) {
     let app = open(cx);
@@ -310,6 +518,10 @@ fn big_plugins_are_summarized_and_searched(cx: &mut TestAppContext) {
     let out = ok(&app, "params_inspect", json!({ "device": device }), cx);
     assert_eq!(out["total"], json!(PARAM_COUNT));
     assert!(out.get("params").is_none() && out["groups"].as_array().unwrap().len() == 4);
+
+    let rest = json!({ "device": device, "offset": 3 });
+    let rest = ok(&app, "params_inspect", rest, cx);
+    assert_eq!(rest["groups"], json!([["Effects", 50]]));
 
     let find = json!({ "device": device, "query": "cutoff" });
     let out = ok(&app, "params_find", find, cx);
@@ -421,6 +633,14 @@ fn transport_reports_the_resulting_state(cx: &mut TestAppContext) {
     ok(&app, "transport", json!({ "playback": "stop" }), cx);
     let backwards = json!({ "loop_start": 8, "loop_end": 2 });
     assert!(err(&app, "transport", backwards, cx).contains("end after it starts"));
+
+    // Where the user last clicked does not matter once the agent has moved the playhead.
+    app.update(cx, |a, _| {
+        a.time_selection = Some(TimeSelection::point(a.project.selected_track, 8.0));
+    });
+    ok(&app, "transport", json!({ "beat": 2 }), cx);
+    let out = ok(&app, "transport", json!({ "playback": "play" }), cx);
+    assert_eq!((&out["beat"], &out["playing"]), (&json!(2), &json!(true)));
 }
 
 /// The whole way: the bridge's side of a real socket, the server, and the app.

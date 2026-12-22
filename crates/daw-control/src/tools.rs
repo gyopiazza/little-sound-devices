@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::limits::{
-    DEFAULT_RENDER_SECS, MAX_EDITS, MAX_NOTES_WRITTEN, MAX_POINTS_WRITTEN, MAX_RENDER_SECS,
-    MAX_SEARCH_PAGE, SEARCH_PAGE,
+    DEFAULT_RENDER_SECS, MAX_EDITS, MAX_NOTES_WRITTEN, MAX_PITCHES, MAX_POINTS_WRITTEN,
+    MAX_RENDER_SECS, MAX_SEARCH_PAGE, SEARCH_PAGE,
 };
 use crate::wire::ToolError;
 
@@ -28,6 +28,13 @@ impl<T, const MIN: usize, const MAX: usize> std::ops::Deref for Batch<T, MIN, MA
 
     fn deref(&self) -> &[T] {
         &self.0
+    }
+}
+
+/// Only a list that may be empty can be left out.
+impl<T, const MAX: usize> Default for Batch<T, 0, MAX> {
+    fn default() -> Self {
+        Self(Vec::new())
     }
 }
 
@@ -181,6 +188,8 @@ pub struct ProjectGet {
     /// Include automation points.
     #[serde(default)]
     pub points: bool,
+    /// Only automation points at or after this beat.
+    pub from: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -241,7 +250,7 @@ pub struct MixerChange {
     pub mute: Option<bool>,
     pub solo: Option<bool>,
     #[serde(default)]
-    pub sends: Vec<SendChange>,
+    pub sends: Batch<SendChange, 0, MAX_EDITS>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -281,6 +290,9 @@ pub enum HistoryAction {
 #[serde(deny_unknown_fields)]
 pub struct History {
     pub action: HistoryAction,
+    /// For list: skip this many undo steps.
+    #[serde(default)]
+    pub offset: usize,
 }
 
 // -----------------------------------------------------------------------------
@@ -372,7 +384,7 @@ pub struct NotesTransform {
     pub to: Option<f64>,
     /// Only these pitches.
     #[serde(default)]
-    pub pitches: Vec<u8>,
+    pub pitches: Batch<u8, 0, MAX_PITCHES>,
     /// Move start to this grid in beats, e.g. 0.25 for sixteenths.
     pub quantize: Option<f64>,
     /// Semitones.
@@ -471,6 +483,9 @@ pub struct DeviceEdits {
 #[serde(deny_unknown_fields)]
 pub struct ParamsInspect {
     pub device: u64,
+    /// Skip this many groups.
+    #[serde(default)]
+    pub offset: usize,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

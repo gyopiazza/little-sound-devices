@@ -482,6 +482,23 @@ impl AutomationLane {
         self.points != before
     }
 
+    /// [`Self::replace_range`] for newly drawn rather than pasted points: an existing breakpoint
+    /// on an edge gives way to a new one there, instead of staying as a vertical jump.
+    pub fn overwrite_range(&mut self, at: f64, len: f64, segment: &[AutomationPoint]) -> bool {
+        let before = self.points.clone();
+        let (s, e) = (at.max(0.0), at.max(0.0) + len.max(0.0));
+        let drawn = |beat: f64| segment.iter().any(|p| (s + p.beat - beat).abs() < BEAT_EPS);
+        // Pin the envelope at an edge without a new point before removing the one opposite.
+        for edge in [s, e] {
+            if !drawn(edge) {
+                self.split_at(edge);
+            }
+        }
+        self.points.retain(|p| !drawn(p.beat));
+        self.replace_range(at, len, segment);
+        self.points != before
+    }
+
     /// Drop redundant breakpoints: exact duplicates and middle points of 3+ points sharing
     /// a beat (only the left and right values of a vertical jump matter).
     fn tidy(&mut self) {
@@ -648,6 +665,21 @@ mod tests {
         assert!((c.value_at(4.0).unwrap() - 0.25).abs() < 1e-6);
         assert!((c.value_at(6.0).unwrap() - 0.5).abs() < 1e-6);
         assert!(!c.points.iter().any(|p| p.beat > 2.0 && p.beat < 6.0));
+    }
+
+    #[test]
+    fn drawn_points_replace_the_ones_on_the_edges() {
+        let point = |beat, value| AutomationPoint { beat, value, curve: 0.0 };
+        let mut l = lane(AutomationValueKind::Continuous);
+        l.insert_point(0.0, 0.1);
+        l.insert_point(8.0, 1.0);
+        assert!(l.overwrite_range(0.0, 8.0, &[point(0.0, 0.2), point(8.0, 0.5)]));
+        assert_eq!(l.points, [point(0.0, 0.2), point(8.0, 0.5)]);
+
+        // An edge without a new point keeps the envelope beyond it.
+        assert!(l.overwrite_range(0.0, 4.0, &[point(0.0, 0.0)]));
+        assert!((l.value_at(4.0).unwrap() - 0.35).abs() < 1e-6);
+        assert!((l.value_at(6.0).unwrap() - 0.425).abs() < 1e-6);
     }
 
     #[test]

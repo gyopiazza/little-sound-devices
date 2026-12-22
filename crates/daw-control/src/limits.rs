@@ -5,6 +5,8 @@
 pub const MAX_EDITS: usize = 64;
 /// Notes accepted by one call.
 pub const MAX_NOTES_WRITTEN: usize = 2048;
+/// Pitches one call can pick; there are no more.
+pub const MAX_PITCHES: usize = 128;
 /// Automation points accepted by one call.
 pub const MAX_POINTS_WRITTEN: usize = 512;
 
@@ -12,9 +14,9 @@ pub const MAX_POINTS_WRITTEN: usize = 512;
 pub const NOTES_PAGE: usize = 256;
 /// Clips listed by one call.
 pub const CLIPS_PAGE: usize = 50;
-/// Automation points returned per lane.
+/// Automation points returned per lane by one call.
 pub const POINTS_PER_LANE: usize = 64;
-/// Undo steps listed.
+/// Undo steps listed by one call.
 pub const HISTORY_PAGE: usize = 10;
 
 /// Plugins with at most this many parameters are listed whole.
@@ -22,8 +24,8 @@ pub const SMALL_PLUGIN_PARAMS: usize = 20;
 /// Default and largest page of a search.
 pub const SEARCH_PAGE: usize = 20;
 pub const MAX_SEARCH_PAGE: usize = 50;
-/// Parameter groups returned.
-pub const MAX_GROUPS: usize = 40;
+/// Parameter groups listed by one call.
+pub const GROUPS_PAGE: usize = 40;
 /// Parameters with at most this many choices list them all.
 pub const MAX_CHOICES: u32 = 12;
 /// Matches quoted when a name is ambiguous.

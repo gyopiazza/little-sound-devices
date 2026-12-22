@@ -119,7 +119,8 @@ fn check_start(start: f64) -> Result<f64, ToolError> {
 }
 
 /// `(source track, start, length, target track, new start)` of a duplicate, whose automation
-/// comes along.
+/// comes along. The source is where the clip was before the call, as its automation is read
+/// from there.
 type Copied = (TrackId, f64, f64, TrackId, f64);
 
 fn edit_clips(draft: &mut Draft, edits: &[ClipEdit]) -> Result<Vec<ClipId>, ToolError> {
@@ -196,9 +197,13 @@ fn edit_clips(draft: &mut Draft, edits: &[ClipEdit]) -> Result<Vec<ClipId>, Tool
                     clip.loop_length_beats = source.loop_length_beats;
                     clip.color = source.color;
                 }
+                let (from, at) = before
+                    .track_of_clip(clip_id)
+                    .and_then(|t| Some((t.id, before.clip(t.id, clip_id)?.start_beat)))
+                    .unwrap_or((track_id, source.start_beat));
                 copied.push((
-                    track_id,
-                    source.start_beat,
+                    from,
+                    at,
                     source.length_beats,
                     TrackId(target),
                     start,
@@ -403,7 +408,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 )
                 .into());
             }
+            let mut removed = Vec::new();
             if args.replace {
+                let notes = midi.notes.iter().enumerate();
+                removed.extend(notes.filter(|(_, n)| range.contains(n)).map(|(i, _)| i));
                 midi.notes.retain(|n| !range.contains(n));
             }
             midi.notes
@@ -415,7 +423,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     duration_beats: n.length.max(MIN_LENGTH),
                     probability: n.probability,
                 }));
-            Ok(midi.notes.len())
+            let count = midi.notes.len();
+            draft.edited_notes = Some((ClipId(args.clip), removed));
+            Ok(count)
         })?;
         Ok(json!({ "notes": count }))
     }
@@ -459,6 +469,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if changed == 0 {
                 return Err("No notes match; nothing was changed.".into());
             }
+            draft.edited_notes = Some((ClipId(args.clip), Vec::new()));
             Ok(changed)
         })?;
         Ok(json!({ "changed": changed }))
@@ -515,7 +526,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let lane = track
                 .automation_lane_mut(target)
                 .ok_or("The automation lane could not be created.")?;
-            lane.replace_range(from, to - from, &points);
+            lane.overwrite_range(from, to - from, &points);
             Ok(lane.points.len())
         })?;
         Ok(json!({ "points": points }))

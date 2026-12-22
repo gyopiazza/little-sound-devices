@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use daw_core::{PARAM_EPSILON, PluginParamInfo};
 
-use crate::limits::{MAX_CANDIDATES, MAX_GROUPS};
+use crate::limits::MAX_CANDIDATES;
 use crate::tools::ParamRef;
 use crate::wire::ToolError;
 
@@ -47,8 +47,8 @@ impl Groups {
         }
     }
 
-    /// Groups in the plugin's own order, and how many more there are than returned.
-    pub fn list(&self, params: &[PluginParamInfo]) -> (Vec<Group>, usize) {
+    /// Groups in the plugin's own order.
+    pub fn list(&self, params: &[PluginParamInfo]) -> Vec<Group> {
         let mut groups: Vec<Group> = Vec::new();
         for param in params {
             let name = self.name(param);
@@ -60,9 +60,7 @@ impl Groups {
                 }),
             }
         }
-        let omitted = groups.len().saturating_sub(MAX_GROUPS);
-        groups.truncate(MAX_GROUPS);
-        (groups, omitted)
+        groups
     }
 }
 
@@ -198,13 +196,12 @@ mod tests {
             param(4, "Master Tune", ""),
             param(5, "Cutoff", "Filter/A"),
         ];
-        let (groups, omitted) = Groups::of(&params).list(&params);
+        let groups = Groups::of(&params).list(&params);
         let names: Vec<_> = groups.iter().map(|g| (g.name.as_str(), g.count)).collect();
         assert_eq!(
             names,
             [("Osc 1", 2), ("Osc 2", 2), ("", 1), ("Filter/A", 1)]
         );
-        assert_eq!(omitted, 0);
     }
 
     #[test]

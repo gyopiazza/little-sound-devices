@@ -845,6 +845,18 @@ impl Track {
         self.automation_expanded && !self.collapsed
     }
 
+    /// Whether an envelope for `target` copied from elsewhere makes sense on this track.
+    fn takes_automation(&self, target: AutomationTarget) -> bool {
+        match target {
+            AutomationTarget::Mixer(MixerParam::Send(to)) => {
+                self.sends.iter().any(|s| s.return_id == to)
+            }
+            AutomationTarget::Mixer(MixerParam::Mute) => self.kind != TrackKind::Master,
+            AutomationTarget::Mixer(_) => true,
+            AutomationTarget::Device { .. } => false,
+        }
+    }
+
     /// Automation lane for `target`, if one exists on this track.
     #[inline]
     pub fn automation_lane(&self, target: AutomationTarget) -> Option<&AutomationLane> {
@@ -1708,15 +1720,34 @@ impl Project {
             .collect()
     }
 
-    /// Re-place the envelope sections under `clips` that moved along their track since `before`
-    /// (automation follows its clips, like Live with "Lock Envelopes" off). Recomputed from
-    /// `before`, so repeated calls during a drag never accumulate. Returns the changed tracks.
+    /// Re-place the envelope sections under `clips` that moved since `before` (automation
+    /// follows its clips, like Live with "Lock Envelopes" off). `clips` names the track each clip
+    /// is on now; envelopes that a new track cannot take, like those of plugins, stay behind.
+    /// Recomputed from `before`, so repeated calls during a drag never accumulate. Returns the
+    /// changed tracks.
     pub fn carry_clip_automation(
         &mut self,
         before: &Project,
         clips: &[(TrackId, ClipId)],
     ) -> Vec<TrackId> {
+        // `(source track, start, length, target track, new start, envelopes)`
+        let mut switched = Vec::new();
+        for &(to, cid) in clips {
+            let from = before.track_of_clip(cid).filter(|t| t.id != to);
+            let was = from.and_then(|t| Some((t.id, before.clip(t.id, cid)?)));
+            let (Some((from, was)), Some(now), Some(track)) =
+                (was, self.clip(to, cid), self.track(to))
+            else {
+                continue;
+            };
+            let (start, len) = (was.start_beat, was.length_beats);
+            let mut sections = before.extract_track_automation(from, start, start + len);
+            sections.retain(|lane| track.takes_automation(lane.target));
+            switched.push((from, start, len, to, now.start_beat, sections));
+        }
+
         let mut tracks: Vec<TrackId> = clips.iter().map(|&(tid, _)| tid).collect();
+        tracks.extend(switched.iter().map(|&(from, ..)| from));
         tracks.sort();
         tracks.dedup();
         tracks.retain(|&tid| {
@@ -1740,6 +1771,13 @@ impl Project {
                 })
                 .collect();
             let mut lanes = orig.automation.clone();
+            for (_, start, len, _, _, sections) in switched.iter().filter(|s| s.0 == tid) {
+                for lane in &mut lanes {
+                    if sections.iter().any(|s| s.target == lane.target) {
+                        lane.clear_range(*start, start + len);
+                    }
+                }
+            }
             move_automation_ranges(&mut lanes, &moves);
             self.track_mut(tid).is_some_and(|t| {
                 let changed = t.automation != lanes;
@@ -1747,6 +1785,11 @@ impl Project {
                 changed
             })
         });
+        for (_, _, len, to, start, sections) in &switched {
+            if self.paste_track_automation(*to, *start, *len, sections) && !tracks.contains(to) {
+                tracks.push(*to);
+            }
+        }
         tracks
     }
 
@@ -1778,15 +1821,7 @@ impl Project {
         let mut changed = false;
         for section in sections {
             if track.automation_lane(section.target).is_none() {
-                let creatable = match section.target {
-                    AutomationTarget::Mixer(MixerParam::Send(rid)) => {
-                        track.sends.iter().any(|s| s.return_id == rid)
-                    }
-                    AutomationTarget::Mixer(MixerParam::Mute) => track.kind != TrackKind::Master,
-                    AutomationTarget::Mixer(_) => true,
-                    AutomationTarget::Device { .. } => false,
-                };
-                if !creatable {
+                if !track.takes_automation(section.target) {
                     continue;
                 }
                 let AutomationTarget::Mixer(param) = section.target else {

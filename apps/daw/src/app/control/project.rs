@@ -3,7 +3,7 @@
 use daw_control::ToolResult;
 use daw_control::limits::{CLIPS_PAGE, HISTORY_PAGE, POINTS_PER_LANE};
 use daw_control::tools::{
-    HistoryAction, MixerChange, NewTrackKind, Playback, ProjectGet, TrackAction, TrackEdit,
+    History, HistoryAction, MixerChange, NewTrackKind, Playback, ProjectGet, TrackAction, TrackEdit,
     Transport,
 };
 use daw_core::{
@@ -106,7 +106,7 @@ pub(super) fn clip_json(clip: &Clip) -> Value {
     out
 }
 
-fn lane_json(lane: &AutomationLane, with_points: bool) -> Value {
+fn lane_json(lane: &AutomationLane, args: &ProjectGet) -> Value {
     let mut out = match lane.target {
         AutomationTarget::Mixer(MixerParam::Volume) => json!({ "target": "volume" }),
         AutomationTarget::Mixer(MixerParam::Pan) => json!({ "target": "pan" }),
@@ -125,7 +125,7 @@ fn lane_json(lane: &AutomationLane, with_points: bool) -> Value {
         }),
     };
     out["count"] = json!(lane.points.len());
-    if with_points {
+    if args.points {
         let value = |normalized: f32| match lane.target {
             AutomationTarget::Mixer(p @ (MixerParam::Volume | MixerParam::Send(_))) => {
                 db(p.denormalize(normalized))
@@ -133,7 +133,16 @@ fn lane_json(lane: &AutomationLane, with_points: bool) -> Value {
             AutomationTarget::Mixer(p) => num(p.denormalize(normalized) as f64),
             AutomationTarget::Device { .. } => num(normalized as f64),
         };
-        let points = lane.points.iter().take(POINTS_PER_LANE).map(|p| {
+        // Beats are rounded in answers, so `from` may be a hair late.
+        let from = args.from.unwrap_or(0.0) - 1e-4;
+        let rest = &lane.points[lane.points.partition_point(|p| p.beat < from)..];
+        let mut end = rest.len().min(POINTS_PER_LANE);
+        if let Some(next) = rest.get(end) {
+            // Both points of a jump share a beat and belong on the same page.
+            end = rest.partition_point(|p| p.beat < next.beat - 1e-4);
+            out["next_from"] = num(next.beat);
+        }
+        let points = rest[..end].iter().map(|p| {
             let mut point = vec![num(p.beat), value(p.value)];
             if p.curve != 0.0 {
                 point.push(num(p.curve as f64));
@@ -275,7 +284,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
                 track.muted = change.mute.unwrap_or(track.muted);
                 track.soloed = change.solo.unwrap_or(track.soloed);
-                for send in &change.sends {
+                for send in change.sends.iter() {
                     let level = track
                         .sends
                         .iter_mut()
@@ -327,6 +336,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             })?;
         }
         if let Some(beat) = args.beat {
+            // Playback would start at the selection instead.
+            self.time_selection = None;
             self.seek_to_beat(beat, cx);
         }
         match args.playback {
@@ -339,14 +350,22 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     pub(super) fn agent_history(
         &mut self,
-        action: HistoryAction,
+        args: &History,
         cx: &mut Context<Self>,
     ) -> ToolResult {
-        match action {
-            HistoryAction::List => Ok(json!({
-                "undo": self.history.undo_labels().take(HISTORY_PAGE).collect::<Vec<_>>(),
-                "redo": self.history.redo_label(),
-            })),
+        match args.action {
+            HistoryAction::List => {
+                let steps = self.history.undo_labels().skip(args.offset);
+                let mut out = json!({
+                    "undo": steps.take(HISTORY_PAGE).collect::<Vec<_>>(),
+                    "redo": self.history.redo_label(),
+                });
+                let next = args.offset.saturating_add(HISTORY_PAGE);
+                if self.history.undo_labels().nth(next).is_some() {
+                    out["next_offset"] = json!(next);
+                }
+                Ok(out)
+            }
             HistoryAction::Undo => {
                 let label = self
                     .history
@@ -375,7 +394,7 @@ fn track_details(track: &Track, args: &ProjectGet) -> Value {
     clips.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
     let page = clips.iter().skip(args.offset).take(CLIPS_PAGE);
     out["clips"] = page.map(|c| clip_json(c)).collect();
-    let next = args.offset + CLIPS_PAGE;
+    let next = args.offset.saturating_add(CLIPS_PAGE);
     if next < clips.len() {
         out["total_clips"] = json!(clips.len());
         out["next_offset"] = json!(next);
@@ -384,7 +403,7 @@ fn track_details(track: &Track, args: &ProjectGet) -> Value {
         .automation
         .iter()
         .filter(|l| l.is_active())
-        .map(|l| lane_json(l, args.points))
+        .map(|l| lane_json(l, args))
         .collect();
     if !lanes.is_empty() {
         out["automation"] = json!(lanes);

@@ -44,6 +44,9 @@ struct Draft {
     focus: FocusTarget,
     /// `(original, copy)` of duplicated devices, which start with the original's settings.
     copied_devices: Vec<(DeviceId, DeviceId)>,
+    /// Clip whose notes were edited, and the former indices of those removed. All others keep
+    /// their order and come before any new ones.
+    edited_notes: Option<(ClipId, Vec<usize>)>,
 }
 
 impl Draft {
@@ -189,7 +192,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             Command::TrackEdit(args) => self.track_edit(&args.edits, cx),
             Command::MixerSet(args) => self.mixer_set(&args.changes, cx),
             Command::Transport(args) => self.agent_transport(&args, cx),
-            Command::History(args) => self.agent_history(args.action, cx),
+            Command::History(args) => self.agent_history(&args, cx),
             Command::ClipGet(args) => self.clip_get(&args),
             Command::ClipEdit(args) => self.clip_edit(&args.edits, cx),
             Command::AudioImport(args) => return Outcome::Later(self.audio_import(args, cx)),
@@ -198,7 +201,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             Command::AutomationWrite(args) => self.automation_write(&args, cx),
             Command::PluginFind(args) => self.plugin_find(&args),
             Command::DeviceEdit(args) => self.device_edit(&args.edits, cx),
-            Command::ParamsInspect(args) => self.params_inspect(args.device),
+            Command::ParamsInspect(args) => self.params_inspect(&args),
             Command::ParamsFind(args) => self.params_find(&args),
             Command::ParamsSet(args) => self.params_set(&args, cx),
             Command::RenderAnalyze(args) => return Outcome::Later(self.render_analyze(args, cx)),
@@ -221,6 +224,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             project: self.project.clone(),
             focus: FocusTarget::Global,
             copied_devices: Vec::new(),
+            edited_notes: None,
         };
         let value = edit(&mut draft)?;
         self.commit_draft(format!("{AGENT_LABEL}: {label}"), draft, cx)?;
@@ -237,6 +241,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             mut project,
             focus,
             copied_devices,
+            edited_notes,
         } = draft;
 
         // The user's selection is theirs; editing functions move it to what they create.
@@ -285,7 +290,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.unloaded_device_states.extend(unavailable);
         self.sync_changed_bypass(&before);
         self.render_changed_audio_clips(&before);
-        self.forget_missing_ui_targets(&before);
+        self.update_ui_targets(&before, edited_notes);
 
         let added_states = self.capture_device_states(&added);
         self.record_undo(
@@ -342,11 +347,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    /// Drop selections, hovers, and open menus that point at something no longer there.
-    fn forget_missing_ui_targets(&mut self, before: &Project) {
+    /// Keep selections on what they pointed at in `before`; drop those, hovers, and open menus
+    /// whose target is no longer there.
+    fn update_ui_targets(&mut self, before: &Project, edited_notes: Option<(ClipId, Vec<usize>)>) {
         let project = &self.project;
         let has_track = |id: TrackId| project.track(id).is_some();
-        let has_clip = |(track, clip): (TrackId, ClipId)| project.clip(track, clip).is_some();
+        // A clip may be on another track now.
+        let track_of = |clip: ClipId| Some(project.track_of_clip(clip)?.id);
 
         let notes = |project: &Project| {
             let (track, clip) = project.selected_clip?;
@@ -356,18 +363,30 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         };
         if notes(before) != notes(project) {
-            self.selected_note_indices.clear();
+            let selected = std::mem::take(&mut self.selected_note_indices);
+            if let (Some((edited, removed)), Some((_, clip))) = (edited_notes, project.selected_clip)
+                && edited == clip
+            {
+                self.selected_note_indices = selected
+                    .into_iter()
+                    .filter(|index| !removed.contains(index))
+                    .map(|index| index - removed.iter().filter(|r| **r < index).count())
+                    .collect();
+            }
         }
-        self.selected_clips.retain(|&clip| has_clip(clip));
+        self.selected_clips = std::mem::take(&mut self.selected_clips)
+            .into_iter()
+            .filter_map(|(_, clip)| Some((track_of(clip)?, clip)))
+            .collect();
         self.time_selection = self
             .time_selection
             .filter(|s| has_track(s.track_id) && has_track(s.end_track_id));
         self.last_midi_timespan = self
             .last_midi_timespan
-            .filter(|&(track, clip, ..)| has_clip((track, clip)));
+            .and_then(|(_, clip, from, to)| Some((track_of(clip)?, clip, from, to)));
         self.selected_warp_marker = self
             .selected_warp_marker
-            .filter(|&(track, clip, _)| has_clip((track, clip)));
+            .and_then(|(_, clip, marker)| Some((track_of(clip)?, clip, marker)));
         self.hovered_warp_marker = None;
         self.hovered_arrangement_clip = None;
         self.hovered_piano_note = None;

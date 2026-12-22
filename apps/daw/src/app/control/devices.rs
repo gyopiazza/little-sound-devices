@@ -2,9 +2,13 @@
 
 use std::cmp::Reverse;
 
-use daw_control::limits::{MAX_CHOICES, MAX_SEARCH_PAGE, SEARCH_PAGE, SMALL_PLUGIN_PARAMS};
+use daw_control::limits::{
+    GROUPS_PAGE, MAX_CHOICES, MAX_SEARCH_PAGE, SEARCH_PAGE, SMALL_PLUGIN_PARAMS,
+};
 use daw_control::params::{self, Groups};
-use daw_control::tools::{DeviceAction, DeviceEdit, ParamsFind, ParamsSet, PluginFind, PluginType};
+use daw_control::tools::{
+    DeviceAction, DeviceEdit, ParamsFind, ParamsInspect, ParamsSet, PluginFind, PluginType,
+};
 use daw_control::{ToolError, ToolResult};
 use daw_core::{
     DeviceId, DeviceParamChange, FocusTarget, PARAM_EPSILON, ParamChange, PluginHost,
@@ -183,8 +187,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         Ok(json!({ "new": devices.collect::<Value>() }))
     }
 
-    pub(super) fn params_inspect(&self, device: u64) -> ToolResult {
-        let plugin = self.live_device(device)?;
+    pub(super) fn params_inspect(&self, args: &ParamsInspect) -> ToolResult {
+        let plugin = self.live_device(args.device)?;
         let infos = plugin.parameters();
         let groups = Groups::of(&infos);
         let mut out = json!({
@@ -200,10 +204,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return Ok(out);
         }
         out["changed"] = json!(infos.iter().filter(|p| params::is_changed(p)).count());
-        let (list, omitted) = groups.list(&infos);
-        out["groups"] = list.iter().map(|g| json!([g.name, g.count])).collect();
-        if omitted > 0 {
-            out["more_groups"] = json!(omitted);
+        let list = groups.list(&infos);
+        let shown = list.iter().skip(args.offset).take(GROUPS_PAGE);
+        out["groups"] = shown.map(|g| json!([g.name, g.count])).collect();
+        let next = args.offset.saturating_add(GROUPS_PAGE);
+        if next < list.len() {
+            out["next_offset"] = json!(next);
         }
         Ok(out)
     }
