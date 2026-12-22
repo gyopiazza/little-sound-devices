@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use daw_core::{
-    AudioBackend, AudioConfig, AudioDeviceInfo, AudioInputSource, AutomationLane, Clip, ClipKind,
+    AudioBackend, AudioConfig, AudioDeviceInfo, AudioInputSource, AudioProcessor, AutomationLane, Clip, ClipKind,
+    DeviceId,
     EngineCommand, MeterSnapshot, MidiConfig, MidiInputSource, MidiOutputDest, MonitorMode,
     Project, RecordedAudioChunk, RecordedMidiEvent, RtTrackRouting, SyncTracksPayload, Track,
     TrackId, TrackKind, TrackRuntimeState, TransportSnapshot,
+    beats_to_samples,
 };
 use parking_lot::Mutex;
 
@@ -37,6 +39,14 @@ pub struct AudioBenchResult {
     pub cpu_percent: f64,
     pub blocks: usize,
     pub peak: f32,
+}
+
+/// A second instance of a project device, used to render without disturbing playback.
+pub struct OfflineDevice {
+    pub track_id: TrackId,
+    pub device_id: DeviceId,
+    pub bypassed: bool,
+    pub processor: Box<dyn AudioProcessor>,
 }
 
 /// UI-thread handle to the running audio engine.
@@ -653,6 +663,59 @@ impl AudioEngine {
         if let Some(graph) = &mut self.offline_graph {
             graph.process_block(out_interleaved, channels);
         }
+    }
+
+    /// Render `seconds` of `project` from `start_beat` as interleaved stereo. Blocks the calling
+    /// thread, which must not be the UI or audio thread. `devices` must already be prepared for
+    /// this sample rate and block size.
+    pub fn render_offline(
+        project: &Project,
+        devices: Vec<OfflineDevice>,
+        sample_rate: u32,
+        block_size: usize,
+        start_beat: f64,
+        seconds: f64,
+    ) -> Vec<f32> {
+        let mut engine = Self::start_offline(sample_rate, block_size);
+        let block = engine.max_block_size;
+        let mut out = vec![0.0f32; block * 2];
+
+        engine.sync_project(project);
+        for device in devices {
+            engine.send(EngineCommand::InsertDevice {
+                track_id: device.track_id,
+                device_id: device.device_id,
+                processor: device.processor,
+            });
+            engine.send(EngineCommand::SetDeviceBypass {
+                track_id: device.track_id,
+                device_id: device.device_id,
+                bypassed: device.bypassed,
+            });
+            // Nothing else empties the command queue here, however many devices there are.
+            engine.process_offline(&mut out, 2);
+        }
+        engine.send(EngineCommand::SetLoop {
+            enabled: false,
+            start_beat: 0.0,
+            end_beat: 0.0,
+        });
+        engine.send(EngineCommand::SeekSamples(beats_to_samples(
+            start_beat,
+            sample_rate as f64,
+            project.bpm,
+        )));
+        engine.send(EngineCommand::Play);
+
+        let samples = (seconds.max(0.0) * sample_rate as f64).round() as usize * 2;
+        let mut rendered = Vec::with_capacity(samples + out.len());
+        while rendered.len() < samples {
+            engine.process_offline(&mut out, 2);
+            rendered.extend_from_slice(&out);
+            engine.drain_retired();
+        }
+        rendered.truncate(samples);
+        rendered
     }
 
     /// Run a deterministic offline audio render benchmark for `seconds` of audio

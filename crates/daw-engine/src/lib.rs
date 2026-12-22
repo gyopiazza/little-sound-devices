@@ -1,5 +1,6 @@
 //! Lock-free real-time audio engine, mixer graph, Symphonia loader, and CPAL/ASIO backend.
 
+pub mod analysis;
 pub mod backend;
 pub mod engine;
 pub mod graph;
@@ -7,8 +8,9 @@ pub mod loader;
 pub mod midi;
 pub mod render;
 
+pub use analysis::{AudioAnalysis, BANDS, analyze};
 pub use backend::{CpalBackend, DEFAULT_MAX_BLOCK_SIZE};
-pub use engine::{AudioBenchResult, AudioEngine};
+pub use engine::{AudioBenchResult, AudioEngine, OfflineDevice};
 pub use graph::{
     create_meter_triple_buffer, AudioGraph, RetiredResource, SharedTransport, MAX_AUDIO_IN_SLOTS,
     MAX_DEVICES_PER_TRACK, MAX_MIDI_EVENTS, MAX_RETURNS, MAX_TRACKS,

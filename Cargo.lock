@@ -2048,6 +2048,7 @@ dependencies = [
  "daw-core",
  "midir",
  "parking_lot",
+ "realfft",
  "rtrb 0.4.1",
  "rubato",
  "signalsmith-stretch",

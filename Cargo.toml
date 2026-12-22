@@ -42,6 +42,7 @@ nice-plug-iced = { version = "0.5.0", default-features = false, features = [
 parking_lot = "0.12"
 image = { version = "0.25", default-features = false }
 smallvec = "1"
+realfft = "3"
 rfd = "0.15"
 rtrb = "0.4"
 rubato = "0.16"
