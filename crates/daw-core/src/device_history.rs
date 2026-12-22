@@ -101,6 +101,9 @@ pub struct DeviceHistory {
     /// `false` when the plugin saves different bytes without being touched, which makes
     /// state-only changes undetectable.
     state_is_stable: bool,
+    /// The DAW changed the plugin moments ago and its saved state may not show that yet, so
+    /// state alone says nothing about what the user did.
+    settling: bool,
     undo: VecDeque<DeviceStep>,
     redo: Vec<DeviceStep>,
 }
@@ -113,6 +116,7 @@ impl DeviceHistory {
         Self {
             baseline,
             state_is_stable,
+            settling: false,
             undo: VecDeque::new(),
             redo: Vec::new(),
         }
@@ -127,8 +131,10 @@ impl DeviceHistory {
         changes.retain(|c| !automated.contains(&c.id));
 
         // Automation also moves the saved state, so state alone proves nothing then.
-        let state_changed =
-            self.state_is_stable && automated.is_empty() && before.state != now.state;
+        let state_changed = self.state_is_stable
+            && !self.settling
+            && automated.is_empty()
+            && before.state != now.state;
         let is_gesture = (1..=MAX_GESTURE_PARAMS).contains(&changes.len());
         let step = if state_changed && !is_gesture {
             DeviceStep::State {
@@ -151,6 +157,20 @@ impl DeviceHistory {
     /// come from its window).
     pub fn rebase(&mut self, now: DeviceSnapshot) {
         self.baseline = now;
+    }
+
+    /// [`Self::rebase`] right after the DAW changed the plugin. Some plugins update their saved
+    /// state only with the next audio block; call [`Self::settle`] once that has passed.
+    pub fn rebase_unsettled(&mut self, now: DeviceSnapshot) {
+        self.rebase(now);
+        self.settling = true;
+    }
+
+    /// The saved state has caught up with the DAW's last change. Parameters the user moved in
+    /// the meantime are left for [`Self::observe`] to find.
+    pub fn settle(&mut self, now: DeviceSnapshot) {
+        self.baseline.state = now.state;
+        self.settling = false;
     }
 
     pub fn undo(&mut self) -> Option<DeviceRestore> {
@@ -205,6 +225,7 @@ mod tests {
         DeviceHistory {
             baseline: snapshot(params, state),
             state_is_stable: true,
+            settling: false,
             undo: VecDeque::new(),
             redo: Vec::new(),
         }
@@ -238,6 +259,24 @@ mod tests {
         h.state_is_stable = false;
         assert!(!h.observe(snapshot(&[(1, 0.9)], b"c"), &HashSet::new()));
         assert!(h.observe(snapshot(&[(1, 0.1)], b"d"), &HashSet::new()));
+    }
+
+    #[test]
+    fn a_late_state_after_an_undo_is_not_a_step() {
+        let mut h = history(&[(1, 0.2)], b"low");
+        h.observe(snapshot(&[(1, 0.8)], b"high"), &HashSet::new());
+        h.undo();
+        h.rebase_unsettled(snapshot(&[(1, 0.2)], b"high"));
+        assert!(!h.observe(snapshot(&[(1, 0.2)], b"low"), &HashSet::new()));
+        h.settle(snapshot(&[(1, 0.2)], b"low"));
+        assert!(!h.observe(snapshot(&[(1, 0.2)], b"low"), &HashSet::new()));
+        assert_eq!(h.redo(), Some(DeviceRestore::Params(vec![(1, 0.8)])));
+
+        // The user is faster than the plugin: the gesture still counts.
+        h.rebase_unsettled(snapshot(&[(1, 0.8)], b"low"));
+        h.settle(snapshot(&[(1, 0.5)], b"mid"));
+        assert!(h.observe(snapshot(&[(1, 0.5)], b"mid"), &HashSet::new()));
+        assert_eq!(h.undo(), Some(DeviceRestore::Params(vec![(1, 0.8)])));
     }
 
     #[test]

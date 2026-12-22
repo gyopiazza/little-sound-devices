@@ -32,17 +32,18 @@ pub(super) struct PluginEdits {
     saved_hashes: HashMap<DeviceId, u64>,
     /// A plugin was changed since the last save.
     unsaved: bool,
-    /// Latest scheduled check per device; older timers see a newer number and give up.
-    checks: HashMap<DeviceId, u64>,
+    /// Latest scheduled check of each kind per device; older timers see a newer number and give
+    /// up. The kinds are apart so that a gesture never cancels accepting the DAW's own change.
+    checks: HashMap<(DeviceId, SettledChange), u64>,
     /// Problems to show with the next status message.
     issues: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SettledChange {
     /// Made by the user in the plugin window: record an undo step.
     Record,
-    /// Made by the DAW: accept it as the new baseline.
+    /// Made by the DAW: the plugin's saved state shows it by now.
     Accept,
 }
 
@@ -361,18 +362,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         change: SettledChange,
         cx: &mut Context<Self>,
     ) {
-        let check = self.plugin_edits.checks.entry(device_id).or_default();
+        let key = (device_id, change);
+        let check = self.plugin_edits.checks.entry(key).or_default();
         *check += 1;
         let scheduled = *check;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE_TIME).await;
             let _ = this.update(cx, |app, cx| {
-                if app.plugin_edits.checks.get(&device_id) != Some(&scheduled) {
+                if app.plugin_edits.checks.get(&key) != Some(&scheduled) {
                     return;
                 }
                 match change {
                     SettledChange::Record => app.record_plugin_step(device_id, cx),
-                    SettledChange::Accept => app.accept_plugin_state(device_id),
+                    SettledChange::Accept => {
+                        app.accept_plugin_state(device_id, DeviceHistory::settle)
+                    }
                 }
             });
         })
@@ -396,12 +400,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    fn accept_plugin_state(&mut self, device_id: DeviceId) {
+    fn accept_plugin_state(
+        &mut self,
+        device_id: DeviceId,
+        accept: fn(&mut DeviceHistory, DeviceSnapshot),
+    ) {
         if let (Some(instance), Some(history)) = (
             self.plugin_instances.get(&device_id),
             self.plugin_edits.histories.get_mut(&device_id),
         ) {
-            history.rebase(DeviceSnapshot::capture(instance));
+            accept(history, DeviceSnapshot::capture(instance));
         }
     }
 
@@ -438,7 +446,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     /// The DAW itself changed this plugin: do not mistake it for a gesture in its window.
     pub(super) fn plugin_changed_by_daw(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        self.accept_plugin_state(device_id);
+        self.accept_plugin_state(device_id, DeviceHistory::rebase_unsettled);
         self.check_plugin_when_settled(device_id, SettledChange::Accept, cx);
     }
 
@@ -568,7 +576,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         if self.plugin_edits.histories.contains_key(&device_id) {
             // Whatever changed while the window was closed was not done in it.
-            self.accept_plugin_state(device_id);
+            self.accept_plugin_state(device_id, DeviceHistory::rebase);
         } else {
             let history = DeviceHistory::new(instance);
             self.plugin_edits.histories.insert(device_id, history);
@@ -641,6 +649,47 @@ mod tests {
         assert_eq!(param(&app, second, 3, cx), 0.1);
         plugin_undo(&app, second, cx);
         assert_eq!(param(&app, second, 3, cx), 0.5);
+    }
+
+    /// VST3 plugins may show a new value in their saved state only after the next audio block.
+    #[gpui_kit::test]
+    fn a_late_saved_state_does_not_undo_the_undo(cx: &mut TestAppContext) {
+        let (_, app) = open_test_daw(cx);
+        let (_, device) = add_synth(&app, cx);
+        turn_knob(&app, device, 3, 0.6, cx);
+        turn_knob(&app, device, 3, 0.8, cx);
+        let hold_state = |app: &TestApp, cx: &mut TestAppContext| {
+            app.update(cx, |a, _| {
+                let plugin = a.plugin_instances.get_mut(&device).unwrap();
+                plugin.late_state = Some(plugin.save_state().unwrap());
+            });
+        };
+        let run_audio = |app: &TestApp, cx: &mut TestAppContext| {
+            app.update(cx, |a, cx| {
+                let plugin = a.plugin_instances.get_mut(&device).unwrap();
+                plugin.late_state = None;
+                // Letting go of the Z key.
+                let window = plugin.editor_window().unwrap();
+                a.on_plugin_window_event(PluginWindowEvent::Interaction(window), cx);
+            });
+        };
+
+        // Twice in a row, faster than the state settles.
+        for expected in [0.6, 0.5] {
+            hold_state(&app, cx);
+            plugin_undo(&app, device, cx);
+            run_audio(&app, cx);
+            assert_eq!(param(&app, device, 3, cx), expected);
+        }
+        cx.executor().advance_clock(SETTLE_TIME * 2);
+        cx.run_until_parked();
+        plugin_undo(&app, device, cx);
+        assert_eq!(param(&app, device, 3, cx), 0.5, "nothing left to undo");
+        app.update(cx, |a, cx| {
+            let window = a.plugin_instances[&device].editor_window().unwrap();
+            a.on_plugin_window_event(PluginWindowEvent::Redo(window), cx);
+        });
+        assert_eq!(param(&app, device, 3, cx), 0.6);
     }
 
     #[gpui_kit::test]

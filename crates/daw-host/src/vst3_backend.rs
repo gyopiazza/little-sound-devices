@@ -201,6 +201,7 @@ pub(crate) fn instantiate(
         plugin: shared,
         processor: Some(Box::new(processor)),
         editor_window: None,
+        sample_rate,
     })
 }
 
@@ -209,6 +210,7 @@ pub(crate) struct Vst3HostedInstance {
     plugin: Arc<Mutex<Vst3Plugin>>,
     processor: Option<Box<dyn AudioProcessor>>,
     editor_window: Option<NativeEditorWindow>,
+    sample_rate: f64,
 }
 
 impl PluginInstance for Vst3HostedInstance {
@@ -293,8 +295,10 @@ impl PluginInstance for Vst3HostedInstance {
     }
 
     fn save_state(&self) -> Result<Vec<u8>, String> {
-        let plugin = self.plugin.lock();
-        plugin.save_state().map_err(|e| e.to_string())
+        match self.plugin.lock().save_state() {
+            Err(err) if has_no_state(&err) => Ok(Vec::new()),
+            result => result.map_err(|e| e.to_string()),
+        }
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -333,17 +337,35 @@ impl PluginInstance for Vst3HostedInstance {
 
     fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
         let mut plugin = self.plugin.lock();
-        for &(id, value) in values {
-            plugin
-                .set_parameter(id, value.clamp(0.0, 1.0))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        let set = |plugin: &mut Vst3Plugin| {
+            values.iter().try_for_each(|&(id, value)| {
+                plugin
+                    .set_parameter(id, value.clamp(0.0, 1.0))
+                    .map_err(|e| e.to_string())
+            })
+        };
+        set(&mut plugin)?;
+        // A block without samples hands the values to the part of the plugin that saves them,
+        // also while it is bypassed and gets no audio.
+        let layout = plugin.audio_bus_layout().map_err(|e| e.to_string())?;
+        let mut no_audio = BusAudioBuffers::new(&layout, 0, self.sample_rate);
+        let _ = plugin.process_bus_audio(&mut no_audio);
+        // Not every plugin accepts that, so the next real block brings them again.
+        set(&mut plugin)
     }
 
     fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
         self.plugin.lock().format_parameter(id, normalized).ok()
     }
+}
+
+/// Whether saving failed only because the plugin has nothing to save (`kNotImplemented`, which is
+/// what the VST3 SDK answers unless a plugin says otherwise).
+fn has_no_state(err: &vst3_host::Error) -> bool {
+    const NOT_IMPLEMENTED: i32 = if cfg!(windows) { 0x8000_4001_u32 as i32 } else { 3 };
+    // `vst3-host` offers the result code only as part of the message.
+    let message = format!("Plugin does not provide state (getState: {NOT_IMPLEMENTED:#x})");
+    matches!(err, vst3_host::Error::Other(text) if *text == message)
 }
 
 impl Drop for Vst3HostedInstance {
@@ -628,3 +650,19 @@ fn to_vst3_channel(ch: u8) -> MidiChannel {
 
 #[allow(dead_code)]
 fn _ensure_types(_: PluginFormat, _: PluginKind, _: PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_state_is_not_a_failure() {
+        let error = |code: i32| {
+            let text = format!("Plugin does not provide state (getState: {code:#x})");
+            vst3_host::Error::Other(text)
+        };
+        let not_implemented = if cfg!(windows) { i32::MIN + 0x4001 } else { 3 };
+        assert!(has_no_state(&error(not_implemented)));
+        assert!(!has_no_state(&error(4)), "an internal error is a failure");
+    }
+}

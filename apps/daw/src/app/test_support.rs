@@ -37,6 +37,8 @@ pub struct TestPlugin {
     window: EditorWindowId,
     pub patch: Arc<Mutex<Patch>>,
     pub fail_save: bool,
+    /// Saved instead of the present settings, like a plugin waiting for its next audio block.
+    pub late_state: Option<Vec<u8>>,
 }
 
 impl PluginInstance for TestPlugin {
@@ -68,6 +70,9 @@ impl PluginInstance for TestPlugin {
     fn save_state(&self) -> Result<Vec<u8>, String> {
         if self.fail_save {
             return Err("busy".into());
+        }
+        if let Some(bytes) = &self.late_state {
+            return Ok(bytes.clone());
         }
         let patch = self.patch.lock();
         let mut bytes = vec![patch.wavetable];
@@ -187,6 +192,7 @@ impl PluginHost for TestPluginHost {
                 wavetable: 0,
             })),
             fail_save: false,
+            late_state: None,
         })
     }
 }

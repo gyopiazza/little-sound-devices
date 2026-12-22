@@ -69,11 +69,14 @@ fn main() {
         );
         let processed = reload(&inst.save_state().unwrap());
         println!("    reloaded: {unprocessed:.3} before processing, {processed:.3} after");
-        assert!(
-            (processed - target).abs() < 0.02,
-            "{} lost the value",
-            desc.name
-        );
+        // Bypassed plugins never process, yet must save what was set.
+        for reloaded in [unprocessed, processed] {
+            assert!(
+                (reloaded - target).abs() < 0.02,
+                "{} lost the value",
+                desc.name
+            );
+        }
         let _ = DeviceSnapshot::capture(&inst);
     }
 }
