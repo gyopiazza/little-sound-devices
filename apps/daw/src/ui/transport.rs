@@ -127,63 +127,31 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                 )
                 // Separator
                 .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(p.border)))
-                // BPM control (- / draggable readout / +)
+                // BPM control (drag vertically or double-click to edit)
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            TogglePill::new("btn-bpm-dec", "-", false)
-                                .inactive_bg(p.bg_surface)
-                                .width(20.0)
-                                .height(24.0)
-                                .on_click(cx.listener(|this, _, _w, cx| {
-                                    this.set_bpm(this.project.bpm - 1.0, cx);
-                                })),
-                        )
-                        .child(
-                            EditableReadout::new(
-                                "bpm-readout",
-                                format!("{bpm:.1} BPM"),
-                                82.0,
-                                24.0,
-                            )
-                            .font_size(11.5)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.accent)
-                            .boxed(p.bg_panel, p.border)
-                            .draggable_vertical()
-                            .editing(bpm_input)
-                            .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                cx.stop_propagation();
-                                this.begin_drag_undo("Change BPM", daw_core::FocusTarget::Global);
-                                this.drag_state = Some(DragState::Bpm {
-                                    start_bpm: bpm,
-                                    start_y: ev.position.y,
-                                });
-                            }))
-                            .on_double_click(cx.listener(
-                                |this, _ev: &MouseDownEvent, window, cx| {
-                                    this.begin_edit_transport(TransportEditField::Bpm, window, cx);
-                                },
-                            ))
-                            .on_escape(move |window, cx| {
-                                let _ = app_weak_bpm.update(cx, |this, cx| {
-                                    this.cancel_edit_transport(window, cx);
-                                });
-                            }),
-                        )
-                        .child(
-                            TogglePill::new("btn-bpm-inc", "+", false)
-                                .inactive_bg(p.bg_surface)
-                                .width(20.0)
-                                .height(24.0)
-                                .on_click(cx.listener(|this, _, _w, cx| {
-                                    this.set_bpm(this.project.bpm + 1.0, cx);
-                                })),
-                        ),
+                    EditableReadout::new("bpm-readout", format!("{bpm:.1} BPM"), 82.0, 24.0)
+                        .font_size(11.5)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent)
+                        .boxed(p.bg_panel, p.border)
+                        .draggable_vertical()
+                        .editing(bpm_input)
+                        .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                            this.begin_drag_undo("Change BPM", daw_core::FocusTarget::Global);
+                            this.drag_state = Some(DragState::Bpm {
+                                start_bpm: bpm,
+                                start_y: ev.position.y,
+                            });
+                        }))
+                        .on_double_click(cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                            this.begin_edit_transport(TransportEditField::Bpm, window, cx);
+                        }))
+                        .on_escape(move |window, cx| {
+                            let _ = app_weak_bpm.update(cx, |this, cx| {
+                                this.cancel_edit_transport(window, cx);
+                            });
+                        }),
                 )
                 // Time signature badge
                 .child(
