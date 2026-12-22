@@ -1,0 +1,131 @@
+# Agent Control over MCP
+
+AI agents can read and edit the project open in the DAW through the [Model Context Protocol](https://modelcontextprotocol.io). This document describes the intended behaviour and the rules a change must keep. Exact arguments and numbers live in the code and are linked, not repeated.
+
+## Goals
+
+- An agent can do what a producer does in the project: tracks, mixer, clips, notes, automation, plugins, and checking the sound.
+- **Little context used**: answers are small by default and grow only when asked. A plugin may have thousands of parameters; they are never all returned.
+- **The user stays in charge**: off by default, every project edit can be undone, and nothing changes under the user's hand.
+- **White label**: names, paths and limits each come from one place.
+
+Out of scope: saving, opening or closing projects, recording and arming, audio settings, warp markers, UI selection and zoom.
+
+## Connecting
+
+1. Turn on **Settings > General > Allow agent control** (`settings.control.enabled`).
+2. **Copy Configuration** puts an MCP client entry on the clipboard: the path of the DAW executable with the argument `--mcp`.
+
+If the DAW is closed or the setting is off, every tool returns an error saying what the user has to do. The agent does not need to reconnect afterwards.
+
+## Architecture
+
+```text
+agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
+                        bridge       JSON lines     UI thread
+```
+
+| Part | Where | Responsibility |
+| --- | --- | --- |
+| Tool table | `crates/daw-control/src/tools.rs` | Names, descriptions, arguments, `Command` |
+| Limits | `crates/daw-control/src/limits.rs` | Every cap on requests and answers |
+| Parameter search | `crates/daw-control/src/params.rs` | Grouping, ranking, resolving names |
+| Bridge | `crates/daw-control/src/bridge.rs` | MCP on stdio; forwards calls, holds no state |
+| Wire, endpoint, server | `crates/daw-control/src/{wire,endpoint,server}.rs` | Messages, socket location, accepting calls |
+| Execution | `apps/daw/src/app/control.rs`, `control/*.rs` | Carries out commands on the project |
+| Rendering | `crates/daw-engine/src/{engine,analysis}.rs` | `render_offline`, `analyze` |
+| Identity | `crates/daw-core/src/identity.rs` | App name, id, configuration folder |
+
+`daw-control` depends on no other DAW crate than `daw-core` and has no UI dependency (enforced by `workspace_invariants.rs`).
+
+### Connection
+
+- One socket per DAW process: `control/<pid>.sock` in the app configuration folder. The folder is `0700`, so only the user's own account can connect. There is no further authentication.
+- The bridge uses the most recently started DAW. Sockets left by crashed processes are removed when a DAW starts listening.
+- One connection per call, one JSON line each way. Requests carry `PROTOCOL_VERSION`; on a mismatch the agent is told to restart both sides. Raise it for incompatible changes to messages or arguments.
+- Background threads accept calls and queue them for the UI thread, the only place the project is touched. Nothing polls while no call is pending.
+- Systems without Unix sockets get stand-ins from `src/unsupported`, which report that agent control is unavailable.
+
+## Tools
+
+| Tool | Purpose | Access |
+| --- | --- | --- |
+| `project_get` | Overview, or the details of one track | read |
+| `track_edit` | Add, duplicate, delete, rename, move tracks | edit |
+| `mixer_set` | Volume, pan, mute, solo, sends | edit |
+| `transport` | Play, stop, seek, tempo, loop | edit |
+| `history` | List, undo, redo project steps | edit |
+| `clip_get` | Clip properties and notes | read |
+| `clip_edit` | Add, delete, duplicate, split, change clips | edit |
+| `audio_import` | Place an audio file on a track | edit |
+| `notes_write` | Add notes or replace a range | edit |
+| `notes_transform` | Quantize, transpose, shift, scale notes | edit |
+| `automation_write` | Draw, replace, or clear automation | edit |
+| `plugin_find` | Search installed plugins | read |
+| `device_edit` | Add, remove, bypass, enable plugins | edit |
+| `params_inspect` | All parameters of a small plugin, groups of a large one | read |
+| `params_find` | Ranked parameter search | read |
+| `params_set` | Set parameters | edit |
+| `render_analyze` | Render a section and measure it | read |
+
+### Conventions
+
+- **Ids** are unique within the project, so a clip or device id is enough without its track.
+- **Time** is in beats: from the start of the project, or from the start of the clip for notes.
+- **Levels** are in dB, where -60 means silent. Pan is -1 to 1. Plugin parameters are 0 to 1, with the plugin's own display text next to them.
+- **Notes** are `[pitch, start, length, velocity, probability]`, **automation points** `[beat, value, curve]`. Trailing values are optional.
+
+### Answers
+
+- Compact JSON, sent once as text rather than repeated as structured content.
+- Settings at their default are left out of overviews.
+- Edits return only new ids and resulting values.
+- Long lists are cut and say where to continue (`next_offset`, `next_from`).
+- Errors say what is wrong and what to do instead, for example listing the ids behind an ambiguous parameter name.
+- The tool listing is paid for by every agent session. A test in `tools.rs` caps its size.
+
+## Editing
+
+`edit_project` runs an edit on a copy of the project (`Draft`):
+
+- **All or nothing**: everything that can fail, including loading new plugins, happens before the project changes.
+- **One call, one undo step**, labelled `Agent: …`.
+- The user's selection is kept, unless what was selected is gone.
+- Clips an edit places may not overlap others. This is checked after all edits of a call, so clips can trade places. Automation follows moved and duplicated clips.
+
+Playing, stopping and seeking are not undo steps.
+
+While the user drags something, edits wait up to 10 seconds, then fail with a request to try again. While the user records, edits are refused. Reading always works.
+
+## Plugins and Undo
+
+Two kinds of history are kept apart:
+
+| History | Contains | Undone by |
+| --- | --- | --- |
+| Project | Edits in the DAW, all agent edits including `params_set` | Cmd+Z in the main window, `history` |
+| One per plugin instance | What the user changed in that plugin's window | Cmd+Z in that window |
+
+- A plugin's history survives closing its window. When it is empty, Cmd+Z there does nothing; it never falls through to the project.
+- `params_set` does not go through `edit_project`. It records the values the plugin reports back, and undo skips any parameter changed since.
+- Anything the DAW changes in a live plugin must call `plugin_changed_by_daw`, so it is not recorded as a user gesture.
+- Agent changes to plugins mark the project as unsaved, and saving stores the plugins' full state.
+
+## Listening
+
+`render_analyze` renders offline with a second instance of each plugin, so playback and open plugin windows are not disturbed. Plugins are created and dropped on the UI thread; rendering and measuring run in the background.
+
+It reports loudness (LUFS), peak, RMS, stereo correlation, and the share of energy per frequency band, or `silent`. Plugins that could not be rendered are listed. A single audio or MIDI track can be heard alone; a return track cannot.
+
+## Adding a Tool
+
+1. Define its arguments in `tools.rs` and add one entry to the `tools!` table. Doc comments on arguments are sent to the agent: keep them short and written for it.
+2. Put caps in `limits.rs`; use `Batch` for lists the agent sends.
+3. Handle the new `Command` in `run_command`. Edit the project through `edit_project`.
+4. Test it in `apps/daw/src/app/control/tests.rs`, including the error an agent is most likely to cause.
+
+## Known Limits
+
+- New plugins go last in the chain; devices cannot be reordered.
+- A preset chosen from a plugin's native menu is noticed at the next click in its window, or when the project would be closed.
+- With several DAWs open, an agent reaches only the most recently started one.

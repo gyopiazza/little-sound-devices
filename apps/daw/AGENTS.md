@@ -19,9 +19,4 @@ Desktop DAW (`crates/daw-{core,engine,host,ui}`, `apps/daw`).
 - **Out-of-process plugin scan**: keep `--scan-plugins` / `--scan-single` out-of-process; re-assert `install_ctrl_c_handler` after plugin ops.
 
 ## Agent Control (`crates/daw-control`, `apps/daw/src/app/control`)
-- Path of a call: agent ⇄ stdio ⇄ `daw --mcp` ⇄ local socket ⇄ running app. Off by default (Settings > General); connect a client with command `daw`, argument `--mcp`.
-- **Adding a tool**: arguments plus one entry in the `tools!` table (`daw-control/src/tools.rs`), then a match arm in `run_command`. Doc comments on arguments are sent to the agent: every session pays for them.
-- **Editing the project**: always through `edit_project`, which makes the call atomic and one undo step. Return new ids and final values only.
-- **Bounded answers**: caps live in `limits.rs`; lists report a total and where to continue. Never return all parameters of a plugin.
-- **Plugin changes**: the plugin window's own undo (`DeviceHistory`) is separate from project undo. Parameters set by the DAW must go through `plugin_changed_by_daw` so they are not mistaken for user gestures.
-- Unix sockets only: `src/unsupported` stands in elsewhere.
+AI agents control the open project over MCP (`daw --mcp`). Read [docs/mcp.md](docs/mcp.md) before changing tools, agent edits, or plugin undo, and update it when behaviour changes.
