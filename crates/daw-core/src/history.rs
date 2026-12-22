@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use crate::device_history::ParamChange;
 use crate::model::{ClipId, DeviceId, Project, TrackId};
 
 /// Maximum number of undo steps retained in memory.
@@ -38,6 +39,13 @@ pub enum FocusTarget {
     },
 }
 
+/// A plugin parameter changed as part of a project edit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeviceParamChange {
+    pub device_id: DeviceId,
+    pub change: ParamChange,
+}
+
 /// A single reversible edit captured as before/after `Arc<Project>` snapshots.
 ///
 /// Adjacent history entries share unchanged `Arc<Project>` and plugin state blobs,
@@ -53,6 +61,8 @@ pub struct HistoryEntry {
     /// before/after an edit so undoing a device removal can restore its patch.
     pub device_states_before: Arc<HashMap<DeviceId, Vec<u8>>>,
     pub device_states_after: Arc<HashMap<DeviceId, Vec<u8>>>,
+    /// Live plugin parameters set by this edit.
+    pub param_changes: Vec<DeviceParamChange>,
     /// Monotonic revision ID of the `before` state.
     pub rev_before: u64,
     /// Monotonic revision ID of the `after` state.
@@ -66,6 +76,9 @@ pub struct HistoryRestore {
     pub project: Project,
     pub focus: FocusTarget,
     pub device_states: HashMap<DeviceId, Vec<u8>>,
+    /// Parameters to move from `before` to `after`. Any parameter no longer at `before` was
+    /// changed since and must be left alone.
+    pub param_changes: Vec<DeviceParamChange>,
 }
 
 /// Global DAW undo/redo manager with clean/dirty revision tracking.
@@ -164,12 +177,55 @@ impl UndoHistory {
             focus_after,
             device_states_before: Arc::new(device_states_before),
             device_states_after: Arc::new(device_states_after),
+            param_changes: Vec::new(),
             rev_before,
             rev_after,
         });
 
         if self.undo_stack.len() > self.max_entries {
             self.undo_stack.pop_front();
+        }
+    }
+
+    /// Record a step that only sets live plugin parameters.
+    pub fn push_param_changes(
+        &mut self,
+        label: impl Into<String>,
+        project: Project,
+        focus: FocusTarget,
+        param_changes: Vec<DeviceParamChange>,
+    ) {
+        self.push(
+            label,
+            project.clone(),
+            project,
+            focus.clone(),
+            focus,
+            HashMap::new(),
+            HashMap::new(),
+        );
+        if let Some(entry) = self.undo_stack.back_mut() {
+            entry.param_changes = param_changes;
+        }
+    }
+
+    /// Labels of the most recent undoable steps, newest first.
+    pub fn undo_labels(&self) -> impl Iterator<Item = &str> {
+        self.undo_stack.iter().rev().map(|e| e.label.as_str())
+    }
+
+    /// Store the final state of devices that the last [`Self::undo`] removed, so redo brings
+    /// them back as they were rather than as they were first added.
+    pub fn keep_states_for_redo(&mut self, states: HashMap<DeviceId, Vec<u8>>) {
+        if let Some(entry) = self.redo_stack.last_mut() {
+            Arc::make_mut(&mut entry.device_states_after).extend(states);
+        }
+    }
+
+    /// Counterpart of [`Self::keep_states_for_redo`] for devices the last [`Self::redo`] removed.
+    pub fn keep_states_for_undo(&mut self, states: HashMap<DeviceId, Vec<u8>>) {
+        if let Some(entry) = self.undo_stack.back_mut() {
+            Arc::make_mut(&mut entry.device_states_before).extend(states);
         }
     }
 
@@ -182,6 +238,18 @@ impl UndoHistory {
             project: (*entry.before).clone(),
             focus: entry.focus_before.clone(),
             device_states: (*entry.device_states_before).clone(),
+            param_changes: entry
+                .param_changes
+                .iter()
+                .map(|c| DeviceParamChange {
+                    change: ParamChange {
+                        id: c.change.id,
+                        before: c.change.after,
+                        after: c.change.before,
+                    },
+                    ..*c
+                })
+                .collect(),
         };
         self.redo_stack.push(entry);
         Some(restore)
@@ -196,6 +264,7 @@ impl UndoHistory {
             project: (*entry.after).clone(),
             focus: entry.focus_after.clone(),
             device_states: (*entry.device_states_after).clone(),
+            param_changes: entry.param_changes.clone(),
         };
         self.undo_stack.push_back(entry);
         Some(restore)
@@ -316,5 +385,27 @@ mod tests {
         );
         let _ = history.undo().unwrap();
         assert!(!history.is_dirty());
+    }
+
+    #[test]
+    fn param_steps_reverse_on_undo_and_removed_devices_keep_their_latest_state() {
+        let mut history = UndoHistory::new();
+        let project = Project::new_default(48_000);
+        let device_id = DeviceId(9);
+        let step = |before, after| DeviceParamChange {
+            device_id,
+            change: ParamChange { id: 3, before, after },
+        };
+        history.push_param_changes(
+            "Set Parameters",
+            project,
+            FocusTarget::Global,
+            vec![step(0.2, 0.8)],
+        );
+        assert_eq!(history.undo().unwrap().param_changes, vec![step(0.8, 0.2)]);
+        history.keep_states_for_redo(HashMap::from([(device_id, vec![7])]));
+        let redo = history.redo().unwrap();
+        assert_eq!(redo.param_changes, vec![step(0.2, 0.8)]);
+        assert_eq!(redo.device_states[&device_id], vec![7]);
     }
 }

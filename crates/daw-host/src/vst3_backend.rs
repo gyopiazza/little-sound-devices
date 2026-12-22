@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
 use daw_core::plugin::{
-    PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamInfo, looks_bipolar,
+    EditorWindowId, PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamInfo, looks_bipolar,
 };
 use parking_lot::Mutex;
 use vst3_host::audio::{AudioBusLayout, BusAudioBuffers, BusDirection, MediaType};
@@ -284,6 +284,10 @@ impl PluginInstance for Vst3HostedInstance {
             .is_some_and(NativeEditorWindow::is_visible)
     }
 
+    fn editor_window(&self) -> Option<EditorWindowId> {
+        self.editor_window.as_ref().map(NativeEditorWindow::id)
+    }
+
     fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
         self.processor.take()
     }
@@ -318,12 +322,27 @@ impl PluginInstance for Vst3HostedInstance {
                 id: p.id,
                 bipolar: p.step_count == 0 && looks_bipolar(&p.name, p.default),
                 name: p.name,
+                group: String::new(),
                 unit: p.unit,
                 step_count: p.step_count.max(0) as u32,
                 default_normalized: p.default.clamp(0.0, 1.0),
                 value_normalized: p.value.clamp(0.0, 1.0),
             })
             .collect()
+    }
+
+    fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
+        let mut plugin = self.plugin.lock();
+        for &(id, value) in values {
+            plugin
+                .set_parameter(id, value.clamp(0.0, 1.0))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
+        self.plugin.lock().format_parameter(id, normalized).ok()
     }
 }
 

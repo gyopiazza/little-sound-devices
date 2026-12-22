@@ -6,8 +6,10 @@
 
 pub mod audio;
 pub mod automation;
+pub mod device_history;
 pub mod engine;
 pub mod history;
+pub mod identity;
 pub mod model;
 pub mod plugin;
 pub mod project_file;
@@ -24,12 +26,16 @@ pub use automation::{
     AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind, MAX_TRACK_VOLUME,
     MixerParam, curve_shape, move_automation_ranges,
 };
+pub use device_history::{
+    DeviceHistory, DeviceRestore, DeviceSnapshot, PARAM_EPSILON, ParamChange,
+};
 pub use engine::{
     EngineCommand, MeterLevel, MeterSnapshot, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
     SetTrackRoutingPayload, SyncTracksPayload, TrackRuntimeState, TransportSnapshot,
 };
-pub use history::{FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
+pub use history::{DeviceParamChange, FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
+pub use identity::{APP_ID, APP_NAME, app_config_dir};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
     DeviceSlot, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiNoteStats,
@@ -37,14 +43,14 @@ pub use model::{
     TrackKind, TrackRouting, TrackTapPoint, return_track_letter,
 };
 pub use plugin::{
-    PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginParamInfo,
+    EditorWindowId, PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginParamInfo,
     PluginScanConfig, looks_bipolar,
 };
 pub use project_file::{
     LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile,
 };
 pub use settings::{
-    DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES, default_au_paths,
+    ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES, default_au_paths,
     default_clap_paths, default_plugin_scan_config, default_vst3_paths, is_plugin_path,
     latency_ms,
 };

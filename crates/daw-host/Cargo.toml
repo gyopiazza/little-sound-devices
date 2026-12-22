@@ -30,3 +30,8 @@ objc2-foundation.workspace = true
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-quartz-core.workspace = true
+
+# Plugins expect the process's main thread, which the default harness does not provide.
+[[test]]
+name = "installed_plugins"
+harness = false

@@ -22,11 +22,16 @@ use clack_host::events::{EventFlags, EventHeader, Match, Pckn};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
 use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
-use daw_core::plugin::{PluginDescriptor, PluginInstance as DawPluginInstance, PluginParamInfo};
+use daw_core::plugin::{
+    EditorWindowId, PluginDescriptor, PluginInstance as DawPluginInstance, PluginParamInfo,
+};
 use parking_lot::Mutex;
 
 use crate::editor::NativeEditorWindow;
 use crate::host::ScannedPluginRecord;
+
+/// Longest parameter display text requested from a plugin, in bytes.
+const PARAM_TEXT_CAPACITY: usize = 256;
 
 struct DawClapHost;
 struct DawClapShared;
@@ -132,7 +137,7 @@ pub(crate) fn instantiate(
     let entry = unsafe { PluginEntry::load(path) }
         .map_err(|e| format!("failed to load CLAP entry '{}': {e}", path.display()))?;
 
-    let host_info = HostInfo::new("DAW", "Little Sound Devices", "", "0.1.0")
+    let host_info = HostInfo::new(daw_core::APP_NAME, "Little Sound Devices", "", "0.1.0")
         .map_err(|e| format!("failed to construct CLAP HostInfo: {e}"))?;
 
     let id_cstr = CString::new(plugin_id)
@@ -184,7 +189,7 @@ pub(crate) fn instantiate(
         in_port_channels,
         out_port_channels,
         has_note_output,
-        param_ranges,
+        param_ranges.clone(),
         sample_rate,
         max_block,
     );
@@ -195,6 +200,7 @@ pub(crate) fn instantiate(
         instance: Mutex::new(instance),
         audio_proc,
         processor: Some(Box::new(processor)),
+        param_ranges,
         editor_window: None,
         gui_created: false,
     })
@@ -262,6 +268,7 @@ fn query_params(instance: &mut PluginInstance<DawClapHost>) -> Vec<ClapParamQuer
             PluginParamInfo {
                 id,
                 name,
+                group: String::from_utf8_lossy(p.module).trim_matches('/').to_string(),
                 unit: String::new(),
                 step_count: if stepped { span.round() as u32 } else { 0 },
                 bipolar: !stepped
@@ -324,6 +331,7 @@ pub(crate) struct ClapHostedInstance {
     instance: Mutex<PluginInstance<DawClapHost>>,
     audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>>,
     processor: Option<Box<dyn AudioProcessor>>,
+    param_ranges: Vec<ClapParamRange>,
     editor_window: Option<NativeEditorWindow>,
     gui_created: bool,
     // Keep the loaded dynamic library alive until after `instance` is dropped!
@@ -431,6 +439,10 @@ impl DawPluginInstance for ClapHostedInstance {
             .is_some_and(NativeEditorWindow::is_visible)
     }
 
+    fn editor_window(&self) -> Option<EditorWindowId> {
+        self.editor_window.as_ref().map(NativeEditorWindow::id)
+    }
+
     fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
         self.processor.take()
     }
@@ -469,6 +481,51 @@ impl DawPluginInstance for ClapHostedInstance {
             .into_iter()
             .filter_map(|q| q.info)
             .collect()
+    }
+
+    fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
+        let mut events = EventBuffer::with_capacity(values.len());
+        for &(id, value) in values {
+            let range = self.param_range(id).ok_or("unknown parameter")?;
+            let cid = ClapId::from_raw(id).ok_or("invalid parameter id")?;
+            let plain = range.to_plain(value);
+            events.push(&ParamValueEvent::new(0, cid, Pckn::match_all(), plain));
+        }
+        let params = self
+            .instance
+            .lock()
+            .plugin_handle()
+            .get_extension::<PluginParams>()
+            .ok_or("the plugin exposes no parameters")?;
+
+        // Holding the processor lock makes this thread the plugin's audio thread for the call,
+        // as `flush` requires while the plugin is active.
+        let mut guard = self.audio_proc.lock();
+        let processor = guard.as_mut().ok_or("the plugin is not active")?;
+        params.flush_active(
+            &mut processor.plugin_handle(),
+            &InputEvents::from_buffer(&events),
+            &mut OutputEvents::from_buffer(&mut EventBuffer::new()),
+        );
+        Ok(())
+    }
+
+    fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
+        let plain = self.param_range(id)?.to_plain(normalized);
+        let cid = ClapId::from_raw(id)?;
+        let mut inst_guard = self.instance.lock();
+        let handle = inst_guard.plugin_handle();
+        let params = handle.get_extension::<PluginParams>()?;
+        let mut buf = [0u8; PARAM_TEXT_CAPACITY];
+        let text = params.value_to_text(&handle, cid, plain, &mut buf).ok()?;
+        Some(String::from_utf8_lossy(text).into_owned())
+    }
+}
+
+impl ClapHostedInstance {
+    fn param_range(&self, id: u32) -> Option<ClapParamRange> {
+        let pos = self.param_ranges.binary_search_by_key(&id, |r| r.id).ok()?;
+        Some(self.param_ranges[pos])
     }
 }
 

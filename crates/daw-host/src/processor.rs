@@ -116,6 +116,7 @@ pub(crate) fn au_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
             Some(PluginParamInfo {
                 id: info.id,
                 name: info.name,
+                group: String::new(),
                 unit: info.unit,
                 // truce-rack counts distinct values; automation counts gaps between them.
                 step_count: info.step_count.saturating_sub(1),
@@ -128,6 +129,41 @@ pub(crate) fn au_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
             })
         })
         .collect()
+}
+
+/// Set parameters from the main thread (AudioUnit parameters are thread-safe to set).
+pub(crate) fn au_set_parameters(
+    plugin: &mut dyn Plugin<f32>,
+    values: &[(u32, f64)],
+) -> Result<(), String> {
+    let ranges = au_param_ranges(plugin);
+    for &(id, value) in values {
+        let range = ranges
+            .binary_search_by_key(&id, |r| r.id)
+            .map(|pos| ranges[pos])
+            .map_err(|_| format!("unknown parameter {id}"))?;
+        plugin
+            .set_parameter(range.index, range.to_plain(value))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn au_parameter_text(
+    plugin: &dyn Plugin<f32>,
+    id: u32,
+    normalized: f64,
+) -> Option<String> {
+    let range = au_param_ranges(plugin).into_iter().find(|r| r.id == id)?;
+    let plain = range.to_plain(normalized);
+    // Most AudioUnits leave formatting to the host.
+    plugin
+        .parameter_value_string(range.index, plain)
+        .ok()
+        .or_else(|| {
+            let unit = plugin.parameter_info(range.index).ok()?.unit;
+            Some(format!("{plain:.2} {unit}").trim_end().to_string())
+        })
 }
 
 impl AuAudioProcessor {

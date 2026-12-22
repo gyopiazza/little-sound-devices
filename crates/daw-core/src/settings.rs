@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{AudioConfig, MidiConfig};
+use crate::identity::app_config_dir;
 use crate::plugin::PluginScanConfig;
 
 /// Standard buffer sizes offered in the Audio Settings UI (in frames).
@@ -41,6 +42,13 @@ impl Default for GeneralConfig {
     }
 }
 
+/// Whether other programs on this computer (AI agents) may read and edit the open project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 /// Root persistent settings for DAW.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DawSettings {
@@ -52,6 +60,8 @@ pub struct DawSettings {
     pub midi: MidiConfig,
     #[serde(default = "default_plugin_scan_config")]
     pub plugins: PluginScanConfig,
+    #[serde(default)]
+    pub control: ControlConfig,
 }
 
 impl Default for DawSettings {
@@ -61,6 +71,7 @@ impl Default for DawSettings {
             audio: AudioConfig::default(),
             midi: MidiConfig::default(),
             plugins: default_plugin_scan_config(),
+            control: ControlConfig::default(),
         }
     }
 }
@@ -68,7 +79,7 @@ impl Default for DawSettings {
 impl DawSettings {
     /// OS-standard config file path (`<config_dir>/daw/settings.json`).
     pub fn default_config_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("daw").join("settings.json"))
+        app_config_dir().map(|d| d.join("settings.json"))
     }
 
     /// Legacy config path (`<config_dir>/sonomori-daw/settings.json`) used as a read fallback.
@@ -271,6 +282,7 @@ mod tests {
         let parsed: DawSettings = serde_json::from_str("{}").unwrap();
         assert!(parsed.general.load_last_project);
         assert!(parsed.general.last_project_path.is_none());
+        assert!(!parsed.control.enabled, "agent control must be opt-in");
 
         // Legacy field names (`load_last_arrangement`, `last_arrangement_path`, `device_name`)
         // remain readable via serde aliases.

@@ -17,7 +17,10 @@ mod vst3_backend;
 
 pub use host::{HostError, RackPluginHost, run_scanner_cli};
 pub use instance::RackPluginInstance;
-pub use platform::{DisplayDriver, SpacebarMonitor, install_ctrl_c_handler, request_window_display};
+pub use platform::{
+    DisplayDriver, PluginWindowEvent, PluginWindowMonitor, install_ctrl_c_handler,
+    request_window_display,
+};
 #[cfg(target_os = "macos")]
 pub use processor::AuAudioProcessor;
 

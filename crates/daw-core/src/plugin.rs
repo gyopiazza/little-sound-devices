@@ -59,6 +59,9 @@ pub struct PluginParamInfo {
     /// Stable format-specific parameter id (VST3 `ParamID`, CLAP id, AU address).
     pub id: u32,
     pub name: String,
+    /// `/`-separated section the plugin files this parameter under (empty if it reports none).
+    #[serde(default)]
+    pub group: String,
     pub unit: String,
     /// Discrete step gaps: `0` = continuous, `1` = on/off toggle, `n` = `n + 1` values.
     pub step_count: u32,
@@ -93,6 +96,10 @@ pub struct PluginScanConfig {
     pub individual_plugins: Vec<PathBuf>,
 }
 
+/// Identifies the native window of an open plugin editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EditorWindowId(pub usize);
+
 /// Handle to a live hosted plugin split into UI-thread control (editor, parameters)
 /// and an audio-thread-safe `AudioProcessor`.
 pub trait PluginInstance: Send {
@@ -106,6 +113,11 @@ pub trait PluginInstance: Send {
 
     /// Whether the plugin's native GUI window is currently open.
     fn is_editor_open(&self) -> bool;
+
+    /// Native window of the open editor, if the platform exposes one.
+    fn editor_window(&self) -> Option<EditorWindowId> {
+        None
+    }
 
     /// Take the real-time `AudioProcessor` to move onto the audio thread.
     /// Can only be taken once per loaded instance.
@@ -125,6 +137,17 @@ pub trait PluginInstance: Send {
     /// (main/UI thread only; hidden and read-only parameters are omitted).
     fn parameters(&self) -> Vec<PluginParamInfo> {
         Vec::new()
+    }
+
+    /// Set several parameters to normalized `(id, value)` pairs from the main/UI thread. The new
+    /// values are readable through [`Self::parameters`] as soon as this returns.
+    fn set_parameters(&mut self, _values: &[(u32, f64)]) -> Result<(), String> {
+        Err("this plugin does not support setting parameters".to_string())
+    }
+
+    /// The plugin's own display text for a normalized value (e.g. `"440 Hz"`, `"Sine"`).
+    fn parameter_text(&self, _id: u32, _normalized: f64) -> Option<String> {
+        None
     }
 }
 

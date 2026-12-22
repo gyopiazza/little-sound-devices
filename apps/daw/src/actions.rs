@@ -122,7 +122,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
 
     let menus = vec![
         Menu {
-            name: "DAW".into(),
+            name: daw_core::APP_NAME.into(),
             disabled: false,
             items: vec![
                 MenuItem::action("Settings...", OpenSettings),

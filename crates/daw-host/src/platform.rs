@@ -1,8 +1,10 @@
 //! Platform hooks for DAW hosting:
 //! - Terminal `Ctrl+C` (`SIGINT`) / `SIGTERM` termination guard (re-asserted after plugin
 //!   scans so third-party plugin `dlopen` constructors cannot swallow `SIGINT`).
-//! - macOS process-local Spacebar monitor so pressing Spacebar while a third-party plugin's
-//!   native `NSWindow` is focused triggers DAW Play/Pause unless a native text field has focus.
+//! - macOS process-local event monitor for hosted plugin windows: Spacebar transport, undo/redo
+//!   shortcuts, and notice that the user may have changed something in the plugin.
+
+use daw_core::EditorWindowId;
 
 #[cfg(unix)]
 pub fn install_ctrl_c_handler() {
@@ -35,37 +37,45 @@ pub fn install_ctrl_c_handler() {
 #[cfg(not(unix))]
 pub fn install_ctrl_c_handler() {}
 
-/// RAII handle for the process-local Spacebar transport monitor used when third-party
-/// plugin editor windows are focused.
-pub struct SpacebarMonitor {
+/// Something the user did while a hosted plugin window was focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginWindowEvent {
+    /// Unmodified Spacebar: play/stop belongs to the DAW in every window.
+    TogglePlay,
+    Undo(EditorWindowId),
+    Redo(EditorWindowId),
+    /// A click, key press, or scroll finished and may have changed the plugin.
+    Interaction(EditorWindowId),
+}
+
+/// RAII handle for the process-local event monitor on hosted plugin windows.
+pub struct PluginWindowMonitor {
     #[cfg(target_os = "macos")]
     monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
 }
 
-impl SpacebarMonitor {
-    /// Attach a local Spacebar monitor for hosted plugin editor windows.
+impl PluginWindowMonitor {
+    /// Report [`PluginWindowEvent`]s to `on_event` (no-op off macOS).
     ///
-    /// On macOS, intercepts unmodified Spacebar `KeyDown` events ONLY when the key window
-    /// is one of our hosted plugin `NSWindow`s AND its `firstResponder` is not a text input
-    /// (`NSText` / `NSTextView`). Non-plugin windows (including the main GPUI DAW window)
-    /// are left untouched so GPUI handles its own text inputs and keybindings normally.
-    pub fn attach<F: Fn() + 'static>(on_space: F) -> Self {
+    /// Shortcuts are taken from the plugin only while its window is focused and no text field
+    /// in it is being edited. Events of other windows, including the DAW's, are left untouched.
+    pub fn attach<F: Fn(PluginWindowEvent) + 'static>(on_event: F) -> Self {
         #[cfg(target_os = "macos")]
         {
             Self {
-                monitor: mac::attach(on_space),
+                monitor: mac::attach(on_event),
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = on_space;
+            let _ = on_event;
             Self {}
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-impl Drop for SpacebarMonitor {
+impl Drop for PluginWindowMonitor {
     fn drop(&mut self) {
         if let Some(monitor) = self.monitor.take() {
             unsafe {
@@ -132,11 +142,15 @@ mod mac {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, msg_send};
-    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindow};
+    use objc2_app_kit::{
+        NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindow,
+    };
     use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+    use super::PluginWindowEvent;
     use crate::editor::is_hosted_plugin_window;
+    use daw_core::EditorWindowId;
 
     pub(super) fn request_window_display(window: &impl HasWindowHandle) {
         let Ok(handle) = window.window_handle() else {
@@ -172,47 +186,84 @@ mod mac {
         Some(timer)
     }
 
-    pub(super) fn attach<F: Fn() + 'static>(on_space: F) -> Option<Retained<AnyObject>> {
-        const VK_SPACE: u16 = 49;
-
+    pub(super) fn attach<F: Fn(PluginWindowEvent) + 'static>(
+        on_event: F,
+    ) -> Option<Retained<AnyObject>> {
         let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
             let event = unsafe { event_ptr.as_ref() };
-            let disallowed = NSEventModifierFlags::Command
-                | NSEventModifierFlags::Control
-                | NSEventModifierFlags::Option
-                | NSEventModifierFlags::Shift;
-
-            if event.keyCode() != VK_SPACE || event.modifierFlags().intersects(disallowed) {
-                return event_ptr.as_ptr();
-            }
-
-            let Some(mtm) = MainThreadMarker::new() else {
+            let Some(window) = focused_plugin_window(event) else {
                 return event_ptr.as_ptr();
             };
-            let Some(win) = event.window(mtm) else {
+            let id = EditorWindowId(Retained::as_ptr(&window) as usize);
+
+            if event.r#type() != NSEventType::KeyDown {
+                on_event(PluginWindowEvent::Interaction(id));
+                return event_ptr.as_ptr();
+            }
+            let Some(shortcut) = shortcut(event, id) else {
                 return event_ptr.as_ptr();
             };
-
-            // Only intercept when a hosted plugin editor window is focused.
-            let win_ptr = Retained::as_ptr(&win) as usize;
-            if !is_hosted_plugin_window(win_ptr) {
-                return event_ptr.as_ptr();
+            if first_responder_is_text_input(&window) {
+                if shortcut == PluginWindowEvent::TogglePlay {
+                    return event_ptr.as_ptr();
+                }
+                // Deliver Undo/Redo straight to the plugin: left alone, the event would go on
+                // to the app menu and undo a project edit behind the user's back.
+                if !window.performKeyEquivalent(event) {
+                    window.sendEvent(event);
+                }
+                return null_mut();
             }
-
-            // Never steal Spacebar if the user is typing in a native text field/editor
-            // inside the plugin window.
-            if first_responder_is_text_input(&win) {
-                return event_ptr.as_ptr();
-            }
-
-            if !event.isARepeat() {
-                on_space();
+            if !event.isARepeat() || shortcut != PluginWindowEvent::TogglePlay {
+                on_event(shortcut);
             }
             null_mut()
         });
 
-        unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+        let mask = NSEventMask::KeyDown
+            | NSEventMask::KeyUp
+            | NSEventMask::LeftMouseUp
+            | NSEventMask::RightMouseUp
+            | NSEventMask::OtherMouseUp
+            | NSEventMask::ScrollWheel;
+        unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }
+    }
+
+    /// The hosted plugin window an event concerns: its own window, or the focused one when the
+    /// event lands in a popup the plugin opened.
+    fn focused_plugin_window(event: &NSEvent) -> Option<Retained<NSWindow>> {
+        let is_hosted =
+            |w: &Retained<NSWindow>| is_hosted_plugin_window(Retained::as_ptr(w) as usize);
+        let mtm = MainThreadMarker::new()?;
+        event.window(mtm).filter(is_hosted).or_else(|| {
+            NSApplication::sharedApplication(mtm)
+                .keyWindow()
+                .filter(is_hosted)
+        })
+    }
+
+    fn shortcut(event: &NSEvent, window: EditorWindowId) -> Option<PluginWindowEvent> {
+        const VK_SPACE: u16 = 49;
+        let (command, shift) = (NSEventModifierFlags::Command, NSEventModifierFlags::Shift);
+        let relevant =
+            command | shift | NSEventModifierFlags::Control | NSEventModifierFlags::Option;
+        let held = event.modifierFlags() & relevant;
+
+        if held.is_empty() {
+            return (event.keyCode() == VK_SPACE).then_some(PluginWindowEvent::TogglePlay);
+        }
+        // Matched by character, not key code, so it follows the user's keyboard layout.
+        let is_z = event
+            .charactersIgnoringModifiers()
+            .is_some_and(|c| c.to_string().eq_ignore_ascii_case("z"));
+        if !is_z {
+            None
+        } else if held == command {
+            Some(PluginWindowEvent::Undo(window))
+        } else if held == command | shift {
+            Some(PluginWindowEvent::Redo(window))
+        } else {
+            None
         }
     }
 

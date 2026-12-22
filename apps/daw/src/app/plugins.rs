@@ -1,0 +1,690 @@
+//! Hosted plugin lifecycle: starting and stopping devices, their saved settings, and the
+//! separate undo history each plugin window has.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Duration;
+
+use daw_core::{
+    DeviceHistory, DeviceId, DeviceParamChange, DeviceRestore, DeviceSlot, DeviceSnapshot, EditorWindowId,
+    EngineCommand, FocusTarget, PARAM_EPSILON, ParamChange, PluginDescriptor, PluginHost, PluginInstance, Project, TrackId,
+};
+use daw_host::PluginWindowEvent;
+use gpui_kit::Context;
+
+use super::DawApp;
+
+/// How long a plugin window must be quiet before its changes are recorded as one step. Also
+/// gives the audio thread time to hand new values to the plugin's saved state.
+const SETTLE_TIME: Duration = Duration::from_millis(200);
+
+/// Block size plugins are prepared for while no audio engine is running.
+const FALLBACK_BLOCK_SIZE: usize = 512;
+
+pub(super) type DeviceStates = HashMap<DeviceId, Vec<u8>>;
+
+/// What is known about changes made to live plugins outside the project history.
+#[derive(Default)]
+pub(super) struct PluginEdits {
+    histories: HashMap<DeviceId, DeviceHistory>,
+    /// Hash of each device's settings as last saved or loaded.
+    saved_hashes: HashMap<DeviceId, u64>,
+    /// A plugin was changed since the last save.
+    unsaved: bool,
+    /// Latest scheduled check per device; older timers see a newer number and give up.
+    checks: HashMap<DeviceId, u64>,
+    /// Problems to show with the next status message.
+    issues: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum SettledChange {
+    /// Made by the user in the plugin window: record an undo step.
+    Record,
+    /// Made by the DAW: accept it as the new baseline.
+    Accept,
+}
+
+fn state_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn device_slots(project: &Project) -> impl Iterator<Item = (TrackId, &DeviceSlot)> {
+    project
+        .tracks
+        .iter()
+        .chain(&project.returns)
+        .chain(std::iter::once(&project.master))
+        .flat_map(|t| t.devices.iter().map(move |d| (t.id, d)))
+}
+
+impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+    // -------------------------------------------------------------------------
+    // Starting and stopping devices
+    // -------------------------------------------------------------------------
+
+    /// `(sample rate, maximum block size)` plugins must be prepared for.
+    pub(super) fn plugin_audio_format(&self) -> (f64, usize) {
+        self.engine.as_ref().map_or(
+            (self.project.sample_rate as f64, FALLBACK_BLOCK_SIZE),
+            |e| (e.sample_rate() as f64, e.max_block_size()),
+        )
+    }
+
+    /// Bring one project device to life, restoring `state` if given.
+    pub(super) fn start_device(
+        &mut self,
+        track_id: TrackId,
+        slot: &DeviceSlot,
+        state: Option<&[u8]>,
+    ) -> Result<(), String> {
+        let (sample_rate, max_block) = self.plugin_audio_format();
+        let mut instance = self
+            .host
+            .instantiate(&slot.descriptor, sample_rate, max_block)
+            .map_err(|e| e.to_string())?;
+        if let Some(bytes) = state
+            && let Err(err) = instance.load_state(bytes)
+        {
+            self.plugin_edits
+                .issues
+                .push(format!("{} could not restore its settings ({err})", slot.name));
+        }
+        if let Ok(bytes) = instance.save_state() {
+            self.plugin_edits
+                .saved_hashes
+                .entry(slot.id)
+                .or_insert_with(|| state_hash(&bytes));
+        }
+        if let (Some(eng), Some(processor)) = (self.engine.as_mut(), instance.take_processor()) {
+            eng.send(EngineCommand::InsertDevice {
+                track_id,
+                device_id: slot.id,
+                processor,
+            });
+        }
+        self.plugin_instances.insert(slot.id, instance);
+        self.unloaded_device_states.remove(&slot.id);
+        Ok(())
+    }
+
+    /// Shut one device down and return its final settings.
+    pub(super) fn stop_device(&mut self, track_id: TrackId, device_id: DeviceId) -> DeviceStates {
+        let states = self.capture_device_states(&[device_id]);
+        if let Some(ref mut eng) = self.engine {
+            eng.send(EngineCommand::RemoveDevice {
+                track_id,
+                device_id,
+            });
+        }
+        if let Some(mut instance) = self.plugin_instances.remove(&device_id) {
+            instance.close_editor();
+        }
+        self.unloaded_device_states.remove(&device_id);
+        self.plugin_param_cache.remove(&device_id);
+        self.plugin_edits.histories.remove(&device_id);
+        states
+    }
+
+    /// Close every live plugin without touching the project (engine restart).
+    pub(super) fn close_all_plugins(&mut self) {
+        for (_, mut instance) in self.plugin_instances.drain() {
+            instance.close_editor();
+        }
+    }
+
+    /// Close every live plugin and forget its history (another project takes over).
+    pub(super) fn discard_all_plugins(&mut self) {
+        self.close_all_plugins();
+        self.unloaded_device_states.clear();
+        self.plugin_param_cache.clear();
+        self.plugin_edits = PluginEdits::default();
+    }
+
+    /// Stop live devices that `next` no longer contains; returns their final settings.
+    pub(super) fn stop_devices_missing_from(&mut self, next: &Project) -> DeviceStates {
+        let kept: HashSet<DeviceId> = device_slots(next).map(|(_, d)| d.id).collect();
+        let removed: Vec<(TrackId, DeviceId)> = device_slots(&self.project)
+            .map(|(track_id, d)| (track_id, d.id))
+            .filter(|(_, id)| !kept.contains(id))
+            .collect();
+        let mut states = DeviceStates::new();
+        for (track_id, device_id) in removed {
+            states.extend(self.stop_device(track_id, device_id));
+        }
+        states
+    }
+
+    /// Start every project device without a live plugin instance (restoring its saved state
+    /// from `device_states` or `unloaded_device_states`) and sync bypass flags. Devices that
+    /// fail to load keep their state for a retry after the next plugin scan.
+    pub(super) fn instantiate_missing_devices(&mut self, device_states: &DeviceStates) {
+        let slots: Vec<(TrackId, DeviceSlot)> = device_slots(&self.project)
+            .map(|(track_id, d)| (track_id, d.clone()))
+            .collect();
+        for (track_id, slot) in slots {
+            if !self.plugin_instances.contains_key(&slot.id) {
+                let state = device_states
+                    .get(&slot.id)
+                    .or_else(|| self.unloaded_device_states.get(&slot.id))
+                    .cloned();
+                if let Err(err) = self.start_device(track_id, &slot, state.as_deref()) {
+                    if let Some(bytes) = state {
+                        self.unloaded_device_states.insert(slot.id, bytes);
+                    }
+                    // While a scan is running, failures are expected (empty catalog) and
+                    // retried when it completes.
+                    if !self.scanning_plugins {
+                        self.plugin_edits
+                            .issues
+                            .push(format!("{} failed to load ({err})", slot.name));
+                    }
+                }
+            }
+            if let Some(ref mut eng) = self.engine {
+                eng.send(EngineCommand::SetDeviceBypass {
+                    track_id,
+                    device_id: slot.id,
+                    bypassed: slot.bypassed,
+                });
+            }
+        }
+        self.show_plugin_issues(None);
+    }
+
+    /// Set the status message to `message` plus any plugin problems found since the last call.
+    /// Leaves the current message alone when there is neither.
+    pub(super) fn show_plugin_issues(&mut self, message: Option<String>) {
+        let issues = std::mem::take(&mut self.plugin_edits.issues);
+        let parts: Vec<String> = message.into_iter().chain(issues).collect();
+        if !parts.is_empty() {
+            self.status_message = Some(parts.join(" · "));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Saved settings and unsaved changes
+    // -------------------------------------------------------------------------
+
+    /// Current settings of `device_ids`. A plugin that refuses is noted in the plugin issues.
+    pub(super) fn capture_device_states(&mut self, device_ids: &[DeviceId]) -> DeviceStates {
+        let mut states = DeviceStates::new();
+        for id in device_ids {
+            let Some(instance) = self.plugin_instances.get(id) else {
+                // Plugin not live: keep its last saved state so saves/undo never drop it.
+                if let Some(bytes) = self.unloaded_device_states.get(id) {
+                    states.insert(*id, bytes.clone());
+                }
+                continue;
+            };
+            match instance.save_state() {
+                Ok(bytes) if bytes.is_empty() => {}
+                Ok(bytes) => {
+                    states.insert(*id, bytes);
+                }
+                Err(err) => {
+                    let name = &instance.descriptor().name;
+                    self.plugin_edits
+                        .issues
+                        .push(format!("{name} could not save its settings ({err})"));
+                }
+            }
+        }
+        states
+    }
+
+    pub(super) fn capture_all_device_states(&mut self) -> DeviceStates {
+        let ids: Vec<DeviceId> = self
+            .plugin_instances
+            .keys()
+            .chain(self.unloaded_device_states.keys())
+            .copied()
+            .collect();
+        self.capture_device_states(&ids)
+    }
+
+    /// Record that the project and `states` are now on disk. Plugin changes stay unsaved if a
+    /// plugin failed to hand over its settings.
+    pub(super) fn mark_project_saved(&mut self, states: &DeviceStates) {
+        self.history.mark_saved();
+        self.plugin_edits.unsaved = !self.plugin_edits.issues.is_empty();
+        for (id, bytes) in states {
+            self.plugin_edits.saved_hashes.insert(*id, state_hash(bytes));
+        }
+    }
+
+    /// Whether the project or any plugin is known to have changed since the last save.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.history.is_dirty() || self.plugin_edits.unsaved
+    }
+
+    pub(super) fn plugin_edits_unsaved(&self) -> bool {
+        self.plugin_edits.unsaved
+    }
+
+    /// [`Self::has_unsaved_changes`], also asking every plugin for its settings. Catches changes
+    /// no window event announced; slower, so only used before the project would be discarded.
+    pub(super) fn check_unsaved_changes(&mut self) -> bool {
+        if !self.has_unsaved_changes() {
+            self.plugin_edits.unsaved = self.plugin_instances.iter().any(|(id, instance)| {
+                let Some(saved) = self.plugin_edits.saved_hashes.get(id) else {
+                    return false;
+                };
+                let hash = || instance.save_state().ok().map(|bytes| state_hash(&bytes));
+                // Automation moves settings during playback, and some plugins never save the
+                // same bytes twice: neither is a change worth asking about.
+                self.automated_params(*id).is_empty()
+                    && hash().is_some_and(|now| now != *saved && hash() == Some(now))
+            });
+        }
+        self.has_unsaved_changes()
+    }
+
+    fn automated_params(&self, device_id: DeviceId) -> HashSet<u32> {
+        let all = self.project.tracks.iter().chain(&self.project.returns);
+        all.chain(std::iter::once(&self.project.master))
+            .flat_map(|t| &t.automation)
+            .filter(|lane| lane.is_active())
+            .filter_map(|lane| match lane.target {
+                daw_core::AutomationTarget::Device {
+                    device_id: id,
+                    param_id,
+                } if id == device_id => Some(param_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // Undo inside plugin windows
+    // -------------------------------------------------------------------------
+
+    pub(super) fn on_plugin_window_event(
+        &mut self,
+        event: PluginWindowEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PluginWindowEvent::TogglePlay => self.toggle_play(cx),
+            PluginWindowEvent::Interaction(window) => {
+                if let Some(id) = self.device_of_window(window) {
+                    self.check_plugin_when_settled(id, SettledChange::Record, cx);
+                }
+            }
+            PluginWindowEvent::Undo(window) => {
+                if let Some(id) = self.device_of_window(window) {
+                    self.step_plugin_history(id, DeviceHistory::undo, cx);
+                }
+            }
+            PluginWindowEvent::Redo(window) => {
+                if let Some(id) = self.device_of_window(window) {
+                    self.step_plugin_history(id, DeviceHistory::redo, cx);
+                }
+            }
+        }
+    }
+
+    fn device_of_window(&self, window: EditorWindowId) -> Option<DeviceId> {
+        self.plugin_instances
+            .iter()
+            .find(|(_, instance)| instance.editor_window() == Some(window))
+            .map(|(id, _)| *id)
+    }
+
+    fn check_plugin_when_settled(
+        &mut self,
+        device_id: DeviceId,
+        change: SettledChange,
+        cx: &mut Context<Self>,
+    ) {
+        let check = self.plugin_edits.checks.entry(device_id).or_default();
+        *check += 1;
+        let scheduled = *check;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE_TIME).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.plugin_edits.checks.get(&device_id) != Some(&scheduled) {
+                    return;
+                }
+                match change {
+                    SettledChange::Record => app.record_plugin_step(device_id, cx),
+                    SettledChange::Accept => app.accept_plugin_state(device_id),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Turn whatever the user changed in the plugin since the last check into one undo step.
+    pub(super) fn record_plugin_step(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        let automated = self.automated_params(device_id);
+        let (Some(instance), Some(history)) = (
+            self.plugin_instances.get(&device_id),
+            self.plugin_edits.histories.get_mut(&device_id),
+        ) else {
+            return;
+        };
+        let changed = history.observe(DeviceSnapshot::capture(instance), &automated);
+        if changed && !self.plugin_edits.unsaved {
+            self.plugin_edits.unsaved = true;
+            // Shows the unsaved marker in the window title.
+            cx.notify();
+        }
+    }
+
+    fn accept_plugin_state(&mut self, device_id: DeviceId) {
+        if let (Some(instance), Some(history)) = (
+            self.plugin_instances.get(&device_id),
+            self.plugin_edits.histories.get_mut(&device_id),
+        ) {
+            history.rebase(DeviceSnapshot::capture(instance));
+        }
+    }
+
+    pub(super) fn step_plugin_history(
+        &mut self,
+        device_id: DeviceId,
+        step: fn(&mut DeviceHistory) -> Option<DeviceRestore>,
+        cx: &mut Context<Self>,
+    ) {
+        // A gesture may have ended moments ago without being recorded yet.
+        self.record_plugin_step(device_id, cx);
+        let Some(restore) = self
+            .plugin_edits
+            .histories
+            .get_mut(&device_id)
+            .and_then(step)
+        else {
+            return;
+        };
+        let Some(instance) = self.plugin_instances.get_mut(&device_id) else {
+            return;
+        };
+        let result = match &restore {
+            DeviceRestore::Params(values) => instance.set_parameters(values),
+            DeviceRestore::State(bytes) => instance.load_state(bytes),
+        };
+        if let Err(err) = result {
+            self.status_message = Some(format!("Plugin undo failed: {err}"));
+        }
+        self.plugin_edits.unsaved = true;
+        self.plugin_changed_by_daw(device_id, cx);
+        cx.notify();
+    }
+
+    /// The DAW itself changed this plugin: do not mistake it for a gesture in its window.
+    pub(super) fn plugin_changed_by_daw(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        self.accept_plugin_state(device_id);
+        self.check_plugin_when_settled(device_id, SettledChange::Accept, cx);
+    }
+
+    /// Set parameters as part of a project undo/redo step, leaving alone every parameter that
+    /// was changed by hand since the step was made.
+    pub(super) fn apply_param_changes(
+        &mut self,
+        changes: &[DeviceParamChange],
+        cx: &mut Context<Self>,
+    ) {
+        let mut by_device: HashMap<DeviceId, Vec<ParamChange>> = HashMap::new();
+        for c in changes {
+            by_device.entry(c.device_id).or_default().push(c.change);
+        }
+        for (device_id, changes) in by_device {
+            let Some(instance) = self.plugin_instances.get_mut(&device_id) else {
+                continue;
+            };
+            let current: HashMap<u32, f64> = instance
+                .parameters()
+                .into_iter()
+                .map(|p| (p.id, p.value_normalized))
+                .collect();
+            let values: Vec<(u32, f64)> = changes
+                .iter()
+                .filter(|c| {
+                    current
+                        .get(&c.id)
+                        .is_some_and(|now| (now - c.before).abs() <= PARAM_EPSILON)
+                })
+                .map(|c| (c.id, c.after))
+                .collect();
+            if let Err(err) = instance.set_parameters(&values) {
+                let name = &instance.descriptor().name;
+                let issue = format!("{name} could not restore its parameters ({err})");
+                self.plugin_edits.issues.push(issue);
+            }
+            self.plugin_changed_by_daw(device_id, cx);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // User actions on devices
+    // -------------------------------------------------------------------------
+
+    pub fn insert_plugin(
+        &mut self,
+        track_id: TrackId,
+        descriptor: PluginDescriptor,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.project.clone();
+        let label = format!("Add {}", descriptor.name);
+        let Some(device_id) = self.project.add_device(track_id, descriptor) else {
+            return;
+        };
+        let slot = device_slots(&self.project)
+            .find(|(_, d)| d.id == device_id)
+            .map(|(_, d)| d.clone())
+            .expect("device was just added");
+        if let Err(err) = self.start_device(track_id, &slot, None) {
+            self.project = before;
+            self.status_message = Some(format!("Plugin load failed: {err}"));
+            cx.notify();
+            return;
+        }
+        let states = self.capture_device_states(&[device_id]);
+        self.record_undo(
+            label,
+            before,
+            FocusTarget::Track { track_id },
+            FocusTarget::Device {
+                track_id,
+                device_id,
+            },
+            HashMap::new(),
+            states,
+        );
+        self.status_message = None;
+        self.show_plugin_issues(None);
+        cx.notify();
+    }
+
+    pub fn remove_device(
+        &mut self,
+        track_id: TrackId,
+        device_id: DeviceId,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.project.clone();
+        if !self.project.remove_device(track_id, device_id) {
+            return;
+        }
+        let states = self.stop_device(track_id, device_id);
+        if let Some(ref mut eng) = self.engine {
+            eng.drain_retired();
+        }
+        self.sync_track_automation(track_id);
+        self.record_undo(
+            "Remove Device",
+            before,
+            FocusTarget::Device {
+                track_id,
+                device_id,
+            },
+            FocusTarget::Track { track_id },
+            states,
+            HashMap::new(),
+        );
+        self.show_plugin_issues(None);
+        cx.notify();
+    }
+
+    pub fn open_device_editor(
+        &mut self,
+        _track_id: TrackId,
+        device_id: DeviceId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(instance) = self.plugin_instances.get_mut(&device_id) else {
+            return;
+        };
+        if let Err(err) = instance.open_editor() {
+            self.status_message = Some(format!("Editor error: {err}"));
+            cx.notify();
+            return;
+        }
+        if self.plugin_edits.histories.contains_key(&device_id) {
+            // Whatever changed while the window was closed was not done in it.
+            self.accept_plugin_state(device_id);
+        } else {
+            let history = DeviceHistory::new(instance);
+            self.plugin_edits.histories.insert(device_id, history);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::{TestPluginHost, synth_descriptor};
+    use crate::app::tests::open_test_daw;
+    use gpui_kit::{Entity, TestAppContext};
+
+    type TestApp = Entity<DawApp<TestPluginHost>>;
+
+    fn add_synth(app: &TestApp, cx: &mut TestAppContext) -> (TrackId, DeviceId) {
+        app.update(cx, |a, cx| {
+            let track_id = a.project.tracks[0].id;
+            a.insert_plugin(track_id, synth_descriptor(), cx);
+            let device_id = a.project.tracks[0].devices.last().unwrap().id;
+            a.open_device_editor(track_id, device_id, cx);
+            (track_id, device_id)
+        })
+    }
+
+    fn param(app: &TestApp, device: DeviceId, id: usize, cx: &mut TestAppContext) -> f64 {
+        app.read_with(cx, |a, _| {
+            a.plugin_instances[&device].patch.lock().params[id]
+        })
+    }
+
+    /// The user drags a knob in the plugin window and lets go.
+    fn turn_knob(
+        app: &TestApp,
+        device: DeviceId,
+        id: usize,
+        value: f64,
+        cx: &mut TestAppContext,
+    ) {
+        app.update(cx, |a, cx| {
+            let instance = &a.plugin_instances[&device];
+            instance.patch.lock().params[id] = value;
+            let window = instance.editor_window().unwrap();
+            a.on_plugin_window_event(PluginWindowEvent::Interaction(window), cx);
+        });
+        cx.executor().advance_clock(SETTLE_TIME * 2);
+        cx.run_until_parked();
+    }
+
+    fn plugin_undo(app: &TestApp, device: DeviceId, cx: &mut TestAppContext) {
+        app.update(cx, |a, cx| {
+            let window = a.plugin_instances[&device].editor_window().unwrap();
+            a.on_plugin_window_event(PluginWindowEvent::Undo(window), cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn plugin_and_project_undo_are_separate(cx: &mut TestAppContext) {
+        let (_, app) = open_test_daw(cx);
+        let (_, first) = add_synth(&app, cx);
+        let (_, second) = add_synth(&app, cx);
+        turn_knob(&app, first, 3, 0.9, cx);
+        app.update(cx, |a, cx| a.set_bpm(140.0, cx));
+        turn_knob(&app, second, 3, 0.1, cx);
+
+        plugin_undo(&app, first, cx);
+        assert_eq!(param(&app, first, 3, cx), 0.5);
+        assert_eq!(param(&app, second, 3, cx), 0.1);
+        // Nothing left to undo here: the project must stay as it is.
+        plugin_undo(&app, first, cx);
+        assert_eq!(app.read_with(cx, |a, _| a.project.bpm), 140.0);
+
+        app.update(cx, |a, cx| a.undo(cx));
+        assert_eq!(app.read_with(cx, |a, _| a.project.bpm), 120.0);
+        assert_eq!(param(&app, second, 3, cx), 0.1);
+        plugin_undo(&app, second, cx);
+        assert_eq!(param(&app, second, 3, cx), 0.5);
+    }
+
+    #[gpui_kit::test]
+    fn undo_right_after_a_gesture_undoes_that_gesture(cx: &mut TestAppContext) {
+        let (_, app) = open_test_daw(cx);
+        let (_, device) = add_synth(&app, cx);
+        app.update(cx, |a, _| {
+            a.plugin_instances[&device].patch.lock().wavetable = 7;
+        });
+        plugin_undo(&app, device, cx);
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.plugin_instances[&device].patch.lock().wavetable, 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn plugin_changes_count_as_unsaved_and_save_failures_are_reported(cx: &mut TestAppContext) {
+        let (_, app) = open_test_daw(cx);
+        let (_, device) = add_synth(&app, cx);
+        let dir = std::env::temp_dir().join(format!("plugin-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.daw");
+        app.update(cx, |a, cx| {
+            assert!(a.write_project_to_path(path.clone(), cx));
+            assert!(!a.check_unsaved_changes());
+        });
+        turn_knob(&app, device, 3, 0.9, cx);
+        app.update(cx, |a, cx| {
+            assert!(a.has_unsaved_changes());
+            assert!(a.write_project_to_path(path.clone(), cx));
+            assert!(!a.check_unsaved_changes());
+            // A change no window event announced is still caught before quitting.
+            a.plugin_instances[&device].patch.lock().wavetable = 3;
+            assert!(!a.has_unsaved_changes());
+            assert!(a.check_unsaved_changes());
+
+            a.plugin_instances.get_mut(&device).unwrap().fail_save = true;
+            assert!(!a.write_project_to_path(path.clone(), cx));
+            assert!(a.has_unsaved_changes());
+            let status = a.status_message.clone().unwrap();
+            assert!(status.contains("Test Synth could not save"), "{status}");
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn redoing_an_added_plugin_keeps_its_tweaks(cx: &mut TestAppContext) {
+        let (_, app) = open_test_daw(cx);
+        let (track_id, device) = add_synth(&app, cx);
+        turn_knob(&app, device, 3, 0.9, cx);
+        app.update(cx, |a, cx| {
+            a.undo(cx);
+            assert!(a.plugin_instances.is_empty());
+            a.redo(cx);
+        });
+        assert_eq!(param(&app, device, 3, cx), 0.9);
+        app.update(cx, |a, cx| {
+            a.remove_device(track_id, device, cx);
+            a.undo(cx);
+        });
+        assert_eq!(param(&app, device, 3, cx), 0.9);
+    }
+}

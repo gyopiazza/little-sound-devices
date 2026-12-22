@@ -1,8 +1,7 @@
 //! Native OS window helper for hosting third-party plugin GUIs (VST3, CLAP, AU).
 //!
-//! Tracks all open hosted `NSWindow` pointers on macOS so `SpacebarMonitor` can
-//! forward unmodified Spacebar presses to DAW transport whenever a plugin window
-//! is focused (unless a native text field has focus).
+//! Tracks all open hosted `NSWindow` pointers on macOS so `PluginWindowMonitor` can tell
+//! plugin windows apart from the DAW's own.
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -10,6 +9,7 @@ mod imp {
     use std::collections::HashSet;
     use std::ffi::c_void;
 
+    use daw_core::EditorWindowId;
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{NSBackingStoreType, NSFloatingWindowLevel, NSWindow, NSWindowStyleMask};
@@ -112,6 +112,10 @@ mod imp {
             Ok(Self { window })
         }
 
+        pub(crate) fn id(&self) -> EditorWindowId {
+            EditorWindowId(Retained::as_ptr(&self.window) as usize)
+        }
+
         pub(crate) fn focus(&self) {
             if MainThreadMarker::new().is_some() {
                 self.window.makeKeyAndOrderFront(None);
@@ -157,6 +161,10 @@ mod imp {
             F: FnOnce(*mut c_void, f64) -> Result<Option<(u32, u32)>, String>,
         {
             Err("Native editor window hosting not yet implemented on this OS".into())
+        }
+
+        pub(crate) fn id(&self) -> daw_core::EditorWindowId {
+            daw_core::EditorWindowId(0)
         }
 
         pub(crate) fn focus(&self) {}

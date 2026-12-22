@@ -2,7 +2,7 @@
 //! across VST3 (`vst3-host`), CLAP (`clack-host`), and macOS AudioUnit (`truce-rack-au`).
 
 use daw_core::audio::AudioProcessor;
-use daw_core::plugin::{PluginDescriptor, PluginInstance, PluginParamInfo};
+use daw_core::plugin::{EditorWindowId, PluginDescriptor, PluginInstance, PluginParamInfo};
 
 use crate::clap_backend::ClapHostedInstance;
 use crate::vst3_backend::Vst3HostedInstance;
@@ -74,6 +74,15 @@ impl PluginInstance for RackPluginInstance {
         }
     }
 
+    fn editor_window(&self) -> Option<EditorWindowId> {
+        match &self.0 {
+            InstanceInner::Vst3(i) => i.editor_window(),
+            InstanceInner::Clap(i) => i.editor_window(),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.editor_window(),
+        }
+    }
+
     fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
         match &mut self.0 {
             InstanceInner::Vst3(i) => i.take_processor(),
@@ -107,6 +116,24 @@ impl PluginInstance for RackPluginInstance {
             InstanceInner::Clap(i) => i.parameters(),
             #[cfg(target_os = "macos")]
             InstanceInner::Au(i) => i.parameters(),
+        }
+    }
+
+    fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
+        match &mut self.0 {
+            InstanceInner::Vst3(i) => i.set_parameters(values),
+            InstanceInner::Clap(i) => i.set_parameters(values),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.set_parameters(values),
+        }
+    }
+
+    fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
+        match &self.0 {
+            InstanceInner::Vst3(i) => i.parameter_text(id, normalized),
+            InstanceInner::Clap(i) => i.parameter_text(id, normalized),
+            #[cfg(target_os = "macos")]
+            InstanceInner::Au(i) => i.parameter_text(id, normalized),
         }
     }
 }
@@ -197,6 +224,10 @@ impl PluginInstance for AuHostedInstance {
             .is_some_and(NativeEditorWindow::is_visible)
     }
 
+    fn editor_window(&self) -> Option<EditorWindowId> {
+        self.editor_window.as_ref().map(NativeEditorWindow::id)
+    }
+
     fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
         self.processor.take()
     }
@@ -214,6 +245,14 @@ impl PluginInstance for AuHostedInstance {
     fn parameters(&self) -> Vec<PluginParamInfo> {
         let plugin = self.plugin.lock();
         crate::processor::au_parameters(plugin.as_ref())
+    }
+
+    fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
+        crate::processor::au_set_parameters(self.plugin.lock().as_mut(), values)
+    }
+
+    fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
+        crate::processor::au_parameter_text(self.plugin.lock().as_ref(), id, normalized)
     }
 }
 
