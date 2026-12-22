@@ -1,6 +1,7 @@
 //! Lets an agent hear the project: renders it with a second set of plugins, so playback and
 //! the user's plugin windows are not disturbed, and measures the result.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use daw_control::limits::{DEFAULT_RENDER_SECS, MAX_RENDER_SECS};
@@ -8,7 +9,7 @@ use daw_control::tools::RenderAnalyze;
 use daw_control::{ToolError, ToolResult};
 use daw_core::{
     AudioInputSource, AudioOutputDest, ClipKind, DeviceSlot, MidiInputSource, MidiOutputDest,
-    PluginHost, PluginInstance, Project, TrackId, TrackKind,
+    PluginHost, PluginInstance, Project, Track, TrackId, TrackKind,
 };
 use daw_engine::{AudioEngine, BANDS, OfflineDevice, analyze};
 use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
@@ -25,15 +26,53 @@ const CLIP_POLLS: usize = 300;
 /// Peaks below this are reported as silence.
 const SILENCE_DB: f64 = -90.0;
 
-/// Whether tracks feed each other, so one track's sound can depend on another's plugins.
-fn tracks_are_connected(project: &Project) -> bool {
-    project.tracks.iter().any(|t| {
-        let r = &t.routing;
-        matches!(r.audio_in, AudioInputSource::Track(_))
-            || matches!(r.audio_out, AudioOutputDest::Track(_))
-            || matches!(r.midi_in, MidiInputSource::Track(_))
-            || matches!(r.midi_out, MidiOutputDest::Track(_))
-    })
+/// Leave only what is needed to hear `target`: the tracks it plays through on the way to the
+/// master, without their own clips, and the tracks that feed it.
+fn isolate_track(project: &mut Project, target: TrackId) {
+    let feeds = |from: &Track, to: &Track| {
+        from.routing.audio_out == AudioOutputDest::Track(to.id)
+            || from.routing.midi_out == MidiOutputDest::Track(to.id)
+    };
+    let listens = |to: &Track, from: &Track| {
+        to.routing.audio_in == AudioInputSource::Track(from.id)
+            || to.routing.midi_in == MidiInputSource::Track(from.id)
+    };
+    let tracks = &project.tracks;
+    let after = reachable(tracks, target, feeds);
+    let before = reachable(tracks, target, |to, from| feeds(from, to) || listens(to, from));
+
+    project
+        .tracks
+        .retain(|t| after.contains(&t.id) || before.contains(&t.id));
+    for track in &mut project.tracks {
+        // Soloed tracks are heard; those feeding them only play into them.
+        track.soloed = after.contains(&track.id);
+        track.muted &= !track.soloed;
+        if track.soloed && !before.contains(&track.id) {
+            track.clips.clear();
+        }
+    }
+}
+
+/// `start` and every track that can be reached from it in steps allowed by `connects`.
+fn reachable(
+    tracks: &[Track],
+    start: TrackId,
+    connects: impl Fn(&Track, &Track) -> bool,
+) -> HashSet<TrackId> {
+    let mut found = HashSet::from([start]);
+    let mut open = vec![start];
+    while let Some(id) = open.pop() {
+        let Some(here) = tracks.iter().find(|t| t.id == id) else {
+            continue;
+        };
+        for next in tracks.iter().filter(|t| connects(here, t)) {
+            if found.insert(next.id) {
+                open.push(next.id);
+            }
+        }
+    }
+    found
 }
 
 fn one_decimal(value: f64) -> Value {
@@ -178,7 +217,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .into());
         }
 
-        let mut only = None;
         if let Some(id) = args.track {
             let target = TrackId(id);
             match project.track(target).ok_or_else(|| no_track(id))?.kind {
@@ -189,20 +227,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         .into());
                 }
                 TrackKind::Audio | TrackKind::Midi => {
-                    for track in &mut project.tracks {
-                        track.soloed = track.id == target;
-                        track.muted &= track.id != target;
-                    }
-                    only = Some(target).filter(|_| !tracks_are_connected(&project));
+                    isolate_track(&mut project, target);
                 }
             }
         }
-        let silent = |id: TrackId| {
-            let is_source = project.tracks.iter().any(|t| t.id == id);
-            is_source && only.is_some_and(|only| only != id)
-        };
         let slots = device_slots(&project)
-            .filter(|(track, slot)| !slot.bypassed && !silent(*track))
+            .filter(|(_, slot)| !slot.bypassed)
             .map(|(track, slot)| (track, slot.clone()))
             .collect();
         Ok((project, slots, from, to))

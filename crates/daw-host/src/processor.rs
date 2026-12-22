@@ -5,26 +5,27 @@ use std::sync::Arc;
 use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
 use daw_core::plugin::PluginParamInfo;
 use truce_rack::core::info::ParameterFlags;
-use parking_lot::Mutex;
 use truce_rack::core::buffer::{AudioBuffer, BusRange};
 use truce_rack::core::bus::BusLayout;
 use truce_rack::core::events::{Event, EventBody, EventList, MidiData};
 use truce_rack::core::plugin::{Plugin, ProcessContext, ProcessStatus};
 use truce_rack::core::transport::TransportInfo;
 
+use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
+
 /// Maximum total input or output channels supported without heap allocation
 /// on the audio thread.
 pub(crate) const MAX_CHANNELS: usize = 16;
 
 /// Shared handle to a live `truce-rack` plugin instance.
-pub(crate) type SharedPlugin = Arc<Mutex<Box<dyn Plugin<f32>>>>;
+pub(crate) type SharedPlugin = Arc<BlockLock<Box<dyn Plugin<f32>>>>;
 
 /// Zero-allocation, non-blocking `daw_core::AudioProcessor` backed by a
 /// `truce-rack` plugin.
 ///
 /// Uses `try_lock()` on the shared plugin mutex so the audio thread never
 /// blocks if the UI thread is momentarily opening or closing the plugin editor.
-/// During contention, stereo audio passes through unmodified.
+/// During contention, stereo audio passes through unmodified and MIDI is kept for the next block.
 pub struct AuAudioProcessor {
     plugin: SharedPlugin,
     layout: BusLayout,
@@ -46,6 +47,8 @@ pub struct AuAudioProcessor {
     param_ranges: Vec<AuParamRange>,
     /// Automation values queued by `set_parameter`, applied at the next block start.
     param_queue: ParamChangeQueue,
+    /// MIDI of blocks skipped during contention, delivered first in the next one.
+    missed_midi: MidiBuffer,
 }
 
 /// Native value range of a `truce-rack` parameter.
@@ -193,6 +196,7 @@ impl AuAudioProcessor {
             out_events: EventList::new(),
             param_ranges,
             param_queue: ParamChangeQueue::new(),
+            missed_midi: MidiBuffer::with_capacity(MISSED_MIDI),
         }
     }
 }
@@ -255,7 +259,8 @@ impl AudioProcessor for AuAudioProcessor {
 
         // Non-blocking lock: if the UI thread is briefly opening/closing the
         // editor, pass audio through cleanly without stalling the audio thread.
-        let Some(mut plugin) = self.plugin.try_lock() else {
+        let Some(mut plugin) = self.plugin.try_lock_for_block() else {
+            keep_midi(&mut self.missed_midi, midi);
             return;
         };
 
@@ -306,7 +311,7 @@ impl AudioProcessor for AuAudioProcessor {
         // Convert incoming MIDI events into the pre-allocated EventList.
         self.in_events.clear();
         self.out_events.clear();
-        for ev in midi {
+        for ev in self.missed_midi.as_slice().iter().chain(midi) {
             let data = match ev.kind {
                 MidiEventKind::NoteOn {
                     channel,
@@ -345,6 +350,8 @@ impl AudioProcessor for AuAudioProcessor {
                 body: EventBody::Midi(data),
             });
         }
+
+        self.missed_midi.clear();
 
         let song_position_beats = if self.sample_rate > 0.0 && bpm > 0.0 {
             Some((sample_position as f64 / self.sample_rate) * (bpm / 60.0))

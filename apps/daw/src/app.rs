@@ -8047,6 +8047,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             eng.sync_project(&self.project);
             eng.drain_retired();
         }
+        self.sync_automated_params();
     }
 
     fn sync_track_clips_only(&mut self, track_id: TrackId) {

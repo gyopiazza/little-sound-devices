@@ -145,11 +145,17 @@ fn band_levels(stereo: &[f32], sample_rate: f64) -> [f64; BANDS.len()] {
     let mut input = fft.make_input_vec();
     let mut spectrum = fft.make_output_vec();
     let mut powers = [0.0f64; BANDS.len()];
-    for window in stereo.chunks_exact(FFT_SIZE * 2) {
+    // The last window reaches exactly to the end, overlapping the one before if it must. Audio
+    // shorter than a window is padded with silence.
+    let last = (stereo.len() / 2).saturating_sub(FFT_SIZE);
+    for start in (0..last).step_by(FFT_SIZE).chain([last]) {
+        let window = &stereo[start * 2..stereo.len().min((start + FFT_SIZE) * 2)];
+        let frames = window.len() / 2;
         // Channels are analyzed separately: summing them first would cancel wide sounds.
         for channel in 0..2 {
+            input.fill(0.0);
             for (i, (x, frame)) in input.iter_mut().zip(window.chunks_exact(2)).enumerate() {
-                let phase = std::f32::consts::TAU * i as f32 / FFT_SIZE as f32;
+                let phase = std::f32::consts::TAU * i as f32 / frames as f32;
                 *x = frame[channel] * (0.5 - 0.5 * phase.cos());
             }
             if fft.process(&mut input, &mut spectrum).is_err() {
@@ -194,6 +200,19 @@ mod tests {
         let a = analyze(&tone(997.0, 1.0, 0.0), SR);
         assert!((a.lufs.unwrap() + 3.01).abs() < 0.05, "{a:?}");
         assert!(a.peak_db.abs() < 0.01);
+    }
+
+    #[test]
+    fn short_and_late_sounds_have_a_spectrum() {
+        let short = &tone(1_000.0, 0.5, 1.0)[..3_000 * 2];
+        let a = analyze(short, SR);
+        assert!(a.bands_db[3] > -0.1, "{a:?}");
+
+        let mut late = vec![0.0; FFT_SIZE * 2];
+        late.extend(short);
+        let a = analyze(&late, SR);
+        assert!(a.bands_db[3] > -0.1, "{a:?}");
+        assert_eq!(analyze(&[], SR).bands_db, [FLOOR_DB; BANDS.len()]);
     }
 
     #[test]

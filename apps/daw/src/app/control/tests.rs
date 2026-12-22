@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use daw_core::{DeviceId, MidiNote, PluginKind};
+use daw_core::{AudioOutputDest, DeviceId, MidiNote, PluginKind};
 use gpui_kit::{Entity, TestAppContext};
 
 use super::*;
@@ -292,6 +292,64 @@ fn automation_follows_clips_to_other_places_and_tracks(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn a_clip_moved_and_shortened_leaves_the_automation_of_others(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let first = track_id(&app, 0, cx);
+    let add = json!({ "edits": [{ "action": "add", "kind": "midi" }] });
+    let second = ok(&app, "track_edit", add, cx)["new"][0]["id"].as_u64();
+    let second = second.unwrap();
+    let clip = add_clip(&app, first, 0.0, 8.0, cx);
+    let envelope = json!([[20, -3], [22, -12], [24, -3]]);
+    for track in [first, second] {
+        add_clip(&app, track, 20.0, 4.0, cx);
+        let volume = json!({ "track": track, "target": "volume", "points": envelope });
+        ok(&app, "automation_write", volume, cx);
+    }
+    let own = json!({ "track": first, "target": "volume", "points": [[0, -20], [8, -20]] });
+    ok(&app, "automation_write", own, cx);
+
+    for track in [first, second] {
+        let edit = json!({ "action": "set", "clip": clip, "track": track, "start": 16,
+                           "length": 4 });
+        ok(&app, "clip_edit", json!({ "edits": [edit] }), cx);
+        let points = volume_points(&app, track, cx);
+        let points = points.as_array().unwrap();
+        assert!(points.contains(&json!([16, -20])), "{points:?}");
+        assert!(points.ends_with(&envelope.as_array().unwrap()[1..]), "{points:?}");
+        ok(&app, "history", json!({ "action": "undo" }), cx);
+    }
+
+    // The right half stays, and so does its automation.
+    let ramp = json!({ "track": first, "target": "volume",
+                       "points": [[0, -20], [4, -20], [5, -6], [8, -3]] });
+    ok(&app, "automation_write", ramp, cx);
+    let edits = json!({ "edits": [
+        { "action": "split", "clip": clip, "start": 4 },
+        { "action": "set", "clip": clip, "start": 12 },
+    ] });
+    ok(&app, "clip_edit", edits, cx);
+    let points = volume_points(&app, first, cx);
+    let points = points.as_array().unwrap();
+    assert!(points.contains(&json!([5, -6])), "{points:?}");
+    assert!(!points.contains(&json!([17, -6])), "{points:?}");
+}
+
+#[gpui_kit::test]
+fn short_clips_are_duplicated_at_their_length(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let midi = track_id(&app, 0, cx);
+    let clip = add_clip(&app, midi, 0.0, 0.125, cx);
+    let edits = json!({ "edits": [
+        { "action": "duplicate", "clip": clip, "start": 2 },
+        { "action": "duplicate", "clip": clip, "start": 2.125 },
+    ] });
+    let out = ok(&app, "clip_edit", edits, cx);
+    for copy in out["new"].as_array().unwrap() {
+        assert_eq!(copy["length"], json!(0.125));
+    }
+}
+
+#[gpui_kit::test]
 fn rewriting_automation_leaves_no_old_points_at_its_edges(cx: &mut TestAppContext) {
     let app = open(cx);
     let midi = track_id(&app, 0, cx);
@@ -362,6 +420,13 @@ fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
 
     let other_track = json!({ "edits": [{ "action": "set", "clip": clip, "track": second }] });
     ok(&app, "clip_edit", other_track, cx);
+    assert_eq!(selected(cx), [1]);
+    // Stored as 63, 65, 66 and 48; the left half has 48 and 63, in the order they play.
+    app.update(cx, |a, _| a.selected_note_indices = [0, 1].into());
+    let split = json!({ "edits": [{ "action": "split", "clip": clip, "start": 2 }] });
+    ok(&app, "clip_edit", split, cx);
+    let left = ok(&app, "clip_get", json!({ "clip": clip }), cx);
+    assert_eq!(left["notes"], json!([[48, 0, 1, 100], [63, 1, 1, 100]]));
     assert_eq!(selected(cx), [1]);
     app.read_with(cx, |a, _| {
         let key = (TrackId(second), ClipId(clip));
@@ -565,6 +630,51 @@ fn undoing_parameter_changes_spares_what_the_user_changed_since(cx: &mut TestApp
             .clone();
         assert_eq!((patch[10], patch[11]), (0.5, 0.8));
     });
+}
+
+#[gpui_kit::test]
+fn undoing_parameter_changes_leaves_the_users_own_to_the_plugin_window(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let midi = track_id(&app, 0, cx);
+    let device = add_synth(&app, midi, cx);
+    let id = DeviceId(device);
+    app.update(cx, |a, cx| a.open_device_editor(TrackId(midi), id, cx));
+    let set = json!({ "device": device, "changes": [{ "param": LEVEL, "value": 0.9 }] });
+    ok(&app, "params_set", set, cx);
+    app.update(cx, |a, cx| {
+        // Still holding the knob.
+        a.plugin_instances[&id].patch.lock().params[3] = 0.8;
+        a.undo(cx);
+        a.step_plugin_history(id, daw_core::DeviceHistory::undo, cx);
+        let patch = a.plugin_instances[&id].patch.lock().params.clone();
+        assert_eq!((patch[LEVEL as usize], patch[3]), (0.5, 0.5));
+    });
+}
+
+#[gpui_kit::test]
+fn a_track_is_heard_alone_through_the_tracks_it_plays_into(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let (midi, bus) = (track_id(&app, 0, cx), track_id(&app, 1, cx));
+    let add = json!({ "edits": [{ "action": "add", "kind": "midi" }] });
+    let other = ok(&app, "track_edit", add, cx)["new"][0]["id"].as_u64();
+    let other = other.unwrap();
+    for (track, level) in [(midi, 0.1), (other, 0.9)] {
+        let device = add_synth(&app, track, cx);
+        let changes = json!([{ "param": LEVEL, "value": level }]);
+        ok(&app, "params_set", json!({ "device": device, "changes": changes }), cx);
+        app.update(cx, |a, _| {
+            let track = a.project.track_mut(TrackId(track)).unwrap();
+            track.routing.audio_out = AudioOutputDest::Track(TrackId(bus));
+        });
+    }
+    let peak = |track: u64, cx: &mut TestAppContext| {
+        let out = ok(&app, "render_analyze", json!({ "track": track, "to": 1 }), cx);
+        out["peak_db"].as_f64().unwrap_or_else(|| panic!("{out}"))
+    };
+    let (quiet, loud, both) = (peak(midi, cx), peak(other, cx), peak(bus, cx));
+    assert!((loud - quiet - 19.1).abs() < 0.2, "{quiet} {loud}");
+    // The synths are out of phase, so together they are not simply louder.
+    assert!((both - loud).abs() > 0.2, "each alone is without the other: {both} {loud}");
 }
 
 #[gpui_kit::test]

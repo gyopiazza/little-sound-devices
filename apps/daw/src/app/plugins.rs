@@ -383,16 +383,30 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         .detach();
     }
 
+    /// Tell the plugin histories which parameters automation moves now. Call after any change to
+    /// automation.
+    pub(super) fn sync_automated_params(&mut self) {
+        let ids: Vec<DeviceId> = self.plugin_edits.histories.keys().copied().collect();
+        for id in ids {
+            let automated = self.automated_params(id);
+            if let (Some(instance), Some(history)) = (
+                self.plugin_instances.get(&id),
+                self.plugin_edits.histories.get_mut(&id),
+            ) {
+                history.set_automated(automated, || DeviceSnapshot::capture(instance));
+            }
+        }
+    }
+
     /// Turn whatever the user changed in the plugin since the last check into one undo step.
     pub(super) fn record_plugin_step(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        let automated = self.automated_params(device_id);
         let (Some(instance), Some(history)) = (
             self.plugin_instances.get(&device_id),
             self.plugin_edits.histories.get_mut(&device_id),
         ) else {
             return;
         };
-        let changed = history.observe(DeviceSnapshot::capture(instance), &automated);
+        let changed = history.observe(DeviceSnapshot::capture(instance));
         if changed && !self.plugin_edits.unsaved {
             self.plugin_edits.unsaved = true;
             // Shows the unsaved marker in the window title.
@@ -462,6 +476,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             by_device.entry(c.device_id).or_default().push(c.change);
         }
         for (device_id, changes) in by_device {
+            // Anything the user just did in the plugin window belongs to its own history.
+            self.record_plugin_step(device_id, cx);
             let Some(instance) = self.plugin_instances.get_mut(&device_id) else {
                 continue;
             };
@@ -569,17 +585,22 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let Some(instance) = self.plugin_instances.get_mut(&device_id) else {
             return;
         };
+        let was_open = instance.is_editor_open();
         if let Err(err) = instance.open_editor() {
             self.status_message = Some(format!("Editor error: {err}"));
             cx.notify();
             return;
         }
-        if self.plugin_edits.histories.contains_key(&device_id) {
-            // Whatever changed while the window was closed was not done in it.
-            self.accept_plugin_state(device_id, DeviceHistory::rebase);
-        } else {
+        let known = self.plugin_edits.histories.contains_key(&device_id);
+        if !known {
             let history = DeviceHistory::new(instance);
             self.plugin_edits.histories.insert(device_id, history);
+            self.sync_automated_params();
+        } else if was_open {
+            self.record_plugin_step(device_id, cx);
+        } else {
+            // Whatever changed while the window was closed was not done in it.
+            self.accept_plugin_state(device_id, DeviceHistory::rebase);
         }
     }
 }
@@ -589,6 +610,7 @@ mod tests {
     use super::*;
     use crate::app::test_support::{TestPluginHost, synth_descriptor};
     use crate::app::tests::open_test_daw;
+    use daw_core::{AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind};
     use gpui_kit::{Entity, TestAppContext};
 
     type TestApp = Entity<DawApp<TestPluginHost>>;
@@ -703,6 +725,61 @@ mod tests {
         app.read_with(cx, |a, _| {
             assert_eq!(a.plugin_instances[&device].patch.lock().wavetable, 0);
         });
+    }
+
+    #[gpui_kit::test]
+    fn asking_for_an_open_window_again_keeps_its_changes(cx: &mut TestAppContext) {
+        let (_, app) = open_test_daw(cx);
+        let (track_id, device) = add_synth(&app, cx);
+        let wavetable = |app: &TestApp, cx: &mut TestAppContext| {
+            app.read_with(cx, |a, _| a.plugin_instances[&device].patch.lock().wavetable)
+        };
+        // A preset menu announces nothing.
+        app.update(cx, |a, cx| {
+            a.plugin_instances[&device].patch.lock().wavetable = 7;
+            a.open_device_editor(track_id, device, cx);
+            assert!(a.plugin_edits_unsaved());
+        });
+        plugin_undo(&app, device, cx);
+        assert_eq!(wavetable(&app, cx), 0);
+
+        // What changes while the window is closed is not its business.
+        app.update(cx, |a, cx| {
+            let plugin = a.plugin_instances.get_mut(&device).unwrap();
+            plugin.close_editor();
+            plugin.patch.lock().wavetable = 9;
+            a.open_device_editor(track_id, device, cx);
+        });
+        plugin_undo(&app, device, cx);
+        assert_eq!(wavetable(&app, cx), 9);
+    }
+
+    #[gpui_kit::test]
+    fn a_value_left_by_removed_automation_is_not_undone(cx: &mut TestAppContext) {
+        let (_, app) = open_test_daw(cx);
+        let (track_id, device) = add_synth(&app, cx);
+        app.update(cx, |a, cx| {
+            let target = AutomationTarget::Device {
+                device_id: device,
+                param_id: 7,
+            };
+            let mut lane =
+                AutomationLane::new(target, "Param 7", AutomationValueKind::Continuous, 0.5);
+            lane.points = vec![AutomationPoint {
+                beat: 0.0,
+                value: 0.9,
+                curve: 0.0,
+            }];
+            a.project.track_mut(track_id).unwrap().automation.push(lane);
+            a.sync_track_automation(track_id);
+            // Playback has moved the parameter.
+            a.plugin_instances[&device].patch.lock().params[7] = 0.9;
+            a.clear_automation_lane(track_id, target, cx);
+        });
+        turn_knob(&app, device, 3, 0.8, cx);
+        plugin_undo(&app, device, cx);
+        assert_eq!(param(&app, device, 3, cx), 0.5);
+        assert_eq!(param(&app, device, 7, cx), 0.9);
     }
 
     #[gpui_kit::test]

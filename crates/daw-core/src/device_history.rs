@@ -104,6 +104,8 @@ pub struct DeviceHistory {
     /// The DAW changed the plugin moments ago and its saved state may not show that yet, so
     /// state alone says nothing about what the user did.
     settling: bool,
+    /// Parameters that automation moves.
+    automated: HashSet<u32>,
     undo: VecDeque<DeviceStep>,
     redo: Vec<DeviceStep>,
 }
@@ -117,23 +119,40 @@ impl DeviceHistory {
             baseline,
             state_is_stable,
             settling: false,
+            automated: HashSet::new(),
             undo: VecDeque::new(),
             redo: Vec::new(),
         }
     }
 
+    /// Automation moves exactly `params` from now on. Parameters it has let go of stay where it
+    /// left them, which is accepted as not the user's doing; `now` is only called if there are any.
+    pub fn set_automated(&mut self, params: HashSet<u32>, now: impl FnOnce() -> DeviceSnapshot) {
+        let before = std::mem::replace(&mut self.automated, params);
+        if before.is_subset(&self.automated) {
+            return;
+        }
+        let now = now();
+        for (id, value) in &mut self.baseline.params {
+            if before.contains(id) && !self.automated.contains(id) {
+                *value = now.value(*id).unwrap_or(*value);
+            }
+        }
+        self.baseline.state = now.state;
+    }
+
     /// Compare the plugin with the last known snapshot and record one step if the user changed
-    /// something. `automated` parameters move on their own and are ignored.
-    pub fn observe(&mut self, now: DeviceSnapshot, automated: &HashSet<u32>) -> bool {
+    /// something. Automated parameters move on their own and are ignored.
+    pub fn observe(&mut self, now: DeviceSnapshot) -> bool {
         let before = std::mem::replace(&mut self.baseline, now);
         let now = &self.baseline;
         let mut changes = before.changes_to(now);
-        changes.retain(|c| !automated.contains(&c.id));
+        changes.retain(|c| !self.automated.contains(&c.id));
 
         // Automation also moves the saved state, so state alone proves nothing then.
         let state_changed = self.state_is_stable
             && !self.settling
-            && automated.is_empty()
+            && self.automated.is_empty()
             && before.state != now.state;
         let is_gesture = (1..=MAX_GESTURE_PARAMS).contains(&changes.len());
         let step = if state_changed && !is_gesture {
@@ -226,6 +245,7 @@ mod tests {
             baseline: snapshot(params, state),
             state_is_stable: true,
             settling: false,
+            automated: HashSet::new(),
             undo: VecDeque::new(),
             redo: Vec::new(),
         }
@@ -234,8 +254,8 @@ mod tests {
     #[test]
     fn knob_gesture_is_one_param_step_that_undoes_and_redoes() {
         let mut h = history(&[(1, 0.2), (2, 0.5)], b"a");
-        assert!(h.observe(snapshot(&[(1, 0.8), (2, 0.5)], b"b"), &HashSet::new()));
-        assert!(!h.observe(snapshot(&[(1, 0.8), (2, 0.5)], b"b"), &HashSet::new()));
+        assert!(h.observe(snapshot(&[(1, 0.8), (2, 0.5)], b"b")));
+        assert!(!h.observe(snapshot(&[(1, 0.8), (2, 0.5)], b"b")));
         assert_eq!(h.undo(), Some(DeviceRestore::Params(vec![(1, 0.2)])));
         assert_eq!(h.undo(), None);
         assert_eq!(h.redo(), Some(DeviceRestore::Params(vec![(1, 0.8)])));
@@ -246,8 +266,8 @@ mod tests {
         let before: Vec<(u32, f64)> = (0..40).map(|id| (id, 0.0)).collect();
         let after: Vec<(u32, f64)> = (0..40).map(|id| (id, 1.0)).collect();
         let mut h = history(&before, b"init");
-        assert!(h.observe(snapshot(&after, b"preset"), &HashSet::new()));
-        assert!(h.observe(snapshot(&after, b"wavetable"), &HashSet::new()));
+        assert!(h.observe(snapshot(&after, b"preset")));
+        assert!(h.observe(snapshot(&after, b"wavetable")));
         assert_eq!(h.undo(), Some(DeviceRestore::State(b"preset"[..].into())));
         assert_eq!(h.undo(), Some(DeviceRestore::State(b"init"[..].into())));
     }
@@ -255,37 +275,52 @@ mod tests {
     #[test]
     fn automation_and_unstable_states_do_not_create_steps() {
         let mut h = history(&[(1, 0.2)], b"a");
-        assert!(!h.observe(snapshot(&[(1, 0.9)], b"b"), &HashSet::from([1])));
+        h.set_automated(HashSet::from([1]), || unreachable!());
+        assert!(!h.observe(snapshot(&[(1, 0.9)], b"b")));
+        h.set_automated(HashSet::new(), || snapshot(&[(1, 0.9)], b"b"));
         h.state_is_stable = false;
-        assert!(!h.observe(snapshot(&[(1, 0.9)], b"c"), &HashSet::new()));
-        assert!(h.observe(snapshot(&[(1, 0.1)], b"d"), &HashSet::new()));
+        assert!(!h.observe(snapshot(&[(1, 0.9)], b"c")));
+        assert!(h.observe(snapshot(&[(1, 0.1)], b"d")));
+    }
+
+    #[test]
+    fn a_value_automation_left_behind_is_not_the_users() {
+        let mut h = history(&[(1, 0.2), (2, 0.5)], b"a");
+        h.set_automated(HashSet::from([1]), || unreachable!());
+        // The user has already moved the second one when the automation is removed.
+        h.set_automated(HashSet::new(), || snapshot(&[(1, 0.9), (2, 0.7)], b"b"));
+        assert!(h.observe(snapshot(&[(1, 0.9), (2, 0.7)], b"b")));
+        assert_eq!(h.undo(), Some(DeviceRestore::Params(vec![(2, 0.5)])));
+        // From here on it is the user's again.
+        assert!(h.observe(snapshot(&[(1, 0.4), (2, 0.7)], b"c")));
+        assert_eq!(h.undo(), Some(DeviceRestore::Params(vec![(1, 0.9)])));
     }
 
     #[test]
     fn a_late_state_after_an_undo_is_not_a_step() {
         let mut h = history(&[(1, 0.2)], b"low");
-        h.observe(snapshot(&[(1, 0.8)], b"high"), &HashSet::new());
+        h.observe(snapshot(&[(1, 0.8)], b"high"));
         h.undo();
         h.rebase_unsettled(snapshot(&[(1, 0.2)], b"high"));
-        assert!(!h.observe(snapshot(&[(1, 0.2)], b"low"), &HashSet::new()));
+        assert!(!h.observe(snapshot(&[(1, 0.2)], b"low")));
         h.settle(snapshot(&[(1, 0.2)], b"low"));
-        assert!(!h.observe(snapshot(&[(1, 0.2)], b"low"), &HashSet::new()));
+        assert!(!h.observe(snapshot(&[(1, 0.2)], b"low")));
         assert_eq!(h.redo(), Some(DeviceRestore::Params(vec![(1, 0.8)])));
 
         // The user is faster than the plugin: the gesture still counts.
         h.rebase_unsettled(snapshot(&[(1, 0.8)], b"low"));
         h.settle(snapshot(&[(1, 0.5)], b"mid"));
-        assert!(h.observe(snapshot(&[(1, 0.5)], b"mid"), &HashSet::new()));
+        assert!(h.observe(snapshot(&[(1, 0.5)], b"mid")));
         assert_eq!(h.undo(), Some(DeviceRestore::Params(vec![(1, 0.8)])));
     }
 
     #[test]
     fn a_new_step_clears_redo() {
         let mut h = history(&[(1, 0.0)], b"a");
-        h.observe(snapshot(&[(1, 0.5)], b"b"), &HashSet::new());
+        h.observe(snapshot(&[(1, 0.5)], b"b"));
         h.undo();
         h.rebase(snapshot(&[(1, 0.0)], b"a"));
-        h.observe(snapshot(&[(1, 0.7)], b"c"), &HashSet::new());
+        h.observe(snapshot(&[(1, 0.7)], b"c"));
         assert_eq!(h.redo(), None);
     }
 }

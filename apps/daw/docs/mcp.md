@@ -90,8 +90,8 @@ agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
 
 - **All or nothing**: everything that can fail, including loading new plugins, happens before the project changes.
 - **One call, one undo step**, labelled `Agent: …`.
-- The user's selection is kept, unless what was selected is gone. An edit of notes says which it removed (`Draft::edited_notes`), so the selected ones are found again.
-- Clips an edit places may not overlap others. This is checked after all edits of a call, so clips can trade places. Automation follows moved and duplicated clips; on another track, plugin automation stays behind.
+- The user's selection is kept, unless what was selected is gone. An edit of notes says which it removed (`Draft::edited_notes`), so the selected ones are found again; after a split they are found by pitch and position.
+- Clips an edit places may not overlap others. This is checked after all edits of a call, so clips can trade places. Automation follows moved and duplicated clips, as far as they still reach if the same call shortens them; on another track, plugin automation stays behind.
 
 Playing, stopping and seeking are not undo steps. Seeking clears the user's time selection, as playback would start there instead.
 
@@ -109,13 +109,16 @@ Two kinds of history are kept apart:
 - A plugin's history survives closing its window. When it is empty, Cmd+Z there does nothing; it never falls through to the project.
 - `params_set` does not go through `edit_project`. It records the values the plugin reports back, and undo skips any parameter changed since.
 - Anything the DAW changes in a live plugin must call `plugin_changed_by_daw`, so it is not recorded as a user gesture. A plugin's saved state may follow only with the next audio block; until then (`DeviceHistory::settle`), a different state alone is not a gesture.
+- Before the DAW changes a live plugin, `record_plugin_step` keeps what the user did there and was not recorded yet.
+- Automation is not a gesture, and neither is the value it leaves behind when it is removed. Every change to automation must reach `sync_automated_params`, as it does through `sync_engine` and `sync_track_automation`.
+- Reading or setting a VST3 or AU plugin locks out its audio thread, which then skips a block. `BlockLock` (`crates/daw-host/src/block_lock.rs`) times this to fall between two blocks, and the MIDI of a block that is skipped anyway is delivered with the next.
 - Agent changes to plugins mark the project as unsaved, and saving stores the plugins' full state.
 
 ## Listening
 
 `render_analyze` renders offline with a second instance of each plugin, so playback and open plugin windows are not disturbed. Plugins are created and dropped on the UI thread; rendering and measuring run in the background.
 
-It reports loudness (LUFS), peak, RMS, stereo correlation, and the share of energy per frequency band, or `silent`. Plugins that could not be rendered are listed. A single audio or MIDI track can be heard alone; a return track cannot.
+It reports loudness (LUFS), peak, RMS, stereo correlation, and the share of energy per frequency band, or `silent`. Plugins that could not be rendered are listed. A single audio or MIDI track can be heard alone, through the tracks it plays into but without what else they carry; a return track cannot.
 
 ## Adding a Tool
 

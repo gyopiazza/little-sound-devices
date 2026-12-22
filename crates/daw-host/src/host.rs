@@ -24,7 +24,7 @@ use crate::vst3_backend;
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
-use parking_lot::Mutex;
+use crate::block_lock::BlockLock;
 #[cfg(target_os = "macos")]
 use truce_rack::au::AuScanner;
 #[cfg(target_os = "macos")]
@@ -361,7 +361,7 @@ impl PluginHost for RackPluginHost {
                     .activate(layout.clone(), sample_rate, max_block_size)
                     .map_err(|e| HostError::LoadFailed(e.to_string()))?;
 
-                let shared = Arc::new(Mutex::new(plugin));
+                let shared = Arc::new(BlockLock::new(plugin));
                 let processor = AuAudioProcessor::new(
                     Arc::clone(&shared),
                     layout,

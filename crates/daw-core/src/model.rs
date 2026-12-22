@@ -1723,8 +1723,8 @@ impl Project {
     /// Re-place the envelope sections under `clips` that moved since `before` (automation
     /// follows its clips, like Live with "Lock Envelopes" off). `clips` names the track each clip
     /// is on now; envelopes that a new track cannot take, like those of plugins, stay behind.
-    /// Recomputed from `before`, so repeated calls during a drag never accumulate. Returns the
-    /// changed tracks.
+    /// A clip that also got shorter takes only what it still covers. Recomputed from `before`, so
+    /// repeated calls during a drag never accumulate. Returns the changed tracks.
     pub fn carry_clip_automation(
         &mut self,
         before: &Project,
@@ -1740,7 +1740,7 @@ impl Project {
             else {
                 continue;
             };
-            let (start, len) = (was.start_beat, was.length_beats);
+            let (start, len) = (was.start_beat, was.length_beats.min(now.length_beats));
             let mut sections = before.extract_track_automation(from, start, start + len);
             sections.retain(|lane| track.takes_automation(lane.target));
             switched.push((from, start, len, to, now.start_beat, sections));
@@ -1765,7 +1765,7 @@ impl Project {
                     let now = self.clip(tid, cid)?;
                     ((now.start_beat - was.start_beat).abs() > 1e-9).then_some((
                         was.start_beat,
-                        was.length_beats,
+                        was.length_beats.min(now.length_beats),
                         now.start_beat,
                     ))
                 })

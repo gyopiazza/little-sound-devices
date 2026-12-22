@@ -35,6 +35,7 @@ pub struct Patch {
 pub struct TestPlugin {
     descriptor: PluginDescriptor,
     window: EditorWindowId,
+    editor_open: bool,
     pub patch: Arc<Mutex<Patch>>,
     pub fail_save: bool,
     /// Saved instead of the present settings, like a plugin waiting for its next audio block.
@@ -47,13 +48,16 @@ impl PluginInstance for TestPlugin {
     }
 
     fn open_editor(&mut self) -> Result<(), String> {
+        self.editor_open = true;
         Ok(())
     }
 
-    fn close_editor(&mut self) {}
+    fn close_editor(&mut self) {
+        self.editor_open = false;
+    }
 
     fn is_editor_open(&self) -> bool {
-        true
+        self.editor_open
     }
 
     fn editor_window(&self) -> Option<EditorWindowId> {
@@ -187,6 +191,7 @@ impl PluginHost for TestPluginHost {
         Ok(TestPlugin {
             descriptor: descriptor.clone(),
             window: EditorWindowId(self.started.fetch_add(1, Ordering::Relaxed) + 1),
+            editor_open: false,
             patch: Arc::new(Mutex::new(Patch {
                 params: vec![0.5; PARAM_COUNT as usize],
                 wavetable: 0,

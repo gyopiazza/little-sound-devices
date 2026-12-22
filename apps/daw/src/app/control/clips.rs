@@ -194,6 +194,8 @@ fn edit_clips(draft: &mut Draft, edits: &[ClipEdit]) -> Result<Vec<ClipId>, Tool
                     )
                     .ok_or_else(|| no_track(target))?;
                 if let Some(clip) = draft.project.clip_mut(TrackId(target), copy) {
+                    // New clips have a minimum length that the source may be below.
+                    clip.length_beats = source.length_beats;
                     clip.loop_length_beats = source.loop_length_beats;
                     clip.color = source.color;
                 }

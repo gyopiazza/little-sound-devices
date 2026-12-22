@@ -422,6 +422,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if let Some(ref mut eng) = self.engine {
             eng.sync_track_automation(track);
         }
+        self.sync_automated_params();
     }
 
     /// Classify the pointer over a lane (Live-style: points can only be added on the line).

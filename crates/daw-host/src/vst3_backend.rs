@@ -8,7 +8,6 @@ use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, Para
 use daw_core::plugin::{
     EditorWindowId, PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamInfo, looks_bipolar,
 };
-use parking_lot::Mutex;
 use vst3_host::audio::{AudioBusLayout, BusAudioBuffers, BusDirection, MediaType};
 use vst3_host::midi::{MidiChannel, MidiEvent as Vst3MidiEvent};
 use vst3_host::plugin::{
@@ -16,6 +15,7 @@ use vst3_host::plugin::{
 };
 use vst3_host::{Vst3Host, discovery};
 
+use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
 use crate::editor::NativeEditorWindow;
 use crate::host::ScannedPluginRecord;
 
@@ -182,7 +182,7 @@ pub(crate) fn instantiate(
     let has_midi_output = plugin.info().has_midi_output;
     let output_events = plugin.output_event_handle();
     let bus_buffers = BusAudioBuffers::new(&layout, max_block_size.max(64), sample_rate);
-    let shared = Arc::new(Mutex::new(plugin));
+    let shared = Arc::new(BlockLock::new(plugin));
     let processor = Vst3AudioProcessor {
         plugin: Arc::clone(&shared),
         layout,
@@ -194,6 +194,7 @@ pub(crate) fn instantiate(
         last_bpm: f64::NAN,
         last_playing: None,
         param_queue: ParamChangeQueue::new(),
+        missed_midi: MidiBuffer::with_capacity(MISSED_MIDI),
     };
 
     Ok(Vst3HostedInstance {
@@ -207,7 +208,7 @@ pub(crate) fn instantiate(
 
 pub(crate) struct Vst3HostedInstance {
     descriptor: PluginDescriptor,
-    plugin: Arc<Mutex<Vst3Plugin>>,
+    plugin: Arc<BlockLock<Vst3Plugin>>,
     processor: Option<Box<dyn AudioProcessor>>,
     editor_window: Option<NativeEditorWindow>,
     sample_rate: f64,
@@ -295,7 +296,7 @@ impl PluginInstance for Vst3HostedInstance {
     }
 
     fn save_state(&self) -> Result<Vec<u8>, String> {
-        match self.plugin.lock().save_state() {
+        match self.plugin.lock_between_blocks().save_state() {
             Err(err) if has_no_state(&err) => Ok(Vec::new()),
             result => result.map_err(|e| e.to_string()),
         }
@@ -311,7 +312,7 @@ impl PluginInstance for Vst3HostedInstance {
         const READ_ONLY: u32 = 1 << 1;
         const HIDDEN: u32 = 1 << 4;
         const PROGRAM_CHANGE: u32 = 1 << 15;
-        let plugin = self.plugin.lock();
+        let plugin = self.plugin.lock_between_blocks();
         let Ok(params) = plugin.get_parameters() else {
             return Vec::new();
         };
@@ -336,7 +337,7 @@ impl PluginInstance for Vst3HostedInstance {
     }
 
     fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
-        let mut plugin = self.plugin.lock();
+        let mut plugin = self.plugin.lock_between_blocks();
         let set = |plugin: &mut Vst3Plugin| {
             values.iter().try_for_each(|&(id, value)| {
                 plugin
@@ -375,7 +376,7 @@ impl Drop for Vst3HostedInstance {
 }
 
 struct Vst3AudioProcessor {
-    plugin: Arc<Mutex<Vst3Plugin>>,
+    plugin: Arc<BlockLock<Vst3Plugin>>,
     layout: AudioBusLayout,
     bus_buffers: BusAudioBuffers,
     has_midi_output: bool,
@@ -386,6 +387,8 @@ struct Vst3AudioProcessor {
     last_playing: Option<bool>,
     /// Automation values queued by `set_parameter`, applied at the next block start.
     param_queue: ParamChangeQueue,
+    /// MIDI of blocks skipped while the main thread used the plugin, delivered first in the next.
+    missed_midi: MidiBuffer,
 }
 
 impl Vst3AudioProcessor {
@@ -440,7 +443,11 @@ impl AudioProcessor for Vst3AudioProcessor {
             return;
         }
 
-        let Some(mut plugin) = self.plugin.try_lock() else {
+        let Some(mut plugin) = self.plugin.try_lock_for_block() else {
+            keep_midi(&mut self.missed_midi, midi);
+            if self.has_midi_output {
+                midi_out.mark_replaced();
+            }
             return;
         };
 
@@ -501,7 +508,7 @@ impl AudioProcessor for Vst3AudioProcessor {
         self.param_queue.clear();
 
         // MIDI events
-        for ev in midi {
+        for ev in self.missed_midi.as_slice().iter().chain(midi) {
             let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32) as i32;
             let vst_ev = match ev.kind {
                 MidiEventKind::NoteOn {
@@ -534,6 +541,7 @@ impl AudioProcessor for Vst3AudioProcessor {
             };
             let _ = plugin.send_midi_event_at(vst_ev, offset);
         }
+        self.missed_midi.clear();
 
         let res = plugin.process_bus_audio(&mut self.bus_buffers);
         drop(plugin);

@@ -529,7 +529,7 @@ pub struct ParamsSet {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderAnalyze {
-    /// Track id to hear alone (through its own devices, sends and the master).
+    /// Track id to hear alone (through its devices, sends, any track it plays into, and the master).
     /// Default: the full mix.
     pub track: Option<u64>,
     #[serde(default)]

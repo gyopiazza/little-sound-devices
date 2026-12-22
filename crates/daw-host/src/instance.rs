@@ -233,7 +233,7 @@ impl PluginInstance for AuHostedInstance {
     }
 
     fn save_state(&self) -> Result<Vec<u8>, String> {
-        let plugin = self.plugin.lock();
+        let plugin = self.plugin.lock_between_blocks();
         plugin.save_state().map_err(|e| e.to_string())
     }
 
@@ -243,12 +243,13 @@ impl PluginInstance for AuHostedInstance {
     }
 
     fn parameters(&self) -> Vec<PluginParamInfo> {
-        let plugin = self.plugin.lock();
+        let plugin = self.plugin.lock_between_blocks();
         crate::processor::au_parameters(plugin.as_ref())
     }
 
     fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
-        crate::processor::au_set_parameters(self.plugin.lock().as_mut(), values)
+        let mut plugin = self.plugin.lock_between_blocks();
+        crate::processor::au_set_parameters(plugin.as_mut(), values)
     }
 
     fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
