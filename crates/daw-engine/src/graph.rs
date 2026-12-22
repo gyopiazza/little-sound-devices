@@ -32,6 +32,7 @@ pub const MAX_AUTOMATION_LANES: usize = 64;
 /// Kept compact (≤32 bytes) so the lock-free `drop_tx` ring buffer stays cache-friendly.
 pub enum RetiredResource {
     SyncPayload(Box<SyncTracksPayload>),
+    TrackRouting(Box<daw_core::SetTrackRoutingPayload>),
     Clips(Vec<Clip>),
     Sends(Vec<SendLevel>),
     Automation(Vec<AutomationLane>),
@@ -1427,19 +1428,14 @@ impl AudioGraph {
                         t.state.routing.monitor = monitor;
                     }
                 }
-                EngineCommand::SetTrackRouting {
-                    track_id,
-                    routing,
-                    audio_in_slot,
-                    midi_in_port,
-                    midi_out_port,
-                } => {
-                    if let Some(t) = self.find_track_mut(track_id) {
-                        t.state.routing = routing;
-                        t.state.audio_in_slot = audio_in_slot;
-                        t.state.midi_in_port = midi_in_port;
-                        t.state.midi_out_port = midi_out_port;
+                EngineCommand::SetTrackRouting(payload) => {
+                    if let Some(t) = self.find_track_mut(payload.track_id) {
+                        t.state.routing = payload.routing;
+                        t.state.audio_in_slot = payload.audio_in_slot;
+                        t.state.midi_in_port = payload.midi_in_port;
+                        t.state.midi_out_port = payload.midi_out_port;
                     }
+                    let _ = self.drop_tx.push(RetiredResource::TrackRouting(payload));
                     self.rebuild_routing_plan();
                     self.idle_zero_meter_publishes = 0;
                 }
@@ -5737,5 +5733,14 @@ mod tests {
             assert!((out_l[i] - 0.75).abs() < 1e-6, "expected audio at frame {}", 23_900 + i);
             assert!((out_r[i] - (-0.5)).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn retired_resource_stays_compact() {
+        let size = std::mem::size_of::<RetiredResource>();
+        assert!(
+            size <= 40,
+            "RetiredResource grew to {size} bytes (budget <= 40 bytes); box large variants"
+        );
     }
 }

@@ -7599,13 +7599,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let audio_in_slot = eng.resolve_audio_in_slot(&routing.audio_in);
                 let midi_in_port = eng.resolve_midi_in_port(&routing.midi_in);
                 let midi_out_port = eng.resolve_midi_out_port(&routing.midi_out);
-                eng.send(EngineCommand::SetTrackRouting {
-                    track_id,
-                    routing: daw_core::RtTrackRouting::from(&routing),
-                    audio_in_slot,
-                    midi_in_port,
-                    midi_out_port,
-                });
+                eng.send(EngineCommand::SetTrackRouting(Box::new(
+                    daw_core::SetTrackRoutingPayload {
+                        track_id,
+                        routing: daw_core::RtTrackRouting::from(&routing),
+                        audio_in_slot,
+                        midi_in_port,
+                        midi_out_port,
+                    },
+                )));
             }
             let focus = FocusTarget::Track { track_id };
             self.record_undo(

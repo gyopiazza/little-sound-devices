@@ -625,13 +625,15 @@ impl AudioEngine {
                     Ok(slot_idx) if !was_open => {
                         let midi_in_port = self.resolve_midi_in_port(&track.routing.midi_in);
                         let midi_out_port = self.resolve_midi_out_port(&track.routing.midi_out);
-                        self.send(EngineCommand::SetTrackRouting {
-                            track_id: track.id,
-                            routing: RtTrackRouting::from(&track.routing),
-                            audio_in_slot: Some(slot_idx),
-                            midi_in_port,
-                            midi_out_port,
-                        });
+                        self.send(EngineCommand::SetTrackRouting(Box::new(
+                            daw_core::SetTrackRoutingPayload {
+                                track_id: track.id,
+                                routing: RtTrackRouting::from(&track.routing),
+                                audio_in_slot: Some(slot_idx),
+                                midi_in_port,
+                                midi_out_port,
+                            },
+                        )));
                     }
                     Ok(_) => {}
                     Err(err) => {

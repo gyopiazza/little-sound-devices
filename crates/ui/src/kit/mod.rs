@@ -137,3 +137,37 @@ impl Tokens {
         switch::switch(checked, on_toggle).tokens(*self)
     }
 }
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+
+    fn assert_copy<T: Copy>() {}
+
+    #[test]
+    fn kit_tokens_styles_and_painters_are_copy() {
+        assert_copy::<Tokens>();
+        assert_copy::<Palette>();
+        assert_copy::<Space>();
+        assert_copy::<Radii>();
+        assert_copy::<Typography>();
+        assert_copy::<KnobMetrics>();
+        assert_copy::<ButtonMetrics>();
+        assert_copy::<FaderMetrics>();
+        assert_copy::<SwitchMetrics>();
+        assert_copy::<Skin>();
+        assert_copy::<panel::Style>();
+        assert_copy::<button::Style>();
+        assert_copy::<knob::Style>();
+        assert_copy::<fader::Style>();
+        assert_copy::<switch::Style>();
+        assert_copy::<ButtonPaintState>();
+        assert_copy::<KnobPaintState>();
+        assert_copy::<FaderPaintState>();
+        assert_copy::<SwitchPaintState>();
+        assert_copy::<ButtonPainterFn>();
+        assert_copy::<KnobPainterFn>();
+        assert_copy::<FaderPainterFn>();
+        assert_copy::<SwitchPainterFn>();
+    }
+}

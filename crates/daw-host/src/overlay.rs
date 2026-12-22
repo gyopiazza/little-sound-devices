@@ -2457,4 +2457,34 @@ mod tests {
         assert_eq!(ph.glide_duration_secs, 0.0);
         assert!((ph.target_beat - ph.current_beat).abs() < 1e-9);
     }
+
+    #[test]
+    fn overlay_layout_copy_from_reuses_capacity() {
+        let mut dst = OverlayLayout {
+            meter_slots: Vec::with_capacity(16),
+            ..OverlayLayout::default()
+        };
+        let ptr = dst.meter_slots.as_ptr();
+
+        let src = OverlayLayout {
+            meter_slots: vec![MeterSlot {
+                id: TrackId(1),
+                kind: MeterSlotKind::Track,
+                bounds: OverlayRect {
+                    x: 10.0,
+                    y: 20.0,
+                    w: 12.0,
+                    h: 80.0,
+                },
+                clipped_to_scroll: true,
+            }],
+            occluded: true,
+            ..OverlayLayout::default()
+        };
+        dst.copy_from(&src);
+
+        assert_eq!(dst.meter_slots.as_ptr(), ptr);
+        assert_eq!(dst.meter_slots.len(), 1);
+        assert!(dst.occluded);
+    }
 }

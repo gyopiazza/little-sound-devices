@@ -194,6 +194,16 @@ pub struct RecordedMidiEvent {
     pub event: MidiEventKind,
 }
 
+/// Boxed payload for [`EngineCommand::SetTrackRouting`] so `EngineCommand` stays compact (≤40 bytes).
+#[derive(Debug, Clone, Copy)]
+pub struct SetTrackRoutingPayload {
+    pub track_id: TrackId,
+    pub routing: RtTrackRouting,
+    pub audio_in_slot: Option<usize>,
+    pub midi_in_port: Option<usize>,
+    pub midi_out_port: Option<usize>,
+}
+
 /// Commands sent lock-free over `rtrb` from UI thread -> Audio thread.
 pub enum EngineCommand {
     Play,
@@ -242,13 +252,7 @@ pub enum EngineCommand {
         track_id: TrackId,
         monitor: MonitorMode,
     },
-    SetTrackRouting {
-        track_id: TrackId,
-        routing: RtTrackRouting,
-        audio_in_slot: Option<usize>,
-        midi_in_port: Option<usize>,
-        midi_out_port: Option<usize>,
-    },
+    SetTrackRouting(Box<SetTrackRoutingPayload>),
     /// Hot-attach or detach a hardware audio input stream slot without restarting output.
     SetAudioInputSlot {
         slot: usize,
@@ -333,4 +337,56 @@ pub struct TransportSnapshot {
     pub sample_position: u64,
     pub sample_rate: u32,
     pub bpm: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_copy<T: Copy>() {}
+
+    #[test]
+    fn rt_mirror_types_are_copy() {
+        assert_copy::<RtTrackRouting>();
+        assert_copy::<RtAudioInputSource>();
+        assert_copy::<RtMidiInputSource>();
+        assert_copy::<RtMidiOutputDest>();
+        assert_copy::<MeterLevel>();
+        assert_copy::<RecordedAudioChunk>();
+        assert_copy::<RecordedMidiEvent>();
+        assert_copy::<TransportSnapshot>();
+    }
+
+    #[test]
+    fn engine_command_stays_compact() {
+        let size = std::mem::size_of::<EngineCommand>();
+        assert!(
+            size <= 48,
+            "EngineCommand grew to {size} bytes (budget <= 48 bytes, fits in one 64B cache line); box rare large variants"
+        );
+    }
+
+    #[test]
+    fn meter_snapshot_clone_from_reuses_capacity() {
+        let mut dst = MeterSnapshot {
+            track_meters: Vec::with_capacity(16),
+            return_meters: Vec::with_capacity(8),
+            master_meter: MeterLevel::default(),
+        };
+        let track_ptr = dst.track_meters.as_ptr();
+        let ret_ptr = dst.return_meters.as_ptr();
+
+        let src = MeterSnapshot {
+            track_meters: vec![(TrackId(1), MeterLevel { left: 0.5, right: 0.25 })],
+            return_meters: vec![(TrackId(2), MeterLevel { left: 0.1, right: 0.2 })],
+            master_meter: MeterLevel { left: 0.8, right: 0.7 },
+        };
+        dst.clone_from(&src);
+
+        assert_eq!(dst.track_meters.as_ptr(), track_ptr);
+        assert_eq!(dst.return_meters.as_ptr(), ret_ptr);
+        assert_eq!(dst.track_meters.len(), 1);
+        assert_eq!(dst.return_meters.len(), 1);
+        assert!((dst.master_meter.left - 0.8).abs() < 1e-6);
+    }
 }

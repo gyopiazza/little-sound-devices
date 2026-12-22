@@ -27,6 +27,14 @@ use crate::ui::widgets::{
     volume_v_fader,
 };
 
+const MIXER_STRIP_OUTER_W: f32 = 82.0;
+const MIXER_STRIP_BORDER_W: f32 = 1.0;
+const MIXER_BOTTOM_ROW_PX: f32 = 4.0;
+const MIXER_BOTTOM_ROW_GAP: f32 = 3.0;
+const MIXER_MUTE_PILL_W: f32 = 24.0;
+const MIXER_SOLO_PILL_W: f32 = 20.0;
+const MIXER_ARM_PILL_W: f32 = 20.0;
+
 pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
@@ -688,20 +696,20 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
             div()
                 .flex_none()
                 .h(px(24.0))
-                .px(px(4.0))
+                .px(px(MIXER_BOTTOM_ROW_PX))
                 .pb(px(3.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(3.0))
+                .gap(px(MIXER_BOTTOM_ROW_GAP))
                 .when(!is_master, |el| {
                     let mute_label = activator_label.unwrap_or_else(|| "M".to_string());
                     el.child(
                         TogglePill::new(("mixer-mute", track_id.0), mute_label, !track.muted)
                             .active_bg(p.mute_active)
                             .inactive_bg(p.mute_off)
-                            .width(24.0)
+                            .width(MIXER_MUTE_PILL_W)
                             .height(17.0)
                             .on_click(cx.listener(move |this, _, _w, cx| {
                                 cx.stop_propagation();
@@ -712,7 +720,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                         TogglePill::new(("mixer-solo", track_id.0), "S", track.soloed)
                             .active_bg(p.solo_active)
                             .inactive_bg(p.mute_off)
-                            .width(20.0)
+                            .width(MIXER_SOLO_PILL_W)
                             .height(17.0)
                             .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                                 cx.stop_propagation();
@@ -724,7 +732,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                             TogglePill::new(("mixer-arm", track_id.0), "●", track.armed)
                                 .active_bg(p.meter_red)
                                 .inactive_bg(p.mute_off)
-                                .width(20.0)
+                                .width(MIXER_ARM_PILL_W)
                                 .height(17.0)
                                 .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                                     cx.stop_propagation();
@@ -1971,4 +1979,23 @@ pub fn render_routing_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
                 .children(items),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn mixer_bottom_control_row_fits_within_strip_inner_width() {
+        let inner_w = MIXER_STRIP_OUTER_W - 2.0 * MIXER_STRIP_BORDER_W;
+        let row_w = 2.0 * MIXER_BOTTOM_ROW_PX
+            + MIXER_MUTE_PILL_W
+            + MIXER_SOLO_PILL_W
+            + MIXER_ARM_PILL_W
+            + 2.0 * MIXER_BOTTOM_ROW_GAP;
+        assert!(
+            row_w <= inner_w,
+            "Mixer bottom row ({row_w}px) overflows strip inner width ({inner_w}px)"
+        );
+    }
 }
