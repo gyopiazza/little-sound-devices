@@ -18,5 +18,10 @@ Desktop DAW (`crates/daw-{core,engine,host,ui}`, `apps/daw`).
 - **Zero-alloc paint/drag & 4K scaling**: reuse scratch buffers, never emit 1 GPUI `Quad` per pixel column across large viewports (use atlas-backed `RenderImage` tiles and call `window.drop_image` on eviction), anchor timeline previews to clip-local coordinates.
 - **Out-of-process plugin scan**: keep `--scan-plugins` / `--scan-single` out-of-process; re-assert `install_ctrl_c_handler` after plugin ops.
 
+## UI Components (`crates/daw-ui`)
+- **Reuse before building**: check `crates/daw-ui` (`TogglePill`, `HorizontalSlider`, `EditableReadout`, `SettingRow`, `ModalBackdrop`, …), `apps/daw/src/ui/widgets.rs`, then `gpui-kit` before writing a new control, so the same control looks and behaves the same everywhere.
+- **Extend, don't fork**: if a component almost fits, add a builder option to it instead of a local copy. Move a control to `crates/daw-ui` once a second view needs it, keeping it free of app state.
+- **Shared styling**: take colours from `StudioPalette` and value text from `format_db` / `format_pan`, not one-off hex values or formatters.
+
 ## Agent Control (`crates/daw-control`, `apps/daw/src/app/control`)
 AI agents control the open project over MCP (`daw --mcp`). Read [docs/mcp.md](docs/mcp.md) before changing tools, agent edits, or plugin undo, and update it when behaviour changes.
