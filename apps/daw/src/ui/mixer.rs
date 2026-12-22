@@ -27,8 +27,6 @@ use crate::ui::widgets::{
     volume_v_fader,
 };
 
-const MIXER_STRIP_OUTER_W: f32 = 82.0;
-const MIXER_STRIP_BORDER_W: f32 = 1.0;
 const MIXER_BOTTOM_ROW_PX: f32 = 4.0;
 const MIXER_BOTTOM_ROW_GAP: f32 = 3.0;
 const MIXER_MUTE_PILL_W: f32 = 24.0;
@@ -1984,6 +1982,9 @@ pub fn render_routing_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIXER_STRIP_OUTER_W: f32 = 82.0;
+    const MIXER_STRIP_BORDER_W: f32 = 1.0;
 
     #[::core::prelude::v1::test]
     fn mixer_bottom_control_row_fits_within_strip_inner_width() {
