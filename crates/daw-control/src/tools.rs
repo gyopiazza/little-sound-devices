@@ -1,0 +1,659 @@
+//! Everything an agent can do. Adding a tool means adding its arguments and one entry to the
+//! table at the end; the MCP listing, argument checking, and [`Command`] all follow from it.
+//!
+//! Doc comments on arguments are sent to the agent, so they are written for it and kept short.
+
+use std::borrow::Cow;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, generate::SchemaSettings, json_schema};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::wire::ToolError;
+
+// -----------------------------------------------------------------------------
+// Shared argument types
+// -----------------------------------------------------------------------------
+
+/// `[pitch, start, length, velocity?, probability?]`, the compact form notes travel in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Note {
+    pub pitch: u8,
+    pub start: f64,
+    pub length: f64,
+    pub velocity: u8,
+    pub probability: f32,
+}
+
+impl Note {
+    const DEFAULT_VELOCITY: f64 = 100.0;
+}
+
+impl<'de> Deserialize<'de> for Note {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let v = Vec::<f64>::deserialize(deserializer)?;
+        if !(3..=5).contains(&v.len()) {
+            return Err(D::Error::custom(
+                "a note is [pitch, start, length, velocity?, probability?]",
+            ));
+        }
+        let velocity = v.get(3).copied().unwrap_or(Self::DEFAULT_VELOCITY);
+        let probability = v.get(4).copied().unwrap_or(1.0);
+        if !(0.0..=127.0).contains(&v[0]) || !(1.0..=127.0).contains(&velocity) {
+            return Err(D::Error::custom("pitch must be 0-127 and velocity 1-127"));
+        }
+        if v[1] < 0.0 || v[2] <= 0.0 || !(0.0..=1.0).contains(&probability) {
+            return Err(D::Error::custom(
+                "start must be 0 or more, length above 0, probability 0-1",
+            ));
+        }
+        Ok(Self {
+            pitch: v[0].round() as u8,
+            start: v[1],
+            length: v[2],
+            velocity: velocity.round() as u8,
+            probability: probability as f32,
+        })
+    }
+}
+
+impl JsonSchema for Note {
+    fn schema_name() -> Cow<'static, str> {
+        "Note".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 5 })
+    }
+}
+
+/// `[beat, value, curve?]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub beat: f64,
+    pub value: f32,
+    pub curve: f32,
+}
+
+impl<'de> Deserialize<'de> for Point {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let v = Vec::<f64>::deserialize(deserializer)?;
+        if !(2..=3).contains(&v.len()) || v[0] < 0.0 {
+            return Err(D::Error::custom(
+                "a point is [beat, value, curve?] with beat 0 or more",
+            ));
+        }
+        Ok(Self {
+            beat: v[0],
+            value: v[1] as f32,
+            curve: v.get(2).map_or(0.0, |c| c.clamp(-1.0, 1.0) as f32),
+        })
+    }
+}
+
+impl JsonSchema for Point {
+    fn schema_name() -> Cow<'static, str> {
+        "Point".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 3 })
+    }
+}
+
+/// A plugin parameter by id or by name.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum ParamRef {
+    Id(u32),
+    Name(String),
+}
+
+impl JsonSchema for ParamRef {
+    fn schema_name() -> Cow<'static, str> {
+        "ParamRef".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": ["integer", "string"] })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Project
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectGet {
+    /// Track id: return its clips, devices, sends and automation instead of the overview.
+    pub track: Option<u64>,
+    /// Skip this many clips.
+    #[serde(default)]
+    pub offset: usize,
+    /// Include automation points.
+    #[serde(default)]
+    pub points: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackAction {
+    Add,
+    Duplicate,
+    Delete,
+    Rename,
+    Move,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NewTrackKind {
+    Midi,
+    Audio,
+    Return,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrackEdit {
+    pub action: TrackAction,
+    /// Track id (all actions except add).
+    pub track: Option<u64>,
+    /// For add.
+    pub kind: Option<NewTrackKind>,
+    /// For add and rename.
+    pub name: Option<String>,
+    /// New position for move, 0 = first.
+    pub index: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrackEdits {
+    pub edits: Vec<TrackEdit>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendChange {
+    /// Return track id.
+    pub to: u64,
+    /// -60 or less is off, 0 is the maximum.
+    pub db: f32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MixerChange {
+    pub track: u64,
+    /// 0 is unity, -60 or less is silent, about 3.5 is the maximum.
+    pub db: Option<f32>,
+    /// -1 left to 1 right.
+    pub pan: Option<f32>,
+    pub mute: Option<bool>,
+    pub solo: Option<bool>,
+    #[serde(default)]
+    pub sends: Vec<SendChange>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MixerSet {
+    pub changes: Vec<MixerChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Playback {
+    Play,
+    Stop,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Transport {
+    pub playback: Option<Playback>,
+    /// Move the playhead here (before playing).
+    pub beat: Option<f64>,
+    pub bpm: Option<f64>,
+    pub loop_on: Option<bool>,
+    pub loop_start: Option<f64>,
+    pub loop_end: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryAction {
+    List,
+    Undo,
+    Redo,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    pub action: HistoryAction,
+}
+
+// -----------------------------------------------------------------------------
+// Clips
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClipGet {
+    pub clip: u64,
+    /// Only notes starting at or after this beat in the clip.
+    pub from: Option<f64>,
+    /// Only notes starting before this beat in the clip.
+    pub to: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipAction {
+    /// Create an empty MIDI clip.
+    Add,
+    Delete,
+    Duplicate,
+    Split,
+    /// Change any of name, track, start, length, db, transpose.
+    Set,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClipEdit {
+    pub action: ClipAction,
+    /// Clip id (all actions except add).
+    pub clip: Option<u64>,
+    /// Track id for add, or to put the clip or its duplicate on.
+    pub track: Option<u64>,
+    pub name: Option<String>,
+    /// Position in the project; for split, where to cut. A duplicate defaults to right after.
+    pub start: Option<f64>,
+    /// Longer than the content repeats it.
+    pub length: Option<f64>,
+    /// Audio clip gain, up to 24.
+    pub db: Option<f32>,
+    /// Audio clip pitch in semitones, -48 to 48.
+    pub transpose: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClipEdits {
+    pub edits: Vec<ClipEdit>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AudioImport {
+    /// Absolute path of an audio file on the user's computer.
+    pub path: String,
+    /// Audio track id.
+    pub track: u64,
+    pub start: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotesWrite {
+    pub clip: u64,
+    /// Each [pitch, start, length, velocity=100, probability=1]; start is in beats from the
+    /// start of the clip, pitch 60 is middle C.
+    pub notes: Vec<Note>,
+    /// First remove the notes starting between from and to.
+    #[serde(default)]
+    pub replace: bool,
+    /// Default: start of the clip.
+    pub from: Option<f64>,
+    /// Default: end of the clip.
+    pub to: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotesTransform {
+    pub clip: u64,
+    /// Only notes starting at or after this beat in the clip.
+    pub from: Option<f64>,
+    /// Only notes starting before this beat in the clip.
+    pub to: Option<f64>,
+    /// Only these pitches.
+    #[serde(default)]
+    pub pitches: Vec<u8>,
+    /// Move start to this grid in beats, e.g. 0.25 for sixteenths.
+    pub quantize: Option<f64>,
+    /// Semitones.
+    pub transpose: Option<i32>,
+    /// Beats.
+    pub shift: Option<f64>,
+    /// Multiply lengths.
+    pub length_scale: Option<f64>,
+    /// Multiply velocities.
+    pub velocity_scale: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationOf {
+    Volume,
+    Pan,
+    Mute,
+    Send,
+    Param,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationWrite {
+    pub track: u64,
+    pub target: AutomationOf,
+    /// Return track id, for send.
+    pub to_track: Option<u64>,
+    /// Device id, for param.
+    pub device: Option<u64>,
+    /// Parameter id or name, for param.
+    pub param: Option<ParamRef>,
+    /// Each [beat, value, curve=0]. Values: volume and send in dB, pan -1 to 1, mute 0 or 1,
+    /// param 0 to 1. Curve -1 to 1 bends the line to the next point.
+    pub points: Vec<Point>,
+    /// Replace existing points from here (default: first new point).
+    pub from: Option<f64>,
+    /// Replace existing points up to here (default: last new point).
+    pub to: Option<f64>,
+    /// Remove all automation of this target first.
+    #[serde(default)]
+    pub clear: bool,
+}
+
+// -----------------------------------------------------------------------------
+// Plugins
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginType {
+    Instrument,
+    Effect,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginFind {
+    /// Words from the plugin or vendor name.
+    #[serde(default)]
+    pub query: String,
+    pub kind: Option<PluginType>,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceAction {
+    Add,
+    Remove,
+    Bypass,
+    Enable,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceEdit {
+    pub action: DeviceAction,
+    /// Device id (all actions except add).
+    pub device: Option<u64>,
+    /// Track id, for add.
+    pub track: Option<u64>,
+    /// Plugin id from plugin_find, for add.
+    pub plugin: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceEdits {
+    pub edits: Vec<DeviceEdit>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParamsInspect {
+    pub device: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParamsFind {
+    pub device: u64,
+    /// Words from the parameter or group name; empty matches all.
+    #[serde(default)]
+    pub query: String,
+    /// Exact group name from params_inspect.
+    pub group: Option<String>,
+    /// Only parameters that are not at their default.
+    #[serde(default)]
+    pub changed: bool,
+    /// Default 20, at most 50.
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParamValue {
+    /// Parameter id or exact name.
+    pub param: ParamRef,
+    /// 0 to 1 across the parameter's range.
+    pub value: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParamsSet {
+    pub device: u64,
+    pub changes: Vec<ParamValue>,
+}
+
+// -----------------------------------------------------------------------------
+// Listening
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenderAnalyze {
+    /// Track id to hear alone (through its own devices, sends and the master).
+    /// Default: the full mix.
+    pub track: Option<u64>,
+    #[serde(default)]
+    pub from: f64,
+    /// Default: end of the project, at most 30 seconds. The limit is 120 seconds.
+    pub to: Option<f64>,
+}
+
+// -----------------------------------------------------------------------------
+// The table
+// -----------------------------------------------------------------------------
+
+/// How one tool is presented to the agent.
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub read_only: bool,
+    pub schema: fn() -> Map<String, Value>,
+}
+
+macro_rules! tools {
+    ($($variant:ident($args:ty) = $name:literal, $access:ident, $description:literal;)+) => {
+        /// A checked call from an agent.
+        #[derive(Debug)]
+        pub enum Command {
+            $($variant($args),)+
+        }
+
+        impl Command {
+            pub fn parse(tool: &str, arguments: Value) -> Result<Self, ToolError> {
+                match tool {
+                    $($name => serde_json::from_value(arguments)
+                        .map(Self::$variant)
+                        .map_err(|e| format!("Invalid arguments: {e}").into()),)+
+                    _ => Err(format!("There is no tool named '{tool}'.").into()),
+                }
+            }
+
+            pub fn is_read_only(&self) -> bool {
+                match self {
+                    $(Self::$variant(_) => tools!(@ $access),)+
+                }
+            }
+        }
+
+        pub const TOOLS: &[ToolSpec] = &[
+            $(ToolSpec {
+                name: $name,
+                description: $description,
+                read_only: tools!(@ $access),
+                schema: compact_schema::<$args>,
+            },)+
+        ];
+    };
+    (@ reads) => { true };
+    (@ edits) => { false };
+}
+
+tools! {
+    ProjectGet(ProjectGet) = "project_get", reads,
+        "Overview of the project: tempo, loop, one line per track. With track: details of that track.";
+    TrackEdit(TrackEdits) = "track_edit", edits,
+        "Add, duplicate, delete, rename or move tracks. Returns new ids.";
+    MixerSet(MixerSet) = "mixer_set", edits,
+        "Set volume, pan, mute, solo and send levels. Omitted fields stay unchanged.";
+    Transport(Transport) = "transport", edits,
+        "Play, stop, move the playhead, or change tempo and loop. Returns the resulting state.";
+    History(History) = "history", edits,
+        "List, undo or redo project steps. The list also contains the user's own edits, so check it before undoing.";
+    ClipGet(ClipGet) = "clip_get", reads,
+        "A clip's properties and, for MIDI, its notes as [pitch, start, length, velocity, probability].";
+    ClipEdit(ClipEdits) = "clip_edit", edits,
+        "Add, delete, duplicate, split or change clips. Returns new ids.";
+    AudioImport(AudioImport) = "audio_import", edits,
+        "Place an audio file on an audio track as a new clip.";
+    NotesWrite(NotesWrite) = "notes_write", edits,
+        "Add notes to a MIDI clip, or replace a range. To delete notes, replace with an empty list.";
+    NotesTransform(NotesTransform) = "notes_transform", edits,
+        "Change existing notes of a MIDI clip: quantize, transpose, shift, scale length or velocity.";
+    AutomationWrite(AutomationWrite) = "automation_write", edits,
+        "Draw automation for a mixer control or plugin parameter, replacing points in the written range.";
+    PluginFind(PluginFind) = "plugin_find", reads,
+        "Search installed plugins. Returns ids for device_edit.";
+    DeviceEdit(DeviceEdits) = "device_edit", edits,
+        "Add, remove, bypass or enable plugins on tracks. New devices go last in the chain. Returns new ids.";
+    ParamsInspect(ParamsInspect) = "params_inspect", reads,
+        "What a plugin offers: all parameters if there are few, otherwise their groups to search with params_find.";
+    ParamsFind(ParamsFind) = "params_find", reads,
+        "Search a plugin's parameters, best match first. Values are 0-1; text is what the plugin displays.";
+    ParamsSet(ParamsSet) = "params_set", edits,
+        "Set plugin parameters. Returns the new values as the plugin displays them.";
+    RenderAnalyze(RenderAnalyze) = "render_analyze", reads,
+        "Render part of the project in the background and measure loudness, peaks, stereo width and spectrum.";
+}
+
+/// JSON schema without the parts that cost tokens and tell an agent nothing.
+fn compact_schema<T: JsonSchema>() -> Map<String, Value> {
+    let settings = SchemaSettings::draft2020_12().with(|s| {
+        s.meta_schema = None;
+        s.inline_subschemas = true;
+    });
+    let mut schema = settings
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value();
+    prune(&mut schema);
+    match schema {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+fn prune(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|key, v| {
+                !(matches!(key.as_str(), "title" | "format") && v.is_string())
+                    && !(key == "default" && (v.is_null() || *v == false || *v == 0 || *v == ""))
+            });
+            // Optional fields are simply left out; no need to also offer null.
+            if let Some(Value::Array(types)) = map.get_mut("type") {
+                types.retain(|t| t != "null");
+                if let [only] = types.as_slice() {
+                    map["type"] = only.clone();
+                }
+            }
+            if let Some(Value::Array(choices)) = map.get_mut("enum") {
+                choices.retain(|c| !c.is_null());
+            }
+            if let Some(Value::Array(options)) = map.get_mut("anyOf") {
+                options.retain(|o| o["type"] != "null");
+                if let [Value::Object(only)] = options.as_slice() {
+                    let only = only.clone();
+                    map.remove("anyOf");
+                    map.extend(only);
+                }
+            }
+            map.values_mut().for_each(prune);
+        }
+        Value::Array(items) => items.iter_mut().for_each(prune),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn listing_all_tools_stays_affordable() {
+        let listing: String = TOOLS
+            .iter()
+            .map(|t| {
+                let schema = Value::Object((t.schema)()).to_string();
+                assert!(
+                    !schema.contains("null") && !schema.contains("$ref"),
+                    "{schema}"
+                );
+                format!("{}{}{schema}", t.name, t.description)
+            })
+            .collect();
+        // Every agent session pays for this text; about four characters make a token.
+        assert!(
+            listing.len() < 14_000,
+            "tool listing is {} chars",
+            listing.len()
+        );
+    }
+
+    #[test]
+    fn arguments_are_checked_with_helpful_errors() {
+        let ok = Command::parse(
+            "notes_write",
+            json!({"clip": 4, "notes": [[60, 0, 1], [64.0, 1, 0.5, 90]]}),
+        );
+        let Ok(Command::NotesWrite(args)) = ok else {
+            panic!("{ok:?}")
+        };
+        assert_eq!((args.notes[0].velocity, args.notes[1].velocity), (100, 90));
+
+        let error = |tool, args| Command::parse(tool, args).unwrap_err().0;
+        assert!(error("notes_write", json!({"clip": 4, "notes": [[200, 0, 1]]})).contains("0-127"));
+        assert!(
+            error("mixer_set", json!({"changes": [{"track": 2, "volume": 1}]})).contains("`db`")
+        );
+        assert!(error("save", json!({})).contains("no tool named"));
+    }
+}

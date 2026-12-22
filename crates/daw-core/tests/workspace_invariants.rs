@@ -269,8 +269,18 @@ fn strict_crate_dependency_boundaries() {
         );
     }
 
-    // 4. UI stack separation: DAW crates never depend on iced / nice-plug / crates/ui.
+    // 4. crates/daw-control is the agent protocol: it knows the domain model, never the app.
+    for dep in deps_of("crates/daw-control") {
+        assert!(
+            !dep.starts_with("daw-") || dep == "daw-core",
+            "crates/daw-control must not depend on `{dep}`"
+        );
+        assert!(dep != "gpui-kit", "crates/daw-control must stay UI-free");
+    }
+
+    // 5. UI stack separation: DAW crates never depend on iced / nice-plug / crates/ui.
     for daw_member in [
+        "crates/daw-control",
         "crates/daw-core",
         "crates/daw-engine",
         "crates/daw-host",

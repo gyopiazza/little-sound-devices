@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ui",
+    "crates/daw-control",
     "crates/daw-core",
     "crates/daw-host",
     "crates/daw-engine",
@@ -122,6 +123,7 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
 raw-window-handle = "0.6"
 
 ui = { path = "crates/ui" }
+daw-control = { path = "crates/daw-control" }
 daw-core = { path = "crates/daw-core" }
 daw-host = { path = "crates/daw-host" }
 daw-engine = { path = "crates/daw-engine" }
@@ -140,6 +142,9 @@ base64 = "0.23"
 dirs = "6"
 libc = "0.2"
 async-channel = "2"
+rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io"] }
+schemars = "1"
+tokio = { version = "1", features = ["rt", "macros"] }
 
 [profile.dev]
 opt-level = 1
