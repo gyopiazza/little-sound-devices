@@ -5,15 +5,16 @@ use daw_core::{DeviceSlot, PluginHost, TrackColor, TrackId};
 use daw_ui::{FormatBadge, TogglePill, track_rgb};
 use gpui_kit::{
     component::{
-        Sizable as _,
+        Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{ContextMenuExt as _, PopupMenuItem},
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
 };
 
-use crate::app::{BrowserItem, DawApp};
+use crate::app::{BrowserItem, DawApp, DeviceStatus};
 use crate::ui::widgets::{PALETTE, append_track_plugin_submenus};
 
 pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
@@ -44,7 +45,7 @@ pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
     let is_empty = devices.is_empty();
     let mut device_cards = Vec::with_capacity(devices.len());
     for slot in devices {
-        device_cards.push(render_device_card(selected_id, slot, cx));
+        device_cards.push(render_device_card(selected_id, app.device_status(slot.id), slot, cx));
     }
 
     div()
@@ -174,6 +175,7 @@ pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
 
 fn render_device_card<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
+    status: DeviceStatus,
     slot: DeviceSlot,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -263,7 +265,7 @@ fn render_device_card<H: PluginHost + Send + Sync + 'static>(
                         .truncate()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if bypassed {
+                        .text_color(if bypassed || status != DeviceStatus::Ready {
                             rgb(p.text_muted)
                         } else {
                             rgb(p.text_primary)
@@ -280,17 +282,30 @@ fn render_device_card<H: PluginHost + Send + Sync + 'static>(
                     )
                 }),
         )
-        // Footer: Open UI button
-        .child(
-            div().px(px(8.0)).pb(px(6.0)).child(
-                Button::new(("dev-open-ui", device_id.0))
-                    .secondary()
-                    .xsmall()
-                    .w_full()
-                    .label("Open UI")
-                    .on_click(cx.listener(move |this, _, _w, cx| {
-                        this.open_device_editor(track_id, device_id, cx);
-                    })),
+        // Footer: Open UI button, or why there is none
+        .child(div().px(px(8.0)).pb(px(6.0)).map(|el| match status {
+            DeviceStatus::Failed(reason) => el.child(
+                div()
+                    .id(("dev-failed", device_id.0))
+                    .truncate()
+                    .text_size(px(9.5))
+                    .text_color(rgb(p.meter_red))
+                    .child("Failed to load")
+                    .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx)),
             ),
-        )
+            status => {
+                let is_loading = status == DeviceStatus::Loading;
+                el.child(
+                    Button::new(("dev-open-ui", device_id.0))
+                        .secondary()
+                        .xsmall()
+                        .w_full()
+                        .disabled(is_loading)
+                        .label(if is_loading { "Loading…" } else { "Open UI" })
+                        .on_click(cx.listener(move |this, _, _w, cx| {
+                            this.open_device_editor(track_id, device_id, cx);
+                        })),
+                )
+            }
+        }))
 }

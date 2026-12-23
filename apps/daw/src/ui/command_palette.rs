@@ -653,14 +653,13 @@ pub fn build_palette_model<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H
         });
         let prefer_instruments_first = track_kind == TrackKind::Midi && !has_instrument;
 
-        let mut sorted_plugins: Vec<&PluginDescriptor> = app.scanned_plugins.iter().collect();
+        let mut sorted_plugins: Vec<&PluginDescriptor> = app
+            .scanned_plugins
+            .iter()
+            .filter(|p| p.kind.fits(track_kind))
+            .collect();
         sorted_plugins.sort_by(|a, b| {
-            let rank = |k: PluginKind| match (prefer_instruments_first, k) {
-                (true, PluginKind::Instrument) => 0u8,
-                (true, PluginKind::Effect) => 1u8,
-                (false, PluginKind::Effect) => 0u8,
-                (false, PluginKind::Instrument) => 1u8,
-            };
+            let rank = |k: PluginKind| (k == PluginKind::Instrument) != prefer_instruments_first;
             rank(a.kind)
                 .cmp(&rank(b.kind))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
@@ -673,6 +672,7 @@ pub fn build_palette_model<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H
             let kind_str = match desc.kind {
                 PluginKind::Instrument => "Instrument",
                 PluginKind::Effect => "Effect",
+                PluginKind::NoteEffect => "MIDI Effect",
             };
             let label = if desc.vendor.is_empty() {
                 format!("{} ({fmt})", desc.name)
@@ -681,7 +681,7 @@ pub fn build_palette_model<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H
             };
             let extra_kind_kw = match desc.kind {
                 PluginKind::Instrument => "synth",
-                PluginKind::Effect => "fx",
+                PluginKind::Effect | PluginKind::NoteEffect => "fx",
             };
             pg.push(
                 CommandItem::new().label(label).keywords([

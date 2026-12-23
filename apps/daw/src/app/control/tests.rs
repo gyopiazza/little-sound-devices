@@ -5,7 +5,11 @@ use gpui_kit::{Entity, TestAppContext};
 
 use super::*;
 use crate::app::{DragState, TimeSelection};
-use crate::app::test_support::{LEVEL, PARAM_COUNT, TestPluginHost, synth_descriptor};
+use crate::app::DeviceStatus;
+use crate::app::test_support::{
+    LEVEL, PARAM_COUNT, TestPluginHost, finish_device_loads, synth_descriptor,
+    unlabelled_synth_descriptor,
+};
 use crate::app::tests::open_test_daw;
 
 type TestApp = Entity<DawApp<TestPluginHost>>;
@@ -799,4 +803,78 @@ fn calls_wait_until_the_user_lets_go(cx: &mut TestAppContext) {
         a.control_server = None;
     });
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui_kit::test]
+fn plugins_that_need_midi_only_go_on_midi_tracks(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let add = json!({ "edits": [{ "action": "add", "kind": "audio", "name": "Vocals" }] });
+    let audio = ok(&app, "track_edit", add, cx)["new"][0]["id"].as_u64().unwrap();
+    let steps = undo_steps(&app, cx);
+    for kind in [PluginKind::Instrument, PluginKind::NoteEffect] {
+        app.update(cx, |a, _| {
+            let mut plugin = synth_descriptor();
+            plugin.kind = kind;
+            a.scanned_plugins = Arc::from([plugin]);
+        });
+        let edit = json!({ "action": "add", "track": audio, "plugin": "test:synth" });
+        let refused = err(&app, "device_edit", json!({ "edits": [edit] }), cx);
+        assert!(refused.contains("'Vocals' is not a MIDI track"), "{refused}");
+
+        app.update(cx, |a, cx| {
+            let plugin = a.scanned_plugins[0].clone();
+            a.insert_plugin(TrackId(audio), plugin, cx);
+            assert!(a.project.track(TrackId(audio)).unwrap().devices.is_empty());
+            assert!(a.status_message.as_ref().unwrap().contains("needs a MIDI track"));
+        });
+    }
+    assert_eq!(undo_steps(&app, cx), steps);
+}
+
+#[gpui_kit::test]
+fn plugins_that_turn_out_to_need_midi_are_refused(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let add = json!({ "edits": [{ "action": "add", "kind": "audio", "name": "Vocals" }] });
+    let audio = ok(&app, "track_edit", add, cx)["new"][0]["id"].as_u64().unwrap();
+    let steps = undo_steps(&app, cx);
+    app.update(cx, |a, _| a.scanned_plugins = Arc::from([unlabelled_synth_descriptor()]));
+    let edit = json!({ "action": "add", "track": audio, "plugin": "test:unlabelled-synth" });
+    let refused = err(&app, "device_edit", json!({ "edits": [edit] }), cx);
+    assert!(refused.contains("'Vocals' is not a MIDI track"), "{refused}");
+    assert_eq!(undo_steps(&app, cx), steps);
+    app.read_with(cx, |a, _| {
+        assert!(a.project.track(TrackId(audio)).unwrap().devices.is_empty());
+        assert_eq!(a.scanned_plugins[0].kind, PluginKind::Instrument);
+    });
+
+    // The user can, and the copy of a track is as good as the original.
+    app.update(cx, |a, cx| {
+        a.insert_plugin(TrackId(audio), unlabelled_synth_descriptor(), cx);
+    });
+    let edits = json!({ "edits": [{ "action": "duplicate", "track": audio, "name": "Copy" }] });
+    let copy = ok(&app, "track_edit", edits, cx)["new"][0]["id"].as_u64().unwrap();
+    app.read_with(cx, |a, _| {
+        let device = &a.project.track(TrackId(copy)).unwrap().devices[0];
+        assert_eq!(device.descriptor.kind, PluginKind::Instrument);
+    });
+}
+
+#[gpui_kit::test]
+fn copies_of_plugins_not_found_yet_wait_for_the_scan(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let midi = track_id(&app, 0, cx);
+    app.update(cx, |a, cx| {
+        a.scanning_plugins = true;
+        a.scanned_plugins = Arc::from([]);
+        let mut plugin = synth_descriptor();
+        plugin.id = "test:not-found-yet".into();
+        a.insert_plugin(TrackId(midi), plugin, cx);
+    });
+    let edits = json!({ "edits": [{ "action": "duplicate", "track": midi, "name": "Copy" }] });
+    let copy = ok(&app, "track_edit", edits, cx)["new"][0]["id"].as_u64().unwrap();
+    finish_device_loads(cx);
+    app.read_with(cx, |a, _| {
+        let device = a.project.track(TrackId(copy)).unwrap().devices[0].id;
+        assert_eq!(a.device_status(device), DeviceStatus::Loading);
+    });
 }

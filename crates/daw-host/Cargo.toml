@@ -24,6 +24,7 @@ libc.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 truce-rack = { workspace = true, features = ["au"] }
 block2.workspace = true
+dispatch2.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
@@ -34,4 +35,8 @@ objc2-quartz-core.workspace = true
 # Plugins expect the process's main thread, which the default harness does not provide.
 [[test]]
 name = "installed_plugins"
+harness = false
+
+[[test]]
+name = "editor_windows"
 harness = false

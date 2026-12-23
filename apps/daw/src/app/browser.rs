@@ -222,7 +222,9 @@ impl BrowserState {
         kind: Option<PluginKind>,
     ) -> impl Iterator<Item = BrowserRow> + 'a {
         let matches = move |p: &PluginDescriptor| {
-            kind.is_none_or(|kind| p.kind == kind)
+            // MIDI effects are listed with the other effects.
+            let is_instrument = p.kind == PluginKind::Instrument;
+            kind.is_none_or(|kind| is_instrument == (kind == PluginKind::Instrument))
                 && (self.query.is_empty()
                     || self
                         .query
@@ -490,9 +492,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let selected = self.project.selected_track;
         let kind = self.project.track(selected).map(|t| t.kind);
         let fits = match &item {
-            BrowserItem::Plugin(desc) => {
-                desc.kind == PluginKind::Effect || kind == Some(TrackKind::Midi)
-            }
+            BrowserItem::Plugin(desc) => self.plugin_fits(desc, selected),
             BrowserItem::File(path) if is_midi_file(path) => kind == Some(TrackKind::Midi),
             BrowserItem::File(_) => kind == Some(TrackKind::Audio),
         };
@@ -506,8 +506,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
     }
 
-    /// Add `item` to `track_id`, or to a new track if there is none or it is a bus, which only
-    /// takes effects. Files are placed at `beat`.
+    /// Add `item` to `track_id`, or to a new track if there is none or it cannot use the item:
+    /// plugins that need MIDI only fit MIDI tracks, and buses take no files. Files are placed
+    /// at `beat`.
     pub fn add_browser_item(
         &mut self,
         item: &BrowserItem,
@@ -516,11 +517,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.stop_preview(cx);
-        let is_effect =
-            matches!(item, BrowserItem::Plugin(desc) if desc.kind == PluginKind::Effect);
-        let track_id = track_id.filter(|&id| {
-            let kind = self.project.track(id).map(|t| t.kind);
-            is_effect || !matches!(kind, Some(TrackKind::Return | TrackKind::Master))
+        let track_id = track_id.filter(|&id| match item {
+            BrowserItem::Plugin(desc) => self.plugin_fits(desc, id),
+            BrowserItem::File(_) => {
+                let kind = self.project.track(id).map(|t| t.kind);
+                !matches!(kind, Some(TrackKind::Return | TrackKind::Master))
+            }
         });
         match (item, track_id) {
             (BrowserItem::Plugin(desc), Some(track_id)) => {
@@ -778,7 +780,7 @@ mod tests {
 
     use super::{BrowserItem, BrowserRow, BrowserView, EntryKind, GROUP_ROWS};
     use crate::app::DawApp;
-    use crate::app::test_support::{TestPluginHost, synth_descriptor};
+    use crate::app::test_support::{TestPluginHost, finish_device_loads, synth_descriptor};
     use crate::app::tests::open_test_daw;
 
     type Daw = Entity<DawApp<TestPluginHost>>;
@@ -985,12 +987,17 @@ mod tests {
             assert_eq!(a.project.tracks.len(), tracks);
         });
 
-        // A plugin that does not load leaves nothing behind.
+        // A plugin that does not load says so, and one undo takes it away with its track.
         app.update(cx, |a, cx| {
             let broken = BrowserItem::Plugin(a.scanned_plugins[0].clone());
             a.add_browser_item(&broken, None, 0.0, cx);
+        });
+        finish_device_loads(cx);
+        app.update(cx, |a, cx| {
+            assert_eq!(a.project.tracks.len(), tracks + 1);
+            assert!(a.status_message.as_ref().unwrap().contains("failed to load"));
+            a.undo(cx);
             assert_eq!(a.project.tracks.len(), tracks);
-            assert!(a.status_message.as_ref().unwrap().contains("load failed"));
         });
 
         // Escape clears the search, then leaves the browser.

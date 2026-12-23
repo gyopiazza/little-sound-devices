@@ -194,6 +194,20 @@ impl DeviceChain {
         removed
     }
 
+    fn move_to(&mut self, device_id: DeviceId, index: usize) {
+        let devices = &mut self.slots[..self.len];
+        let is_wanted = |slot: &Option<DeviceNode>| slot.as_ref().is_some_and(|d| d.id == device_id);
+        let Some(from) = devices.iter().position(is_wanted) else {
+            return;
+        };
+        let to = index.min(devices.len() - 1);
+        if from < to {
+            devices[from..=to].rotate_left(1);
+        } else {
+            devices[to..=from].rotate_right(1);
+        }
+    }
+
     fn set_bypass(&mut self, device_id: DeviceId, bypassed: bool) -> bool {
         for node in self.slots[..self.len].iter_mut().flatten() {
             if node.id == device_id {
@@ -1556,6 +1570,15 @@ impl AudioGraph {
                                 .drop_tx
                                 .push(RetiredResource::Processor(removed.processor));
                         }
+                    }
+                }
+                EngineCommand::MoveDevice {
+                    track_id,
+                    device_id,
+                    index,
+                } => {
+                    if let Some(t) = self.find_track_mut(track_id) {
+                        t.devices.move_to(device_id, index);
                     }
                 }
                 EngineCommand::SetDeviceBypass {
@@ -3549,6 +3572,29 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1, "constant value is sent once");
         assert_eq!(f32::from_bits(last.load(Ordering::Relaxed)), 0.75);
+    }
+
+    #[test]
+    fn devices_move_within_their_chain() {
+        let mut chain = DeviceChain::new();
+        for id in 1..=4 {
+            chain.insert(DeviceNode {
+                id: DeviceId(id),
+                bypassed: false,
+                processor: Box::new(GainDevice { gain: 1.0 }),
+            });
+        }
+        let ids = |chain: &DeviceChain| -> Vec<u64> {
+            chain.slots.iter().flatten().map(|d| d.id.0).collect()
+        };
+        chain.move_to(DeviceId(4), 1);
+        assert_eq!(ids(&chain), [1, 4, 2, 3]);
+        chain.move_to(DeviceId(1), 2);
+        assert_eq!(ids(&chain), [4, 2, 1, 3]);
+        chain.move_to(DeviceId(4), 99);
+        assert_eq!(ids(&chain), [2, 1, 3, 4]);
+        chain.move_to(DeviceId(9), 0);
+        assert_eq!(ids(&chain), [2, 1, 3, 4]);
     }
 
     fn make_graph(

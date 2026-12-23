@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioProcessor;
 use crate::automation::AutomationValueKind;
+use crate::model::TrackKind;
 
 /// Supported third-party (and future native) plugin formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -31,11 +32,21 @@ impl PluginFormat {
     }
 }
 
-/// Whether a plugin is an instrument (synth/sampler) or audio effect.
+/// Whether a plugin is an instrument (synth/sampler), audio effect, or MIDI effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PluginKind {
     Instrument,
     Effect,
+    /// Turns notes into other notes, like an arpeggiator.
+    NoteEffect,
+}
+
+impl PluginKind {
+    /// Whether the plugin can do anything on a track of `track` kind: instruments and MIDI
+    /// effects need notes, which only MIDI tracks have.
+    pub const fn fits(self, track: TrackKind) -> bool {
+        matches!(self, Self::Effect) || matches!(track, TrackKind::Midi)
+    }
 }
 
 /// Metadata describing an installed plugin discovered by a `PluginHost`.
@@ -168,6 +179,12 @@ pub trait PluginHost {
     /// in the host catalog, and return its discovered descriptor(s).
     fn scan_single_plugin(&self, _path: &Path) -> Result<Vec<PluginDescriptor>, Self::Error> {
         Ok(Vec::new())
+    }
+
+    /// Whether [`Self::instantiate`] may run on a background thread for this plugin. Most
+    /// plugins crash sooner or later unless they are started on the main thread.
+    fn starts_in_background(&self, _descriptor: &PluginDescriptor) -> bool {
+        false
     }
 
     /// Instantiate a plugin from its descriptor, prepared for the given audio config.

@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    BrowserItem, DawApp, DragState, RenameLocation, RoutingMenuKind, RoutingMenuState,
+    BrowserItem, DawApp, DeviceStatus, DragState, RenameLocation, RoutingMenuKind, RoutingMenuState,
 };
 use crate::ui::widgets::{
     PALETTE, append_track_plugin_submenus, inline_rename_input, pan_h_slider, send_h_slider,
@@ -565,7 +565,7 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
         )
         // Device slots section (aligned across all tracks when any track has devices)
         .when(visible_device_rows > 0, |el| {
-            el.child(render_devices_section(track, visible_device_rows, cx))
+            el.child(render_devices_section(app, track, visible_device_rows, cx))
         })
         // Routing & I/O section (Audio From / MIDI From, Monitor, Audio To / MIDI To)
         .when(show_io, |el| el.child(render_io_section(app, track, cx)))
@@ -778,6 +778,7 @@ const MIXER_DEVICE_SECTION_PAD_Y: f32 = 6.0;
 /// Compact vertical list of Device slots on a Mixer strip with direct on/off
 /// bypass and Plugin Editor buttons (usable without selecting the track).
 fn render_devices_section<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
     track: &Track,
     visible_rows: usize,
     cx: &mut Context<DawApp<H>>,
@@ -791,7 +792,8 @@ fn render_devices_section<H: PluginHost + Send + Sync + 'static>(
 
     let mut rows = Vec::with_capacity(track.devices.len());
     for slot in &track.devices {
-        rows.push(render_mixer_device_slot(track_id, slot, cx));
+        let status = app.device_status(slot.id);
+        rows.push(render_mixer_device_slot(track_id, slot, status, cx));
     }
 
     div()
@@ -818,12 +820,14 @@ fn render_devices_section<H: PluginHost + Send + Sync + 'static>(
 fn render_mixer_device_slot<H: PluginHost + Send + Sync + 'static>(
     track_id: TrackId,
     slot: &DeviceSlot,
+    status: DeviceStatus,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
     let device_id = slot.id;
     let bypassed = slot.bypassed;
-    let has_editor = slot.format != PluginFormat::Native;
+    let is_ready = status == DeviceStatus::Ready;
+    let has_editor = slot.format != PluginFormat::Native && is_ready;
     let name = slot.name.clone();
     let app_weak = cx.entity().downgrade();
 
@@ -903,7 +907,11 @@ fn render_mixer_device_slot<H: PluginHost + Send + Sync + 'static>(
                         .w(px(7.0))
                         .h(px(7.0))
                         .rounded_full()
-                        .bg(rgb(if bypassed { p.mute_off } else { p.accent })),
+                        .bg(rgb(match status {
+                            DeviceStatus::Failed(_) => p.meter_red,
+                            DeviceStatus::Ready if !bypassed => p.accent,
+                            _ => p.mute_off,
+                        })),
                 ),
         )
         // Truncated device name
@@ -915,7 +923,7 @@ fn render_mixer_device_slot<H: PluginHost + Send + Sync + 'static>(
                 .text_size(px(9.5))
                 .line_height(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(if bypassed {
+                .text_color(rgb(if bypassed || !is_ready {
                     p.text_muted
                 } else {
                     p.text_primary

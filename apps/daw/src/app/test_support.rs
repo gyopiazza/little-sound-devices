@@ -25,6 +25,31 @@ pub fn synth_descriptor() -> PluginDescriptor {
     }
 }
 
+/// The same synth, for which the host allows starting it in the background.
+pub fn background_synth_descriptor() -> PluginDescriptor {
+    PluginDescriptor {
+        id: "test:background-synth".into(),
+        ..synth_descriptor()
+    }
+}
+
+/// The same synth, which passes for an audio effect until it has started.
+pub fn unlabelled_synth_descriptor() -> PluginDescriptor {
+    PluginDescriptor {
+        id: "test:unlabelled-synth".into(),
+        kind: PluginKind::Effect,
+        ..synth_descriptor()
+    }
+}
+
+/// Let every queued plugin start.
+pub fn finish_device_loads(cx: &mut gpui_kit::TestAppContext) {
+    for _ in 0..8 {
+        cx.executor().advance_clock(super::device_loads::BREATHER);
+        cx.run_until_parked();
+    }
+}
+
 #[derive(Clone)]
 pub struct Patch {
     pub params: Vec<f64>,
@@ -179,17 +204,26 @@ impl PluginHost for TestPluginHost {
         vec![synth_descriptor()]
     }
 
+    fn starts_in_background(&self, descriptor: &PluginDescriptor) -> bool {
+        descriptor.id == background_synth_descriptor().id
+    }
+
     fn instantiate(
         &self,
         descriptor: &PluginDescriptor,
         _sample_rate: f64,
         _max_block_size: usize,
     ) -> Result<Self::Instance, Self::Error> {
-        if descriptor.id != synth_descriptor().id {
+        let mut descriptor = descriptor.clone();
+        if descriptor.id == unlabelled_synth_descriptor().id {
+            descriptor.kind = PluginKind::Instrument;
+        } else if ![synth_descriptor().id, background_synth_descriptor().id]
+            .contains(&descriptor.id)
+        {
             return Err("unsupported".into());
         }
         Ok(TestPlugin {
-            descriptor: descriptor.clone(),
+            descriptor,
             window: EditorWindowId(self.started.fetch_add(1, Ordering::Relaxed) + 1),
             editor_open: false,
             patch: Arc::new(Mutex::new(Patch {

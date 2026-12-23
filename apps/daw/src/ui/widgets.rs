@@ -156,7 +156,7 @@ pub fn inline_rename_input<H: PluginHost + Send + Sync + 'static>(
         })
 }
 
-/// Append plugin submenus from `daw_ui` wired to `DawApp::insert_plugin`.
+/// Append submenus of the plugins that fit `track_id`, wired to `DawApp::insert_plugin`.
 pub fn append_track_plugin_submenus<H: PluginHost + Send + Sync + 'static>(
     menu: PopupMenu,
     track_id: TrackId,
@@ -165,7 +165,15 @@ pub fn append_track_plugin_submenus<H: PluginHost + Send + Sync + 'static>(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    append_plugin_submenus(menu, plugins, window, cx, move |desc, _w, cx| {
+    let fitting: Vec<PluginDescriptor> = app
+        .upgrade()
+        .map(|app| {
+            let app = app.read(cx);
+            let fits = |p: &&PluginDescriptor| app.plugin_fits(p, track_id);
+            plugins.iter().filter(fits).cloned().collect()
+        })
+        .unwrap_or_default();
+    append_plugin_submenus(menu, &fitting, window, cx, move |desc, _w, cx| {
         let _ = app.update(cx, |this, cx| {
             this.insert_plugin(track_id, desc, cx);
         });

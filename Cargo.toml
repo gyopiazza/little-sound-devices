@@ -13,6 +13,7 @@ members = [
     "apps/daw",
 ]
 default-members = ["apps/sonomori"]
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"
@@ -76,7 +77,10 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSGraphics",
     "NSPasteboard",
     "NSPasteboardItem",
+    "NSClipView",
     "NSResponder",
+    "NSScreen",
+    "NSScrollView",
     "NSView",
     "NSWindow",
     "objc2-core-foundation",
@@ -95,6 +99,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "block2",
     "NSArray",
+    "NSBundle",
     "NSDate",
     "NSDictionary",
     "NSError",
@@ -134,7 +139,7 @@ cpal = "0.18.2"
 midir = "0.11.1"
 gpui-kit = { version = "=0.10.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
 truce-rack = { version = "1.1.5", default-features = false }
-vst3-host = "0.11"
+vst3-host = "0.12"
 clack-host = "0.2"
 clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "gui", "note-ports", "params", "state"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -162,6 +167,6 @@ inherits = "release"
 strip = "none"
 debug = "line-tables-only"
 
-# Temporary patch until https://github.com/HelgeSverre/rust-vst3-host/pull/24 is released.
 [patch.crates-io]
-vst3-host = { git = "https://github.com/gyopiazza/rust-vst3-host", branch = "fix/iplug2-bus-activation-and-tempo" }
+# Until `AuPlugin::audio_unit` is available upstream, see vendor/truce-rack-au/README.md.
+truce-rack-au = { path = "vendor/truce-rack-au" }

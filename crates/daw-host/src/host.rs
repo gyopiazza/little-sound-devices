@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use daw_core::plugin::{
-    PluginDescriptor, PluginFormat, PluginHost, PluginKind, PluginScanConfig,
+    PluginDescriptor, PluginFormat, PluginHost, PluginInstance as _, PluginKind, PluginScanConfig,
 };
 use daw_core::settings::default_plugin_scan_config;
 use parking_lot::RwLock;
@@ -23,6 +23,8 @@ use crate::vst3_backend;
 
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use crate::audio_unit::{self, AudioUnitRef};
 #[cfg(target_os = "macos")]
 use crate::block_lock::BlockLock;
 #[cfg(target_os = "macos")]
@@ -72,9 +74,25 @@ pub(crate) struct ScannedPluginRecord {
     pub format: String,
     pub has_editor: bool,
     pub accepts_midi: bool,
+    /// macOS runs the plugin in a process of its own.
+    #[serde(default)]
+    pub out_of_process: bool,
 }
 
+const INSTRUMENT: &str = "instrument";
+
 impl ScannedPluginRecord {
+    /// A scan does not find out what VST3 plugins without `moduleinfo.json` are; loading them
+    /// does.
+    fn keep_learned_kind(&mut self, known: &HashMap<String, Self>) {
+        let is_known = |rec: &Self| rec.category == INSTRUMENT;
+        if self.unique_id.starts_with("path:")
+            && known.get(&self.descriptor_id()).is_some_and(is_known)
+        {
+            self.category = INSTRUMENT.to_string();
+        }
+    }
+
     fn descriptor_id(&self) -> String {
         format!("{}:{}", self.format, self.unique_id)
     }
@@ -88,6 +106,7 @@ impl ScannedPluginRecord {
         };
         let kind = match self.category.as_str() {
             "instrument" => PluginKind::Instrument,
+            "note_effect" => PluginKind::NoteEffect,
             _ => PluginKind::Effect,
         };
         let uri = if self.path.as_os_str().is_empty() {
@@ -103,6 +122,22 @@ impl ScannedPluginRecord {
             kind,
             uri,
         }
+    }
+
+    /// Every registered Audio Unit.
+    #[cfg(target_os = "macos")]
+    fn scan_au() -> Result<Vec<Self>, HostError> {
+        let found = AuScanner::new()
+            .scan()
+            .map_err(|e| HostError::LoadFailed(e.to_string()))?;
+        let foreign = audio_unit::foreign_components();
+        Ok(found
+            .iter()
+            .map(|info| Self {
+                out_of_process: foreign.contains(&info.unique_id),
+                ..Self::from_au_info(info)
+            })
+            .collect())
     }
 
     #[cfg(target_os = "macos")]
@@ -124,6 +159,7 @@ impl ScannedPluginRecord {
             format: info.format.to_string(),
             has_editor: info.has_editor,
             accepts_midi: info.accepts_midi,
+            out_of_process: false,
         }
     }
 
@@ -205,7 +241,7 @@ impl RackPluginHost {
             }
             match kind {
                 PluginKind::Instrument => l.inputs.is_empty(),
-                PluginKind::Effect => l
+                PluginKind::Effect | PluginKind::NoteEffect => l
                     .inputs
                     .first()
                     .is_some_and(|b| b.channels == ChannelConfig::Stereo),
@@ -261,10 +297,11 @@ impl PluginHost for RackPluginHost {
         crate::platform::install_ctrl_c_handler();
 
         let mut catalog = self.catalog.write();
-        catalog.clear();
+        let known = std::mem::take(&mut *catalog);
 
         let mut descriptors = Vec::with_capacity(discovered.len());
-        for rec in discovered {
+        for mut rec in discovered {
+            rec.keep_learned_kind(&known);
             let desc = rec.to_descriptor();
             catalog.insert(desc.id.clone(), rec);
             descriptors.push(desc);
@@ -296,12 +333,21 @@ impl PluginHost for RackPluginHost {
 
         let mut catalog = self.catalog.write();
         let mut descriptors = Vec::with_capacity(records.len());
-        for rec in records {
+        for mut rec in records {
+            rec.keep_learned_kind(&catalog);
             let desc = rec.to_descriptor();
             catalog.insert(desc.id.clone(), rec);
             descriptors.push(desc);
         }
         Ok(descriptors)
+    }
+
+    /// Only true for plugins that macOS runs in another process: none of their code runs here.
+    /// JUCE, which many plugins are built with, takes the thread that starts it for the main
+    /// thread, and crashes once the real one sends it events.
+    fn starts_in_background(&self, descriptor: &PluginDescriptor) -> bool {
+        let catalog = self.catalog.read();
+        catalog.get(&descriptor.id).is_some_and(|r| r.out_of_process)
     }
 
     fn instantiate(
@@ -332,6 +378,11 @@ impl PluginHost for RackPluginHost {
                     max_block_size,
                 )
                 .map_err(HostError::LoadFailed)?;
+                if inst.descriptor().kind == PluginKind::Instrument
+                    && let Some(rec) = self.catalog.write().get_mut(&descriptor.id)
+                {
+                    rec.category = INSTRUMENT.to_string();
+                }
                 Ok(RackPluginInstance::from_vst3(inst))
             }
             "clap" => {
@@ -351,11 +402,11 @@ impl PluginHost for RackPluginHost {
                 use crate::processor::AuAudioProcessor;
 
                 let info = rec.to_au_info();
-                let mut plugin: Box<dyn RackPlugin<f32>> = Box::new(
-                    AuScanner::new()
-                        .load(&info)
-                        .map_err(|e| HostError::LoadFailed(e.to_string()))?,
-                );
+                let plugin = AuScanner::new()
+                    .load(&info)
+                    .map_err(|e| HostError::LoadFailed(e.to_string()))?;
+                let unit = AudioUnitRef::of(&plugin);
+                let mut plugin: Box<dyn RackPlugin<f32>> = Box::new(plugin);
                 let layout = Self::select_au_layout(plugin.as_ref(), descriptor.kind);
                 plugin
                     .activate(layout.clone(), sample_rate, max_block_size)
@@ -371,6 +422,7 @@ impl PluginHost for RackPluginHost {
                 Ok(RackPluginInstance::from_au(AuHostedInstance::new(
                     descriptor.clone(),
                     shared,
+                    unit,
                     processor,
                 )))
             }
@@ -413,11 +465,8 @@ fn scan_single_bundle_records(path: &Path) -> Result<Vec<ScannedPluginRecord>, H
                 .to_ascii_lowercase();
             let canonical_target =
                 std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            let all = AuScanner::new()
-                .scan()
-                .map_err(|e| HostError::LoadFailed(e.to_string()))?;
-            let matched: Vec<ScannedPluginRecord> = all
-                .iter()
+            let matched: Vec<ScannedPluginRecord> = ScannedPluginRecord::scan_au()?
+                .into_iter()
                 .filter(|info| {
                     let path_match = !info.path.as_os_str().is_empty()
                         && (info.path == path
@@ -427,7 +476,6 @@ fn scan_single_bundle_records(path: &Path) -> Result<Vec<ScannedPluginRecord>, H
                     path_match
                         || (!stem.is_empty() && info.name.to_ascii_lowercase().contains(&stem))
                 })
-                .map(ScannedPluginRecord::from_au_info)
                 .collect();
             if matched.is_empty() {
                 return Err(HostError::PluginNotFound(format!(
@@ -468,13 +516,8 @@ fn scan_plugins_in_process_records(config: &PluginScanConfig) -> Vec<ScannedPlug
 
     #[cfg(target_os = "macos")]
     if config.scan_au_registry {
-        if let Ok(au_plugins) = AuScanner::new().scan() {
-            push_unique(
-                au_plugins
-                    .iter()
-                    .map(ScannedPluginRecord::from_au_info)
-                    .collect(),
-            );
+        if let Ok(records) = ScannedPluginRecord::scan_au() {
+            push_unique(records);
         }
     }
 

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use daw_core::{PluginHost, format_bars_beats, format_mm_ss_mmm};
 use daw_host::OverlayRect;
 use daw_ui::{EditableReadout, TogglePill};
-use gpui_kit::{prelude::FluentBuilder, *};
+use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
 
 use crate::app::{DawApp, DragState, SettingsTab, TransportEditField};
 use crate::ui::metronome::render_metronome_button;
@@ -307,8 +307,11 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                 .items_center()
                 .gap(px(8.0))
                 .when_some(app.status_message.clone(), |el, msg| {
+                    let full = msg.clone();
                     el.child(
                         div()
+                            .id("transport-status")
+                            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                             .max_w(px(220.0))
                             .truncate()
                             .text_size(px(10.5))

@@ -8,9 +8,13 @@ use crate::clap_backend::ClapHostedInstance;
 use crate::vst3_backend::Vst3HostedInstance;
 
 #[cfg(target_os = "macos")]
+use crate::audio_unit::{self, AudioUnitRef};
+#[cfg(target_os = "macos")]
 use crate::editor::NativeEditorWindow;
 #[cfg(target_os = "macos")]
 use crate::processor::{AuAudioProcessor, SharedPlugin};
+#[cfg(target_os = "macos")]
+use truce_rack::core::editor::WindowHandle;
 
 /// Handle to an instantiated third-party plugin (VST3, CLAP, or macOS AU).
 pub struct RackPluginInstance(InstanceInner);
@@ -142,6 +146,8 @@ impl PluginInstance for RackPluginInstance {
 pub struct AuHostedInstance {
     descriptor: PluginDescriptor,
     plugin: SharedPlugin,
+    /// The unit inside `plugin`, valid for as long as that lives.
+    unit: AudioUnitRef,
     processor: Option<Box<dyn AudioProcessor>>,
     editor_window: Option<NativeEditorWindow>,
 }
@@ -151,11 +157,13 @@ impl AuHostedInstance {
     pub(crate) fn new(
         descriptor: PluginDescriptor,
         plugin: SharedPlugin,
+        unit: AudioUnitRef,
         processor: AuAudioProcessor,
     ) -> Self {
         Self {
             descriptor,
             plugin,
+            unit,
             processor: Some(Box::new(processor)),
             editor_window: None,
         }
@@ -169,34 +177,29 @@ impl PluginInstance for AuHostedInstance {
     }
 
     fn open_editor(&mut self) -> Result<(), String> {
-        if let Some(window) = self.editor_window.as_ref() {
-            if window.is_visible() {
-                window.focus();
-                return Ok(());
-            }
-            self.close_editor();
+        // Also after the user closed it: a plugin in another process shows its interface in the
+        // first view it is asked for, and leaves any later one empty.
+        if let Some(window) = &self.editor_window {
+            window.focus();
+            return Ok(());
         }
 
-        let mut plugin = self.plugin.lock();
-        let editor = plugin.editor().ok_or_else(|| {
-            format!("plugin '{}' does not expose a GUI editor", self.descriptor.name)
-        })?;
-
-        let init_size = editor.size();
-        let resizable = editor.is_resizable();
-
-        let window = NativeEditorWindow::open_with_view(
-            &self.descriptor.name,
-            init_size,
-            resizable,
-            |raw_view, scale| {
+        let name = &self.descriptor.name;
+        let own_view = match self.plugin.lock().editor() {
+            Some(editor) => NativeEditorWindow::open_with_view(name, None, |raw_view, scale| {
                 editor
-                    .open(truce_rack::core::editor::WindowHandle::NSView(raw_view), scale)
-                    .map_err(|err| format!("failed to open AU editor: {err}"))?;
+                    .open(WindowHandle::NSView(raw_view), scale)
+                    .map_err(|err| format!("{name} could not open its window: {err}"))?;
                 editor.show();
-                Ok(editor.size())
-            },
-        )?;
+                // `editor.size()` counts parts that are clipped, so let the view speak for itself.
+                Ok(None)
+            }),
+            None => Err(format!("{name} has no window of its own")),
+        };
+        let window = own_view.or_else(|err| {
+            let view = audio_unit::parameter_view(self.unit).ok_or(err)?;
+            NativeEditorWindow::open_scrolling(name, view)
+        })?;
         self.editor_window = Some(window);
         Ok(())
     }
@@ -204,6 +207,9 @@ impl PluginInstance for AuHostedInstance {
     fn close_editor(&mut self) {
         if self.editor_window.is_none() {
             return;
+        }
+        if let Some(window) = &self.editor_window {
+            window.release_view();
         }
         {
             let mut plugin = self.plugin.lock();

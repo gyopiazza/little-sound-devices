@@ -14,6 +14,7 @@ use daw_host::PluginWindowEvent;
 use gpui_kit::Context;
 
 use super::DawApp;
+use super::device_loads::{DeviceLoads, DeviceStatus, live_index};
 
 /// How long a plugin window must be quiet before its changes are recorded as one step. Also
 /// gives the audio thread time to hand new values to the plugin's saved state.
@@ -73,19 +74,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             })
     }
 
-    /// Bring one project device to life, restoring `state` if given.
-    pub(super) fn start_device(
-        &mut self,
-        track_id: TrackId,
-        slot: &DeviceSlot,
-        state: Option<&[u8]>,
-    ) -> Result<(), String> {
-        let instance = self.load_device(slot, state)?;
-        self.attach_device(track_id, slot.id, instance);
-        Ok(())
-    }
-
-    /// Create the plugin of one device, restoring `state` if given, without using it yet.
+    /// Create the plugin of one device right away, restoring `state` if given, without using it
+    /// yet. Blocks for as long as the plugin takes; see `device_loads` for the alternative.
     pub(super) fn load_device(
         &mut self,
         slot: &DeviceSlot,
@@ -96,21 +86,29 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .host
             .instantiate(&slot.descriptor, sample_rate, max_block)
             .map_err(|e| e.to_string())?;
+        self.restore_device(slot.id, &slot.name, &mut instance, state);
+        Ok(instance)
+    }
+
+    /// Give a new plugin the settings of its device, if there are any.
+    pub(super) fn restore_device(
+        &mut self,
+        device_id: DeviceId,
+        name: &str,
+        instance: &mut H::Instance,
+        state: Option<&[u8]>,
+    ) {
         if let Some(bytes) = state
             && let Err(err) = instance.load_state(bytes)
         {
-            self.plugin_edits.issues.push(format!(
-                "{} could not restore its settings ({err})",
-                slot.name
-            ));
+            self.report_plugin_issue(format!("{name} could not restore its settings ({err})"));
         }
         if let Ok(bytes) = instance.save_state() {
             self.plugin_edits
                 .saved_hashes
-                .entry(slot.id)
+                .entry(device_id)
                 .or_insert_with(|| state_hash(&bytes));
         }
-        Ok(instance)
     }
 
     /// Put a loaded plugin to work. The engine must already know the track.
@@ -126,9 +124,37 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 device_id,
                 processor,
             });
+            // Plugins do not finish loading in the order of the chain.
+            let is_live = |id| self.plugin_instances.contains_key(&id);
+            if let Some(index) = live_index(&self.project, device_id, is_live) {
+                eng.send(EngineCommand::MoveDevice {
+                    track_id,
+                    device_id,
+                    index,
+                });
+            }
         }
         self.plugin_instances.insert(device_id, instance);
         self.unloaded_device_states.remove(&device_id);
+        let is_bypassed = |(_, d): (_, &DeviceSlot)| d.id == device_id && d.bypassed;
+        if device_slots(&self.project).any(is_bypassed) {
+            self.send_device_bypass(track_id, device_id, true);
+        }
+    }
+
+    pub(super) fn send_device_bypass(
+        &mut self,
+        track_id: TrackId,
+        device_id: DeviceId,
+        bypassed: bool,
+    ) {
+        if let Some(ref mut eng) = self.engine {
+            eng.send(EngineCommand::SetDeviceBypass {
+                track_id,
+                device_id,
+                bypassed,
+            });
+        }
     }
 
     /// Shut one device down and return its final settings.
@@ -143,6 +169,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if let Some(mut instance) = self.plugin_instances.remove(&device_id) {
             instance.close_editor();
         }
+        self.device_loads.forget(device_id);
         self.unloaded_device_states.remove(&device_id);
         self.plugin_param_cache.remove(&device_id);
         self.plugin_edits.histories.remove(&device_id);
@@ -151,6 +178,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     /// Close every live plugin without touching the project (engine restart).
     pub(super) fn close_all_plugins(&mut self) {
+        self.device_loads.cancel();
         for (_, mut instance) in self.plugin_instances.drain() {
             instance.close_editor();
         }
@@ -159,6 +187,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     /// Close every live plugin and forget its history (another project takes over).
     pub(super) fn discard_all_plugins(&mut self) {
         self.close_all_plugins();
+        self.device_loads = DeviceLoads::default().still_running(&self.device_loads);
         self.unloaded_device_states.clear();
         self.plugin_param_cache.clear();
         self.plugin_edits = PluginEdits::default();
@@ -178,41 +207,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         states
     }
 
-    /// Start every project device without a live plugin instance (restoring its saved state
-    /// from `device_states` or `unloaded_device_states`) and sync bypass flags. Devices that
-    /// fail to load keep their state for a retry after the next plugin scan.
-    pub(super) fn instantiate_missing_devices(&mut self, device_states: &DeviceStates) {
-        let slots: Vec<(TrackId, DeviceSlot)> = device_slots(&self.project)
-            .map(|(track_id, d)| (track_id, d.clone()))
-            .collect();
-        for (track_id, slot) in slots {
-            if !self.plugin_instances.contains_key(&slot.id) {
-                let state = device_states
-                    .get(&slot.id)
-                    .or_else(|| self.unloaded_device_states.get(&slot.id))
-                    .cloned();
-                if let Err(err) = self.start_device(track_id, &slot, state.as_deref()) {
-                    if let Some(bytes) = state {
-                        self.unloaded_device_states.insert(slot.id, bytes);
-                    }
-                    // While a scan is running, failures are expected (empty catalog) and
-                    // retried when it completes.
-                    if !self.scanning_plugins {
-                        self.plugin_edits
-                            .issues
-                            .push(format!("{} failed to load ({err})", slot.name));
-                    }
-                }
-            }
-            if let Some(ref mut eng) = self.engine {
-                eng.send(EngineCommand::SetDeviceBypass {
-                    track_id,
-                    device_id: slot.id,
-                    bypassed: slot.bypassed,
-                });
-            }
-        }
-        self.show_plugin_issues(None);
+    pub(super) fn report_plugin_issue(&mut self, issue: String) {
+        self.plugin_edits.issues.push(issue);
     }
 
     /// Set the status message to `message` plus any plugin problems found since the last call.
@@ -222,6 +218,22 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let parts: Vec<String> = message.into_iter().chain(issues).collect();
         if !parts.is_empty() {
             self.status_message = Some(parts.join(" · "));
+        }
+    }
+
+    /// Add plugin problems to the status message: plugins finish loading one after the other,
+    /// and none may hide what was said before.
+    pub(super) fn add_plugin_issues_to_status(&mut self) {
+        for issue in std::mem::take(&mut self.plugin_edits.issues) {
+            match &mut self.status_message {
+                // A plugin that failed again.
+                Some(message) if message.contains(&issue) => {}
+                Some(message) => {
+                    message.push_str(" · ");
+                    message.push_str(&issue);
+                }
+                None => self.status_message = Some(issue),
+            }
         }
     }
 
@@ -476,32 +488,43 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             by_device.entry(c.device_id).or_default().push(c.change);
         }
         for (device_id, changes) in by_device {
-            // Anything the user just did in the plugin window belongs to its own history.
-            self.record_plugin_step(device_id, cx);
-            let Some(instance) = self.plugin_instances.get_mut(&device_id) else {
-                continue;
-            };
-            let current: HashMap<u32, f64> = instance
-                .parameters()
-                .into_iter()
-                .map(|p| (p.id, p.value_normalized))
-                .collect();
-            let values: Vec<(u32, f64)> = changes
-                .iter()
-                .filter(|c| {
-                    current
-                        .get(&c.id)
-                        .is_some_and(|now| (now - c.before).abs() <= PARAM_EPSILON)
-                })
-                .map(|c| (c.id, c.after))
-                .collect();
-            if let Err(err) = instance.set_parameters(&values) {
-                let name = &instance.descriptor().name;
-                let issue = format!("{name} could not restore its parameters ({err})");
-                self.plugin_edits.issues.push(issue);
-            }
-            self.plugin_changed_by_daw(device_id, cx);
+            // Whatever comes next, like saving, must find the changed settings.
+            self.load_waiting_device(device_id, cx);
+            self.set_unchanged_params(device_id, &changes, cx);
         }
+    }
+
+    pub(super) fn set_unchanged_params(
+        &mut self,
+        device_id: DeviceId,
+        changes: &[ParamChange],
+        cx: &mut Context<Self>,
+    ) {
+        // Anything the user just did in the plugin window belongs to its own history.
+        self.record_plugin_step(device_id, cx);
+        let Some(instance) = self.plugin_instances.get_mut(&device_id) else {
+            return;
+        };
+        let current: HashMap<u32, f64> = instance
+            .parameters()
+            .into_iter()
+            .map(|p| (p.id, p.value_normalized))
+            .collect();
+        let values: Vec<(u32, f64)> = changes
+            .iter()
+            .filter(|c| {
+                current
+                    .get(&c.id)
+                    .is_some_and(|now| (now - c.before).abs() <= PARAM_EPSILON)
+            })
+            .map(|c| (c.id, c.after))
+            .collect();
+        if let Err(err) = instance.set_parameters(&values) {
+            let name = &instance.descriptor().name;
+            let issue = format!("{name} could not restore its parameters ({err})");
+            self.plugin_edits.issues.push(issue);
+        }
+        self.plugin_changed_by_daw(device_id, cx);
     }
 
     // -------------------------------------------------------------------------
@@ -514,11 +537,70 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         descriptor: PluginDescriptor,
         cx: &mut Context<Self>,
     ) {
+        if !self.plugin_fits(&descriptor, track_id) {
+            self.status_message = Some(format!("{} needs a MIDI track", descriptor.name));
+            cx.notify();
+            return;
+        }
         let before = self.project.clone();
         self.insert_plugin_since(before, track_id, track_id, descriptor, cx);
     }
 
-    /// Add a plugin together with a track for it: MIDI for instruments, audio for effects.
+    /// Whether `track_id` exists and can use the plugin.
+    pub fn plugin_fits(&self, descriptor: &PluginDescriptor, track_id: TrackId) -> bool {
+        let track = self.project.track(track_id);
+        track.is_some_and(|t| descriptor.kind.fits(t.kind))
+    }
+
+    /// Some plugins only tell what they are once they have started (VST3 without
+    /// `moduleinfo.json`) and pass for audio effects until then. Correct what is known about
+    /// them, and say so if the track turns out to be of no use to the plugin.
+    pub(super) fn learn_plugin_kind(
+        &mut self,
+        track_id: TrackId,
+        device_id: DeviceId,
+        plugin: &PluginDescriptor,
+        cx: &mut Context<Self>,
+    ) {
+        self.correct_scanned_kind(plugin, cx);
+        let Some(track) = self.project.track_mut(track_id) else {
+            return;
+        };
+        let track_kind = track.kind;
+        let Some(slot) = track.devices.iter_mut().find(|d| d.id == device_id) else {
+            return;
+        };
+        if slot.descriptor.kind == plugin.kind {
+            return;
+        }
+        slot.descriptor.kind = plugin.kind;
+        if !plugin.kind.fits(track_kind) {
+            let name = slot.name.clone();
+            self.report_plugin_issue(format!("{name} needs notes: add it to a MIDI track instead"));
+        }
+    }
+
+    pub(super) fn correct_scanned_kind(
+        &mut self,
+        plugin: &PluginDescriptor,
+        cx: &mut Context<Self>,
+    ) {
+        // Not the other way round: projects may have been saved before the kind was known.
+        let is_wrong = |p: &PluginDescriptor| {
+            p.id == plugin.id && p.kind == PluginKind::Effect && plugin.kind != p.kind
+        };
+        if !self.scanned_plugins.iter().any(is_wrong) {
+            return;
+        }
+        let mut plugins = self.scanned_plugins.to_vec();
+        for wrong in plugins.iter_mut().filter(|p| is_wrong(p)) {
+            wrong.kind = plugin.kind;
+        }
+        self.scanned_plugins = plugins.into();
+        self.refresh_browser_list(cx);
+    }
+
+    /// Add a plugin together with a track for it: audio for audio effects, MIDI for the rest.
     pub fn insert_plugin_on_new_track(
         &mut self,
         descriptor: PluginDescriptor,
@@ -527,7 +609,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let before = self.project.clone();
         let selected_before = self.project.selected_track;
         let kind = match descriptor.kind {
-            PluginKind::Instrument => TrackKind::Midi,
+            PluginKind::Instrument | PluginKind::NoteEffect => TrackKind::Midi,
             PluginKind::Effect => TrackKind::Audio,
         };
         let track_id = self.project.add_track(kind, None);
@@ -540,8 +622,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.notify_all(cx);
     }
 
-    /// Add a plugin as one undo step with everything changed since `before`, or go back to
-    /// `before` and return `false` if it does not load.
+    /// Add a plugin as one undo step with everything changed since `before`. The device is there
+    /// at once and its plugin follows. Returns `false` if the track is gone.
     fn insert_plugin_since(
         &mut self,
         before: Project,
@@ -554,17 +636,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let Some(device_id) = self.project.add_device(track_id, descriptor) else {
             return false;
         };
-        let slot = device_slots(&self.project)
-            .find(|(_, d)| d.id == device_id)
-            .map(|(_, d)| d.clone())
-            .expect("device was just added");
-        if let Err(err) = self.start_device(track_id, &slot, None) {
-            self.project = before;
-            self.status_message = Some(format!("Plugin load failed: {err}"));
-            cx.notify();
-            return false;
-        }
-        let states = self.capture_device_states(&[device_id]);
         self.record_undo(
             label,
             before,
@@ -576,10 +647,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 device_id,
             },
             HashMap::new(),
-            states,
+            HashMap::new(),
         );
         self.status_message = None;
-        self.show_plugin_issues(None);
+        self.queue_device(device_id, cx);
         cx.notify();
         true
     }
@@ -621,11 +692,20 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         let Some(instance) = self.plugin_instances.get_mut(&device_id) else {
+            let mut slots = device_slots(&self.project);
+            let name = slots.find(|(_, d)| d.id == device_id).map(|(_, d)| &d.name);
+            if let Some(name) = name {
+                self.status_message = Some(match self.device_status(device_id) {
+                    DeviceStatus::Failed(err) => format!("{name} failed to load ({err})"),
+                    _ => format!("{name} is still loading"),
+                });
+                cx.notify();
+            }
             return;
         };
         let was_open = instance.is_editor_open();
         if let Err(err) = instance.open_editor() {
-            self.status_message = Some(format!("Editor error: {err}"));
+            self.status_message = Some(err);
             cx.notify();
             return;
         }
@@ -646,7 +726,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::test_support::{TestPluginHost, synth_descriptor};
+    use crate::app::test_support::{TestPluginHost, finish_device_loads, synth_descriptor};
     use crate::app::tests::open_test_daw;
     use daw_core::{AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind};
     use gpui_kit::{Entity, TestAppContext};
@@ -654,13 +734,14 @@ mod tests {
     type TestApp = Entity<DawApp<TestPluginHost>>;
 
     fn add_synth(app: &TestApp, cx: &mut TestAppContext) -> (TrackId, DeviceId) {
-        app.update(cx, |a, cx| {
+        let added = app.update(cx, |a, cx| {
             let track_id = a.project.tracks[0].id;
             a.insert_plugin(track_id, synth_descriptor(), cx);
-            let device_id = a.project.tracks[0].devices.last().unwrap().id;
-            a.open_device_editor(track_id, device_id, cx);
-            (track_id, device_id)
-        })
+            (track_id, a.project.tracks[0].devices.last().unwrap().id)
+        });
+        finish_device_loads(cx);
+        app.update(cx, |a, cx| a.open_device_editor(added.0, added.1, cx));
+        added
     }
 
     fn param(app: &TestApp, device: DeviceId, id: usize, cx: &mut TestAppContext) -> f64 {
@@ -860,11 +941,13 @@ mod tests {
             assert!(a.plugin_instances.is_empty());
             a.redo(cx);
         });
+        finish_device_loads(cx);
         assert_eq!(param(&app, device, 3, cx), 0.9);
         app.update(cx, |a, cx| {
             a.remove_device(track_id, device, cx);
             a.undo(cx);
         });
+        finish_device_loads(cx);
         assert_eq!(param(&app, device, 3, cx), 0.9);
     }
 }

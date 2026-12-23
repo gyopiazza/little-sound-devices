@@ -16,7 +16,7 @@ use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
 use serde_json::{Value, json};
 
 use super::{no_track, num, seconds};
-use crate::app::DawApp;
+use crate::app::{DawApp, DeviceStatus};
 use crate::app::plugins::{OFFLINE_BLOCK_SIZE, device_slots};
 
 /// How often, and how many times, to check whether audio clips have finished stretching.
@@ -244,7 +244,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         slot: &DeviceSlot,
         sample_rate: u32,
     ) -> Result<H::Instance, String> {
-        let live = self.plugin_instances.get(&slot.id).ok_or("not loaded")?;
+        let Some(live) = self.plugin_instances.get(&slot.id) else {
+            return Err(match self.device_status(slot.id) {
+                DeviceStatus::Failed(reason) => reason,
+                _ => "it is still being loaded; try again in a moment".into(),
+            });
+        };
         let state = live.save_state()?;
         let mut plugin = self
             .host

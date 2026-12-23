@@ -88,7 +88,7 @@ agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
 
 `edit_project` runs an edit on a copy of the project (`Draft`):
 
-- **All or nothing**: everything that can fail, including loading new plugins, happens before the project changes.
+- **All or nothing**: everything that can fail, including loading new plugins, happens before the project changes. So agent edits wait for their plugins, while those the user adds load afterwards (`device_loads.rs`). Until then, tools that need the plugin say it is still being loaded; if it failed, they give the reason.
 - **One call, one undo step**, labelled `Agent: …`.
 - The user's selection is kept, unless what was selected is gone. An edit of notes says which it removed (`Draft::edited_notes`), so the selected ones are found again; after a split they are found by pitch and position.
 - Clips an edit places may not overlap others. This is checked after all edits of a call, so clips can trade places. Automation follows moved and duplicated clips, as far as they still reach if the same call shortens them; on another track, plugin automation stays behind.
@@ -129,6 +129,7 @@ It reports loudness (LUFS), peak, RMS, stereo correlation, and the share of ener
 
 ## Known Limits
 
+- Instruments and MIDI effects can only be added to MIDI tracks; other tracks carry no notes. A VST3 plugin without `moduleinfo.json` passes for an audio effect until it was loaded once: an agent's edit is then refused, while the user is told that it needs a MIDI track.
 - New plugins go last in the chain; devices cannot be reordered.
 - A preset chosen from a plugin's native menu is noticed at the next click in its window, or when the project would be closed.
 - With several DAWs open, an agent reaches only the most recently started one.

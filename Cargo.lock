@@ -2068,6 +2068,7 @@ dependencies = [
  "clack-host",
  "daw-core",
  "daw-engine",
+ "dispatch2",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -9449,8 +9450,6 @@ dependencies = [
 [[package]]
 name = "truce-rack-au"
 version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e6043b72201621272fefc5ccada3db95bc27d669434c5bd34a3c000a954495a"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -9770,8 +9769,9 @@ dependencies = [
 
 [[package]]
 name = "vst3-host"
-version = "0.11.2"
-source = "git+https://github.com/gyopiazza/rust-vst3-host?branch=fix%2Fiplug2-bus-activation-and-tempo#5f95f6d4f8fd2c38e8d7088b2be8bb1632223173"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a03392f52110c7e131294bc214c857229c0425bdd3c6a543e5ed204ef0d9fef"
 dependencies = [
  "core-foundation 0.10.1",
  "cpal",

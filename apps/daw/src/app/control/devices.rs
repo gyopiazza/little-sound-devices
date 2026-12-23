@@ -17,8 +17,8 @@ use daw_core::{
 use gpui_kit::Context;
 use serde_json::{Value, json};
 
-use super::{AGENT_LABEL, need, no_device, num};
-use crate::app::DawApp;
+use super::{AGENT_LABEL, need, needs_midi_track, no_device, num};
+use crate::app::{DawApp, DeviceStatus};
 
 /// What the plugin shows for a value, with the unit if the plugin leaves it out.
 fn text(plugin: &impl PluginInstance, param: &PluginParamInfo, value: f64) -> Option<String> {
@@ -96,24 +96,20 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.plugin_instances.get(&DeviceId(id)).ok_or_else(|| {
             let slot = track.devices.iter().find(|d| d.id.0 == id);
             let name = slot.map_or("This plugin", |d| d.name.as_str());
-            let reason = if self.scanning_plugins {
-                "is still being loaded; try again in a moment"
-            } else {
-                "could not be loaded on this computer"
-            };
-            format!("{name} {reason}.").into()
+            match self.device_status(DeviceId(id)) {
+                DeviceStatus::Failed(reason) => format!("{name} failed to load ({reason})."),
+                _ => format!("{name} is still being loaded; try again in a moment."),
+            }
+            .into()
         })
     }
 
     pub(super) fn plugin_find(&self, args: &PluginFind) -> ToolResult {
-        let kind = args.kind.map(|kind| match kind {
-            PluginType::Instrument => PluginKind::Instrument,
-            PluginType::Effect => PluginKind::Effect,
-        });
+        let instruments = args.kind.map(|kind| kind == PluginType::Instrument);
         let mut found: Vec<_> = self
             .scanned_plugins
             .iter()
-            .filter(|p| kind.is_none_or(|kind| p.kind == kind))
+            .filter(|p| instruments.is_none_or(|i| i == (p.kind == PluginKind::Instrument)))
             .filter_map(|p| Some((params::match_score(&args.query, &p.name, &p.vendor)?, p)))
             .collect();
         found.sort_by_key(|(score, _)| Reverse(*score));
@@ -123,7 +119,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 "id": p.id,
                 "name": p.name,
                 "vendor": p.vendor,
-                "kind": if p.kind == PluginKind::Instrument { "instrument" } else { "effect" },
+                "kind": match p.kind {
+                    PluginKind::Instrument => "instrument",
+                    PluginKind::Effect => "effect",
+                    PluginKind::NoteEffect => "midi_effect",
+                },
                 "format": p.format.badge(),
             })
         });
@@ -157,7 +157,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     let plugin = plugins.iter().find(|p| p.id == wanted).ok_or_else(|| {
                         format!("There is no plugin with id '{wanted}'. Use plugin_find.")
                     })?;
-                    let track_id = draft.track(need(edit.track, "track")?)?.id;
+                    let track = draft.track(need(edit.track, "track")?)?;
+                    if !plugin.kind.fits(track.kind) {
+                        return Err(needs_midi_track(&plugin.name, &track.name));
+                    }
+                    let track_id = track.id;
                     new.extend(draft.project.add_device(track_id, plugin.clone()));
                     draft.focus = FocusTarget::Track { track_id };
                     continue;

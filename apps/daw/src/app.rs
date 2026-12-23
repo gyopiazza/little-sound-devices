@@ -45,6 +45,7 @@ use gpui_kit::{
 mod automation;
 mod browser;
 mod control;
+mod device_loads;
 mod metronome;
 mod plugins;
 mod profile;
@@ -59,6 +60,8 @@ pub use automation::{
     AutomationPick, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 pub use browser::{BrowserItem, BrowserRow, BrowserState, BrowserView, EntryKind};
+use device_loads::DeviceLoads;
+pub use device_loads::DeviceStatus;
 use plugins::{DeviceStates, PluginEdits};
 use profile::ProfileState;
 
@@ -1021,6 +1024,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     /// Saved state blobs of project devices whose plugin is not live yet (e.g., restored
     /// before the plugin scan finished). Retried after each scan and preserved on save.
     unloaded_device_states: DeviceStates,
+    device_loads: DeviceLoads,
     plugin_edits: PluginEdits,
     pub transport: TransportSnapshot,
     pub recording: Option<RecordingSession>,
@@ -1362,6 +1366,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             scanning_plugins: false,
             plugin_instances: HashMap::new(),
             unloaded_device_states: HashMap::new(),
+            device_loads: DeviceLoads::default(),
             plugin_edits: PluginEdits::default(),
             transport,
             recording: None,
@@ -1443,7 +1448,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some(open_path) = profile::env_open_path() {
                 if let Ok(pf) = ProjectFile::load_from_path(&open_path) {
                     let loaded_proj = pf.into_project(load_audio_file);
-                    app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
+                    app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states, cx);
                     app.project_path = Some(open_path);
                     app.history.clear();
                     app.arrangement_view.scroll_x = 0.0;
@@ -1457,6 +1462,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             app.apply_restored_project(
                                 loaded_proj.project,
                                 &loaded_proj.device_states,
+                                cx,
                             );
                             app.project_path = Some(last_path);
                             app.history.clear();
@@ -1538,7 +1544,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         restore: HistoryRestore,
         cx: &mut Context<Self>,
     ) -> DeviceStates {
-        let removed = self.apply_restored_project(restore.project, &restore.device_states);
+        let removed = self.apply_restored_project(restore.project, &restore.device_states, cx);
         self.apply_param_changes(&restore.param_changes, cx);
         self.reveal_focus_target(&restore.focus);
         self.show_plugin_issues(Some(format!("{verb}: {}", restore.label)));
@@ -1552,6 +1558,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         &mut self,
         new_project: Project,
         device_states: &DeviceStates,
+        cx: &mut Context<Self>,
     ) -> DeviceStates {
         let removed = self.stop_devices_missing_from(&new_project);
 
@@ -1591,7 +1598,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.sync_engine();
         self.schedule_all_audio_clip_renders(false);
 
-        self.instantiate_missing_devices(device_states);
+        self.load_missing_devices(device_states, cx);
         removed
     }
 
@@ -2111,7 +2118,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         app.stop_and_rewind(cx);
                         app.discard_all_plugins();
                         app.status_message = None;
-                        app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states);
+                        app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states, cx);
                         app.record_last_project_path(&path);
                         app.project_path = Some(path);
                         app.history.clear();
@@ -2123,8 +2130,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         app.hovered_arrangement_clip = None;
                         app.hovered_piano_note = None;
                         app.hovered_midi_lane_note = None;
-                        let plugin_issues = app.status_message.take();
-                        let mut status = if loaded_proj.warnings.is_empty() {
+                        // Plugins add their problems once they have loaded.
+                        let status = if loaded_proj.warnings.is_empty() {
                             format!("Opened {}", app.project.name)
                         } else {
                             format!(
@@ -2134,9 +2141,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                                 loaded_proj.warnings[0]
                             )
                         };
-                        if let Some(issues) = plugin_issues {
-                            status = format!("{status} · {issues}");
-                        }
                         app.status_message = Some(status);
                         cx.notify();
                     }
@@ -2430,8 +2434,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 self.sync_metronome_to_engine();
 
                 // Re-instantiate plugins prepared for the new sample rate / block size.
-                let project_clone = self.project.clone();
-                self.apply_restored_project(project_clone, &device_states);
+                self.apply_restored_project(self.project.clone(), &device_states, cx);
 
                 if was_playing {
                     self.transport.is_playing = true;
@@ -2442,6 +2445,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 self.status_message = Some(format!("Audio: {} ({} Hz)", self.output_device_name, sr));
             }
             Err(err) => {
+                // Without sound, plugins still keep their settings and can be edited.
+                self.apply_restored_project(self.project.clone(), &device_states, cx);
                 self.status_message = Some(format!("Audio config failed: {err}"));
             }
         }
@@ -6099,7 +6104,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .filter_map(|(old, new)| Some((*new, src_states.get(old)?.clone())))
             .collect();
         self.sync_engine();
-        self.instantiate_missing_devices(&new_device_states);
+        self.load_missing_devices(&new_device_states, cx);
 
         self.selected_clips.clear();
         self.project.selected_clip = None;
@@ -7998,7 +8003,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 app.scanning_plugins = false;
                 // Load project devices that couldn't be instantiated before the catalog
                 // was populated (e.g., the last arrangement reopened at launch).
-                app.instantiate_missing_devices(&HashMap::new());
+                app.load_missing_devices(&HashMap::new(), cx);
                 app.refresh_browser_list(cx);
                 app.profile_mark_frame_demand();
                 if had_unloaded {
@@ -8015,7 +8020,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     /// Drag-and-drop VST3 / CLAP / AU plugin files/bundles from the OS directly onto
     /// the Devices panel: registers each plugin individually in Settings, adds it to
-    /// the catalog, and loads/enables it on the currently selected track.
+    /// the catalog, and loads/enables it on the currently selected track, or on a new one
+    /// if it does not fit there.
     pub fn import_dropped_plugins(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let plugin_paths: Vec<PathBuf> = paths.into_iter().filter(|p| is_plugin_path(p)).collect();
         if plugin_paths.is_empty() {
@@ -8078,9 +8084,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 app.scanned_plugins = Arc::from(merged);
                 app.refresh_browser_list(cx);
 
-                // Instantiate & enable each dropped plugin on the selected track
                 for desc in added_descs {
-                    app.insert_plugin(track_id, desc, cx);
+                    if app.plugin_fits(&desc, track_id) {
+                        app.insert_plugin(track_id, desc, cx);
+                    } else {
+                        app.insert_plugin_on_new_track(desc, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -11602,7 +11611,7 @@ pub(crate) mod tests {
             assert_eq!(plugin_cmds[0].kind, PluginKind::Instrument);
             assert_eq!(plugin_cmds[1].kind, PluginKind::Effect);
 
-            // 2. Audio track: Effects rank ahead of Instruments
+            // 2. Audio track: only audio effects are offered
             a.project.selected_track = audio_id;
             let model = build_palette_model(a);
             assert_eq!(
@@ -11618,8 +11627,7 @@ pub(crate) mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(plugin_cmds[0].kind, PluginKind::Effect);
-            assert_eq!(plugin_cmds[1].kind, PluginKind::Instrument);
+            assert_eq!(plugin_cmds, [&fx_desc]);
 
             // 3. MIDI Clip in Piano Roll with selected notes: Piano Roll group promoted to #1
             a.project.selected_track = midi_id;

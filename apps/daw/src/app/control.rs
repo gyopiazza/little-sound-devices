@@ -15,7 +15,7 @@ use daw_control::server::{Call, ControlServer};
 use daw_control::{Command, ToolError, ToolResult};
 use daw_core::{
     AudioClip, Clip, ClipId, ClipKind, DeviceId, EngineCommand, FocusTarget, MIN_CLIP_GAIN_DB,
-    PluginHost, Project, Track, TrackId, clip_gain_to_db,
+    PluginHost, PluginInstance as _, Project, Track, TrackId, clip_gain_to_db,
 };
 use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
 use serde_json::{Value, json};
@@ -80,6 +80,11 @@ fn no_clip(id: u64) -> ToolError {
 
 fn no_device(id: u64) -> ToolError {
     format!("There is no device {id}. Use project_get to list devices.").into()
+}
+
+fn needs_midi_track(plugin: &str, track: &str) -> ToolError {
+    format!("{plugin} needs notes, and '{track}' is not a MIDI track. Add it to a MIDI track.")
+        .into()
 }
 
 /// An argument that only some actions need.
@@ -283,12 +288,28 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .collect();
         let mut loaded = Vec::new();
         let mut unavailable = DeviceStates::new();
+        let mut failed = Vec::new();
+        let mut waiting = Vec::new();
         for (track_id, slot) in device_slots(&project).filter(|(_, d)| !existing.contains(&d.id)) {
             let state = copied_states.get(&slot.id);
+            let is_copy = copied_devices.iter().any(|(_, copy)| *copy == slot.id);
             match self.load_device(slot, state.map(Vec::as_slice)) {
-                Ok(instance) => loaded.push((track_id, slot.id, instance)),
+                Ok(instance) => {
+                    let plugin = instance.descriptor();
+                    let track = project.track(track_id);
+                    if let Some(track) = track.filter(|t| !is_copy && !plugin.kind.fits(t.kind)) {
+                        self.correct_scanned_kind(plugin, cx);
+                        return Err(needs_midi_track(&slot.name, &track.name));
+                    }
+                    loaded.push((track_id, slot.id, instance));
+                }
                 // A copy of a plugin that is missing on this computer is as good as the original.
-                Err(_) if copied_devices.iter().any(|(_, copy)| *copy == slot.id) => {
+                Err(err) if is_copy => {
+                    if self.waits_for_scan(&slot.descriptor) {
+                        waiting.push(slot.id);
+                    } else {
+                        failed.push((slot.id, err));
+                    }
                     unavailable.extend(state.map(|state| (slot.id, state.clone())));
                 }
                 Err(err) => return Err(format!("{} failed to load: {err}", slot.name).into()),
@@ -301,9 +322,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.sync_engine();
         let added: Vec<DeviceId> = loaded.iter().map(|(_, id, _)| *id).collect();
         for (track_id, device_id, instance) in loaded {
+            self.learn_plugin_kind(track_id, device_id, instance.descriptor(), cx);
             self.attach_device(track_id, device_id, instance);
         }
         self.unloaded_device_states.extend(unavailable);
+        for (device_id, err) in failed {
+            self.device_loads.fail(device_id, err);
+        }
+        for device_id in waiting {
+            self.queue_device(device_id, cx);
+        }
         self.sync_changed_bypass(&before);
         self.render_changed_audio_clips(&before);
         self.update_ui_targets(&before, edited_notes);

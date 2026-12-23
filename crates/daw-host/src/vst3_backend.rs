@@ -16,7 +16,7 @@ use vst3_host::plugin::{
 use vst3_host::{Vst3Host, discovery};
 
 use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
-use crate::editor::NativeEditorWindow;
+use crate::editor::{NativeEditorWindow, ResizeHandler};
 use crate::host::ScannedPluginRecord;
 
 /// Scan a directory for `.vst3` bundles and return serializable plugin records.
@@ -38,6 +38,10 @@ pub(crate) fn scan_dir(dir: &Path) -> Vec<ScannedPluginRecord> {
     out
 }
 
+fn is_instrument(category: &str) -> bool {
+    category.to_ascii_lowercase().contains("instrument")
+}
+
 /// Scan a single `.vst3` bundle without `dlopen`-ing or instantiating the binary:
 /// reads `Contents/Resources/moduleinfo.json` when present, otherwise validates the
 /// bundle binary layout and records the bundle stem name (loaded lazily on insert).
@@ -52,10 +56,7 @@ pub(crate) fn scan_bundle(bundle: &Path) -> Vec<ScannedPluginRecord> {
             return classes
                 .into_iter()
                 .map(|cls| {
-                    let is_instrument = cls
-                        .sub_categories
-                        .iter()
-                        .any(|s| s.to_ascii_lowercase().contains("instrument"));
+                    let is_instrument = cls.sub_categories.iter().any(|s| is_instrument(s));
                     let vendor = if !cls.vendor.is_empty() {
                         cls.vendor.clone()
                     } else {
@@ -79,6 +80,7 @@ pub(crate) fn scan_bundle(bundle: &Path) -> Vec<ScannedPluginRecord> {
                         format: "vst3".to_string(),
                         has_editor: true,
                         accepts_midi: is_instrument,
+                        out_of_process: false,
                     }
                 })
                 .collect();
@@ -106,6 +108,7 @@ pub(crate) fn scan_bundle(bundle: &Path) -> Vec<ScannedPluginRecord> {
         format: "vst3".to_string(),
         has_editor: true,
         accepts_midi: true,
+        out_of_process: false,
     }]
 }
 
@@ -180,6 +183,11 @@ pub(crate) fn instantiate(
         .map_err(|e| format!("failed to start VST3 processing: {e}"))?;
 
     let has_midi_output = plugin.info().has_midi_output;
+    let mut descriptor = descriptor.clone();
+    if class_id.starts_with("path:") && is_instrument(&plugin.info().category) {
+        // Unknown to the scan, which does not load plugins.
+        descriptor.kind = PluginKind::Instrument;
+    }
     let output_events = plugin.output_event_handle();
     let bus_buffers = BusAudioBuffers::new(&layout, max_block_size.max(64), sample_rate);
     let shared = Arc::new(BlockLock::new(plugin));
@@ -198,7 +206,7 @@ pub(crate) fn instantiate(
     };
 
     Ok(Vst3HostedInstance {
-        descriptor: descriptor.clone(),
+        descriptor,
         plugin: shared,
         processor: Some(Box::new(processor)),
         editor_window: None,
@@ -228,39 +236,35 @@ impl PluginInstance for Vst3HostedInstance {
             self.close_editor();
         }
 
+        let name = &self.descriptor.name;
         let mut plugin = self.plugin.lock();
         if !plugin.has_editor() {
-            return Err(format!(
-                "plugin '{}' does not expose a GUI editor",
-                self.descriptor.name
-            ));
+            return Err(format!("{name} has no window of its own"));
         }
 
-        let init_size = plugin
-            .get_editor_size()
-            .ok()
-            .map(|(w, h)| (w.max(200) as u32, h.max(120) as u32));
-        let resizable = plugin.editor_can_resize();
-
-        let window = NativeEditorWindow::open_with_view(
-            &self.descriptor.name,
-            init_size,
-            resizable,
-            |raw_view, scale| {
-                let handle = unsafe { WindowHandle::from_raw(raw_view) };
-                plugin
-                    .open_editor(handle)
-                    .map_err(|e| format!("failed to open VST3 editor: {e}"))?;
-                let _ = plugin.set_editor_scale_factor(scale as f32);
-                let final_size = plugin
-                    .attached_editor_size()
-                    .ok()
-                    .flatten()
-                    .or_else(|| plugin.get_editor_size().ok())
-                    .map(|(w, h)| (w.max(200) as u32, h.max(120) as u32));
-                Ok(final_size)
-            },
-        )?;
+        let on_resize = plugin.editor_can_resize().then(|| {
+            let plugin = Arc::clone(&self.plugin);
+            Box::new(move |width: u32, height: u32| {
+                let mut plugin = plugin.lock_unless_held()?;
+                let (w, h) = plugin.resize_editor(width as i32, height as i32).ok()?;
+                Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+            }) as ResizeHandler
+        });
+        let window = NativeEditorWindow::open_with_view(name, on_resize, |raw_view, _scale| {
+            let handle = unsafe { WindowHandle::from_raw(raw_view) };
+            plugin
+                .open_editor(handle)
+                .map_err(|e| format!("{name} could not open its window: {e}"))?;
+            // macOS sizes are the same on every display; a scale would enlarge the interface.
+            #[cfg(not(target_os = "macos"))]
+            let _ = plugin.set_editor_scale_factor(_scale as f32);
+            Ok(plugin
+                .attached_editor_size()
+                .ok()
+                .flatten()
+                .or_else(|| plugin.get_editor_size().ok())
+                .map(|(w, h)| (w.max(0) as u32, h.max(0) as u32)))
+        })?;
 
         self.editor_window = Some(window);
         Ok(())
@@ -269,6 +273,9 @@ impl PluginInstance for Vst3HostedInstance {
     fn close_editor(&mut self) {
         if self.editor_window.is_none() {
             return;
+        }
+        if let Some(win) = &self.editor_window {
+            win.release_view();
         }
         {
             let mut plugin = self.plugin.lock();

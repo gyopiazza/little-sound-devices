@@ -6,10 +6,12 @@
 use std::ffi::{CStr, CString, c_void};
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
+#[cfg(target_os = "macos")]
+use block2::RcBlock;
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
-use clack_extensions::gui::{GuiApiType, GuiConfiguration, PluginGui, Window as ClapWindow};
+use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui, Window as ClapWindow};
 use clack_extensions::note_ports::PluginNotePorts;
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_extensions::state::PluginState;
@@ -25,23 +27,131 @@ use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, Para
 use daw_core::plugin::{
     EditorWindowId, PluginDescriptor, PluginInstance as DawPluginInstance, PluginParamInfo,
 };
+#[cfg(target_os = "macos")]
+use dispatch2::{
+    _dispatch_source_type_data_add, DispatchObject as _, DispatchQueue, DispatchRetained,
+    DispatchSource,
+};
 use parking_lot::Mutex;
 
-use crate::editor::NativeEditorWindow;
+use crate::editor::{NativeEditorWindow, ResizeHandler};
 use crate::host::ScannedPluginRecord;
 
 /// Longest parameter display text requested from a plugin, in bytes.
 const PARAM_TEXT_CAPACITY: usize = 256;
 
+type SharedInstance = Arc<Mutex<PluginInstance<DawClapHost>>>;
+
 struct DawClapHost;
-struct DawClapShared;
+struct DawClapShared(Arc<MainThreadCallback>);
 struct DawClapMainThread;
 struct DawClapAudioProcessor;
 
 impl SharedHandler<'_> for DawClapShared {
     fn request_restart(&self) {}
     fn request_process(&self) {}
-    fn request_callback(&self) {}
+    fn request_callback(&self) {
+        self.0.request();
+    }
+}
+
+/// Plugins may rely on this extension being there, and crash without it (`nice-plug` does).
+impl HostGuiImpl for DawClapShared {
+    fn resize_hints_changed(&self) {}
+
+    /// The plugin now resizes its view, and `NativeEditorWindow` follows that.
+    fn request_resize(&self, _new_size: GuiSize) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn request_show(&self) -> Result<(), HostError> {
+        Err(HostError::Message("the user opens plugin windows"))
+    }
+
+    fn request_hide(&self) -> Result<(), HostError> {
+        Err(HostError::Message("the user closes plugin windows"))
+    }
+
+    fn closed(&self, _was_destroyed: bool) {}
+}
+
+/// Lets a plugin ask from any thread to be called on the main thread. Plugins also ask while they
+/// process audio, so asking must not allocate.
+struct MainThreadCallback {
+    /// Set once the plugin exists; it may ask before.
+    instance: Arc<OnceLock<WeakInstance>>,
+    // Editors are not available elsewhere yet, and neither is the main queue.
+    #[cfg(target_os = "macos")]
+    wake: DispatchRetained<DispatchSource>,
+}
+
+struct WeakInstance(Weak<Mutex<PluginInstance<DawClapHost>>>);
+
+// SAFETY: only upgraded on the main thread, in `WeakInstance::call`.
+unsafe impl Send for WeakInstance {}
+unsafe impl Sync for WeakInstance {}
+
+impl MainThreadCallback {
+    #[cfg(target_os = "macos")]
+    fn new() -> Self {
+        let instance = Arc::new(OnceLock::<WeakInstance>::new());
+        let handler = {
+            let instance = Arc::clone(&instance);
+            RcBlock::new(move || {
+                if let Some(instance) = instance.get() {
+                    instance.call();
+                }
+            })
+        };
+        // SAFETY: sources of this type take neither a handle nor a mask. The source keeps a copy
+        // of the handler, which only runs on the main thread and may be sent there.
+        let wake = unsafe {
+            let wake = DispatchSource::new(
+                (&raw const _dispatch_source_type_data_add).cast_mut(),
+                0,
+                0,
+                Some(DispatchQueue::main()),
+            );
+            wake.set_event_handler_with_block(RcBlock::as_ptr(&handler));
+            wake
+        };
+        wake.activate();
+        Self { instance, wake }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn new() -> Self {
+        Self {
+            instance: Arc::default(),
+        }
+    }
+
+    fn request(&self) {
+        // Requests made before the main thread gets to them count as one.
+        #[cfg(target_os = "macos")]
+        self.wake.merge_data(1);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MainThreadCallback {
+    fn drop(&mut self) {
+        self.wake.cancel();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl WeakInstance {
+    fn call(&self) {
+        let Some(instance) = self.0.upgrade() else {
+            return;
+        };
+        // Taken if the plugin shows a dialog in the middle of another call. It gets its turn
+        // with its next request.
+        if let Some(mut instance) = instance.try_lock() {
+            instance.call_on_main_thread_callback();
+        };
+    }
 }
 
 impl MainThreadHandler<'_> for DawClapMainThread {}
@@ -51,6 +161,10 @@ impl HostHandlers for DawClapHost {
     type Shared<'a> = DawClapShared;
     type MainThread<'a> = DawClapMainThread;
     type AudioProcessor<'a> = DawClapAudioProcessor;
+
+    fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Self::Shared<'_>) {
+        builder.register::<HostGui>();
+    }
 }
 
 /// Scan a directory for `.clap` bundles/files and return serializable plugin records.
@@ -120,6 +234,7 @@ pub(crate) fn scan_bundle(path: &Path) -> Vec<ScannedPluginRecord> {
             format: "clap".to_string(),
             has_editor: true,
             accepts_midi: is_instrument || is_note_effect,
+            out_of_process: false,
         });
     }
     out
@@ -143,8 +258,10 @@ pub(crate) fn instantiate(
     let id_cstr = CString::new(plugin_id)
         .map_err(|e| format!("invalid CLAP plugin id '{plugin_id}': {e}"))?;
 
+    let callback = Arc::new(MainThreadCallback::new());
+    let shared = DawClapShared(Arc::clone(&callback));
     let mut instance = PluginInstance::<DawClapHost>::new(
-        |_| DawClapShared,
+        |_| shared,
         |_| DawClapMainThread,
         &entry,
         &id_cstr,
@@ -194,10 +311,15 @@ pub(crate) fn instantiate(
         max_block,
     );
 
+    let instance: SharedInstance = Arc::new(Mutex::new(instance));
+    let _ = callback
+        .instance
+        .set(WeakInstance(Arc::downgrade(&instance)));
+
     Ok(ClapHostedInstance {
         descriptor: descriptor.clone(),
         _entry: entry,
-        instance: Mutex::new(instance),
+        instance,
         audio_proc,
         processor: Some(Box::new(processor)),
         param_ranges,
@@ -328,7 +450,8 @@ fn query_has_note_output(instance: &mut PluginInstance<DawClapHost>) -> bool {
 
 pub(crate) struct ClapHostedInstance {
     descriptor: PluginDescriptor,
-    instance: Mutex<PluginInstance<DawClapHost>>,
+    /// Shared with the plugin window, and used on the main thread only.
+    instance: SharedInstance,
     audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>>,
     processor: Option<Box<dyn AudioProcessor>>,
     param_ranges: Vec<ClapParamRange>,
@@ -359,10 +482,7 @@ impl DawPluginInstance for ClapHostedInstance {
         let mut inst_guard = self.instance.lock();
         let mut handle = inst_guard.plugin_handle();
         let gui = handle.get_extension::<PluginGui>().ok_or_else(|| {
-            format!(
-                "plugin '{}' does not expose a CLAP GUI extension",
-                self.descriptor.name
-            )
+            format!("{} has no window of its own", self.descriptor.name)
         })?;
 
         #[cfg(target_os = "macos")]
@@ -378,7 +498,7 @@ impl DawPluginInstance for ClapHostedInstance {
         };
         if !gui.is_api_supported(&mut handle, config) {
             return Err(format!(
-                "plugin '{}' does not support embedded native GUI on this OS",
+                "{} cannot show its window inside another app",
                 self.descriptor.name
             ));
         }
@@ -387,15 +507,26 @@ impl DawPluginInstance for ClapHostedInstance {
             .map_err(|e| format!("failed to create CLAP GUI: {e}"))?;
         self.gui_created = true;
 
-        let init_size = gui.get_size(&mut handle).map(|s| (s.width, s.height));
-        let resizable = gui.can_resize(&mut handle);
+        let on_resize = gui.can_resize(&mut handle).then(|| {
+            let instance = Arc::clone(&self.instance);
+            Box::new(move |width: u32, height: u32| {
+                // Already locked further up if the plugin itself caused this.
+                let mut instance = instance.try_lock()?;
+                let mut handle = instance.plugin_handle();
+                let gui = handle.get_extension::<PluginGui>()?;
+                let size = gui.adjust_size(&mut handle, GuiSize { width, height })?;
+                gui.set_size(&mut handle, size).ok()?;
+                Some((size.width, size.height))
+            }) as ResizeHandler
+        });
 
         let window = NativeEditorWindow::open_with_view(
             &self.descriptor.name,
-            init_size,
-            resizable,
-            |raw_view: *mut c_void, scale| {
-                let _ = gui.set_scale(&mut handle, scale);
+            on_resize,
+            |raw_view: *mut c_void, _scale| {
+                // Not meant for macOS, where sizes are the same on every display.
+                #[cfg(not(target_os = "macos"))]
+                let _ = gui.set_scale(&mut handle, _scale);
                 let clap_win = build_clap_window(raw_view)?;
                 unsafe { gui.set_parent(&mut handle, clap_win) }
                     .map_err(|e| format!("CLAP set_parent failed: {e}"))?;
@@ -419,6 +550,9 @@ impl DawPluginInstance for ClapHostedInstance {
     }
 
     fn close_editor(&mut self) {
+        if let Some(win) = &self.editor_window {
+            win.release_view();
+        }
         if self.gui_created {
             let mut inst_guard = self.instance.lock();
             let mut handle = inst_guard.plugin_handle();

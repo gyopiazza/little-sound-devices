@@ -291,6 +291,12 @@ pub enum EngineCommand {
         track_id: TrackId,
         device_id: DeviceId,
     },
+    /// Put a device at `index` in its track's chain. `InsertDevice` adds it at the end.
+    MoveDevice {
+        track_id: TrackId,
+        device_id: DeviceId,
+        index: usize,
+    },
     SetDeviceBypass {
         track_id: TrackId,
         device_id: DeviceId,

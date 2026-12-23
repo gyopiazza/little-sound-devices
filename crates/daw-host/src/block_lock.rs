@@ -49,6 +49,12 @@ impl<T> BlockLock<T> {
         self.value.lock()
     }
 
+    /// For callbacks from the system, which may arrive while this thread already holds the lock
+    /// further up: gives up after waiting longer than a block takes.
+    pub(crate) fn lock_unless_held(&self) -> Option<MutexGuard<'_, T>> {
+        self.value.try_lock_for(IDLE)
+    }
+
     /// Main thread: wait for the end of a block, if audio is running, and lock. Takes at most
     /// about as long as one block.
     pub(crate) fn lock_between_blocks(&self) -> MutexGuard<'_, T> {

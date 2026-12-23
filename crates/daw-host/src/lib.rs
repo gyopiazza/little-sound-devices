@@ -3,6 +3,8 @@
 //! - CLAP via `clack-host`
 //! - AudioUnit (macOS) via `truce-rack-au`
 
+#[cfg(target_os = "macos")]
+mod audio_unit;
 mod block_lock;
 mod clap_backend;
 mod editor;
