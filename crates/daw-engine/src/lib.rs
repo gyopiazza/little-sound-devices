@@ -7,6 +7,7 @@ pub mod graph;
 pub mod loader;
 mod metronome;
 pub mod midi;
+mod preview;
 pub mod render;
 
 pub use analysis::{AudioAnalysis, BANDS, analyze};

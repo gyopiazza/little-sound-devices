@@ -35,7 +35,7 @@ use gpui_kit::{
     component::{
         command::CommandState,
         input::{Escape as InputEscape, InputEvent, InputState},
-        resizable::{resizable_panel, v_resizable},
+        resizable::{h_resizable, resizable_panel, v_resizable},
         select::{SearchableVec, SelectEvent, SelectItem, SelectState},
     },
     prelude::FluentBuilder,
@@ -43,6 +43,7 @@ use gpui_kit::{
 };
 
 mod automation;
+mod browser;
 mod control;
 mod metronome;
 mod plugins;
@@ -57,6 +58,7 @@ pub use automation::{
     AutomationDevice, AutomationMenuKind, AutomationMenuState,
     AutomationPick, LaneHover, automation_fallback_value, automation_lane_labels,
 };
+pub use browser::{BrowserItem, BrowserRow, BrowserState, BrowserView, EntryKind};
 use plugins::{DeviceStates, PluginEdits};
 use profile::ProfileState;
 
@@ -66,6 +68,7 @@ use crate::ui::{
         render_arrangement_panel, track_main_height, track_total_height,
     },
     automation::render_automation_menu_overlay,
+    browser::render_browser_panel,
     clip_detail::{
         MAX_PITCH, MIN_PITCH, PIANO_ROW_H, PianoNoteHoverZone, render_clip_detail_panel,
     },
@@ -78,6 +81,8 @@ use crate::ui::{
     widgets::MAX_VOLUME,
 };
 
+const BROWSER_MIN_W: f32 = 200.0;
+const BROWSER_MAX_W: f32 = 560.0;
 pub const AUDIO_DETAIL_MAX_PX_PER_BEAT: f32 = 120_000.0;
 pub const MIDI_DETAIL_MAX_PX_PER_BEAT: f32 = 480.0;
 const PIANO_CONTENT_H: f32 = (MAX_PITCH as usize - MIN_PITCH as usize + 1) as f32 * PIANO_ROW_H;
@@ -238,6 +243,30 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DevicesPanelView<H> {
                 .size_full()
                 .relative()
                 .child(render_devices_panel(this, daw_cx))
+                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
+                .into_any_element()
+        })
+    }
+}
+
+/// Cached sub-view wrapper for the Browser panel.
+pub struct BrowserPanelView<H: PluginHost + Send + Sync + 'static> {
+    daw: WeakEntity<DawApp<H>>,
+}
+
+impl<H: PluginHost + Send + Sync + 'static> Render for BrowserPanelView<H> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.daw.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        app.update(cx, |this, daw_cx| {
+            this.profile_begin_render(false, window, daw_cx);
+            this.update_overlay_layout_state();
+            this.schedule_preview_frame(window, daw_cx);
+            div()
+                .size_full()
+                .relative()
+                .child(render_browser_panel(this, daw_cx))
                 .child(DawApp::panel_sync_canvas(this, false, daw_cx))
                 .into_any_element()
         })
@@ -694,6 +723,11 @@ pub enum DragState {
         start_x: Pixels,
         length: f32,
     },
+    PreviewVolume {
+        start_val: f32,
+        start_x: Pixels,
+        length: f32,
+    },
     MoveClip {
         track_id: TrackId,
         clip_id: ClipId,
@@ -951,8 +985,9 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub settings_tab: SettingsTab,
     pub command_palette_open: bool,
     command_palette_focus_pending: bool,
-    command_palette_restore_focus_pending: bool,
+    restore_focus_pending: bool,
     pub command_palette_state: Entity<CommandState>,
+    pub browser: BrowserState,
     pub audio_selects: AudioSettingsSelects,
     audio_selects_dirty: bool,
     pub show_mixer_io: bool,
@@ -1023,6 +1058,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     panel_clip_detail: Entity<ClipDetailPanelView<H>>,
     panel_mixer: Entity<MixerPanelView<H>>,
     panel_devices: Entity<DevicesPanelView<H>>,
+    panel_browser: Entity<BrowserPanelView<H>>,
     /// Snap-inversion modifier (`Cmd` on macOS, `Ctrl` elsewhere) currently held.
     pub snap_bypass: bool,
     pub piano_roll_draw_mode: bool,
@@ -1258,7 +1294,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let panel_mixer = cx.new(|_| MixerPanelView {
             daw: daw_weak.clone(),
         });
-        let panel_devices = cx.new(|_| DevicesPanelView { daw: daw_weak });
+        let panel_devices = cx.new(|_| DevicesPanelView {
+            daw: daw_weak.clone(),
+        });
+        let panel_browser = cx.new(|_| BrowserPanelView { daw: daw_weak });
 
         let audio_render = AudioRenderService::new();
         {
@@ -1277,6 +1316,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
 
         let command_palette_state = cx.new(|cx| CommandState::new(window, cx));
+        let browser = BrowserState::new(&settings.browser, window, cx);
 
         let mut app = Self {
             focus_handle,
@@ -1293,8 +1333,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             settings_tab: SettingsTab::General,
             command_palette_open: false,
             command_palette_focus_pending: false,
-            command_palette_restore_focus_pending: false,
+            restore_focus_pending: false,
             command_palette_state,
+            browser,
             audio_selects,
             audio_selects_dirty: true,
             show_mixer_io: true,
@@ -1358,6 +1399,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             panel_clip_detail,
             panel_mixer,
             panel_devices,
+            panel_browser,
             snap_bypass: false,
             piano_roll_draw_mode: false,
             selected_clips: BTreeSet::new(),
@@ -1395,6 +1437,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
             // Started first so devices of a reopened arrangement are retried once it completes.
             app.rescan_plugins(cx);
+            app.scan_all_browser_folders(cx);
             app.apply_control_setting(cx);
 
             if let Some(open_path) = profile::env_open_path() {
@@ -2170,7 +2213,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.settings_open = false;
         self.command_palette_open = true;
         self.command_palette_focus_pending = true;
-        self.command_palette_restore_focus_pending = false;
+        self.restore_focus_pending = false;
         cx.notify();
     }
 
@@ -2180,7 +2223,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         self.command_palette_open = false;
         self.command_palette_focus_pending = false;
-        self.command_palette_restore_focus_pending = true;
+        self.restore_focus_pending = true;
         cx.notify();
     }
 
@@ -2191,7 +2234,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     ) {
         self.command_palette_open = false;
         self.command_palette_focus_pending = false;
-        self.command_palette_restore_focus_pending = false;
+        self.restore_focus_pending = false;
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -2371,6 +2414,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let device_states = self.capture_all_device_states();
 
         self.close_all_plugins();
+        self.stop_preview(cx);
         self.engine = None;
 
         match AudioEngine::start_with_configs(&self.settings.audio, &self.settings.midi) {
@@ -7019,12 +7063,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let before = self.project.clone();
         let prev_track = self.project.selected_track;
         let new_id = self.project.add_track(kind, None);
-        self.selected_clips.clear();
-        self.project.selected_clip = None;
-        self.time_selection = None;
-        self.selected_note_indices.clear();
-        self.track_selection_active = new_id != Project::MASTER_ID;
-        self.active_panel = ActivePanel::Arrangement;
+        self.focus_new_track(new_id);
         self.record_undo(
             "Add Track",
             before,
@@ -7037,6 +7076,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         );
         self.sync_engine();
         self.notify_all(cx);
+    }
+
+    /// Drop every other selection in favor of the track just added.
+    fn focus_new_track(&mut self, new_id: TrackId) {
+        self.selected_clips.clear();
+        self.project.selected_clip = None;
+        self.time_selection = None;
+        self.selected_note_indices.clear();
+        self.track_selection_active = new_id != Project::MASTER_ID;
+        self.active_panel = ActivePanel::Arrangement;
     }
 
     pub fn delete_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
@@ -7747,10 +7796,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         .detach();
     }
 
-    /// Import audio or MIDI files dropped from the OS onto `track_id` at `drop_beat`.
-    pub fn import_dropped_files(
+    /// Place audio or MIDI files at `drop_beat`, replacing what is there, on `target` or on a
+    /// new track.
+    pub fn import_files(
         &mut self,
-        track_id: TrackId,
+        target: Option<TrackId>,
         paths: Vec<PathBuf>,
         drop_beat: f64,
         cx: &mut Context<Self>,
@@ -7758,7 +7808,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if paths.is_empty() {
             return;
         }
-        let Some(track_kind) = self.project.track(track_id).map(|t| t.kind) else {
+        let track_kind = match target {
+            Some(id) => self.project.track(id).map(|t| t.kind),
+            None if paths.iter().any(|p| is_audio_file(p)) => Some(TrackKind::Audio),
+            None => Some(TrackKind::Midi),
+        };
+        let Some(track_kind) = track_kind else {
             return;
         };
 
@@ -7771,7 +7826,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if matching.is_empty() {
             let has_audio = paths.iter().any(|p| is_audio_file(p));
             let has_midi = paths.iter().any(|p| is_midi_file(p));
-            self.status_message = Some(if has_audio && track_kind == TrackKind::Midi {
+            self.status_message = Some(if !matches!(track_kind, TrackKind::Audio | TrackKind::Midi) {
+                "Drop files onto an Audio or MIDI track".to_string()
+            } else if has_audio && track_kind == TrackKind::Midi {
                 "Drop audio files onto an Audio track".to_string()
             } else if has_midi && track_kind == TrackKind::Audio {
                 "Drop MIDI files onto a MIDI track".to_string()
@@ -7820,6 +7877,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
             let _ = this.update(cx, |app, cx| {
                 let before = app.project.clone();
+                let selected_before = app.project.selected_track;
+                let track_id = match target {
+                    Some(id) => id,
+                    None if decoded.iter().any(Result::is_ok) => {
+                        let id = app.project.add_track(track_kind, None);
+                        app.focus_new_track(id);
+                        id
+                    }
+                    None => selected_before,
+                };
                 let mut cursor_beat = drop_beat.max(0.0);
                 let mut imported = 0usize;
                 let mut last_clip: Option<(ClipId, f64)> = None;
@@ -7829,12 +7896,21 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     match res {
                         Ok(DecodedDrop::Audio { path, name, buffer }) => {
                             let len_beats = (buffer.duration_secs() * bpm / 60.0).max(0.25);
+                            let buffer = app
+                                .project
+                                .find_cached_audio_buffer(&path)
+                                .unwrap_or_else(|| Arc::new(buffer));
+                            app.project.delete_track_range(
+                                track_id,
+                                cursor_beat,
+                                cursor_beat + len_beats,
+                            );
                             if let Some(cid) = app.project.add_clip(
                                 track_id,
                                 name.clone(),
                                 cursor_beat,
                                 len_beats,
-                                ClipKind::Audio(AudioClip::new(Arc::new(buffer), name, Some(path))),
+                                ClipKind::Audio(AudioClip::new(buffer, name, Some(path))),
                             ) {
                                 app.schedule_audio_clip_render(track_id, cid, Duration::ZERO);
                                 last_clip = Some((cid, cursor_beat));
@@ -7844,6 +7920,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         }
                         Ok(DecodedDrop::Midi { name, loaded }) => {
                             let len_beats = loaded.length_beats.max(0.25);
+                            app.project.delete_track_range(
+                                track_id,
+                                cursor_beat,
+                                cursor_beat + len_beats,
+                            );
                             if let Some(cid) = app.project.add_clip(
                                 track_id,
                                 name,
@@ -7877,7 +7958,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     app.record_undo(
                         "Import Clip",
                         before,
-                        FocusTarget::Track { track_id },
+                        FocusTarget::Track {
+                            track_id: target.unwrap_or(selected_before),
+                        },
                         focus_after,
                         HashMap::new(),
                         HashMap::new(),
@@ -7916,6 +7999,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 // Load project devices that couldn't be instantiated before the catalog
                 // was populated (e.g., the last arrangement reopened at launch).
                 app.instantiate_missing_devices(&HashMap::new());
+                app.refresh_browser_list(cx);
                 app.profile_mark_frame_demand();
                 if had_unloaded {
                     app.notify_all(cx);
@@ -7992,6 +8076,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
                 merged.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                 app.scanned_plugins = Arc::from(merged);
+                app.refresh_browser_list(cx);
 
                 // Instantiate & enable each dropped plugin on the selected track
                 for desc in added_descs {
@@ -8108,6 +8193,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.panel_devices.update(cx, |_, c| c.notify());
     }
 
+    #[inline]
+    pub fn notify_browser(&self, cx: &mut Context<Self>) {
+        self.profile_mark_frame_demand();
+        self.panel_browser.update(cx, |_, c| c.notify());
+    }
+
     pub fn notify_active_panel(&self, cx: &mut Context<Self>) {
         match self.active_panel {
             ActivePanel::Arrangement => self.notify_arrangement(cx),
@@ -8122,6 +8213,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.panel_clip_detail.update(cx, |_, c| c.notify());
         self.panel_mixer.update(cx, |_, c| c.notify());
         self.panel_devices.update(cx, |_, c| c.notify());
+        self.panel_browser.update(cx, |_, c| c.notify());
         cx.notify();
     }
 
@@ -8152,6 +8244,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if self.project.selected_clip.is_none() {
             layout.detail_open = false;
             layout.detail_clip = OverlayRect::default();
+        }
+        layout.preview = self.browser.playhead;
+        if !self.settings.browser.visible || self.browser.preview.is_none() {
+            layout.preview_clip = OverlayRect::default();
         }
         layout.occluded = self.settings_open
             || self.command_palette_open
@@ -8368,6 +8464,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } => {
                 let dx = f32::from(ev.position.x - start_x);
                 self.drag_metronome_volume(start_val + dx / length, cx);
+            }
+            DragState::PreviewVolume {
+                start_val,
+                start_x,
+                length,
+            } => {
+                let dx = f32::from(ev.position.x - start_x);
+                self.drag_preview_volume(start_val + dx / length, cx);
             }
             DragState::Bpm { start_bpm, start_y } => {
                 let dy: f32 = (start_y - ev.position.y).into();
@@ -9681,7 +9785,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 DragState::ScrollMixerX { .. } => {
                     self.notify_mixer(cx);
                 }
-                DragState::MetronomeVolume { .. } => self.save_settings(),
+                DragState::MetronomeVolume { .. } | DragState::PreviewVolume { .. } => {
+                    self.save_settings();
+                }
                 _ => {}
             }
         } else {
@@ -9982,6 +10088,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             DragState::PanViewport { .. }
             | DragState::MetronomeVolume { .. }
+            | DragState::PreviewVolume { .. }
             | DragState::ScrubPlayhead { .. }
             | DragState::SelectTimeRange { .. }
             | DragState::MarqueeSelectNotes { .. }
@@ -9999,6 +10106,46 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 impl<H: PluginHost + Send + Sync + 'static> Focusable for DawApp<H> {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+    /// The arrangement, with the browser on its left while shown.
+    fn render_arrangement_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        let arrangement = self
+            .panel_arrangement
+            .clone()
+            .cached(StyleRefinement::default().size_full());
+        if !self.settings.browser.visible {
+            return arrangement.into_any_element();
+        }
+        let app = cx.entity().downgrade();
+        h_resizable("daw-h-split")
+            .with_handle_appearance(panel_divider_appearance(StudioPalette::DARK))
+            .on_resize(move |state, _w, cx| {
+                if let Some(width) = state.read(cx).sizes().first().copied() {
+                    let _ = app.update(cx, |app, _| app.set_browser_width(width));
+                }
+            })
+            .child(
+                resizable_panel()
+                    .size(px(self.settings.browser.width))
+                    .size_range(px(BROWSER_MIN_W)..px(BROWSER_MAX_W))
+                    .fixed()
+                    .child(
+                        self.panel_browser
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    ),
+            )
+            .child(
+                resizable_panel()
+                    .pl(px(PANEL_GUTTER))
+                    .bg(rgb(StudioPalette::DARK.seam))
+                    .size_range(px(480.0)..Pixels::MAX)
+                    .child(arrangement),
+            )
+            .into_any_element()
     }
 }
 
@@ -10021,10 +10168,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             self.command_palette_state.update(cx, |state, cx| {
                 state.focus(window, cx);
             });
-        } else if self.command_palette_restore_focus_pending {
-            self.command_palette_restore_focus_pending = false;
+        } else if self.restore_focus_pending {
+            self.restore_focus_pending = false;
             window.focus(&self.focus_handle, cx);
         }
+        self.focus_browser_search_if_pending(window, cx);
 
         if self.settings_open && self.settings_tab == SettingsTab::Audio && self.audio_selects_dirty
         {
@@ -10113,8 +10261,13 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                 }
             }))
             // Track the snap-inversion modifier before any child mouse-down handler runs.
-            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _w, _cx| {
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 this.update_snap_bypass(&ev.modifiers);
+                // Panels handle clicks without taking focus, which would leave the keyboard
+                // with the browser. A click inside the browser focuses it again.
+                if this.browser.focus_handle.contains_focused(window, cx) {
+                    window.focus(&this.focus_handle, cx);
+                }
             }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _w, _cx| {
                 this.update_snap_bypass(&ev.modifiers);
@@ -10160,6 +10313,9 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
             // Escape cancels rename / closes modals / hides time selection; +/= and -: zoom active panel
             // (Space, Backspace/Delete, Cmd/Ctrl+C/V/E/J/R/Z/Y/Q/N/O/S/, are handled via actions.rs)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.browser.focus_handle.contains_focused(window, cx) {
+                    return;
+                }
                 match ev.keystroke.key.as_str() {
                     "escape" => {
                         if this.editing_transport.is_some() {
@@ -10281,7 +10437,8 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     .clone()
                     .cached(StyleRefinement::default().w_full().h(px(38.0)).flex_none()),
             )
-            // 4 Vertically Resizable Panels: Arrangement, Clip Detail, Mixer, Devices
+            // 4 Vertically Resizable Panels: Arrangement (beside the browser), Clip Detail,
+            // Mixer, Devices
             .child(
                 div().flex_1().w_full().overflow_hidden().child(
                     v_resizable("daw-v-split")
@@ -10289,11 +10446,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                         .child(
                             resizable_panel()
                                 .size_range(px(140.0)..Pixels::MAX)
-                                .child(
-                                    self.panel_arrangement
-                                        .clone()
-                                        .cached(StyleRefinement::default().size_full()),
-                                ),
+                                .child(self.render_arrangement_area(cx)),
                         )
                         .child(
                             resizable_panel()
@@ -11636,7 +11789,7 @@ pub(crate) mod tests {
                 assert!(a.command_palette_open);
                 a.request_new_project(cx);
                 assert!(!a.command_palette_open);
-                assert!(a.command_palette_restore_focus_pending);
+                assert!(a.restore_focus_pending);
                 assert_eq!(
                     a.pending_unsaved_action,
                     Some(PendingUnsavedAction::NewProject)
@@ -11647,7 +11800,7 @@ pub(crate) mod tests {
                 assert!(a.command_palette_open);
                 a.request_quit(cx);
                 assert!(!a.command_palette_open);
-                assert!(a.command_palette_restore_focus_pending);
+                assert!(a.restore_focus_pending);
                 assert_eq!(a.pending_unsaved_action, Some(PendingUnsavedAction::Quit));
             });
         });

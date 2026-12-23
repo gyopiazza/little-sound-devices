@@ -17,7 +17,7 @@ use daw_core::{
 };
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
-    GridSelect, GridSettings, TogglePill, is_pan_mod, paint_region_marker_triangle,
+    GridSelect, GridSettings, KindLabel, TogglePill, is_pan_mod, paint_region_marker_triangle,
     paint_scrub_area_canvas, paint_text_cached, paint_time_selection_overlay, paint_timeline_grid,
     paint_waveform_segment, snap_to_grid, snap_to_grid_floor, track_rgb,
 };
@@ -622,16 +622,7 @@ fn render_detail_header<H: PluginHost + Send + Sync + 'static>(
                         .text_color(rgb(p.text_primary))
                         .child(clip.name.clone()),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .px(px(4.0))
-                        .rounded(px(2.0))
-                        .bg(rgb(p.bg_dark))
-                        .text_size(px(9.0))
-                        .text_color(rgb(p.text_muted))
-                        .child(badge_text),
-                )
+                .child(KindLabel::new(badge_text))
                 .child(
                     div()
                         .truncate()

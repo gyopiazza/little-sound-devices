@@ -16,7 +16,8 @@ use daw_core::{
 };
 use daw_host::OverlayRect;
 use daw_ui::{
-    GridSelect, GridSettings, TogglePill, is_pan_mod, is_primary_mod, paint_midi_clip_preview,
+    GridSelect, GridSettings, KindLabel, TogglePill, is_pan_mod, is_primary_mod,
+    paint_midi_clip_preview,
     paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
     paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, shape_line_cached,
     track_rgb,
@@ -31,7 +32,8 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    ActivePanel, ActiveTrackRecording, DawApp, DragState, RenameLocation, TimeSelection,
+    ActivePanel, ActiveTrackRecording, BrowserItem, DawApp, DragState, RenameLocation,
+    TimeSelection,
 };
 use crate::ui::automation::{LaneView, render_automation_lane, render_track_automation_choosers};
 use crate::ui::widgets::{
@@ -796,7 +798,23 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                 );
             }
             ArrRowKind::ReturnGap => {
-                track_rows.push(div().flex_none().w_full().h(px(spec.height)).into_any_element());
+                // Free space below the tracks: dropping something here adds a track for it.
+                track_rows.push(
+                    div()
+                        .id("arr-new-track-area")
+                        .flex_none()
+                        .w_full()
+                        .h(px(spec.height))
+                        .drag_over::<BrowserItem>(move |style, _, _, _| {
+                            style.border_2().border_color(rgb(p.accent))
+                        })
+                        .on_drop(cx.listener(|this, item: &BrowserItem, window, cx| {
+                            let beat = drop_beat(this, window);
+                            this.add_browser_item(item, None, beat, cx);
+                        }))
+                        .test_support()
+                        .into_any_element(),
+                );
             }
             ArrRowKind::ReturnDivider => {
                 track_rows.push(
@@ -1233,6 +1251,16 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                     )
                 }),
         )
+}
+
+/// Beat under the pointer, on the grid. Track headers count as the start.
+fn drop_beat<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H>, window: &Window) -> f64 {
+    let local_x = app.arrangement_view.local_x(window.mouse_position().x);
+    if local_x > app.arrangement_view.width() {
+        return 0.0;
+    }
+    let beat = app.arrangement_view.beat_at_local_x(local_x);
+    DawApp::<H>::snap_beat(beat, app.arrangement_snap_beats())
 }
 
 fn render_arrangement_toolbar<H: PluginHost + Send + Sync + 'static>(
@@ -2078,11 +2106,18 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                         .bg(rgb(0x2D333E))
                 })
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                    let lx = this.arrangement_view.local_x(window.mouse_position().x);
-                    let raw_beat = this.arrangement_view.beat_at_local_x(lx);
-                    let snapped_beat =
-                        DawApp::<H>::snap_beat(raw_beat, this.arrangement_snap_beats());
-                    this.import_dropped_files(track_id, paths.paths().to_vec(), snapped_beat, cx);
+                    let snapped_beat = drop_beat(this, window);
+                    this.import_files(Some(track_id), paths.paths().to_vec(), snapped_beat, cx);
+                }))
+                .drag_over::<BrowserItem>(move |style, _, _, _| {
+                    style
+                        .border_2()
+                        .border_color(rgb(p.accent))
+                        .bg(rgb(0x2D333E))
+                })
+                .on_drop(cx.listener(move |this, item: &BrowserItem, window, cx| {
+                    let beat = drop_beat(this, window);
+                    this.add_browser_item(item, Some(track_id), beat, cx);
                 }))
                 .context_menu(move |menu, window, cx| {
                     let pos = window.mouse_position();
@@ -2390,7 +2425,13 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                     style.border_2().border_color(rgb(p.accent))
                 })
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, _w, cx| {
-                    this.import_dropped_files(track_id, paths.paths().to_vec(), 0.0, cx);
+                    this.import_files(Some(track_id), paths.paths().to_vec(), 0.0, cx);
+                }))
+                .drag_over::<BrowserItem>(move |style, _, _, _| {
+                    style.border_2().border_color(rgb(p.accent))
+                })
+                .on_drop(cx.listener(move |this, item: &BrowserItem, _w, cx| {
+                    this.add_browser_item(item, Some(track_id), 0.0, cx);
                 }))
                 .context_menu(move |menu, window, cx| {
                     let a1 = app_hdr.clone();
@@ -2549,20 +2590,11 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                         .child(div().w_full().truncate().child(track.name.clone()))
                                         .into_any_element()
                                 })
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(4.0))
-                                        .rounded(px(2.0))
-                                        .bg(rgb(p.bg_dark))
-                                        .text_size(px(9.0))
-                                        .text_color(rgb(p.text_muted))
-                                        .child(match track.kind {
-                                            TrackKind::Audio => "AUDIO",
-                                            TrackKind::Midi => "MIDI",
-                                            _ => "",
-                                        }),
-                                ),
+                                .child(KindLabel::new(match track.kind {
+                                    TrackKind::Audio => "AUDIO",
+                                    TrackKind::Midi => "MIDI",
+                                    _ => "",
+                                })),
                         )
                         .when(!collapsed, |el| el.child(
                             div()
@@ -2713,6 +2745,14 @@ fn render_fixed_track_row<H: PluginHost + Send + Sync + 'static>(
         })
         .flex()
         .flex_row()
+        .drag_over::<BrowserItem>(move |style, _, _, _| {
+            style.border_2().border_color(rgb(p.accent))
+        })
+        .on_drop(cx.listener(move |this, item: &BrowserItem, window, cx| {
+            let beat = drop_beat(this, window);
+            this.add_browser_item(item, Some(track_id), beat, cx);
+        }))
+        .test_support()
         // Dimmed left lane (overlaid by the panel's single continuous playhead line)
         .child({
             let bus_lane = div()

@@ -21,7 +21,9 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::{DawApp, DragState, RenameLocation, RoutingMenuKind, RoutingMenuState};
+use crate::app::{
+    BrowserItem, DawApp, DragState, RenameLocation, RoutingMenuKind, RoutingMenuState,
+};
 use crate::ui::widgets::{
     PALETTE, append_track_plugin_submenus, inline_rename_input, pan_h_slider, send_h_slider,
     volume_v_fader,
@@ -418,6 +420,13 @@ fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
                 this.select_track_in(track_id, RenameLocation::Mixer, cx);
             }),
         )
+        .drag_over::<BrowserItem>(move |style, _, _, _| {
+            style.border_2().border_color(rgb(p.accent))
+        })
+        .on_drop(cx.listener(move |this, item: &BrowserItem, _w, cx| {
+            let beat = this.effective_insert_marker_beat();
+            this.add_browser_item(item, Some(track_id), beat, cx);
+        }))
         .context_menu(move |menu, window, cx| {
             let a_rename = app_weak.clone();
             let a1 = app_weak.clone();

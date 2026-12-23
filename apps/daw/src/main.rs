@@ -8,8 +8,8 @@ use actions::{
     ContinuePlay, CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
     NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
     PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, RequestQuit,
-    SaveProject, SaveProjectAs, SplitClip, StopAndRewind, StopTransport, ToggleCollapseAllTracks,
-    ToggleCommandPalette, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
+    SaveProject, SaveProjectAs, SearchBrowser, SplitClip, StopAndRewind, StopTransport,
+    ToggleBrowser, ToggleCollapseAllTracks, ToggleCommandPalette, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
     setup_menus_and_keybindings,
 };
 use app::{DawApp, DawShell};
@@ -111,6 +111,8 @@ fn main() {
             bind_app_action!(ToggleCommandPalette, |app, cx| {
                 app.toggle_command_palette(cx)
             });
+            bind_app_action!(ToggleBrowser, |app, cx| app.toggle_browser(cx));
+            bind_app_action!(SearchBrowser, |app, cx| app.search_browser(cx));
             bind_app_action!(RequestQuit, |app, cx| app.request_quit(cx));
             bind_app_action!(Undo, |app, cx| app.undo(cx));
             bind_app_action!(Redo, |app, cx| app.redo(cx));

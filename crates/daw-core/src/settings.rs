@@ -50,6 +50,37 @@ pub struct ControlConfig {
     pub enabled: bool,
 }
 
+/// Browser panel: its folders ("Places"), layout, and sample preview.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserConfig {
+    pub visible: bool,
+    /// Panel width in logical pixels.
+    pub width: f32,
+    /// Folders with samples and MIDI files added by the user.
+    pub folders: Vec<PathBuf>,
+    /// Play a sample as soon as it is selected.
+    pub preview: bool,
+    /// Linear gain, `0.0..=1.0`.
+    pub preview_volume: f32,
+}
+
+impl BrowserConfig {
+    pub const DEFAULT_PREVIEW_VOLUME: f32 = 0.7;
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            width: 280.0,
+            folders: Vec::new(),
+            preview: true,
+            preview_volume: Self::DEFAULT_PREVIEW_VOLUME,
+        }
+    }
+}
+
 /// Root persistent settings for DAW.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DawSettings {
@@ -65,6 +96,8 @@ pub struct DawSettings {
     pub control: ControlConfig,
     #[serde(default)]
     pub metronome: MetronomeConfig,
+    #[serde(default)]
+    pub browser: BrowserConfig,
 }
 
 impl Default for DawSettings {
@@ -76,6 +109,7 @@ impl Default for DawSettings {
             plugins: default_plugin_scan_config(),
             control: ControlConfig::default(),
             metronome: MetronomeConfig::default(),
+            browser: BrowserConfig::default(),
         }
     }
 }
@@ -288,6 +322,7 @@ mod tests {
         assert!(parsed.general.last_project_path.is_none());
         assert!(!parsed.control.enabled, "agent control must be opt-in");
         assert_eq!(parsed.metronome, MetronomeConfig::default());
+        assert_eq!(parsed.browser, BrowserConfig::default());
 
         // Legacy field names (`load_last_arrangement`, `last_arrangement_path`, `device_name`)
         // remain readable via serde aliases.

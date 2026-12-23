@@ -79,6 +79,9 @@ pub enum PaletteCommand {
     // Transport
     EditTransport(TransportEditField),
     // View & Mixer
+    ToggleBrowser,
+    SearchBrowser,
+    AddBrowserFolder,
     ToggleMixerIo,
     ToggleMixerDevices,
     ZoomActivePanel(f32),
@@ -850,6 +853,29 @@ pub fn build_palette_model<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H
         let mut vg = GroupBuilder::new("View & Grid");
         vg.push(
             CommandItem::new()
+                .label(if app.settings.browser.visible {
+                    "Hide Browser"
+                } else {
+                    "Show Browser"
+                })
+                .keywords(["browser", "panel", "samples", "plugins"])
+                .checked(app.settings.browser.visible),
+            PaletteCommand::ToggleBrowser,
+        );
+        vg.push(
+            CommandItem::new()
+                .label("Search in Browser")
+                .keywords(["browser", "find", "samples", "plugins", "files"]),
+            PaletteCommand::SearchBrowser,
+        );
+        vg.push(
+            CommandItem::new()
+                .label("Add Folder to Browser…")
+                .keywords(["browser", "samples", "places", "import"]),
+            PaletteCommand::AddBrowserFolder,
+        );
+        vg.push(
+            CommandItem::new()
                 .label("Toggle Snap to Grid")
                 .keywords(["snap", "grid", "align"])
                 .action(Box::new(ToggleSnapToGrid)),
@@ -1073,6 +1099,9 @@ pub fn execute_palette_command<H: PluginHost + Send + Sync + 'static>(
         PaletteCommand::AddTrack(kind) => app.add_track(kind, cx),
         PaletteCommand::SelectTrack(tid) => app.select_track(tid, cx),
         PaletteCommand::EditTransport(field) => app.begin_edit_transport(field, window, cx),
+        PaletteCommand::ToggleBrowser => app.toggle_browser(cx),
+        PaletteCommand::SearchBrowser => app.search_browser(cx),
+        PaletteCommand::AddBrowserFolder => app.add_browser_folder_dialog(cx),
         PaletteCommand::ToggleMixerIo => app.toggle_mixer_io(cx),
         PaletteCommand::ToggleMixerDevices => app.toggle_mixer_devices(cx),
         PaletteCommand::ZoomActivePanel(factor) => {

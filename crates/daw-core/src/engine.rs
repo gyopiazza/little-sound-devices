@@ -1,6 +1,8 @@
 //! Lock-free UI <-> Audio Engine communication types.
 
-use crate::audio::{AudioProcessor, MidiEventKind};
+use std::sync::Arc;
+
+use crate::audio::{AudioBuffer, AudioProcessor, MidiEventKind};
 use crate::automation::AutomationLane;
 use crate::metronome::MetronomeConfig;
 use crate::model::{
@@ -221,6 +223,14 @@ pub enum EngineCommand {
     SetBpm(f64),
     SetBeatsPerBar(u32),
     SetMetronome(MetronomeConfig),
+    /// Audition a buffer from `start_frame`, independent of the transport and the mixer.
+    PlayPreview {
+        buffer: Arc<AudioBuffer>,
+        start_frame: u64,
+    },
+    StopPreview,
+    /// Linear gain of the preview.
+    SetPreviewGain(f32),
     SetLoop {
         enabled: bool,
         start_beat: f64,

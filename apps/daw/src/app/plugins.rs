@@ -8,7 +8,7 @@ use std::time::Duration;
 use daw_core::{
     DeviceHistory, DeviceId, DeviceParamChange, DeviceRestore, DeviceSlot, DeviceSnapshot,
     EditorWindowId, EngineCommand, FocusTarget, PARAM_EPSILON, ParamChange, PluginDescriptor,
-    PluginHost, PluginInstance, Project, TrackId,
+    PluginHost, PluginInstance, PluginKind, Project, TrackId, TrackKind,
 };
 use daw_host::PluginWindowEvent;
 use gpui_kit::Context;
@@ -515,9 +515,44 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         let before = self.project.clone();
+        self.insert_plugin_since(before, track_id, track_id, descriptor, cx);
+    }
+
+    /// Add a plugin together with a track for it: MIDI for instruments, audio for effects.
+    pub fn insert_plugin_on_new_track(
+        &mut self,
+        descriptor: PluginDescriptor,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.project.clone();
+        let selected_before = self.project.selected_track;
+        let kind = match descriptor.kind {
+            PluginKind::Instrument => TrackKind::Midi,
+            PluginKind::Effect => TrackKind::Audio,
+        };
+        let track_id = self.project.add_track(kind, None);
+        self.sync_engine();
+        if self.insert_plugin_since(before, selected_before, track_id, descriptor, cx) {
+            self.focus_new_track(track_id);
+        } else {
+            self.sync_engine();
+        }
+        self.notify_all(cx);
+    }
+
+    /// Add a plugin as one undo step with everything changed since `before`, or go back to
+    /// `before` and return `false` if it does not load.
+    fn insert_plugin_since(
+        &mut self,
+        before: Project,
+        focus_before: TrackId,
+        track_id: TrackId,
+        descriptor: PluginDescriptor,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let label = format!("Add {}", descriptor.name);
         let Some(device_id) = self.project.add_device(track_id, descriptor) else {
-            return;
+            return false;
         };
         let slot = device_slots(&self.project)
             .find(|(_, d)| d.id == device_id)
@@ -527,13 +562,15 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.project = before;
             self.status_message = Some(format!("Plugin load failed: {err}"));
             cx.notify();
-            return;
+            return false;
         }
         let states = self.capture_device_states(&[device_id]);
         self.record_undo(
             label,
             before,
-            FocusTarget::Track { track_id },
+            FocusTarget::Track {
+                track_id: focus_before,
+            },
             FocusTarget::Device {
                 track_id,
                 device_id,
@@ -544,6 +581,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.status_message = None;
         self.show_plugin_issues(None);
         cx.notify();
+        true
     }
 
     pub fn remove_device(

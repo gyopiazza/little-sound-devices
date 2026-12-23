@@ -5,6 +5,8 @@
 //! sublayers so GPUI does not re-render or present full Retina Metal frames during
 //! steady playback (`present_hz == 0`).
 
+use std::time::{Duration, Instant};
+
 use daw_core::{TrackId, samples_to_beats};
 
 const OVERLAY_TICK_SECS: f64 = 1.0 / 8.0;
@@ -131,6 +133,31 @@ pub struct MeterSlot {
     pub clipped_to_scroll: bool,
 }
 
+/// Playhead of a sample preview. It runs at a constant speed from `started`, so its position
+/// follows from the time alone and nothing has to poll the engine for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewPlayhead {
+    pub started: Instant,
+    /// Position in the sample at `started`.
+    pub from_secs: f64,
+    /// Length of the sample.
+    pub duration_secs: f64,
+}
+
+impl PreviewPlayhead {
+    /// Position at `now` as a fraction of the sample's length.
+    pub fn position(&self, now: Instant) -> f32 {
+        let secs = self.from_secs + now.saturating_duration_since(self.started).as_secs_f64();
+        (secs / self.duration_secs.max(1e-6)).clamp(0.0, 1.0) as f32
+    }
+
+    /// Time left at `now` until the sample ends.
+    pub fn remaining(&self, now: Instant) -> Duration {
+        let total = Duration::from_secs_f64((self.duration_secs - self.from_secs).max(0.0));
+        total.saturating_sub(now.saturating_duration_since(self.started))
+    }
+}
+
 /// Current viewport layout synchronized from GPUI panels to [`LiveOverlay`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct OverlayLayout {
@@ -158,6 +185,10 @@ pub struct OverlayLayout {
     pub mixer_scroll_clip: OverlayRect,
     pub mixer_pinned_clip: OverlayRect,
     pub meter_slots: Vec<MeterSlot>,
+
+    /// Waveform of the sample preview in the browser, and its playhead while it plays.
+    pub preview_clip: OverlayRect,
+    pub preview: Option<PreviewPlayhead>,
 
     /// True when modal dialogs/popups/settings occlude the main DAW workspace.
     pub occluded: bool,
@@ -189,6 +220,8 @@ impl OverlayLayout {
         self.mixer_pinned_clip = other.mixer_pinned_clip;
         self.meter_slots.clear();
         self.meter_slots.extend_from_slice(&other.meter_slots);
+        self.preview_clip = other.preview_clip;
+        self.preview = other.preview;
         self.occluded = other.occluded;
         self.cutout = other.cutout;
         self.needs_ui_tick = other.needs_ui_tick;
@@ -229,7 +262,7 @@ mod macos {
 
     use super::{
         MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS, OverlayLayout, OverlayRect, PlayheadTarget,
-        compute_playhead_target,
+        PreviewPlayhead, compute_playhead_target,
     };
 
     const TIME_SLOTS: usize = 9; // MM:SS.mmm
@@ -416,6 +449,7 @@ mod macos {
         green: CFRetained<CGColor>,
         amber: CFRetained<CGColor>,
         red: CFRetained<CGColor>,
+        text: CFRetained<CGColor>,
     }
 
     impl PaletteColors {
@@ -448,6 +482,13 @@ mod macos {
                     0xE0 as f64 / 255.0,
                     0x5A as f64 / 255.0,
                     0x5A as f64 / 255.0,
+                    1.0,
+                ),
+                // text_primary: 0xE2E5EA
+                text: CGColor::new_srgb(
+                    0xE2 as f64 / 255.0,
+                    0xE5 as f64 / 255.0,
+                    0xEA as f64 / 255.0,
                     1.0,
                 ),
             }
@@ -503,6 +544,12 @@ mod macos {
         mixer_pinned_clip: Retained<CALayer>,
         mixer_pinned_clip_cache: CachedLayerState,
         pinned_meter_pool: Vec<MeterPairLayers>,
+
+        preview_clip: Retained<CALayer>,
+        preview_clip_cache: CachedLayerState,
+        preview_line: Retained<CALayer>,
+        /// What `preview_line` was last animated for.
+        preview_shown: (OverlayRect, Option<PreviewPlayhead>),
 
         linear: Retained<CAMediaTimingFunction>,
         time_atlas: DigitAtlas,
@@ -622,6 +669,12 @@ mod macos {
             let mixer_pinned_clip = make_clip_layer(true);
             root.addSublayer(&mixer_pinned_clip);
 
+            // White: the waveform under it already has the accent colour.
+            let preview_clip = make_clip_layer(true);
+            root.addSublayer(&preview_clip);
+            let preview_line = make_solid_layer(Some(&colors.text), false);
+            preview_clip.addSublayer(&preview_line);
+
             let shutdown = Arc::new(AtomicBool::new(false));
             let inner = Rc::new_cyclic(|weak| {
                 RefCell::new(OverlayInner {
@@ -685,6 +738,13 @@ mod macos {
                     ..Default::default()
                 },
                 pinned_meter_pool: Vec::new(),
+                preview_clip,
+                preview_clip_cache: CachedLayerState {
+                    hidden: Some(true),
+                    ..Default::default()
+                },
+                preview_line,
+                preview_shown: (OverlayRect::default(), None),
                 linear,
                 time_atlas,
                 bars_atlas,
@@ -1582,6 +1642,43 @@ mod macos {
                 );
             }
 
+            // 5. Sample preview playhead: one animation to the end of the sample, so that a
+            // preview needs no ticks while it plays.
+            let preview = (self.layout.preview_clip, self.layout.preview);
+            if self.preview_shown != preview {
+                self.preview_shown = preview;
+                let (clip, playhead) = preview;
+                let playhead = playhead.filter(|_| !clip.is_empty());
+                set_hidden_cached(
+                    &self.preview_clip,
+                    &mut self.preview_clip_cache,
+                    playhead.is_none(),
+                    linear,
+                    &mut tx_open,
+                );
+                if let Some(playhead) = playhead {
+                    let frame = snap_rect(clip.x, clip.y, clip.w, clip.h, scale);
+                    set_frame_cached(
+                        &self.preview_clip,
+                        &mut self.preview_clip_cache,
+                        frame,
+                        linear,
+                        &mut tx_open,
+                    );
+                    let line_at = |x: f32| snap_rect(x - 0.75, 0.0, 1.5, clip.h, scale);
+                    begin_tx(&mut tx_open, linear);
+                    CATransaction::setDisableActions(true);
+                    animate_frame(
+                        &self.preview_line,
+                        line_at(playhead.position(now) * clip.w),
+                        line_at(clip.w),
+                        playhead.remaining(now).as_secs_f64(),
+                        linear,
+                    );
+                    CATransaction::setDisableActions(false);
+                }
+            }
+
             if tx_open {
                 CATransaction::commit();
                 self.commits.fetch_add(1, Ordering::Relaxed);
@@ -1758,20 +1855,33 @@ mod macos {
         }
         begin_tx(tx_open, linear);
         CATransaction::setDisableActions(true);
+        animate_frame(layer, from_rect, frame, ph.glide_duration_secs, linear);
+        CATransaction::setDisableActions(false);
+        cache.frame = Some(frame);
+    }
+
+    /// Move `layer` to `to`, starting at `from` and taking `secs`, in place of any move under
+    /// way. Call with implicit actions disabled.
+    fn animate_frame(
+        layer: &CALayer,
+        from: CGRect,
+        to: CGRect,
+        secs: f64,
+        linear: &CAMediaTimingFunction,
+    ) {
+        let pos_key = ns_string!("position");
         layer.removeAnimationForKey(pos_key);
-        layer.setFrame(frame);
+        layer.setFrame(to);
         let anim = CABasicAnimation::animationWithKeyPath(Some(pos_key));
-        let from_val = unsafe { NSValue::valueWithPoint(rect_center(from_rect)) };
-        let to_val = unsafe { NSValue::valueWithPoint(rect_center(frame)) };
+        let from_val = unsafe { NSValue::valueWithPoint(rect_center(from)) };
+        let to_val = unsafe { NSValue::valueWithPoint(rect_center(to)) };
         unsafe {
             anim.setFromValue(Some(from_val.as_ref()));
             anim.setToValue(Some(to_val.as_ref()));
         }
-        anim.setDuration(ph.glide_duration_secs);
+        anim.setDuration(secs);
         anim.setTimingFunction(Some(linear));
         layer.addAnimation_forKey(&anim, Some(pos_key));
-        CATransaction::setDisableActions(false);
-        cache.frame = Some(frame);
     }
 
     fn set_color_cached(
@@ -2523,6 +2633,22 @@ mod tests {
     }
 
     #[test]
+    fn preview_playhead_follows_the_clock_to_the_end() {
+        let started = Instant::now();
+        let at = |secs: f64| started + Duration::from_secs_f64(secs);
+        let playhead = PreviewPlayhead {
+            started,
+            from_secs: 1.0,
+            duration_secs: 4.0,
+        };
+        assert_eq!(playhead.position(started), 0.25);
+        assert_eq!(playhead.position(at(1.0)), 0.5);
+        assert_eq!(playhead.remaining(at(1.0)), Duration::from_secs(2));
+        assert_eq!(playhead.position(at(9.0)), 1.0);
+        assert_eq!(playhead.remaining(at(9.0)), Duration::ZERO);
+    }
+
+    #[test]
     fn overlay_layout_copy_from_reuses_capacity() {
         let mut dst = OverlayLayout {
             meter_slots: Vec::with_capacity(16),
@@ -2549,6 +2675,11 @@ mod tests {
                 w: 7.0,
                 h: 8.0,
             },
+            preview: Some(PreviewPlayhead {
+                started: Instant::now(),
+                from_secs: 0.0,
+                duration_secs: 1.0,
+            }),
             ..OverlayLayout::default()
         };
         dst.copy_from(&src);
@@ -2557,5 +2688,6 @@ mod tests {
         assert_eq!(dst.meter_slots.len(), 1);
         assert!(dst.occluded);
         assert_eq!(dst.cutout, src.cutout);
+        assert_eq!(dst.preview, src.preview);
     }
 }

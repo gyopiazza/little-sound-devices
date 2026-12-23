@@ -82,6 +82,17 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .child(
+                    TogglePill::new("btn-browser", "Browser", app.settings.browser.visible)
+                        .active_bg(p.bg_selected)
+                        .inactive_bg(p.bg_surface)
+                        .active_fg(p.text_primary)
+                        .width(54.0)
+                        .height(24.0)
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.toggle_browser(cx);
+                        })),
+                )
                 // Play button (▶) — starts or restarts playback from the Insert Marker
                 .child(
                     TogglePill::new("btn-play", "▶", is_playing)

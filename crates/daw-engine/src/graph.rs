@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use atomic_float::AtomicF64;
 use daw_core::{
-    AudioChannel, AudioOutputDest, AudioProcessor, AutomationLane, AutomationTarget, Clip,
+    AudioBuffer, AudioChannel, AudioOutputDest, AudioProcessor, AutomationLane, AutomationTarget, Clip,
     ClipKind, DeviceId, EngineCommand, MeterLevel, MeterSnapshot, MidiBuffer, MidiEvent,
     MidiEventKind, MixerParam, MonitorMode, Project, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
@@ -15,6 +15,7 @@ use daw_core::{
 
 use crate::metronome::Metronome;
 use crate::midi::{IncomingMidiEvent, OutgoingMidiEvent};
+use crate::preview::PreviewPlayer;
 
 /// Maximum number of Audio/MIDI tracks supported without RT allocation.
 pub const MAX_TRACKS: usize = 128;
@@ -39,6 +40,7 @@ pub enum RetiredResource {
     Automation(Vec<AutomationLane>),
     Processor(Box<dyn AudioProcessor>),
     AudioInputRx(rtrb::Consumer<f32>),
+    Preview(Arc<AudioBuffer>),
 }
 
 /// Retire a `TrackRuntimeState`'s heap-owning vectors individually without allocating.
@@ -836,6 +838,7 @@ pub struct AudioGraph {
     /// Samples of count-in still to click before playback starts at `sample_position`.
     count_in_left: u64,
     metronome: Metronome,
+    preview: PreviewPlayer,
     is_recording: bool,
     sample_position: u64,
     stop_at_sample: Option<u64>,
@@ -941,6 +944,7 @@ impl AudioGraph {
             is_playing: false,
             count_in_left: 0,
             metronome: Metronome::new(),
+            preview: PreviewPlayer::new(),
             is_recording: false,
             sample_position: 0,
             stop_at_sample: None,
@@ -1410,6 +1414,14 @@ impl AudioGraph {
                 EngineCommand::SetMetronome(config) => {
                     self.metronome.config = config;
                 }
+                EngineCommand::PlayPreview {
+                    buffer,
+                    start_frame,
+                } => {
+                    self.preview.play(buffer, start_frame, &mut self.drop_tx);
+                }
+                EngineCommand::StopPreview => self.preview.stop(&mut self.drop_tx),
+                EngineCommand::SetPreviewGain(gain) => self.preview.gain = gain,
                 EngineCommand::SetLoop {
                     enabled,
                     start_beat,
@@ -1588,6 +1600,7 @@ impl AudioGraph {
         if !self.is_playing
             && self.count_in_left == 0
             && !self.metronome.is_sounding()
+            && !self.preview.is_active()
             && !self.has_any_active_device()
             && !self.has_any_monitoring_track()
         {
@@ -2719,6 +2732,22 @@ impl AudioGraph {
                 self.master.state.routing.audio_out_channel,
                 click,
                 click,
+                frames,
+            );
+        }
+
+        // Sample preview, bypassing the mixer like the metronome.
+        if self.preview.is_active() {
+            let left = &mut self.track_left[..frames];
+            let right = &mut self.track_right[..frames];
+            self.preview
+                .render(left, right, self.sample_rate, &mut self.drop_tx);
+            add_to_hw_out(
+                out_interleaved,
+                channels,
+                self.master.state.routing.audio_out_channel,
+                left,
+                right,
                 frames,
             );
         }

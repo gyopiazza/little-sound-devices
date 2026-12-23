@@ -13,7 +13,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::DawApp;
+use crate::app::{BrowserItem, DawApp};
 use crate::ui::widgets::{PALETTE, append_track_plugin_submenus};
 
 pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
@@ -69,6 +69,16 @@ pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
         })
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
             this.import_dropped_plugins(paths.paths().to_vec(), cx);
+        }))
+        .drag_over::<BrowserItem>(move |style, _, _, _| {
+            style
+                .border_2()
+                .border_color(rgb(p.accent))
+                .bg(rgb(0x232833))
+        })
+        .on_drop(cx.listener(move |this, item: &BrowserItem, _w, cx| {
+            let beat = this.effective_insert_marker_beat();
+            this.add_browser_item(item, Some(selected_id), beat, cx);
         }))
         .context_menu(move |menu, window, cx| {
             let app_rescan = app_weak.clone();

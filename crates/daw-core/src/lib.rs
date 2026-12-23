@@ -52,7 +52,7 @@ pub use project_file::{
     LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile,
 };
 pub use settings::{
-    ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES, default_au_paths,
+    BrowserConfig, ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES, default_au_paths,
     default_clap_paths, default_plugin_scan_config, default_vst3_paths, is_plugin_path,
     latency_ms,
 };

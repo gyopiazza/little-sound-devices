@@ -50,6 +50,30 @@ impl RenderOnce for FormatBadge {
     }
 }
 
+/// Quiet, single-coloured label for the kind of a track or plugin (`AUDIO`, `MIDI`, `VST3`).
+#[derive(IntoElement)]
+pub struct KindLabel(SharedString);
+
+impl KindLabel {
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self(label.into())
+    }
+}
+
+impl RenderOnce for KindLabel {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = StudioPalette::DARK;
+        div()
+            .flex_none()
+            .px(px(4.0))
+            .rounded(px(2.0))
+            .bg(rgb(p.bg_dark))
+            .text_size(px(9.0))
+            .text_color(rgb(p.text_muted))
+            .child(self.0)
+    }
+}
+
 /// Compact studio toggle button (Mute, Solo, Bypass, Play/Stop, etc.).
 #[derive(IntoElement)]
 pub struct TogglePill {
@@ -91,6 +115,11 @@ impl TogglePill {
 
     pub fn inactive_bg(mut self, hex: u32) -> Self {
         self.inactive_bg = hex;
+        self
+    }
+
+    pub fn active_fg(mut self, hex: u32) -> Self {
+        self.active_fg = hex;
         self
     }
 

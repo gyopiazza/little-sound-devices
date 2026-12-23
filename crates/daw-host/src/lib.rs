@@ -11,7 +11,9 @@ mod instance;
 pub mod overlay;
 pub mod platform;
 
-pub use overlay::{LiveOverlay, MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
+pub use overlay::{
+    LiveOverlay, MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect, PreviewPlayhead,
+};
 #[cfg(target_os = "macos")]
 mod processor;
 mod vst3_backend;
