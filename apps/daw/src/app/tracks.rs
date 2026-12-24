@@ -600,7 +600,7 @@ impl<H: DawHost> DawApp<H> {
             }
         }
         if kind == RoutingMenuKind::AudioInType {
-            self.audio_input_devices = AudioEngine::list_input_devices();
+            self.hardware.inputs = AudioEngine::list_input_devices();
         }
         self.open_routing_menu = Some(RoutingMenuState {
             track_id,

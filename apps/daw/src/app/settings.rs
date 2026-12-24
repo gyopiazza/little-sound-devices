@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use daw_core::{
-    DawHost, PluginDescriptor, PluginFormat, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES,
-    default_plugin_scan_config, is_plugin_path, latency_ms,
+    AudioDeviceInfo, DawHost, PluginDescriptor, PluginFormat, STANDARD_BUFFER_SIZES,
+    STANDARD_SAMPLE_RATES, default_plugin_scan_config, is_plugin_path, latency_ms,
 };
 use daw_engine::AudioEngine;
-use gpui_kit::component::select::{SearchableVec, SelectItem, SelectState};
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectItem, SelectState};
 use gpui_kit::*;
 
 use super::DawApp;
@@ -23,15 +23,15 @@ pub enum SettingsTab {
     Plugins,
 }
 
-/// Generic option item for `gpui_kit::component::select::Select`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AudioSelectOption<T: Clone + PartialEq> {
-    pub value: T,
-    pub label: SharedString,
+/// One of the choices of a setting; `None` leaves the choice to the system.
+#[derive(Clone)]
+pub struct SettingOption<T> {
+    value: Option<T>,
+    label: SharedString,
 }
 
-impl<T: Clone + PartialEq> SelectItem for AudioSelectOption<T> {
-    type Value = T;
+impl<T: Clone + PartialEq + 'static> SelectItem for SettingOption<T> {
+    type Value = Option<T>;
 
     fn title(&self) -> SharedString {
         self.label.clone()
@@ -42,13 +42,104 @@ impl<T: Clone + PartialEq> SelectItem for AudioSelectOption<T> {
     }
 }
 
-/// `gpui-kit` `SelectState` entities backing the Audio Settings tab dropdowns.
+type Options<T> = SearchableVec<SettingOption<T>>;
+
+/// A dropdown that changes one audio setting.
+pub struct SettingSelect<T: Clone + PartialEq + 'static> {
+    pub state: Entity<SelectState<Options<T>>>,
+    _chosen: Subscription,
+}
+
+impl<T: Clone + PartialEq + 'static> SettingSelect<T> {
+    fn new<H: DawHost>(
+        set: fn(&mut DawApp<H>, Option<T>, &mut Context<DawApp<H>>),
+        window: &mut Window,
+        cx: &mut Context<DawApp<H>>,
+    ) -> Self {
+        let state = cx.new(|cx| SelectState::new(Options::new(Vec::new()), None, window, cx));
+        let _chosen = cx.subscribe_in(
+            &state,
+            window,
+            move |app, _, event: &SelectEvent<Options<T>>, _, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    set(app, value.clone(), cx);
+                    app.audio_selects_dirty = true;
+                }
+            },
+        );
+        Self { state, _chosen }
+    }
+
+    /// Offer `default` and then `options`.
+    fn show(
+        &self,
+        default: impl Into<SharedString>,
+        options: impl IntoIterator<Item = (T, String)>,
+        selected: &Option<T>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let default = SettingOption {
+            value: None,
+            label: default.into(),
+        };
+        let options = options.into_iter().map(|(value, label)| SettingOption {
+            value: Some(value),
+            label: label.into(),
+        });
+        let items = Options::new(std::iter::once(default).chain(options).collect::<Vec<_>>());
+        self.state.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            state.set_selected_value(selected, window, cx);
+        });
+    }
+}
+
+/// The dropdowns of the Audio tab.
 pub struct AudioSettingsSelects {
-    pub output_device: Entity<SelectState<SearchableVec<AudioSelectOption<Option<String>>>>>,
-    pub input_device: Entity<SelectState<SearchableVec<AudioSelectOption<Option<String>>>>>,
-    pub sample_rate: Entity<SelectState<SearchableVec<AudioSelectOption<Option<u32>>>>>,
-    pub buffer_size: Entity<SelectState<SearchableVec<AudioSelectOption<Option<u32>>>>>,
-    pub(super) _subscriptions: Vec<Subscription>,
+    pub output_device: SettingSelect<String>,
+    pub input_device: SettingSelect<String>,
+    pub sample_rate: SettingSelect<u32>,
+    pub buffer_size: SettingSelect<u32>,
+}
+
+impl AudioSettingsSelects {
+    pub(super) fn new<H: DawHost>(window: &mut Window, cx: &mut Context<DawApp<H>>) -> Self {
+        Self {
+            output_device: SettingSelect::new(DawApp::set_audio_device, window, cx),
+            input_device: SettingSelect::new(DawApp::set_audio_input_device, window, cx),
+            sample_rate: SettingSelect::new(DawApp::set_audio_sample_rate, window, cx),
+            buffer_size: SettingSelect::new(DawApp::set_audio_buffer_size, window, cx),
+        }
+    }
+}
+
+/// The devices and ports of the computer when it was last asked.
+#[derive(Default)]
+pub struct AudioHardware {
+    pub outputs: Vec<AudioDeviceInfo>,
+    pub inputs: Vec<AudioDeviceInfo>,
+    pub midi_inputs: Vec<String>,
+    pub midi_outputs: Vec<String>,
+}
+
+impl AudioHardware {
+    pub(super) fn list() -> Self {
+        let mut hardware = Self::default();
+        hardware.refresh_audio();
+        hardware.refresh_midi();
+        hardware
+    }
+
+    fn refresh_audio(&mut self) {
+        self.outputs = AudioEngine::list_output_devices();
+        self.inputs = AudioEngine::list_input_devices();
+    }
+
+    fn refresh_midi(&mut self) {
+        self.midi_inputs = AudioEngine::list_midi_input_ports();
+        self.midi_outputs = AudioEngine::list_midi_output_ports();
+    }
 }
 
 impl<H: DawHost> DawApp<H> {
@@ -67,10 +158,7 @@ impl<H: DawHost> DawApp<H> {
         self.commit_rename_track_without_window(cx);
         self.commit_edit_transport_without_window(cx);
         self.close_command_palette(cx);
-        self.audio_devices = AudioEngine::list_output_devices();
-        self.audio_input_devices = AudioEngine::list_input_devices();
-        self.midi_input_ports = AudioEngine::list_midi_input_ports();
-        self.midi_output_ports = AudioEngine::list_midi_output_ports();
+        self.hardware = AudioHardware::list();
         self.open_routing_menu = None;
         self.audio_selects_dirty = true;
         self.settings_tab = tab;
@@ -136,110 +224,67 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
-        self.audio_devices = AudioEngine::list_output_devices();
-        self.audio_input_devices = AudioEngine::list_input_devices();
+        self.hardware.refresh_audio();
         self.audio_selects_dirty = true;
         cx.notify();
     }
 
     pub(super) fn sync_audio_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.audio_selects_dirty = false;
-        let active_sr = self.transport.sample_rate.max(1);
-        let selected_out = self.settings.audio.output_device_name.clone();
-        let selected_in = self.settings.audio.input_device_name.clone();
-        let selected_sr = self.settings.audio.sample_rate;
-        let selected_buf = self.settings.audio.buffer_size;
-
-        let mut out_items = vec![AudioSelectOption {
-            value: None,
-            label: "System Default Output".into(),
-        }];
-        for dev in &self.audio_devices {
+        let audio = &self.settings.audio;
+        let device = |d: &AudioDeviceInfo| {
+            let default = if d.is_default { " · Default" } else { "" };
             let label = format!(
-                "{} ({} ch · {} Hz{})",
-                dev.name,
-                dev.channels,
-                dev.default_sample_rate,
-                if dev.is_default { " · Default" } else { "" }
+                "{} ({} ch · {} Hz{default})",
+                d.name, d.channels, d.default_sample_rate
             );
-            out_items.push(AudioSelectOption {
-                value: Some(dev.name.clone()),
-                label: label.into(),
-            });
-        }
-        self.audio_selects.output_device.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(out_items), window, cx);
-            state.set_selected_value(&selected_out, window, cx);
-        });
+            (d.name.clone(), label)
+        };
+        self.audio_selects.output_device.show(
+            "System Default Output",
+            self.hardware.outputs.iter().map(device),
+            &audio.output_device_name,
+            window,
+            cx,
+        );
+        self.audio_selects.input_device.show(
+            "System Default Input",
+            self.hardware.inputs.iter().map(device),
+            &audio.input_device_name,
+            window,
+            cx,
+        );
 
-        let mut in_items = vec![AudioSelectOption {
-            value: None,
-            label: "System Default Input".into(),
-        }];
-        for dev in &self.audio_input_devices {
-            let label = format!(
-                "{} ({} ch · {} Hz{})",
-                dev.name,
-                dev.channels,
-                dev.default_sample_rate,
-                if dev.is_default { " · Default" } else { "" }
-            );
-            in_items.push(AudioSelectOption {
-                value: Some(dev.name.clone()),
-                label: label.into(),
-            });
-        }
-        self.audio_selects.input_device.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(in_items), window, cx);
-            state.set_selected_value(&selected_in, window, cx);
+        let active_rate = self.transport.sample_rate.max(1);
+        let output = self.hardware.outputs.iter().find(|d| match &audio.output_device_name {
+            Some(name) => d.name == *name,
+            None => d.is_default,
         });
-
-        let available_rates: Vec<u32> = self
-            .audio_devices
-            .iter()
-            .find(|d| match &selected_out {
-                Some(name) => &d.name == name,
-                None => d.is_default,
-            })
-            .map(|d| d.supported_sample_rates.clone())
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| STANDARD_SAMPLE_RATES.to_vec());
-
-        let mut sr_items = vec![AudioSelectOption {
-            value: None,
-            label: format!("Device Default ({active_sr} Hz)").into(),
-        }];
-        for sr in available_rates {
-            sr_items.push(AudioSelectOption {
-                value: Some(sr),
-                label: format!("{sr} Hz").into(),
-            });
-        }
-        self.audio_selects.sample_rate.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(sr_items), window, cx);
-            state.set_selected_value(&selected_sr, window, cx);
-        });
-
-        let mut buf_items = vec![AudioSelectOption {
-            value: None,
-            label: "Device Default".into(),
-        }];
-        for &frames in STANDARD_BUFFER_SIZES {
-            let ms = latency_ms(frames, active_sr);
-            buf_items.push(AudioSelectOption {
-                value: Some(frames),
-                label: format!("{frames} frames ({ms:.1} ms)").into(),
-            });
-        }
-        self.audio_selects.buffer_size.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(buf_items), window, cx);
-            state.set_selected_value(&selected_buf, window, cx);
-        });
+        let rates = output
+            .map(|d| d.supported_sample_rates.as_slice())
+            .filter(|rates| !rates.is_empty())
+            .unwrap_or(STANDARD_SAMPLE_RATES);
+        self.audio_selects.sample_rate.show(
+            format!("Device Default ({active_rate} Hz)"),
+            rates.iter().map(|&rate| (rate, format!("{rate} Hz"))),
+            &audio.sample_rate,
+            window,
+            cx,
+        );
+        self.audio_selects.buffer_size.show(
+            "Device Default",
+            STANDARD_BUFFER_SIZES.iter().map(|&frames| {
+                let ms = latency_ms(frames, active_rate);
+                (frames, format!("{frames} frames ({ms:.1} ms)"))
+            }),
+            &audio.buffer_size,
+            window,
+            cx,
+        );
     }
 
     pub fn refresh_midi_ports(&mut self, cx: &mut Context<Self>) {
-        self.midi_input_ports = AudioEngine::list_midi_input_ports();
-        self.midi_output_ports = AudioEngine::list_midi_output_ports();
+        self.hardware.refresh_midi();
         if let Some(ref mut eng) = self.engine {
             eng.reconfigure_midi(&self.settings.midi, &self.project);
         }

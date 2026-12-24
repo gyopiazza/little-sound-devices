@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use daw_core::{
-    AudioDeviceInfo, AutomationTarget, ClipId, DEFAULT_SAMPLE_RATE, DawHost, DawSettings, DeviceId,
-    DeviceStates, Edit, EngineCommand, MeterSnapshot, MidiNote, PluginDescriptor, PluginParamInfo,
-    Project, TrackId, TransportSnapshot, UndoHistory,
+    AutomationTarget, ClipId, DEFAULT_SAMPLE_RATE, DawHost, DawSettings, DeviceId, DeviceStates,
+    Edit, EngineCommand, MeterSnapshot, MidiNote, PluginDescriptor, PluginParamInfo, Project,
+    TrackId, TransportSnapshot, UndoHistory,
 };
 use daw_engine::{AudioEngine, AudioRenderService};
 use daw_host::{LiveOverlay, OverlayLayout, PluginWindowMonitor};
@@ -25,8 +25,7 @@ use gpui_kit::{
     component::{
         command::CommandState,
         input::Escape as InputEscape,
-        resizable::{h_resizable, resizable_panel, v_resizable},
-        select::{SearchableVec, SelectEvent, SelectState},
+        resizable::{ResizablePanel, h_resizable, resizable_panel, v_resizable},
     },
     prelude::FluentBuilder,
     *,
@@ -68,14 +67,12 @@ use clipboard::notes_span;
 pub use gestures::DragState;
 pub use notes::{MidiLaneKind, MidiNoteResizeEdge};
 use notes::{resize_midi_note_start, shift_midi_note_start};
-pub use panels::{
-    ArrangementPanelView, BrowserPanelView, ClipDetailPanelView, DevicesPanelView, MixerPanelView,
-    PanelWaveforms, TransportPanelView,
-};
+pub use panels::{PanelView, PanelWaveforms};
+use panels::{Panels, filling};
 pub use project_files::PendingUnsavedAction;
 pub use recording::{ActiveTrackRecording, RecordingSession};
 pub use selection::TimeSelection;
-pub use settings::{AudioSelectOption, AudioSettingsSelects, SettingsTab};
+pub use settings::{AudioHardware, AudioSettingsSelects, SettingsTab};
 pub use tracks::{RenameLocation, RoutingMenuKind, RoutingMenuState, TrackRenameState};
 pub use transport::{TransportEditField, TransportEditState};
 pub use view::ActivePanel;
@@ -99,8 +96,24 @@ use crate::ui::{
     settings::render_settings_panel,
 };
 
+/// Height of the transport bar.
+pub const TRANSPORT_H: f32 = 38.0;
 const BROWSER_MIN_W: f32 = 200.0;
 const BROWSER_MAX_W: f32 = 560.0;
+
+/// A panel below the arrangement, at first `height` and at least `min_height` tall.
+fn stacked_panel<H: DawHost>(
+    height: f32,
+    min_height: f32,
+    panel: &Entity<PanelView<H>>,
+) -> ResizablePanel {
+    resizable_panel()
+        .pt(px(PANEL_GUTTER))
+        .bg(rgb(StudioPalette::DARK.seam))
+        .size(px(height))
+        .size_range(px(min_height)..Pixels::MAX)
+        .child(filling(panel))
+}
 
 /// Outer shell view mounting `DawApp` as a cached view so GPUI's `splice_cached`
 /// path splices consecutive single-panel updates without alternating full `DawApp::render` passes.
@@ -123,10 +136,7 @@ pub struct DawApp<H: DawHost> {
     pub history: UndoHistory,
     pending_drag_undo: Option<Edit>,
     pub settings: DawSettings,
-    pub audio_devices: Vec<AudioDeviceInfo>,
-    pub audio_input_devices: Vec<AudioDeviceInfo>,
-    pub midi_input_ports: Vec<String>,
-    pub midi_output_ports: Vec<String>,
+    pub hardware: AudioHardware,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub command_palette_open: bool,
@@ -200,12 +210,7 @@ pub struct DawApp<H: DawHost> {
     overlay: Rc<RefCell<Option<LiveOverlay>>>,
     pub overlay_layout: Rc<RefCell<OverlayLayout>>,
     overlay_attach_attempted: bool,
-    panel_transport: Entity<TransportPanelView<H>>,
-    panel_arrangement: Entity<ArrangementPanelView<H>>,
-    panel_clip_detail: Entity<ClipDetailPanelView<H>>,
-    panel_mixer: Entity<MixerPanelView<H>>,
-    panel_devices: Entity<DevicesPanelView<H>>,
-    panel_browser: Entity<BrowserPanelView<H>>,
+    panels: Panels<H>,
     pub waveforms: PanelWaveforms,
     /// Snap-inversion modifier (`Cmd` on macOS, `Ctrl` elsewhere) currently held.
     pub snap_bypass: bool,
@@ -277,17 +282,11 @@ impl<H: DawHost> DawApp<H> {
         } else {
             DawSettings::default()
         };
-        let (audio_devices, audio_input_devices, midi_input_ports, midi_output_ports) =
-            if enable_hardware {
-                (
-                    AudioEngine::list_output_devices(),
-                    AudioEngine::list_input_devices(),
-                    AudioEngine::list_midi_input_ports(),
-                    AudioEngine::list_midi_output_ports(),
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
+        let hardware = if enable_hardware {
+            AudioHardware::list()
+        } else {
+            AudioHardware::default()
+        };
 
         let (mut engine, sample_rate, output_device_name, status_message) = if enable_hardware {
             match AudioEngine::start_with_configs(&settings.audio, &settings.midi)
@@ -343,113 +342,6 @@ impl<H: DawHost> DawApp<H> {
             None
         };
 
-        let output_device_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(Vec::<AudioSelectOption<Option<String>>>::new()),
-                None,
-                window,
-                cx,
-            )
-        });
-        let input_device_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(Vec::<AudioSelectOption<Option<String>>>::new()),
-                None,
-                window,
-                cx,
-            )
-        });
-        let sample_rate_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(Vec::<AudioSelectOption<Option<u32>>>::new()),
-                None,
-                window,
-                cx,
-            )
-        });
-        let buffer_size_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(Vec::<AudioSelectOption<Option<u32>>>::new()),
-                None,
-                window,
-                cx,
-            )
-        });
-
-        let sub_out = cx.subscribe_in(
-            &output_device_select,
-            window,
-            |this,
-             _,
-             ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<String>>>>,
-             _w,
-             cx| {
-                if let SelectEvent::Confirm(Some(dev)) = ev {
-                    this.set_audio_device(dev.clone(), cx);
-                    this.audio_selects_dirty = true;
-                }
-            },
-        );
-        let sub_in = cx.subscribe_in(
-            &input_device_select,
-            window,
-            |this,
-             _,
-             ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<String>>>>,
-             _w,
-             cx| {
-                if let SelectEvent::Confirm(Some(dev)) = ev {
-                    this.set_audio_input_device(dev.clone(), cx);
-                    this.audio_selects_dirty = true;
-                }
-            },
-        );
-        let sub_sr = cx.subscribe_in(
-            &sample_rate_select,
-            window,
-            |this, _, ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<u32>>>>, _w, cx| {
-                if let SelectEvent::Confirm(Some(sr)) = ev {
-                    this.set_audio_sample_rate(*sr, cx);
-                    this.audio_selects_dirty = true;
-                }
-            },
-        );
-        let sub_buf = cx.subscribe_in(
-            &buffer_size_select,
-            window,
-            |this, _, ev: &SelectEvent<SearchableVec<AudioSelectOption<Option<u32>>>>, _w, cx| {
-                if let SelectEvent::Confirm(Some(buf)) = ev {
-                    this.set_audio_buffer_size(*buf, cx);
-                    this.audio_selects_dirty = true;
-                }
-            },
-        );
-        let audio_selects = AudioSettingsSelects {
-            output_device: output_device_select,
-            input_device: input_device_select,
-            sample_rate: sample_rate_select,
-            buffer_size: buffer_size_select,
-            _subscriptions: vec![sub_out, sub_in, sub_sr, sub_buf],
-        };
-
-        let daw_weak = cx.entity().downgrade();
-        let panel_transport = cx.new(|_| TransportPanelView {
-            daw: daw_weak.clone(),
-        });
-        let panel_arrangement = cx.new(|_| ArrangementPanelView {
-            daw: daw_weak.clone(),
-        });
-        let panel_clip_detail = cx.new(|_| ClipDetailPanelView {
-            daw: daw_weak.clone(),
-        });
-        let panel_mixer = cx.new(|_| MixerPanelView {
-            daw: daw_weak.clone(),
-        });
-        let panel_devices = cx.new(|_| DevicesPanelView {
-            daw: daw_weak.clone(),
-        });
-        let panel_browser = cx.new(|_| BrowserPanelView { daw: daw_weak });
-
         let audio_render = AudioRenderService::new();
         {
             let (render_wake_tx, render_wake_rx) = async_channel::bounded::<()>(1);
@@ -476,10 +368,7 @@ impl<H: DawHost> DawApp<H> {
             history: UndoHistory::new(),
             pending_drag_undo: None,
             settings,
-            audio_devices,
-            audio_input_devices,
-            midi_input_ports,
-            midi_output_ports,
+            hardware,
             settings_open: false,
             settings_tab: SettingsTab::General,
             command_palette_open: false,
@@ -487,7 +376,7 @@ impl<H: DawHost> DawApp<H> {
             restore_focus_pending: false,
             command_palette_state,
             browser,
-            audio_selects,
+            audio_selects: AudioSettingsSelects::new(window, cx),
             audio_selects_dirty: true,
             show_mixer_io: true,
             show_mixer_devices: true,
@@ -546,12 +435,7 @@ impl<H: DawHost> DawApp<H> {
             overlay: Rc::new(RefCell::new(None)),
             overlay_layout: Rc::new(RefCell::new(OverlayLayout::default())),
             overlay_attach_attempted: false,
-            panel_transport,
-            panel_arrangement,
-            panel_clip_detail,
-            panel_mixer,
-            panel_devices,
-            panel_browser,
+            panels: Panels::new(cx),
             waveforms: PanelWaveforms::default(),
             snap_bypass: false,
             piano_roll_draw_mode: false,
@@ -616,10 +500,7 @@ impl<H: DawHost> Focusable for DawApp<H> {
 impl<H: DawHost> DawApp<H> {
     /// The arrangement, with the browser on its left while shown.
     fn render_arrangement_area(&self, cx: &mut Context<Self>) -> AnyElement {
-        let arrangement = self
-            .panel_arrangement
-            .clone()
-            .cached(StyleRefinement::default().size_full());
+        let arrangement = filling(&self.panels.arrangement);
         if !self.settings.browser.visible {
             return arrangement.into_any_element();
         }
@@ -636,11 +517,7 @@ impl<H: DawHost> DawApp<H> {
                     .size(px(self.settings.browser.width))
                     .size_range(px(BROWSER_MIN_W)..px(BROWSER_MAX_W))
                     .fixed()
-                    .child(
-                        self.panel_browser
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
-                    ),
+                    .child(filling(&self.panels.browser)),
             )
             .child(
                 resizable_panel()
@@ -935,11 +812,11 @@ impl<H: DawHost> Render for DawApp<H> {
                     _ => {}
                 }
             }))
-            // Fixed 38px Top Transport Bar (cached sub-view)
+            // Transport bar
             .child(
-                self.panel_transport
-                    .clone()
-                    .cached(StyleRefinement::default().w_full().h(px(38.0)).flex_none()),
+                self.panels.transport.clone().cached(
+                    StyleRefinement::default().w_full().h(px(TRANSPORT_H)).flex_none(),
+                ),
             )
             // 4 Vertically Resizable Panels: Arrangement (beside the browser), Clip Detail,
             // Mixer, Devices
@@ -952,42 +829,9 @@ impl<H: DawHost> Render for DawApp<H> {
                                 .size_range(px(140.0)..Pixels::MAX)
                                 .child(self.render_arrangement_area(cx)),
                         )
-                        .child(
-                            resizable_panel()
-                                .pt(px(PANEL_GUTTER))
-                                .bg(rgb(StudioPalette::DARK.seam))
-                                .size(px(190.0))
-                                .size_range(px(110.0)..Pixels::MAX)
-                                .child(
-                                    self.panel_clip_detail
-                                        .clone()
-                                        .cached(StyleRefinement::default().size_full()),
-                                ),
-                        )
-                        .child(
-                            resizable_panel()
-                                .pt(px(PANEL_GUTTER))
-                                .bg(rgb(StudioPalette::DARK.seam))
-                                .size(px(310.0))
-                                .size_range(px(120.0)..Pixels::MAX)
-                                .child(
-                                    self.panel_mixer
-                                        .clone()
-                                        .cached(StyleRefinement::default().size_full()),
-                                ),
-                        )
-                        .child(
-                            resizable_panel()
-                                .pt(px(PANEL_GUTTER))
-                                .bg(rgb(StudioPalette::DARK.seam))
-                                .size(px(120.0))
-                                .size_range(px(96.0)..Pixels::MAX)
-                                .child(
-                                    self.panel_devices
-                                        .clone()
-                                        .cached(StyleRefinement::default().size_full()),
-                                ),
-                        ),
+                        .child(stacked_panel(190.0, 110.0, &self.panels.clip_detail))
+                        .child(stacked_panel(310.0, 120.0, &self.panels.mixer))
+                        .child(stacked_panel(120.0, 96.0, &self.panels.devices)),
                 ),
             )
             // Routing Dropdown Overlay (anchored at root so it never clips)

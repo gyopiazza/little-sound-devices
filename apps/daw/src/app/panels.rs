@@ -4,187 +4,129 @@ use daw_core::DawHost;
 use daw_ui::WaveformTiles;
 use gpui_kit::*;
 
-use crate::ui::transport::render_transport_bar;
-use crate::ui::devices::render_devices_panel;
-use crate::ui::browser::render_browser_panel;
-use crate::ui::arrangement::render_arrangement_panel;
-use crate::ui::clip_detail::render_clip_detail_panel;
-use crate::ui::mixer::render_mixer_panel;
 use super::{ActivePanel, DawApp, DragState};
+use crate::ui::arrangement::render_arrangement_panel;
+use crate::ui::browser::render_browser_panel;
+use crate::ui::clip_detail::render_clip_detail_panel;
+use crate::ui::devices::render_devices_panel;
+use crate::ui::mixer::render_mixer_panel;
+use crate::ui::transport::render_transport_bar;
 
-/// Cached sub-view wrapper for the top Transport bar so spliced updates skip sibling panels.
-pub struct TransportPanelView<H: DawHost> {
-    pub(super) daw: WeakEntity<DawApp<H>>,
+type RenderPanel<H> = fn(&mut DawApp<H>, &mut Window, &mut Context<DawApp<H>>) -> AnyElement;
+
+/// A part of the window that draws [`DawApp`] and is redrawn on its own.
+pub struct PanelView<H: DawHost> {
+    daw: WeakEntity<DawApp<H>>,
+    content: RenderPanel<H>,
 }
 
-impl<H: DawHost> Render for TransportPanelView<H> {
+impl<H: DawHost> Render for PanelView<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = div().size_full();
         let Some(app) = self.daw.upgrade() else {
-            return div().w_full().h(px(38.0)).into_any_element();
+            return panel;
         };
-        app.update(cx, |this, daw_cx| {
-            this.profile_begin_render(false, window, daw_cx);
-            this.update_overlay_layout_state();
-            div()
-                .w_full()
-                .h(px(38.0))
+        let content = self.content;
+        app.update(cx, |app, cx| {
+            app.profile_begin_render(false, window, cx);
+            app.update_overlay_layout_state();
+            panel
                 .relative()
-                .child(render_transport_bar(this, daw_cx))
-                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
-                .into_any_element()
+                .child(content(app, window, cx))
+                .child(DawApp::panel_sync_canvas(app, false, cx))
         })
     }
 }
 
-/// Cached sub-view wrapper for the Arrangement panel.
-pub struct ArrangementPanelView<H: DawHost> {
-    pub(super) daw: WeakEntity<DawApp<H>>,
+pub(super) struct Panels<H: DawHost> {
+    pub transport: Entity<PanelView<H>>,
+    pub arrangement: Entity<PanelView<H>>,
+    pub clip_detail: Entity<PanelView<H>>,
+    pub mixer: Entity<PanelView<H>>,
+    pub devices: Entity<PanelView<H>>,
+    pub browser: Entity<PanelView<H>>,
 }
 
-impl<H: DawHost> Render for ArrangementPanelView<H> {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(app) = self.daw.upgrade() else {
-            return div().size_full().into_any_element();
+impl<H: DawHost> Panels<H> {
+    pub fn new(cx: &mut Context<DawApp<H>>) -> Self {
+        let daw = cx.entity().downgrade();
+        let mut panel = |content: RenderPanel<H>| {
+            let daw = daw.clone();
+            cx.new(|_| PanelView { daw, content })
         };
-        app.update(cx, |this, daw_cx| {
-            this.profile_begin_render(false, window, daw_cx);
-            this.update_overlay_layout_state();
-            if matches!(
-                this.drag_state,
-                Some(DragState::ScrubPlayhead {
-                    panel: ActivePanel::Arrangement,
-                    ..
-                })
-            ) {
-                this.schedule_scrub_autoscroll(window, daw_cx);
-            }
-            if matches!(
-                this.drag_state,
-                Some(
-                    DragState::MoveClip {
-                        has_dragged: true,
-                        ..
-                    } | DragState::MarqueeSelectClips {
-                        has_dragged: true,
-                        ..
-                    }
-                )
-            ) {
-                this.schedule_arrangement_drag_autoscroll(window, daw_cx);
-            }
-            div()
-                .size_full()
-                .relative()
-                .child(render_arrangement_panel(this, daw_cx))
-                .child(this.waveforms.arrangement.sweeper())
-                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
-                .into_any_element()
-        })
+        Self {
+            transport: panel(|app, _, cx| render_transport_bar(app, cx).into_any_element()),
+            arrangement: panel(arrangement),
+            clip_detail: panel(clip_detail),
+            mixer: panel(|app, _, cx| render_mixer_panel(app, cx).into_any_element()),
+            devices: panel(|app, _, cx| render_devices_panel(app, cx).into_any_element()),
+            browser: panel(browser),
+        }
+    }
+
+    fn all(&self) -> [&Entity<PanelView<H>>; 6] {
+        [
+            &self.transport,
+            &self.arrangement,
+            &self.clip_detail,
+            &self.mixer,
+            &self.devices,
+            &self.browser,
+        ]
     }
 }
 
-/// Cached sub-view wrapper for the Clip Detail / Piano Roll panel.
-pub struct ClipDetailPanelView<H: DawHost> {
-    pub(super) daw: WeakEntity<DawApp<H>>,
+/// `panel` as large as the space it is put in.
+pub(super) fn filling<H: DawHost>(panel: &Entity<PanelView<H>>) -> impl IntoElement + use<H> {
+    panel.clone().cached(StyleRefinement::default().size_full())
 }
 
-impl<H: DawHost> Render for ClipDetailPanelView<H> {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(app) = self.daw.upgrade() else {
-            return div().size_full().into_any_element();
-        };
-        app.update(cx, |this, daw_cx| {
-            this.profile_begin_render(false, window, daw_cx);
-            this.update_overlay_layout_state();
-            if matches!(
-                this.drag_state,
-                Some(DragState::ScrubPlayhead {
-                    panel: ActivePanel::ClipDetail,
-                    ..
-                })
-            ) {
-                this.schedule_scrub_autoscroll(window, daw_cx);
-            }
-            div()
-                .size_full()
-                .relative()
-                .child(render_clip_detail_panel(this, daw_cx))
-                .child(this.waveforms.clip_detail.sweeper())
-                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
-                .into_any_element()
-        })
+fn arrangement<H: DawHost>(
+    app: &mut DawApp<H>,
+    window: &mut Window,
+    cx: &mut Context<DawApp<H>>,
+) -> AnyElement {
+    app.scroll_while_scrubbing(ActivePanel::Arrangement, window, cx);
+    if matches!(
+        app.drag_state,
+        Some(
+            DragState::MoveClip { has_dragged: true, .. }
+                | DragState::MarqueeSelectClips { has_dragged: true, .. }
+        )
+    ) {
+        app.schedule_arrangement_drag_autoscroll(window, cx);
     }
+    div()
+        .size_full()
+        .child(render_arrangement_panel(app, cx))
+        .child(app.waveforms.arrangement.sweeper())
+        .into_any_element()
 }
 
-/// Cached sub-view wrapper for the Mixer panel.
-pub struct MixerPanelView<H: DawHost> {
-    pub(super) daw: WeakEntity<DawApp<H>>,
+fn clip_detail<H: DawHost>(
+    app: &mut DawApp<H>,
+    window: &mut Window,
+    cx: &mut Context<DawApp<H>>,
+) -> AnyElement {
+    app.scroll_while_scrubbing(ActivePanel::ClipDetail, window, cx);
+    div()
+        .size_full()
+        .child(render_clip_detail_panel(app, cx))
+        .child(app.waveforms.clip_detail.sweeper())
+        .into_any_element()
 }
 
-impl<H: DawHost> Render for MixerPanelView<H> {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(app) = self.daw.upgrade() else {
-            return div().size_full().into_any_element();
-        };
-        app.update(cx, |this, daw_cx| {
-            this.profile_begin_render(false, window, daw_cx);
-            this.update_overlay_layout_state();
-            div()
-                .size_full()
-                .relative()
-                .child(render_mixer_panel(this, daw_cx))
-                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
-                .into_any_element()
-        })
-    }
-}
-
-/// Cached sub-view wrapper for the Devices chain panel.
-pub struct DevicesPanelView<H: DawHost> {
-    pub(super) daw: WeakEntity<DawApp<H>>,
-}
-
-impl<H: DawHost> Render for DevicesPanelView<H> {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(app) = self.daw.upgrade() else {
-            return div().size_full().into_any_element();
-        };
-        app.update(cx, |this, daw_cx| {
-            this.profile_begin_render(false, window, daw_cx);
-            this.update_overlay_layout_state();
-            div()
-                .size_full()
-                .relative()
-                .child(render_devices_panel(this, daw_cx))
-                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
-                .into_any_element()
-        })
-    }
-}
-
-/// Cached sub-view wrapper for the Browser panel.
-pub struct BrowserPanelView<H: DawHost> {
-    pub(super) daw: WeakEntity<DawApp<H>>,
-}
-
-impl<H: DawHost> Render for BrowserPanelView<H> {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(app) = self.daw.upgrade() else {
-            return div().size_full().into_any_element();
-        };
-        app.update(cx, |this, daw_cx| {
-            this.profile_begin_render(false, window, daw_cx);
-            this.update_overlay_layout_state();
-            this.schedule_preview_frame(window, daw_cx);
-            div()
-                .size_full()
-                .relative()
-                .child(render_browser_panel(this, daw_cx))
-                .child(this.waveforms.browser.sweeper())
-                .child(DawApp::panel_sync_canvas(this, false, daw_cx))
-                .into_any_element()
-        })
-    }
+fn browser<H: DawHost>(
+    app: &mut DawApp<H>,
+    window: &mut Window,
+    cx: &mut Context<DawApp<H>>,
+) -> AnyElement {
+    app.schedule_preview_frame(window, cx);
+    div()
+        .size_full()
+        .child(render_browser_panel(app, cx))
+        .child(app.waveforms.browser.sweeper())
+        .into_any_element()
 }
 
 /// Waveform tiles on screen, per panel that paints waveforms.
@@ -196,40 +138,46 @@ pub struct PanelWaveforms {
 }
 
 impl<H: DawHost> DawApp<H> {
-    #[inline]
+    fn scroll_while_scrubbing(
+        &mut self,
+        in_panel: ActivePanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(DragState::ScrubPlayhead { panel, .. }) = self.drag_state
+            && panel == in_panel
+        {
+            self.schedule_scrub_autoscroll(window, cx);
+        }
+    }
+
+    fn redraw(&self, panel: &Entity<PanelView<H>>, cx: &mut Context<Self>) {
+        self.profile_mark_frame_demand();
+        panel.update(cx, |_, cx| cx.notify());
+    }
+
     pub fn notify_transport(&self, cx: &mut Context<Self>) {
-        self.profile_mark_frame_demand();
-        self.panel_transport.update(cx, |_, c| c.notify());
+        self.redraw(&self.panels.transport, cx);
     }
 
-    #[inline]
     pub fn notify_arrangement(&self, cx: &mut Context<Self>) {
-        self.profile_mark_frame_demand();
-        self.panel_arrangement.update(cx, |_, c| c.notify());
+        self.redraw(&self.panels.arrangement, cx);
     }
 
-    #[inline]
     pub fn notify_clip_detail(&self, cx: &mut Context<Self>) {
-        self.profile_mark_frame_demand();
-        self.panel_clip_detail.update(cx, |_, c| c.notify());
+        self.redraw(&self.panels.clip_detail, cx);
     }
 
-    #[inline]
     pub fn notify_mixer(&self, cx: &mut Context<Self>) {
-        self.profile_mark_frame_demand();
-        self.panel_mixer.update(cx, |_, c| c.notify());
+        self.redraw(&self.panels.mixer, cx);
     }
 
-    #[inline]
     pub fn notify_devices(&self, cx: &mut Context<Self>) {
-        self.profile_mark_frame_demand();
-        self.panel_devices.update(cx, |_, c| c.notify());
+        self.redraw(&self.panels.devices, cx);
     }
 
-    #[inline]
     pub fn notify_browser(&self, cx: &mut Context<Self>) {
-        self.profile_mark_frame_demand();
-        self.panel_browser.update(cx, |_, c| c.notify());
+        self.redraw(&self.panels.browser, cx);
     }
 
     pub fn notify_active_panel(&self, cx: &mut Context<Self>) {
@@ -240,13 +188,9 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn notify_all(&self, cx: &mut Context<Self>) {
-        self.profile_mark_frame_demand();
-        self.panel_transport.update(cx, |_, c| c.notify());
-        self.panel_arrangement.update(cx, |_, c| c.notify());
-        self.panel_clip_detail.update(cx, |_, c| c.notify());
-        self.panel_mixer.update(cx, |_, c| c.notify());
-        self.panel_devices.update(cx, |_, c| c.notify());
-        self.panel_browser.update(cx, |_, c| c.notify());
+        for panel in self.panels.all() {
+            self.redraw(panel, cx);
+        }
         cx.notify();
     }
 }

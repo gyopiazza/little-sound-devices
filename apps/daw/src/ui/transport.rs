@@ -8,7 +8,7 @@ use daw_host::OverlayRect;
 use daw_ui::{EditableReadout, TogglePill};
 use gpui_kit::{*, component::tooltip::Tooltip, prelude::FluentBuilder};
 
-use crate::app::{DawApp, DragState, SettingsTab, TransportEditField};
+use crate::app::{DawApp, DragState, SettingsTab, TRANSPORT_H, TransportEditField};
 use crate::ui::metronome::render_metronome_button;
 use crate::ui::widgets::PALETTE;
 
@@ -64,7 +64,7 @@ pub fn render_transport_bar<H: DawHost>(
     div()
         .id("daw-transport-bar")
         .flex_none()
-        .h(px(38.0))
+        .h(px(TRANSPORT_H))
         .w_full()
         .px(px(10.0))
         .bg(rgb(p.bg_dark))

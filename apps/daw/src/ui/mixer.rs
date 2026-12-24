@@ -1528,9 +1528,9 @@ pub fn render_routing_dropdown_overlay<H: DawHost>(
                 }),
             );
             // Individual system audio input devices (allows recording different devices per track!)
-            if !app.audio_input_devices.is_empty() {
+            if !app.hardware.inputs.is_empty() {
                 push_sep(&mut items);
-                for dev in &app.audio_input_devices {
+                for dev in &app.hardware.inputs {
                     let dev_name = dev.name.clone();
                     let dev_label = format!("{} ({} ch)", dev.name, dev.channels);
                     let is_sel = routing.audio_in == AudioInputSource::Device(dev_name.clone());
@@ -1779,7 +1779,7 @@ pub fn render_routing_dropdown_overlay<H: DawHost>(
                 }),
             );
             let active_ports: Vec<String> = app
-                .midi_input_ports
+                .hardware.midi_inputs
                 .iter()
                 .filter(|name| app.settings.midi.is_input_enabled(name))
                 .cloned()
@@ -1878,7 +1878,7 @@ pub fn render_routing_dropdown_overlay<H: DawHost>(
                 }),
             );
             let active_ports: Vec<String> = app
-                .midi_output_ports
+                .hardware.midi_outputs
                 .iter()
                 .filter(|name| app.settings.midi.is_output_enabled(name))
                 .cloned()
