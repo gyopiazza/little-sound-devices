@@ -3,7 +3,7 @@
 Desktop DAW (`crates/daw-{core,engine,host,ui}`, `apps/daw`).
 
 ## Domain Vocabulary
-Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. When you add or rename a domain concept, update it with the `domain-modeling` skill.
+Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A change that adds, renames or removes a user-facing concept must update it in the same commit: one or two sentences on what it is, no implementation details, and rejected synonyms under `_Avoid_`.
 
 ## Launching & Profiling (Mandatory)
 - Always pass `DAW_NO_ACTIVATE=1 DAW_SILENT_OUTPUT=1` when launching or profiling `daw` (`scripts/profile-daw.py` sets both). Never steal OS focus or mute/bypass tracks to silence audio (invalidates CPU measurements).
