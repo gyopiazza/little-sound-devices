@@ -16,6 +16,7 @@ use daw_core::{
 };
 use daw_host::OverlayRect;
 use daw_ui::{
+    PeakColumns,
     GridSelect, GridSettings, KindLabel, TogglePill, WaveformTiles, is_pan_mod, is_primary_mod,
     paint_midi_clip_preview,
     paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
@@ -3093,53 +3094,14 @@ fn render_live_recording_clip(
 
     let body: AnyElement = match rec {
         ActiveTrackRecording::Audio(audio) => {
-            let peaks = audio.peaks.clone();
             let sr = audio.sample_rate.max(1) as f64;
             let beats_per_peak = (PEAK_BLOCK_SIZE as f64 / sr) * (bpm.max(1.0) / 60.0);
             let px_per_peak = (beats_per_peak as f32) * px_per_beat;
+            let columns = PeakColumns::new(&audio.peaks, px_per_peak, -x..w.min(view_w - x));
             canvas(
                 |_bounds, _w, _cx| {},
                 move |bounds, _, window, _cx| {
-                    if peaks.is_empty() || px_per_peak <= 0.0 {
-                        return;
-                    }
-                    let bw = f32::from(bounds.size.width);
-                    let bh = f32::from(bounds.size.height);
-                    if bw <= 1.0 || bh <= 2.0 {
-                        return;
-                    }
-                    let mid_y = f32::from(bounds.origin.y) + bh * 0.5;
-                    let half_h = (bh * 0.45).max(1.0);
-                    let cols = bw.ceil() as usize;
-                    let col_color = hsla(0.0, 0.85, 0.88, 0.9);
-                    for col in 0..cols {
-                        let p0 = ((col as f32) / px_per_peak).floor().max(0.0) as usize;
-                        let p1 = (((col + 1) as f32) / px_per_peak).ceil().max(1.0) as usize;
-                        if p0 >= peaks.len() {
-                            break;
-                        }
-                        let end = p1.clamp(p0 + 1, peaks.len());
-                        let mut mn = 0.0f32;
-                        let mut mx = 0.0f32;
-                        for &(lo, hi) in &peaks[p0..end] {
-                            if lo < mn {
-                                mn = lo;
-                            }
-                            if hi > mx {
-                                mx = hi;
-                            }
-                        }
-                        let top = mid_y - mx.clamp(0.0, 1.0) * half_h;
-                        let bot = mid_y - mn.clamp(-1.0, 0.0) * half_h;
-                        let h = (bot - top).max(1.0);
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(bounds.origin.x + px(col as f32), px(top)),
-                                size(px(1.0), px(h)),
-                            ),
-                            col_color,
-                        ));
-                    }
+                    columns.paint(bounds, hsla(0.0, 0.85, 0.88, 0.9), window);
                 },
             )
             .size_full()

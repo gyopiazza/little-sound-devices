@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -460,33 +461,86 @@ fn paint_waveform_vector_envelope(
             cols.push((ox + 0.5 * (x0 + x1), top_y, bot_y));
         }
 
-        if cols.len() < 2 {
-            if let Some(&(cx, top_y, bot_y)) = cols.first() {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(cx - 0.5), px(top_y)),
-                        size(px(1.0), px(bot_y - top_y)),
-                    ),
-                    color,
-                ));
-            }
+        paint_columns(&cols, color, window);
+    });
+}
+
+/// Fill the outline around `(center x, top, bottom)` columns as one shape.
+fn paint_columns(cols: &[(f32, f32, f32)], color: Hsla, window: &mut Window) {
+    if cols.len() < 2 {
+        if let Some(&(cx, top_y, bot_y)) = cols.first() {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(cx - 0.5), px(top_y)),
+                    size(px(1.0), px(bot_y - top_y)),
+                ),
+                color,
+            ));
+        }
+        return;
+    }
+
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(cols[0].0), px(cols[0].1)));
+    for &(x, top_y, _) in &cols[1..] {
+        builder.line_to(point(px(x), px(top_y)));
+    }
+    for &(x, _, bot_y) in cols.iter().rev() {
+        builder.line_to(point(px(x), px(bot_y)));
+    }
+    builder.close();
+
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Lowest and highest value of a stretch of audio that is still growing, one per pixel column.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeakColumns {
+    first: usize,
+    ranges: Vec<(f32, f32)>,
+}
+
+impl PeakColumns {
+    /// Take the columns `visible` out of all `peaks`, which are `px_per_peak` wide.
+    pub fn new(peaks: &[(f32, f32)], px_per_peak: f32, visible: Range<f32>) -> Self {
+        let first = visible.start.max(0.0) as usize;
+        let last = visible.end.max(0.0).ceil() as usize;
+        if px_per_peak <= 0.0 {
+            return Self::default();
+        }
+        let range_of = |column: usize| {
+            let from = (column as f32 / px_per_peak) as usize;
+            let to = ((column + 1) as f32 / px_per_peak).ceil() as usize;
+            let peaks = peaks.get(from..to.clamp(from + 1, peaks.len().max(from + 1)))?;
+            let join = |a: (f32, f32), b: &(f32, f32)| (a.0.min(b.0), a.1.max(b.1));
+            Some(peaks.iter().fold((0.0, 0.0), join))
+        };
+        Self {
+            first,
+            ranges: (first..last).map_while(range_of).collect(),
+        }
+    }
+
+    pub fn paint(&self, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+        let h = f32::from(bounds.size.height);
+        if h <= 2.0 {
             return;
         }
-
-        let mut builder = PathBuilder::fill();
-        builder.move_to(point(px(cols[0].0), px(cols[0].1)));
-        for &(x, top_y, _) in &cols[1..] {
-            builder.line_to(point(px(x), px(top_y)));
-        }
-        for &(x, _, bot_y) in cols.iter().rev() {
-            builder.line_to(point(px(x), px(bot_y)));
-        }
-        builder.close();
-
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, color);
-        }
-    });
+        let (ox, mid_y) = (f32::from(bounds.origin.x), f32::from(bounds.center().y));
+        let half_h = h * 0.45;
+        ENVELOPE_SCRATCH.with(|scratch| {
+            let mut cols = scratch.borrow_mut();
+            cols.clear();
+            cols.extend(self.ranges.iter().enumerate().map(|(i, &(min, max))| {
+                let top = mid_y - max.min(1.0) * half_h;
+                let bottom = mid_y - min.max(-1.0) * half_h;
+                (ox + (self.first + i) as f32 + 0.5, top, bottom.max(top + 1.0))
+            }));
+            paint_columns(&cols, color, window);
+        });
+    }
 }
 
 thread_local! {
@@ -775,6 +829,23 @@ mod tests {
             color_bgra: hsla_to_bgra8(rgb(COLOR).into()),
         };
         tiles.get_or_build(buffer, px_per_sec, 40.0, key)
+    }
+
+    #[test]
+    fn peak_columns_cover_only_what_is_visible() {
+        let peaks = [(-0.1, 0.1), (-0.2, 0.0), (0.0, 0.3), (-0.4, 0.4)];
+        // Two peaks to a column.
+        let all = PeakColumns::new(&peaks, 0.5, 0.0..10.0);
+        assert_eq!(all.ranges, [(-0.2, 0.1), (-0.4, 0.4)]);
+        let end = PeakColumns::new(&peaks, 0.5, 1.0..10.0);
+        assert_eq!((end.first, end.ranges), (1, vec![(-0.4, 0.4)]));
+        // Two columns to a peak.
+        assert_eq!(PeakColumns::new(&peaks, 2.0, 2.0..5.0).ranges, [
+            (-0.2, 0.0),
+            (-0.2, 0.0),
+            (0.0, 0.3)
+        ]);
+        assert!(PeakColumns::new(&[], 1.0, 0.0..5.0).ranges.is_empty());
     }
 
     #[test]
