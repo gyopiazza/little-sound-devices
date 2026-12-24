@@ -1,0 +1,1590 @@
+//! The app as a whole, in a window without audio hardware.
+
+use super::test_support::TestPluginHost;
+use super::{ActivePanel, DawApp, DawShell, TimeSelection};
+use crate::actions::{DeleteSelection, setup_menus_and_keybindings};
+use daw_core::{ClipKind, MidiClip, Project, SharedNotes, TrackKind};
+use gpui_kit::{
+    AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions,
+    component::{Theme, ThemeMode},
+    px, size,
+    test::TestWindowExt as _,
+};
+use std::sync::Arc;
+
+pub(super) fn open_test_daw(
+    cx: &mut TestAppContext,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<DawApp<TestPluginHost>>,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
+    cx.update(setup_menus_and_keybindings);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            Point::default(),
+            size(px(1360.0), px(840.0)),
+        ))),
+        ..Default::default()
+    };
+    let host = Arc::new(TestPluginHost::default());
+    let mut app_holder = None;
+    let handle = cx
+        .update(|cx| {
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let app_entity =
+                    cx.new(|cx| DawApp::new_headless_for_test(host, window, cx));
+                app_holder = Some(app_entity.clone());
+                let weak = app_entity.downgrade();
+                cx.on_action(move |_: &DeleteSelection, cx| {
+                    let _ = weak.update(cx, |app, cx| app.delete_selection(cx));
+                });
+                let weak_loop = app_entity.downgrade();
+                cx.on_action(move |_: &crate::actions::ToggleLoop, cx| {
+                    let _ = weak_loop.update(cx, |app, cx| app.toggle_loop(cx));
+                });
+                cx.new(|_| DawShell { app: app_entity })
+            })
+        })
+        .unwrap()
+        .0;
+    let app_entity = app_holder.unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    (handle, app_entity)
+}
+
+#[gpui_kit::test]
+fn backspace_and_delete_keys_remove_selected_tracks_and_respect_clip_priority(
+    cx: &mut TestAppContext,
+) {
+    let (handle, app) = open_test_daw(cx);
+
+    // Default project: [MIDI, Audio], Returns [A Reverb, B Delay], Master.
+    let (t_midi, t_audio, r0) = app.read_with(cx, |a, _| {
+        (a.project.tracks[0].id, a.project.tracks[1].id, a.project.returns[0].id)
+    });
+
+    // 1. Select MIDI track and press Backspace -> deletes MIDI track.
+    app.update(cx, |a, cx| {
+        a.select_track(t_midi, cx);
+        assert!(a.track_selection_active);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!(a.project.track(t_midi).is_none());
+        assert_eq!(a.project.tracks.len(), 1);
+        assert_eq!(a.project.selected_track, t_audio);
+        assert!(a.track_selection_active);
+    });
+
+    // Undo restores MIDI track cleanly.
+    app.update(cx, |a, cx| a.undo(cx));
+    app.read_with(cx, |a, _| {
+        assert_eq!(a.project.tracks.len(), 2);
+        assert!(a.project.track(t_midi).is_some());
+    });
+
+    // 2. Select Audio track and press forward-delete (`delete` = European `Canc`) -> deletes Audio track.
+    app.update(cx, |a, cx| {
+        a.select_track(t_audio, cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press("delete", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!(a.project.track(t_audio).is_none());
+        assert_eq!(a.project.tracks.len(), 1);
+    });
+
+    // 3. Select a Return track and press Backspace -> deletes Return track.
+    app.update(cx, |a, cx| {
+        a.select_track(r0, cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!(a.project.track(r0).is_none());
+        assert_eq!(a.project.returns.len(), 1);
+    });
+
+    // 4. Master cannot be deleted even when selected + Backspace pressed.
+    app.update(cx, |a, cx| {
+        a.select_track(Project::MASTER_ID, cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert_eq!(a.project.master.id, Project::MASTER_ID);
+    });
+
+    // 5. Clip selection clears `track_selection_active`: Backspace deletes only the clip, not the track.
+    let (extra_tid, clip_id) = app.update(cx, |a, cx| {
+        a.add_track(TrackKind::Midi, cx);
+        let tid = a.project.selected_track;
+        let cid = a
+            .project
+            .add_clip(
+                tid,
+                "Clip",
+                0.0,
+                4.0,
+                ClipKind::Midi(MidiClip::new(SharedNotes::default())),
+            )
+            .unwrap();
+        a.select_track(tid, cx);
+        // Suppose user had selected MIDI notes earlier; clicking track header must clear that.
+        a.active_panel = ActivePanel::ClipDetail;
+        a.selected_note_indices.insert(0);
+        a.select_track(tid, cx);
+        assert_eq!(a.active_panel, ActivePanel::Arrangement);
+        assert!(a.selected_note_indices.is_empty());
+
+        // Now select the clip -> deletes clip instead of track!
+        a.select_clip(tid, cid, cx);
+        assert!(!a.track_selection_active);
+        (tid, cid)
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!(a.project.track(extra_tid).is_some(), "clip delete must not remove track");
+        assert!(a.project.clip(extra_tid, clip_id).is_none(), "clip should be deleted");
+    });
+
+    // 6. Selecting track then clicking lane (`start_time_range_select`) clears track selection.
+    app.update(cx, |a, cx| {
+        a.select_track(extra_tid, cx);
+        assert!(a.track_selection_active);
+        a.start_time_range_select(ActivePanel::Arrangement, extra_tid, 0.0, px(120.0), cx);
+        a.drag_state = None;
+        assert!(!a.track_selection_active);
+        a.time_selection = Some(TimeSelection::point(extra_tid, 2.0));
+        a.delete_selection(cx);
+        assert!(a.project.track(extra_tid).is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn loop_region_keyboard_shortcuts_and_toggle_work(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+
+    // Set fixed 1-beat grid and initial loop region [4.0, 8.0] (length 4.0).
+    app.update(cx, |a, cx| {
+        a.arrangement_grid = daw_ui::GridSettings {
+            mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+            snap: true,
+        };
+        a.project.set_loop_region(4.0, 4.0);
+        a.loop_region_selected = true;
+        a.active_panel = ActivePanel::Arrangement;
+        a.notify_arrangement(cx);
+    });
+
+    #[cfg(target_os = "macos")]
+    let toggle_key = "cmd-l";
+    #[cfg(not(target_os = "macos"))]
+    let toggle_key = "ctrl-l";
+    #[cfg(target_os = "macos")]
+    let mod_prefix = "cmd-";
+    #[cfg(not(target_os = "macos"))]
+    let mod_prefix = "ctrl-";
+
+    // 1. Cmd/Ctrl+L toggles loop on and off.
+    cx.update_window(handle, |_, window, cx| {
+        window.press(toggle_key, cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!(a.project.loop_enabled);
+    });
+
+    // 2. Right / Left arrow nudges loop region by current grid (1 beat).
+    cx.update_window(handle, |_, window, cx| {
+        window.press("right", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!((a.project.loop_start_beat - 5.0).abs() < 1e-6);
+        assert!((a.project.loop_length_beats - 4.0).abs() < 1e-6);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press("left", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!((a.project.loop_start_beat - 4.0).abs() < 1e-6);
+    });
+
+    // 3. Down / Up arrow shifts loop region right / left by its length (4 beats).
+    cx.update_window(handle, |_, window, cx| {
+        window.press("down", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!((a.project.loop_start_beat - 8.0).abs() < 1e-6);
+        assert!((a.project.loop_length_beats - 4.0).abs() < 1e-6);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press("up", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!((a.project.loop_start_beat - 4.0).abs() < 1e-6);
+    });
+
+    // 4. Cmd/Ctrl + Right / Left lengthens / shortens loop by grid (1 beat).
+    let mod_right = format!("{mod_prefix}right");
+    let mod_left = format!("{mod_prefix}left");
+    cx.update_window(handle, |_, window, cx| {
+        window.press(&mod_right, cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!((a.project.loop_start_beat - 4.0).abs() < 1e-6);
+        assert!((a.project.loop_length_beats - 5.0).abs() < 1e-6);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press(&mod_left, cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!((a.project.loop_length_beats - 4.0).abs() < 1e-6);
+    });
+
+    // 5. Cmd/Ctrl + Up / Down doubles / halves loop length.
+    let mod_up = format!("{mod_prefix}up");
+    let mod_down = format!("{mod_prefix}down");
+    cx.update_window(handle, |_, window, cx| {
+        window.press(&mod_up, cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!((a.project.loop_length_beats - 8.0).abs() < 1e-6);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press(&mod_down, cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!((a.project.loop_length_beats - 4.0).abs() < 1e-6);
+    });
+
+    // 6. Cmd/Ctrl+L toggles loop off.
+    cx.update_window(handle, |_, window, cx| {
+        window.press(toggle_key, cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| {
+        assert!(!a.project.loop_enabled);
+    });
+}
+
+#[gpui_kit::test]
+fn live_63_transport_insert_marker_continue_play_stop_rewind_and_scrub_area(
+    cx: &mut TestAppContext,
+) {
+    use daw_core::beats_to_samples;
+    use gpui_kit::{Modifiers, point};
+
+    let (_handle, app) = open_test_daw(cx);
+
+    app.update(cx, |a, cx| {
+        a.arrangement_grid = daw_ui::GridSettings {
+            mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+            snap: true,
+        };
+        a.arrangement_view.px_per_beat = 40.0;
+        a.arrangement_view.scroll_x = 0.0;
+        a.arrangement_view.bounds.set(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(800.0), px(400.0)),
+        ));
+
+        // 1. Moving Insert Marker while stopped updates the Insert Marker without moving Playhead.
+        a.set_insert_marker_beat(4.0, cx);
+        assert!((a.insert_marker_beat - 4.0).abs() < 1e-6);
+        assert!((a.current_playhead_beat() - 0.0).abs() < 1e-4);
+
+        // 2. Space (toggle_play) starts playback from Insert Marker (beat 4.0).
+        a.toggle_play(cx);
+        assert!(a.transport.is_playing);
+        assert!((a.current_playhead_beat() - 4.0).abs() < 1e-4);
+
+        // Simulate playback advancing to beat 7.5, then Stop.
+        let sr = a.transport.sample_rate.max(1) as f64;
+        let bpm = a.project.bpm;
+        let stop_samples = beats_to_samples(7.5, sr, bpm);
+        a.transport.sample_position = stop_samples;
+        a.playhead_samples = stop_samples as f64;
+        a.stop_playback(cx);
+
+        assert!(!a.transport.is_playing);
+        assert!(a.last_stop_sample.is_some());
+        // Playhead stays at stop position (does NOT jump back to Insert Marker on Stop).
+        assert_eq!(a.transport.sample_position, a.last_stop_sample.unwrap());
+        assert!((a.insert_marker_beat - 4.0).abs() < 1e-6);
+
+        // 3. Shift+Space (continue_play) resumes from last_stop_sample.
+        a.last_stop_sample = Some(stop_samples);
+        a.continue_play(cx);
+        assert!(a.transport.is_playing);
+        assert_eq!(a.transport.sample_position, stop_samples);
+
+        // 4. Space while stopped jumps Playhead back to Insert Marker (4.0) and plays.
+        a.stop_playback(cx);
+        assert!(!a.transport.is_playing);
+        a.toggle_play(cx);
+        assert!(a.transport.is_playing);
+        assert!((a.current_playhead_beat() - 4.0).abs() < 1e-4);
+
+        // 5. Clicking Play while already playing restarts from Insert Marker (4.0).
+        a.transport.sample_position = stop_samples;
+        a.play_from_insert_marker(cx);
+        assert!(a.transport.is_playing);
+        assert!((a.current_playhead_beat() - 4.0).abs() < 1e-4);
+
+        // 6. Separate Stop button: 1st click stops (keeps Insert Marker),
+        //    2nd click while stopped rewinds Insert Marker & Playhead to 1.1.1 (beat 0.0).
+        a.stop_transport(cx);
+        assert!(!a.transport.is_playing);
+        assert!((a.insert_marker_beat - 4.0).abs() < 1e-6);
+        a.stop_transport(cx);
+        assert!(!a.transport.is_playing);
+        assert!((a.insert_marker_beat - 0.0).abs() < 1e-6);
+        assert!((a.current_playhead_beat() - 0.0).abs() < 1e-4);
+        assert!(a.last_stop_sample.is_none());
+
+        // 7. Play Selection starts at selection start and arms stop_at_sample at selection end.
+        let tid = a.project.tracks[0].id;
+        a.time_selection = Some(TimeSelection {
+            track_id: tid,
+            end_track_id: tid,
+            anchor_beat: 2.0,
+            head_beat: 6.0,
+            lane: None,
+            head_lane: None,
+        });
+        a.play_selection(cx);
+        assert!(a.transport.is_playing);
+        assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+        assert!((a.current_playhead_beat() - 2.0).abs() < 1e-4);
+        let expected_stop = beats_to_samples(6.0, sr, bpm);
+        assert_eq!(a.play_selection_stop_sample, Some(expected_stop));
+
+        // Engine auto-stop keeps Playhead at stop point (6.0) and preserves Insert Marker (2.0).
+        a.handle_engine_auto_stop(expected_stop, cx);
+        assert!(!a.transport.is_playing);
+        assert!(a.play_selection_stop_sample.is_none());
+        assert_eq!(a.last_stop_sample, Some(expected_stop));
+        assert_eq!(a.transport.sample_position, expected_stop);
+        assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+
+        // 8. Scrub Area click/drag snaps to grid (1 beat), stays silent while held,
+        //    preserves Insert Marker (2.0), and launches playback cleanly on mouse release.
+        // x = 132px at 40 px/beat => 3.3 beats -> snaps to 3.0.
+        a.start_scrub_area(px(132.0), &Modifiers::default(), cx);
+        assert!(!a.transport.is_playing);
+        assert!((a.current_playhead_beat() - 3.0).abs() < 1e-4);
+        assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+        a.handle_mouse_up(cx);
+        assert!(a.transport.is_playing);
+        assert!((a.current_playhead_beat() - 3.0).abs() < 1e-4);
+        assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+
+        // With snap-bypass modifier (Cmd on macOS, Ctrl elsewhere), Scrub Area seeks unsnapped
+        // (pausing playback while held) and launches playback cleanly on release.
+        let mut bypass_mods = Modifiers::default();
+        #[cfg(target_os = "macos")]
+        {
+            bypass_mods.platform = true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            bypass_mods.control = true;
+        }
+        a.start_scrub_area(px(132.0), &bypass_mods, cx);
+        assert!(!a.transport.is_playing);
+        assert!((a.current_playhead_beat() - 3.3).abs() < 1e-3);
+        assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+        a.handle_mouse_up(cx);
+        assert!(a.transport.is_playing);
+        assert!((a.current_playhead_beat() - 3.3).abs() < 1e-3);
+        assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+
+        // 9. Time Ruler scrub snaps to grid and respects Cmd/Ctrl snap-bypass without auto-playing.
+        a.stop_playback(cx);
+        a.start_scrub(
+            ActivePanel::Arrangement,
+            0.0,
+            px(132.0),
+            &Modifiers::default(),
+            cx,
+        );
+        assert!(!a.transport.is_playing);
+        assert!((a.current_playhead_beat() - 3.0).abs() < 1e-4);
+        assert!((a.insert_marker_beat - 3.0).abs() < 1e-6);
+
+        a.start_scrub(ActivePanel::Arrangement, 0.0, px(132.0), &bypass_mods, cx);
+        assert!(!a.transport.is_playing);
+        assert!((a.current_playhead_beat() - 3.3).abs() < 1e-3);
+        assert!((a.insert_marker_beat - 3.3).abs() < 1e-3);
+        a.drag_state = None;
+    });
+}
+
+#[gpui_kit::test]
+fn marquee_time_frame_arrangement_snaps_to_grid_and_preserves_offsets_on_duplicate_and_paste(
+    cx: &mut TestAppContext,
+) {
+    use daw_core::{ClipKind, MidiClip};
+    use gpui_kit::{Bounds, point, px, size};
+
+    let (_handle, app) = open_test_daw(cx);
+
+    app.update(cx, |a, cx| {
+        a.arrangement_grid = daw_ui::GridSettings {
+            mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+            snap: true,
+        };
+        a.arrangement_view.px_per_beat = 40.0;
+        a.arrangement_view.scroll_x = 0.0;
+        a.arrangement_view.bounds.set(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(800.0), px(400.0)),
+        ));
+        a.arrangement_tracks_bounds.set(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(800.0), px(400.0)),
+        ));
+
+        // Ensure two MIDI tracks with off-grid clips inside bar 1 [0.0..4.0].
+        a.project.tracks.clear();
+        let t0 = a.project.add_track(TrackKind::Midi, Some("MIDI 1".into()));
+        let t1 = a.project.add_track(TrackKind::Midi, Some("MIDI 2".into()));
+        a.project.add_clip(
+            t0,
+            "OffGrid A",
+            0.25,
+            1.25,
+            ClipKind::Midi(MidiClip::new(daw_core::SharedNotes::default())),
+        );
+        a.project.add_clip(
+            t1,
+            "OffGrid B",
+            1.75,
+            0.75,
+            ClipKind::Midi(MidiClip::new(daw_core::SharedNotes::default())),
+        );
+
+        // Marquee drag across both tracks from raw 0.1 beats (4px) to 3.9 beats (156px).
+        let t0_h = crate::ui::arrangement::track_main_height(a.project.track(t0).unwrap());
+        a.apply_marquee_select_clips(4.0, 4.0, px(156.0), px(t0_h + 10.0), false);
+
+        let sel = a.time_selection.expect("marquee should set time_selection");
+        assert_eq!(sel.track_id, t0);
+        assert_eq!(sel.end_track_id, t1);
+        assert!((sel.start() - 0.0).abs() < 1e-6);
+        assert!((sel.end() - 4.0).abs() < 1e-6);
+        assert!((a.insert_marker_beat - 0.0).abs() < 1e-6);
+        assert_eq!(a.selected_clips.len(), 2);
+
+        // Duplicate preserves the 4-beat grid frame across both tracks.
+        a.active_panel = ActivePanel::Arrangement;
+        a.duplicate_selection(cx);
+
+        let t0_starts: Vec<f64> = a
+            .project
+            .track(t0)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| c.start_beat)
+            .collect();
+        let t1_starts: Vec<f64> = a
+            .project
+            .track(t1)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| c.start_beat)
+            .collect();
+        assert_eq!(t0_starts.len(), 2);
+        assert!((t0_starts[0] - 0.25).abs() < 1e-6);
+        assert!((t0_starts[1] - 4.25).abs() < 1e-6);
+        assert_eq!(t1_starts.len(), 2);
+        assert!((t1_starts[0] - 1.75).abs() < 1e-6);
+        assert!((t1_starts[1] - 5.75).abs() < 1e-6);
+
+        let sel_after = a.time_selection.expect("duplicate should advance time_selection");
+        assert!((sel_after.start() - 4.0).abs() < 1e-6);
+        assert!((sel_after.end() - 8.0).abs() < 1e-6);
+        assert!((a.insert_marker_beat - 4.0).abs() < 1e-6);
+
+        // Copy the [4.0..8.0] frame and paste at beat 12.0 across both tracks.
+        a.copy_selection(cx);
+        a.time_selection = Some(TimeSelection::point(t0, 12.0));
+        a.paste_selection(cx);
+
+        let t0_starts: Vec<f64> = a
+            .project
+            .track(t0)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| c.start_beat)
+            .collect();
+        let t1_starts: Vec<f64> = a
+            .project
+            .track(t1)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| c.start_beat)
+            .collect();
+        assert_eq!(t0_starts.len(), 3);
+        assert!((t0_starts[2] - 12.25).abs() < 1e-6);
+        assert_eq!(t1_starts.len(), 3);
+        assert!((t1_starts[2] - 13.75).abs() < 1e-6);
+        let after_paste = a.time_selection.expect("paste should advance insert point");
+        assert!((after_paste.start() - 16.0).abs() < 1e-6);
+    });
+}
+
+#[gpui_kit::test]
+fn marquee_time_frame_piano_roll_preserves_offsets_and_enter_toggles_notes_only(
+    cx: &mut TestAppContext,
+) {
+    use daw_core::{ClipKind, MidiClip, MidiNote};
+    use gpui_kit::{Bounds, Modifiers, MouseMoveEvent, point, px, size};
+
+    let (_handle, app) = open_test_daw(cx);
+
+    app.update(cx, |a, cx| {
+        a.detail_grid = daw_ui::GridSettings {
+            mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+            snap: true,
+        };
+        a.detail_view.px_per_beat = 40.0;
+        a.detail_view.scroll_x = 0.0;
+        a.piano_roll_scroll_y = 0.0;
+        a.detail_grid_bounds.set(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(800.0), px(1200.0)),
+        ));
+
+        a.project.tracks.clear();
+        let tid = a.project.add_track(TrackKind::Midi, Some("Synth".into()));
+        let mut midi = MidiClip::new(daw_core::SharedNotes::default());
+        midi.notes.make_mut().push(MidiNote {
+            pitch: 60,
+            start_beat: 0.25,
+            duration_beats: 0.5,
+            velocity: 100,
+            probability: 1.0,
+        });
+        let cid = a
+            .project
+            .add_clip(tid, "Pattern", 4.0, 16.0, ClipKind::Midi(midi))
+            .unwrap();
+        a.project.selected_track = tid;
+        a.project.selected_clip = Some((tid, cid));
+        a.active_panel = ActivePanel::ClipDetail;
+
+        // Pitch 60 row Y in piano roll.
+        let row_60 = (crate::ui::clip_detail::MAX_PITCH - 60) as f32;
+        let y0 = px(row_60 * crate::ui::clip_detail::PIANO_ROW_H - 4.0);
+        let y1 = px((row_60 + 1.0) * crate::ui::clip_detail::PIANO_ROW_H + 4.0);
+
+        // Marquee drag from raw 0.1 beats (4px) to 3.9 beats (156px) -> snaps to [0.0, 4.0].
+        a.start_marquee_select_notes(tid, cid, point(px(4.0), y0), false, cx);
+        a.handle_mouse_move(
+            &MouseMoveEvent {
+                position: point(px(156.0), y1),
+                pressed_button: Some(gpui_kit::MouseButton::Left),
+                modifiers: Modifiers::default(),
+            },
+            cx,
+        );
+        a.handle_mouse_up(cx);
+
+        assert_eq!(a.selected_note_indices.len(), 1);
+        let sel = a.time_selection.expect("piano roll marquee should set timespan");
+        assert_eq!(sel.track_id, tid);
+        assert!((sel.start() - 4.0).abs() < 1e-6);
+        assert!((sel.end() - 8.0).abs() < 1e-6);
+        assert!((a.insert_marker_beat - 4.0).abs() < 1e-6);
+
+        // Duplicate with active timespan preserves the 0.25 offset in the next 4-beat bar.
+        a.duplicate_selection(cx);
+        let starts = |project: &Project| -> Vec<f64> {
+            match &project.clip(tid, cid).unwrap().kind {
+                ClipKind::Midi(m) => {
+                    let mut v: Vec<f64> = m.notes.iter().map(|n| n.start_beat).collect();
+                    v.sort_by(f64::total_cmp);
+                    v
+                }
+                _ => unreachable!(),
+            }
+        };
+        let s = starts(&a.project);
+        assert_eq!(s.len(), 2);
+        assert!((s[0] - 0.25).abs() < 1e-6);
+        assert!((s[1] - 4.25).abs() < 1e-6);
+        let sel2 = a.time_selection.expect("duplicate should advance timespan");
+        assert!((sel2.start() - 8.0).abs() < 1e-6);
+        assert!((sel2.end() - 12.0).abs() < 1e-6);
+
+        // Copy timespan [8.0..12.0] (rel [4.0..8.0], note at rel 4.25 -> offset 0.25) and paste at 12.0 (rel 8.0).
+        a.copy_selection(cx);
+        a.time_selection = Some(TimeSelection::point(tid, 12.0));
+        a.paste_selection(cx);
+        let s = starts(&a.project);
+        assert_eq!(s.len(), 3);
+        assert!((s[2] - 8.25).abs() < 1e-6);
+
+        // Toggle to timespan via Enter, then back to notes-only via Enter.
+        a.time_selection = Some(TimeSelection::range(tid, tid, 12.0, 16.0));
+        assert!(a.toggle_midi_timespan_selection(cx));
+        assert!(a.time_selection.is_none());
+        assert_eq!(a.selected_note_indices.len(), 1);
+
+        // In notes-only mode, duplicate places note right after its own end (8.25 + 0.5 = 8.75).
+        a.duplicate_selection(cx);
+        let s = starts(&a.project);
+        assert_eq!(s.len(), 4);
+        assert!((s[3] - 8.75).abs() < 1e-6);
+
+        // Pressing Enter again restores the last timespan.
+        assert!(a.toggle_midi_timespan_selection(cx));
+        let restored = a.time_selection.expect("Enter should restore last timespan");
+        assert!((restored.start() - 12.0).abs() < 1e-6);
+        assert!((restored.end() - 16.0).abs() < 1e-6);
+    });
+}
+
+/// The clip plays its notes from beat 2 on, so content beat 2 is heard at beat 4.
+#[gpui_kit::test]
+fn notes_keep_their_place_in_a_clip_without_its_beginning(cx: &mut TestAppContext) {
+    use daw_core::{ClipKind, MidiClip, MidiNote};
+    use gpui_kit::{Bounds, Modifiers, MouseMoveEvent, point, px, size};
+
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        a.detail_grid = daw_ui::GridSettings {
+            mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+            snap: true,
+        };
+        a.detail_view.px_per_beat = 40.0;
+        a.piano_roll_scroll_y = 0.0;
+        a.detail_grid_bounds
+            .set(Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(1200.0))));
+        let note = |start_beat| MidiNote {
+            pitch: 60,
+            start_beat,
+            duration_beats: 0.5,
+            velocity: 100,
+            probability: 1.0,
+        };
+        let mut midi = MidiClip::new(vec![note(0.25), note(2.25)]);
+        midi.offset_beats = 2.0;
+        let tid = a.project.add_track(TrackKind::Midi, None);
+        let cid = a.project.add_clip(tid, "Pattern", 4.0, 8.0, ClipKind::Midi(midi)).unwrap();
+        a.project.selected_clip = Some((tid, cid));
+        a.active_panel = ActivePanel::ClipDetail;
+        a.detail_view.scroll_x = 0.0;
+        let starts = |a: &DawApp<_>| -> Vec<f64> {
+            match &a.project.clip(tid, cid).unwrap().kind {
+                ClipKind::Midi(m) => m.notes.iter().map(|n| n.start_beat).collect(),
+                ClipKind::Audio(_) => unreachable!(),
+            }
+        };
+        let range = |a: &DawApp<_>| a.time_selection.map(|s| (s.start(), s.end()));
+
+        // A marquee over content beats 2 to 4 selects beats 4 to 6 of the arrangement.
+        let row = (crate::ui::clip_detail::MAX_PITCH - 60) as f32;
+        let y = |rows: f32| px((row + rows) * crate::ui::clip_detail::PIANO_ROW_H);
+        a.start_marquee_select_notes(tid, cid, point(px(80.0), y(0.1)), false, cx);
+        a.handle_mouse_move(
+            &MouseMoveEvent {
+                position: point(px(160.0), y(0.9)),
+                pressed_button: Some(gpui_kit::MouseButton::Left),
+                modifiers: Modifiers::default(),
+            },
+            cx,
+        );
+        a.handle_mouse_up(cx);
+        assert_eq!(range(a), Some((4.0, 6.0)));
+        assert_eq!(a.selected_note_indices.iter().copied().collect::<Vec<_>>(), [1]);
+
+        // Enter finds the time of the selected note again.
+        a.time_selection = None;
+        a.last_midi_timespan = None;
+        assert!(a.toggle_midi_timespan_selection(cx));
+        assert_eq!(range(a), Some((4.25, 4.75)));
+
+        // Copying a range without selected notes takes those heard in it.
+        a.selected_note_indices.clear();
+        a.time_selection = Some(TimeSelection::range(tid, tid, 4.0, 6.0));
+        a.copy_selection(cx);
+        a.time_selection = Some(TimeSelection::point(tid, 6.0));
+        a.paste_selection(cx);
+        assert_eq!(starts(a), [0.25, 2.25, 4.25]);
+        assert_eq!(range(a), Some((8.0, 8.0)));
+
+        // The same for duplicating.
+        a.selected_note_indices.clear();
+        a.time_selection = Some(TimeSelection::range(tid, tid, 6.0, 8.0));
+        a.duplicate_selection(cx);
+        assert_eq!(starts(a), [0.25, 2.25, 4.25, 6.25]);
+        assert_eq!(range(a), Some((8.0, 10.0)));
+
+        // Without a place to paste at, notes go where the clip starts to play.
+        a.time_selection = None;
+        a.paste_selection(cx);
+        assert_eq!(starts(a).last(), Some(&2.25));
+    });
+}
+
+#[gpui_kit::test]
+fn select_clip_sets_loopable_time_selection_and_multi_track_split_splits_all_spanned_clips(
+    cx: &mut TestAppContext,
+) {
+    use daw_core::{ClipKind, MidiClip};
+
+    let (_handle, app) = open_test_daw(cx);
+
+    app.update(cx, |a, cx| {
+        a.project.tracks.clear();
+        let t0 = a.project.add_track(TrackKind::Midi, Some("Track 1".into()));
+        let t1 = a.project.add_track(TrackKind::Midi, Some("Track 2".into()));
+        let c0 = a
+            .project
+            .add_clip(
+                t0,
+                "Clip 1",
+                2.0,
+                8.0,
+                ClipKind::Midi(MidiClip::new(daw_core::SharedNotes::default())),
+            )
+            .unwrap();
+        let _c1 = a
+            .project
+            .add_clip(
+                t1,
+                "Clip 2",
+                0.0,
+                12.0,
+                ClipKind::Midi(MidiClip::new(daw_core::SharedNotes::default())),
+            )
+            .unwrap();
+
+        // 1. Selecting a clip sets time_selection to [start, end] so Cmd+L loops it directly.
+        a.project.loop_enabled = false;
+        a.select_clip(t0, c0, cx);
+        let sel = a.time_selection.expect("select_clip should set time_selection");
+        assert_eq!(sel.track_id, t0);
+        assert_eq!(sel.end_track_id, t0);
+        assert!((sel.start() - 2.0).abs() < 1e-6);
+        assert!((sel.end() - 10.0).abs() < 1e-6);
+        assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+
+        a.toggle_loop(cx);
+        assert!(a.project.loop_enabled);
+        assert!((a.project.loop_start_beat - 2.0).abs() < 1e-6);
+        assert!((a.project.loop_length_beats - 8.0).abs() < 1e-6);
+
+        // 2. Multi-track timespan [4.0..8.0] across t0..=t1 + Cmd+E splits BOTH tracks' clips
+        //    at 4.0 and 8.0 and selects both middle portions.
+        a.time_selection = Some(TimeSelection::range(t0, t1, 4.0, 8.0));
+        a.split_at_selection(cx);
+
+        let t0_clips = &a.project.track(t0).unwrap().clips;
+        let t1_clips = &a.project.track(t1).unwrap().clips;
+        assert_eq!(t0_clips.len(), 3, "t0 clip [2..10] should split into [2..4], [4..8], [8..10]");
+        assert_eq!(t1_clips.len(), 3, "t1 clip [0..12] should split into [0..4], [4..8], [8..12]");
+        assert_eq!(a.selected_clips.len(), 2, "both split middle portions should be selected");
+        for &(tid, cid) in &a.selected_clips {
+            let clip = a.project.clip(tid, cid).unwrap();
+            assert!((clip.start_beat - 4.0).abs() < 1e-6);
+            assert!((clip.length_beats - 4.0).abs() < 1e-6);
+        }
+    });
+}
+
+#[test]
+fn resize_midi_note_start_keeps_end_pinned_and_respects_bounds() {
+    use super::resize_midi_note_start;
+
+    // Extend left: [1.0, 2.0] dragged -0.5 -> [0.5, 2.0]
+    let (s, d) = resize_midi_note_start(1.0, 1.0, -0.5, 0.25, 0.25);
+    assert!((s - 0.5).abs() < 1e-6);
+    assert!((d - 1.5).abs() < 1e-6);
+
+    // Extend left past 0.0: clamps start to 0.0, end stays 2.0
+    let (s, d) = resize_midi_note_start(1.0, 1.0, -3.0, 0.25, 0.25);
+    assert!((s - 0.0).abs() < 1e-6);
+    assert!((d - 2.0).abs() < 1e-6);
+
+    // Shrink right past end: clamps duration to min_len, end stays 2.0
+    let (s, d) = resize_midi_note_start(1.0, 1.0, 2.0, 0.25, 0.25);
+    assert!((s - 1.75).abs() < 1e-6);
+    assert!((d - 0.25).abs() < 1e-6);
+
+    // Already shorter than min_len: dragging right must not jump left
+    let (s, d) = resize_midi_note_start(1.0, 0.125, 0.25, 0.25, 0.25);
+    assert!((s - 1.0).abs() < 1e-6);
+    assert!((d - 0.125).abs() < 1e-6);
+}
+
+#[gpui_kit::test]
+fn resize_midi_notes_from_start_and_end_works_in_both_modes(cx: &mut TestAppContext) {
+    use super::{DragState, MidiNoteResizeEdge};
+    use daw_core::{ClipKind, MidiClip, MidiNote};
+    use daw_ui::{FixedGrid, GridMode, GridSettings};
+    use gpui_kit::{Modifiers, MouseButton, MouseMoveEvent, point};
+
+    let (_handle, app) = open_test_daw(cx);
+
+    app.update(cx, |a, cx| {
+        a.project.tracks.clear();
+        let t0 = a.project.add_track(TrackKind::Midi, Some("Track 1".into()));
+        let c0 = a
+            .project
+            .add_clip(
+                t0,
+                "MIDI",
+                0.0,
+                8.0,
+                ClipKind::Midi(MidiClip::new(vec![
+                    MidiNote {
+                        pitch: 60,
+                        start_beat: 1.0,
+                        duration_beats: 1.0,
+                        velocity: 100,
+                        probability: 1.0,
+                    },
+                    MidiNote {
+                        pitch: 64,
+                        start_beat: 0.25,
+                        duration_beats: 0.75,
+                        velocity: 100,
+                        probability: 1.0,
+                    },
+                ])),
+            )
+            .unwrap();
+
+        a.detail_view.px_per_beat = 64.0;
+        a.detail_grid = GridSettings {
+            snap: true,
+            mode: GridMode::Fixed(FixedGrid::Sixteenth),
+        };
+
+        let make_move = |x: f32| MouseMoveEvent {
+            position: point(px(x), px(100.0)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        };
+
+        // 1. Resize note 0 from the beginning with draw_mode = false.
+        a.piano_roll_draw_mode = false;
+        a.selected_note_indices.clear();
+        a.selected_note_indices.insert(0);
+        a.snapshot_selected_notes_for_drag(t0, c0);
+        a.drag_state = Some(DragState::ResizeMidiNote {
+            track_id: t0,
+            clip_id: c0,
+            note_idx: 0,
+            orig_pitch: 60,
+            orig_start_beat: 1.0,
+            orig_duration_beats: 1.0,
+            edge: MidiNoteResizeEdge::Start,
+            start_x: px(100.0),
+            has_dragged: false,
+        });
+        // Drag left by 32px = -0.5 beats -> start 0.5, duration 1.5 (end pinned at 2.0)
+        a.handle_mouse_move(&make_move(68.0), cx);
+        a.handle_mouse_up(cx);
+        if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+            assert!((m.notes[0].start_beat - 0.5).abs() < 1e-6);
+            assert!((m.notes[0].duration_beats - 1.5).abs() < 1e-6);
+        } else {
+            panic!("expected midi clip");
+        }
+
+        // 2. Multi-note resize from the beginning with draw_mode = true.
+        a.piano_roll_draw_mode = true;
+        a.selected_note_indices.clear();
+        a.selected_note_indices.insert(0);
+        a.selected_note_indices.insert(1);
+        a.snapshot_selected_notes_for_drag(t0, c0);
+        a.drag_state = Some(DragState::ResizeMidiNote {
+            track_id: t0,
+            clip_id: c0,
+            note_idx: 0,
+            orig_pitch: 60,
+            orig_start_beat: 0.5,
+            orig_duration_beats: 1.5,
+            edge: MidiNoteResizeEdge::Start,
+            start_x: px(100.0),
+            has_dragged: false,
+        });
+        // Drag left by 32px = -0.5 beats:
+        // note 0: [0.5, 2.0] -> [0.0, 2.0] (dur 2.0)
+        // note 1: [0.25, 1.0] -> clamped to [0.0, 1.0] (dur 1.0)
+        a.handle_mouse_move(&make_move(68.0), cx);
+        a.handle_mouse_up(cx);
+        if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+            assert!((m.notes[0].start_beat - 0.0).abs() < 1e-6);
+            assert!((m.notes[0].duration_beats - 2.0).abs() < 1e-6);
+            assert!((m.notes[1].start_beat - 0.0).abs() < 1e-6);
+            assert!((m.notes[1].duration_beats - 1.0).abs() < 1e-6);
+        } else {
+            panic!("expected midi clip");
+        }
+
+        // 3. Resize note 0 from the end with draw_mode = true.
+        a.selected_note_indices.clear();
+        a.selected_note_indices.insert(0);
+        a.snapshot_selected_notes_for_drag(t0, c0);
+        a.drag_state = Some(DragState::ResizeMidiNote {
+            track_id: t0,
+            clip_id: c0,
+            note_idx: 0,
+            orig_pitch: 60,
+            orig_start_beat: 0.0,
+            orig_duration_beats: 2.0,
+            edge: MidiNoteResizeEdge::End,
+            start_x: px(100.0),
+            has_dragged: false,
+        });
+        // Drag right by 64px = +1.0 beat -> start stays 0.0, duration 3.0
+        a.handle_mouse_move(&make_move(164.0), cx);
+        a.handle_mouse_up(cx);
+        if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+            assert!((m.notes[0].start_beat - 0.0).abs() < 1e-6);
+            assert!((m.notes[0].duration_beats - 3.0).abs() < 1e-6);
+        } else {
+            panic!("expected midi clip");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn midi_velocity_and_probability_ramp_randomize_and_reset(cx: &mut gpui_kit::TestAppContext) {
+    use super::MidiLaneKind;
+    use daw_core::{ClipKind, MidiClip, MidiNote, TrackKind};
+
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        a.project.tracks.clear();
+        let t0 = a.project.add_track(TrackKind::Midi, Some("Track 1".into()));
+        let c0 = a
+            .project
+            .add_clip(
+                t0,
+                "Expr",
+                0.0,
+                4.0,
+                ClipKind::Midi(MidiClip::new(vec![
+                    MidiNote::new(60, 100, 0.0, 0.5),
+                    MidiNote::new(64, 100, 1.0, 0.5),
+                    MidiNote::new(67, 100, 2.0, 0.5),
+                ])),
+            )
+            .unwrap();
+        a.detail_view.px_per_beat = 64.0;
+        a.detail_view.scroll_x = 0.0;
+        a.velocity_lane_bounds.set(Bounds::new(
+            gpui_kit::point(px(0.0), px(0.0)),
+            size(px(400.0), px(76.0)),
+        ));
+        a.probability_lane_bounds.set(Bounds::new(
+            gpui_kit::point(px(0.0), px(0.0)),
+            size(px(400.0), px(76.0)),
+        ));
+
+        // Linear ramp across beats [0.0..2.0] (x = [0..128]) from norm 0.0 -> 1.0
+        a.snapshot_all_notes_for_drag(t0, c0);
+        assert!(a.apply_midi_lane_ramp(
+            t0,
+            c0,
+            MidiLaneKind::Velocity,
+            px(0.0),
+            0.0,
+            px(128.0),
+            1.0
+        ));
+        if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+            assert_eq!(m.notes[0].velocity, 1);
+            assert!((m.notes[1].velocity as i32 - 64).abs() <= 1);
+            assert_eq!(m.notes[2].velocity, 127);
+        }
+
+        // Reset note 0 velocity to default (100)
+        a.reset_midi_lane_note(t0, c0, MidiLaneKind::Velocity, 0, cx);
+        if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+            assert_eq!(m.notes[0].velocity, 100);
+        }
+
+        // Randomize probability only for selected note 1
+        a.selected_note_indices.clear();
+        a.selected_note_indices.insert(1);
+        a.probability_randomize_amount = 0.5;
+        a.randomize_midi_lane(t0, c0, MidiLaneKind::Probability, cx);
+        if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
+            assert_eq!(m.notes[0].probability, 1.0);
+            assert!((0.0..=1.0).contains(&m.notes[1].probability));
+            assert_eq!(m.notes[2].probability, 1.0);
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn mixer_device_slots_visibility_and_direct_actions(cx: &mut gpui_kit::TestAppContext) {
+    use daw_core::{PluginDescriptor, PluginFormat, PluginKind, TrackKind};
+
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        a.project.tracks.clear();
+        let t0 = a.project.add_track(TrackKind::Audio, Some("Drums".into()));
+        let t1 = a.project.add_track(TrackKind::Midi, Some("Synth".into()));
+        a.project.selected_track = t0;
+
+        // With no devices, mixer device slots stay collapsed.
+        assert_eq!(a.max_track_devices(), 0);
+        assert!(!a.mixer_devices_visible());
+        a.show_mixer_io = false;
+        assert_eq!(a.mixer_strip_w(false), 82.0);
+        assert_eq!(a.mixer_strip_step_w(), 83.0);
+
+        // Adding a device on an unselected track surfaces device slots and widens strips.
+        let desc = PluginDescriptor {
+            id: "test.clipper".into(),
+            name: "Clipper".into(),
+            vendor: "Test".into(),
+            format: PluginFormat::Clap,
+            kind: PluginKind::Effect,
+            uri: "test://clipper".into(),
+        };
+        let dev_id = a.project.add_device(t1, desc).expect("add device slot");
+        assert_eq!(a.max_track_devices(), 1);
+        assert!(a.mixer_devices_visible());
+        assert_eq!(a.mixer_strip_w(false), 108.0);
+        assert_eq!(a.mixer_strip_step_w(), 109.0);
+
+        assert!(!a.project.track(t1).unwrap().devices[0].bypassed);
+
+        // Toggling bypass and opening editor on t1 leaves selected_track on t0.
+        a.toggle_device_bypass(t1, dev_id, cx);
+        assert!(a.project.track(t1).unwrap().devices[0].bypassed);
+        assert_eq!(a.project.selected_track, t0);
+
+        a.open_device_editor(t1, dev_id, cx);
+        assert_eq!(a.project.selected_track, t0);
+
+        // Hiding mixer device slots via the toggle collapses strip width when I-O is off.
+        a.toggle_mixer_devices(cx);
+        assert!(!a.show_mixer_devices);
+        assert!(!a.mixer_devices_visible());
+        assert_eq!(a.mixer_strip_w(false), 82.0);
+    });
+}
+
+#[gpui_kit::test]
+fn command_palette_smart_prioritization_and_plugin_ordering(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::ui::command_palette::{PaletteCommand, build_palette_model};
+    use daw_core::{MidiNote, PluginDescriptor, PluginFormat, PluginKind, TrackKind};
+
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, _cx| {
+        a.project.tracks.clear();
+        let audio_id = a.project.add_track(TrackKind::Audio, Some("Vocals".into()));
+        let midi_id = a.project.add_track(TrackKind::Midi, Some("Lead".into()));
+
+        let fx_desc = PluginDescriptor {
+            id: "fx.alpha".into(),
+            name: "Alpha EQ".into(),
+            vendor: "Acme".into(),
+            format: PluginFormat::Vst3,
+            kind: PluginKind::Effect,
+            uri: "test://alpha-eq".into(),
+        };
+        let inst_desc = PluginDescriptor {
+            id: "inst.zebra".into(),
+            name: "Zebra Synth".into(),
+            vendor: "Acme".into(),
+            format: PluginFormat::Clap,
+            kind: PluginKind::Instrument,
+            uri: "test://zebra".into(),
+        };
+        a.scanned_plugins = Arc::from([fx_desc.clone(), inst_desc.clone()]);
+
+        // 1. MIDI track without an instrument: Instruments rank ahead of Effects
+        a.project.selected_track = midi_id;
+        a.project.selected_clip = None;
+        a.selected_clips.clear();
+        a.active_panel = ActivePanel::Arrangement;
+        let model = build_palette_model(a);
+        assert_eq!(model.groups[0].heading().unwrap().as_ref(), "Track — Lead");
+        let plugin_cmds: Vec<&PluginDescriptor> = model
+            .commands
+            .iter()
+            .flatten()
+            .filter_map(|c| match c {
+                PaletteCommand::InsertPlugin(_, d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plugin_cmds.len(), 2);
+        assert_eq!(plugin_cmds[0].kind, PluginKind::Instrument);
+        assert_eq!(plugin_cmds[1].kind, PluginKind::Effect);
+
+        // 2. Audio track: only audio effects are offered
+        a.project.selected_track = audio_id;
+        let model = build_palette_model(a);
+        assert_eq!(
+            model.groups[0].heading().unwrap().as_ref(),
+            "Track — Vocals"
+        );
+        let plugin_cmds: Vec<&PluginDescriptor> = model
+            .commands
+            .iter()
+            .flatten()
+            .filter_map(|c| match c {
+                PaletteCommand::InsertPlugin(_, d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plugin_cmds, [&fx_desc]);
+
+        // 3. MIDI Clip in Piano Roll with selected notes: Piano Roll group promoted to #1
+        a.project.selected_track = midi_id;
+        let notes = vec![MidiNote {
+            pitch: 60,
+            velocity: 100,
+            probability: 1.0,
+            start_beat: 0.0,
+            duration_beats: 1.0,
+        }];
+        let clip_id = a
+            .project
+            .add_clip(
+                midi_id,
+                "Hook",
+                0.0,
+                4.0,
+                ClipKind::Midi(MidiClip {
+                    notes: SharedNotes::from(notes),
+                    offset_beats: 0.0,
+                }),
+            )
+            .expect("add midi clip");
+        a.project.selected_clip = Some((midi_id, clip_id));
+        a.selected_clips.insert((midi_id, clip_id));
+        a.active_panel = ActivePanel::ClipDetail;
+        a.selected_note_indices.insert(0);
+
+        let model = build_palette_model(a);
+        assert!(
+            model.groups[0]
+                .heading()
+                .unwrap()
+                .as_ref()
+                .starts_with("Piano Roll")
+        );
+        assert!(
+            model.commands[0]
+                .iter()
+                .any(|c| matches!(c, PaletteCommand::TransposeNotes(12)))
+        );
+
+        // 4. Master track selected: non-deletable/non-soloable commands omitted
+        a.project.selected_track = a.project.master.id;
+        a.project.selected_clip = None;
+        a.selected_clips.clear();
+        a.active_panel = ActivePanel::Arrangement;
+        let model = build_palette_model(a);
+        assert!(
+            !model
+                .commands
+                .iter()
+                .flatten()
+                .any(|c| matches!(c, PaletteCommand::DeleteTrack(_) | PaletteCommand::ToggleSolo(_)))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn command_palette_open_close_occlusion_and_execution(cx: &mut gpui_kit::TestAppContext) {
+    use crate::ui::command_palette::{PaletteCommand, execute_palette_command};
+    use daw_core::TrackKind;
+
+    let (handle, app) = open_test_daw(cx);
+    handle
+        .update(cx, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                a.project.tracks.clear();
+                let t0 = a.project.add_track(TrackKind::Midi, Some("Keys".into()));
+                a.project.selected_track = t0;
+
+                assert!(!a.command_palette_open);
+                a.update_overlay_layout_state();
+                assert!(!a.overlay_layout.borrow().occluded);
+
+                // Toggle open occludes LiveOverlay
+                a.toggle_command_palette(cx);
+                assert!(a.command_palette_open);
+                a.update_overlay_layout_state();
+                assert!(a.overlay_layout.borrow().occluded);
+
+                // Execute Mute Track and Add Audio Track via palette executor
+                execute_palette_command(a, PaletteCommand::ToggleMute(t0), window, cx);
+                assert!(a.project.track(t0).unwrap().muted);
+
+                let before_tracks = a.project.tracks.len();
+                execute_palette_command(
+                    a,
+                    PaletteCommand::AddTrack(TrackKind::Audio),
+                    window,
+                    cx,
+                );
+                assert_eq!(a.project.tracks.len(), before_tracks + 1);
+
+                // Close palette clears occlusion
+                a.close_command_palette_with_window(window, cx);
+                assert!(!a.command_palette_open);
+                a.update_overlay_layout_state();
+                assert!(!a.overlay_layout.borrow().occluded);
+            });
+        })
+        .expect("window update");
+}
+
+#[gpui_kit::test]
+fn command_palette_focus_selection_escape_and_modal_transitions(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use super::{PendingUnsavedAction, TransportEditField};
+
+    let (handle, app) = open_test_daw(cx);
+    let mut visual_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+
+    // 1. Opening palette while editing transport commits transport without stealing focus,
+    //    and selects the first command immediately.
+    visual_cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.begin_edit_transport(TransportEditField::Bpm, window, cx);
+            assert!(a.editing_transport.is_some());
+            a.open_command_palette(cx);
+            assert!(a.editing_transport.is_none());
+            assert!(a.command_palette_open);
+        });
+    });
+    visual_cx.run_until_parked();
+
+    visual_cx.read(|cx| {
+        let a = app.read(cx);
+        assert!(a.command_palette_open);
+        assert!(
+            a.command_palette_state.read(cx).selected_index().is_some(),
+            "first command should be selected on open"
+        );
+    });
+
+    // 2. Pressing Escape closes the palette without clearing an active time selection.
+    visual_cx.update(|_window, cx| {
+        app.update(cx, |a, cx| {
+            a.time_selection = Some(TimeSelection::point(a.project.selected_track, 4.0));
+            cx.notify();
+        });
+    });
+    visual_cx.run_until_parked();
+    visual_cx.simulate_keystrokes("escape");
+    visual_cx.run_until_parked();
+
+    visual_cx.read(|cx| {
+        let a = app.read(cx);
+        assert!(
+            !a.command_palette_open,
+            "Escape should close the command palette"
+        );
+        assert!(
+            a.time_selection.is_some(),
+            "Escape closing the palette must not clear the active time selection"
+        );
+    });
+
+    // 3. Triggering Unsaved Changes modals while palette is open closes the palette
+    //    and schedules focus restoration.
+    visual_cx.update(|_window, cx| {
+        app.update(cx, |a, cx| {
+            a.add_track(daw_core::TrackKind::Audio, cx);
+            assert!(a.history.is_dirty());
+
+            a.open_command_palette(cx);
+            assert!(a.command_palette_open);
+            a.request_new_project(cx);
+            assert!(!a.command_palette_open);
+            assert!(a.restore_focus_pending);
+            assert_eq!(
+                a.pending_unsaved_action,
+                Some(PendingUnsavedAction::NewProject)
+            );
+
+            a.cancel_pending_unsaved_action(cx);
+            a.open_command_palette(cx);
+            assert!(a.command_palette_open);
+            a.request_quit(cx);
+            assert!(!a.command_palette_open);
+            assert!(a.restore_focus_pending);
+            assert_eq!(a.pending_unsaved_action, Some(PendingUnsavedAction::Quit));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn warp_markers_snap_drag_isolation_and_shift_slide(cx: &mut gpui_kit::TestAppContext) {
+    use daw_core::{AudioBuffer, AudioClip, ClipKind, TrackKind};
+    use daw_ui::{FixedGrid, GridMode, GridSettings};
+    use gpui_kit::Modifiers;
+
+    let (handle, app) = open_test_daw(cx);
+    let mut visual_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+
+    let primary_mod = || {
+        #[cfg(target_os = "macos")]
+        {
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Modifiers {
+                control: true,
+                ..Default::default()
+            }
+        }
+    };
+
+    visual_cx.update(|_window, cx| {
+        app.update(cx, |a, cx| {
+            a.project.bpm = 120.0;
+            // 4.0 seconds = 8.0 beats at 120 BPM.
+            let tid = a.project.add_track(TrackKind::Audio, Some("Audio".into()));
+            let src = Arc::new(AudioBuffer::from_stereo(
+                48_000,
+                vec![0.5; 48_000 * 4],
+                vec![0.5; 48_000 * 4],
+            ));
+            let cid = a
+                .project
+                .add_clip(
+                    tid,
+                    "Loop",
+                    0.0,
+                    8.0,
+                    ClipKind::Audio(AudioClip::new(src, "loop.wav".into(), None)),
+                )
+                .unwrap();
+            a.select_clip(tid, cid, cx);
+            a.detail_view.px_per_beat = 100.0;
+            a.detail_grid = GridSettings {
+                mode: GridMode::Fixed(FixedGrid::Quarter),
+                snap: true,
+            };
+
+            // 1. Enabling Warp creates Ableton's default Start (0.0s -> 0.0b) & End (4.0s -> 8.0b) markers.
+            a.toggle_audio_clip_warp(tid, cid, cx);
+            {
+                let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                    panic!("audio");
+                };
+                assert!(audio.warp.enabled);
+                assert_eq!(audio.warp.markers.len(), 2);
+                assert!((audio.warp.markers[0].source_sec - 0.0).abs() < 1e-9);
+                assert!((audio.warp.markers[0].beat - 0.0).abs() < 1e-9);
+                assert!((audio.warp.markers[1].source_sec - 4.0).abs() < 1e-9);
+                assert!((audio.warp.markers[1].beat - 8.0).abs() < 1e-9);
+            }
+
+            // 2. Snap ON + no modifier -> snaps to 1.0 beat grid; Snap ON + Cmd/Ctrl -> free.
+            a.update_snap_bypass(&Modifiers::default());
+            let snap = a.detail_snap_beats();
+            assert!((snap - 1.0).abs() < 1e-9);
+            let raw_beat = 2.37;
+            let snapped_beat = daw_ui::snap_to_grid(raw_beat, snap);
+            a.insert_audio_warp_marker(tid, cid, snapped_beat, raw_beat, cx);
+
+            // Cmd/Ctrl inverts snap (ON -> OFF), placing at exact raw beat 4.37.
+            a.update_snap_bypass(&primary_mod());
+            assert_eq!(a.detail_snap_beats(), 0.0);
+            a.insert_audio_warp_marker(tid, cid, 4.37, 4.37, cx);
+
+            // Snap OFF + Cmd/Ctrl inverts snap (OFF -> ON), placing at snapped beat 6.0.
+            a.detail_grid.snap = false;
+            a.update_snap_bypass(&primary_mod());
+            let snap_inv = a.detail_snap_beats();
+            assert!((snap_inv - 1.0).abs() < 1e-9);
+            let snapped_6 = daw_ui::snap_to_grid(5.82, snap_inv);
+            a.insert_audio_warp_marker(tid, cid, snapped_6, 5.82, cx);
+            a.detail_grid.snap = true;
+            a.update_snap_bypass(&Modifiers::default());
+
+            // Markers are now: [Start(0.0), M1(2.0), M2(4.37), M3(6.0), End(8.0)].
+            {
+                let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                    panic!("audio");
+                };
+                assert_eq!(audio.warp.markers.len(), 5);
+                assert!((audio.warp.markers[0].beat - 0.0).abs() < 1e-6);
+                assert!((audio.warp.markers[1].beat - 2.0).abs() < 1e-6);
+                assert!((audio.warp.markers[2].beat - 4.37).abs() < 1e-6);
+                assert!((audio.warp.markers[3].beat - 6.0).abs() < 1e-6);
+                assert!((audio.warp.markers[4].beat - 8.0).abs() < 1e-6);
+            }
+
+            // 3. Drag middle marker (idx 2, between 2.0 and 6.0) with grid snap ON:
+            //    +80 px = +0.80 beats from 4.37 -> raw 5.17 -> snaps to 5.0.
+            //    Outer segments, clip start/end, and clip region MUST remain 100% locked!
+            a.start_drag_warp_marker(tid, cid, 2, px(500.0), false, cx);
+            a.update_drag_warp_marker(tid, cid, 2, px(500.0), 4.37, false, px(580.0), cx);
+            {
+                let clip = a.project.clip(tid, cid).unwrap();
+                let ClipKind::Audio(audio) = &clip.kind else {
+                    panic!("audio");
+                };
+                let map = audio.warp_map();
+                assert!((audio.warp.markers[2].beat - 5.0).abs() < 1e-6);
+                assert!((audio.warp.markers[1].beat - 2.0).abs() < 1e-6);
+                assert!((audio.warp.markers[3].beat - 6.0).abs() < 1e-6);
+                assert!((map.start_beat() - 0.0).abs() < 1e-6);
+                assert!((map.end_beat() - 8.0).abs() < 1e-6);
+                assert!((audio.offset_beats - 0.0).abs() < 1e-6);
+                assert!((clip.loop_length_beats - 8.0).abs() < 1e-6);
+            }
+
+            // 4. Mid-drag Cmd/Ctrl bypasses snap -> exact unsnapped 5.17 beats.
+            a.update_snap_bypass(&primary_mod());
+            a.update_drag_warp_marker(tid, cid, 2, px(500.0), 4.37, false, px(580.0), cx);
+            {
+                let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                    panic!("audio");
+                };
+                assert!((audio.warp.markers[2].beat - 5.17).abs() < 1e-6);
+            }
+
+            // 5. Dragging into neighbor marker (6.0) with snap ON stops cleanly on grid 5.0
+            //    instead of crushing the segment to 5.999.
+            a.update_snap_bypass(&Modifiers::default());
+            a.update_drag_warp_marker(tid, cid, 2, px(500.0), 4.37, false, px(750.0), cx);
+            {
+                let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                    panic!("audio");
+                };
+                assert!((audio.warp.markers[2].beat - 5.0).abs() < 1e-6);
+            }
+            a.handle_mouse_up(cx);
+
+            // 6. Dragging M1 (idx 1 at 2.0) left compresses [Start, M1] instead of pushing audio before 0.0.
+            a.start_drag_warp_marker(tid, cid, 1, px(200.0), false, cx);
+            a.update_drag_warp_marker(tid, cid, 1, px(200.0), 2.0, false, px(100.0), cx);
+            {
+                let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                    panic!("audio");
+                };
+                let map = audio.warp_map();
+                assert!((audio.warp.markers[1].beat - 1.0).abs() < 1e-6);
+                assert!((map.start_beat() - 0.0).abs() < 1e-6);
+                assert!((map.end_beat() - 8.0).abs() < 1e-6);
+            }
+            a.handle_mouse_up(cx);
+
+            // 7. After deleting the End marker (idx 4), dragging the new last marker (idx 3 at 6.0)
+            //    stretches ONLY [idx 2 -> idx 3]; trailing audio stays unstretched at 120 BPM.
+            a.delete_audio_warp_marker(tid, cid, 4, cx);
+            a.start_drag_warp_marker(tid, cid, 3, px(600.0), false, cx);
+            a.update_drag_warp_marker(tid, cid, 3, px(600.0), 6.0, false, px(700.0), cx);
+            {
+                let clip = a.project.clip(tid, cid).unwrap();
+                let ClipKind::Audio(audio) = &clip.kind else {
+                    panic!("audio");
+                };
+                let map = audio.warp_map();
+                assert!((audio.warp.markers[3].beat - 7.0).abs() < 1e-6);
+                assert!((audio.warp.seg_bpm - 120.0).abs() < 1e-6);
+                assert!((map.end_beat() - 9.0).abs() < 1e-6);
+                assert!((audio.offset_beats - 0.0).abs() < 1e-6);
+                assert!((clip.loop_length_beats - 8.0).abs() < 1e-6);
+            }
+            a.handle_mouse_up(cx);
+
+            // 8. Shift+Drag right pulls earlier audio rightward under the fixed marker beat.
+            let before_src = match &a.project.clip(tid, cid).unwrap().kind {
+                ClipKind::Audio(audio) => audio.warp.markers[1].source_sec,
+                _ => unreachable!(),
+            };
+            a.start_drag_warp_marker(tid, cid, 1, px(100.0), true, cx);
+            a.update_drag_warp_marker(tid, cid, 1, px(100.0), 1.0, true, px(150.0), cx);
+            {
+                let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                    panic!("audio");
+                };
+                assert!((audio.warp.markers[1].beat - 1.0).abs() < 1e-6);
+                assert!(
+                    audio.warp.markers[1].source_sec < before_src,
+                    "Shift+dragging right should pull earlier audio under the fixed beat"
+                );
+            }
+            a.handle_mouse_up(cx);
+
+            // 9. Deleting down to 1 marker stops at 1 (cannot delete the last remaining marker),
+            //    and dragging that sole marker translates rigidly without touching the Clip Region.
+            while let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind {
+                if audio.warp.markers.len() <= 1 {
+                    break;
+                }
+                a.delete_audio_warp_marker(tid, cid, audio.warp.markers.len() - 1, cx);
+            }
+            a.delete_audio_warp_marker(tid, cid, 0, cx);
+            {
+                let ClipKind::Audio(audio) = &a.project.clip(tid, cid).unwrap().kind else {
+                    panic!("audio");
+                };
+                assert_eq!(audio.warp.markers.len(), 1, "last remaining marker cannot be deleted");
+            }
+            a.start_drag_warp_marker(tid, cid, 0, px(0.0), false, cx);
+            a.update_drag_warp_marker(tid, cid, 0, px(0.0), 0.0, false, px(100.0), cx);
+            {
+                let clip = a.project.clip(tid, cid).unwrap();
+                let ClipKind::Audio(audio) = &clip.kind else {
+                    panic!("audio");
+                };
+                assert!((audio.warp.markers[0].beat - 1.0).abs() < 1e-6);
+                assert!((audio.offset_beats - 0.0).abs() < 1e-6);
+                assert!((clip.loop_length_beats - 8.0).abs() < 1e-6);
+                assert!((audio.playback_offset_secs(120.0) - (-0.5)).abs() < 1e-6);
+            }
+            a.handle_mouse_up(cx);
+        });
+    });
+}

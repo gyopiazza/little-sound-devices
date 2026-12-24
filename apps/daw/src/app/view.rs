@@ -1,0 +1,541 @@
+//! What part of the timelines and the mixer is visible: scrolling, zoom and grid.
+
+use daw_core::{ClipId, ClipKind, DawHost, MIN_LENGTH_BEATS, TrackId, samples_to_beats};
+use daw_ui::{GridSettings, ScrollResult, TimelineViewport, is_primary_mod};
+use gpui_kit::*;
+
+use crate::ui::arrangement::{
+    TRACK_ROW_H, arrangement_natural_content_height, arrangement_track_y_range,
+};
+use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H};
+use super::{DawApp, DragState};
+
+pub const AUDIO_DETAIL_MAX_PX_PER_BEAT: f32 = 120_000.0;
+
+pub const MIDI_DETAIL_MAX_PX_PER_BEAT: f32 = 480.0;
+
+pub(super) const PIANO_CONTENT_H: f32 = (MAX_PITCH as usize - MIN_PITCH as usize + 1) as f32 * PIANO_ROW_H;
+
+/// Which timeline view receives `+` / `-` keyboard zoom commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivePanel {
+    Arrangement,
+    ClipDetail,
+}
+
+impl<H: DawHost> DawApp<H> {
+    pub fn max_arrangement_scroll_y(&self) -> f32 {
+        let view_h =
+            f32::from(self.arrangement_tracks_bounds.get().size.height).max(TRACK_ROW_H * 2.0);
+        let content_h = arrangement_natural_content_height(&self.project);
+        (content_h - view_h).max(0.0)
+    }
+
+    pub fn set_arrangement_scroll_y(&mut self, y: f32) -> bool {
+        let clamped = y.clamp(0.0, self.max_arrangement_scroll_y());
+        if (clamped - self.arrangement_scroll_y_managed).abs() > 0.25 {
+            self.arrangement_scroll_y_managed = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Maximum number of devices across all tracks, returns, and master.
+    pub fn max_track_devices(&self) -> usize {
+        self.project
+            .tracks
+            .iter()
+            .chain(self.project.returns.iter())
+            .chain(std::iter::once(&self.project.master))
+            .map(|t| t.devices.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn mixer_devices_visible(&self) -> bool {
+        self.show_mixer_devices && self.max_track_devices() > 0
+    }
+
+    #[inline]
+    pub fn mixer_strip_w(&self, is_master: bool) -> f32 {
+        if self.show_mixer_io || self.mixer_devices_visible() {
+            if is_master { 110.0 } else { 108.0 }
+        } else if is_master {
+            88.0
+        } else {
+            82.0
+        }
+    }
+
+    #[inline]
+    pub fn mixer_strip_step_w(&self) -> f32 {
+        self.mixer_strip_w(false) + 1.0
+    }
+
+    pub fn max_mixer_scroll_x(&self) -> f32 {
+        let view_w = self.mixer_viewport_w.get().max(160.0);
+        let total_w = (self.project.tracks.len() as f32) * self.mixer_strip_step_w();
+        (total_w - view_w).max(0.0)
+    }
+
+    pub fn set_mixer_scroll_x(&mut self, x: f32) -> bool {
+        let clamped = x.clamp(0.0, self.max_mixer_scroll_x());
+        if (clamped - self.mixer_scroll_x).abs() > 0.25 {
+            self.mixer_scroll_x = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn handle_mixer_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta = ev.delta.pixel_delta(px(20.0));
+        let raw_x = f32::from(delta.x);
+        let raw_y = f32::from(delta.y);
+        let dx = if ev.modifiers.shift {
+            -raw_y - raw_x
+        } else if raw_x.abs() >= raw_y.abs() && raw_x.abs() > 0.1 {
+            -raw_x
+        } else if raw_x.abs() < 0.1 && raw_y.abs() > 0.1 {
+            -raw_y
+        } else {
+            0.0
+        };
+        if dx.abs() > 0.01 && self.set_mixer_scroll_x(self.mixer_scroll_x + dx) {
+            cx.stop_propagation();
+            self.notify_mixer(cx);
+        }
+    }
+
+    pub fn max_piano_roll_scroll_y(&self) -> f32 {
+        let view_h =
+            f32::from(self.detail_vscroll_bounds.get().size.height).max(PIANO_ROW_H * 6.0);
+        (PIANO_CONTENT_H - view_h).max(0.0)
+    }
+
+    pub fn set_piano_roll_scroll_y(&mut self, y: f32) -> bool {
+        let clamped = y.clamp(0.0, self.max_piano_roll_scroll_y());
+        if (clamped - self.piano_roll_scroll_y).abs() > 0.25 {
+            self.piano_roll_scroll_y = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn detail_content_y(&self, window_y: Pixels) -> f32 {
+        let b = self.detail_grid_bounds.get();
+        (f32::from(window_y - b.origin.y) + self.piano_roll_scroll_y).max(0.0)
+    }
+
+    pub(super) fn ensure_arrangement_track_visible(
+        &mut self,
+        track_id: TrackId,
+        include_lanes: bool,
+    ) {
+        let raw_view_h = f32::from(self.arrangement_tracks_bounds.get().size.height);
+        let Some((row_top, main_h, total_h)) =
+            arrangement_track_y_range(&self.project, track_id, raw_view_h)
+        else {
+            return;
+        };
+        let view_h = raw_view_h.max(TRACK_ROW_H * 2.0);
+        let block_h = if include_lanes { total_h } else { main_h };
+        let row_bottom = row_top + block_h;
+        let current_top = self.arrangement_scroll_y_managed;
+        let current_bottom = current_top + view_h;
+
+        if include_lanes {
+            if row_top < current_top {
+                let _ = self.set_arrangement_scroll_y(row_top);
+            } else if row_bottom > current_bottom {
+                let target_top = (row_bottom - view_h).min(row_top).max(0.0);
+                let _ = self.set_arrangement_scroll_y(target_top);
+            }
+        } else if row_top < current_top || row_bottom > current_bottom {
+            let target_top = (row_top - (view_h - main_h) * 0.5).max(0.0);
+            let _ = self.set_arrangement_scroll_y(target_top);
+        }
+    }
+
+    pub(super) fn scroll_arrangement_to_track(&mut self, track_id: TrackId) {
+        self.ensure_arrangement_track_visible(track_id, false);
+    }
+
+    pub(super) fn scroll_arrangement_to_beat(&mut self, start_beat: f64, length_beats: f64) {
+        let ppb = self.arrangement_view.px_per_beat.max(1.0);
+        let view_w = self.arrangement_view.width();
+        let clip_left = (start_beat as f32) * ppb;
+        let clip_right = ((start_beat + length_beats.max(1.0)) as f32) * ppb;
+        let vis_left = self.arrangement_view.scroll_x;
+        let vis_right = vis_left + view_w;
+
+        if clip_right < vis_left + 24.0 || clip_left > vis_right - 24.0 {
+            let center = (clip_left + clip_right) * 0.5;
+            self.arrangement_view.scroll_x = (center - view_w * 0.5).max(0.0);
+        }
+    }
+
+    pub(super) fn scroll_detail_to_note_if_needed(&mut self, pitch: u8, start_beat: f64, force_center: bool) {
+        let row = (MAX_PITCH.saturating_sub(pitch.clamp(MIN_PITCH, MAX_PITCH))) as f32;
+        let row_top = row * PIANO_ROW_H;
+        let row_bottom = row_top + PIANO_ROW_H;
+        let view_h =
+            f32::from(self.detail_vscroll_bounds.get().size.height).max(PIANO_ROW_H * 6.0);
+        let current_top = self.piano_roll_scroll_y;
+        let current_bottom = current_top + view_h;
+
+        if force_center
+            || row_top < current_top + PIANO_ROW_H
+            || row_bottom > current_bottom - PIANO_ROW_H
+        {
+            let target_y = (row_top - (view_h - PIANO_ROW_H) * 0.5).max(0.0);
+            let _ = self.set_piano_roll_scroll_y(target_y);
+        }
+
+        let ppb = self.detail_view.px_per_beat.max(1.0);
+        let view_w = self.detail_view.width();
+        let note_x = (start_beat as f32) * ppb;
+        let vis_left = self.detail_view.scroll_x;
+        let vis_right = vis_left + view_w;
+        if force_center || note_x < vis_left + 16.0 || note_x > vis_right - 24.0 {
+            self.detail_view.scroll_x = (note_x - view_w * 0.35).max(0.0);
+        }
+    }
+
+    pub(super) fn scroll_mixer_to_track(&mut self, track_id: TrackId) {
+        let Some(idx) = self.project.tracks.iter().position(|t| t.id == track_id) else {
+            return;
+        };
+        let strip_w = self.mixer_strip_step_w();
+        let target_x = ((idx as f32) * strip_w - strip_w).max(0.0);
+        let _ = self.set_mixer_scroll_x(target_x);
+    }
+
+    /// Current vertical scroll distance (in positive pixels) of the Arrangement tracks viewport.
+    #[inline]
+    pub fn arrangement_scroll_y(&self) -> f32 {
+        self.arrangement_scroll_y_managed.max(0.0)
+    }
+
+    /// Keep `detail_view.max_px_per_beat` matched to the currently selected clip kind:
+    /// Audio clips support deep sample-level zoom; MIDI piano roll stays bounded for grid clarity.
+    pub fn sync_detail_zoom_limits(&mut self) {
+        let is_audio = self
+            .project
+            .selected_clip
+            .and_then(|(tid, cid)| self.project.clip(tid, cid))
+            .is_some_and(|c| matches!(c.kind, ClipKind::Audio(_)));
+        let max_ppb = if is_audio {
+            AUDIO_DETAIL_MAX_PX_PER_BEAT
+        } else {
+            MIDI_DETAIL_MAX_PX_PER_BEAT
+        };
+        self.detail_view.max_px_per_beat = max_ppb;
+        if self.detail_view.px_per_beat > max_ppb {
+            self.detail_view.px_per_beat = max_ppb;
+        }
+    }
+
+    /// Scroll the Clip Detail viewport to frame a newly selected clip (for audio clips,
+    /// ensure the active cropped region is in view rather than resetting to beat 0).
+    pub(super) fn focus_detail_on_selected_clip(&mut self, track_id: TrackId, clip_id: ClipId) {
+        self.sync_detail_zoom_limits();
+        let Some(clip) = self.project.clip(track_id, clip_id) else {
+            self.detail_view.scroll_x = 0.0;
+            return;
+        };
+        match &clip.kind {
+            ClipKind::Audio(audio) => {
+                let bpm = self.project.bpm.max(1.0);
+                let region_start = audio.region_start_beat(bpm);
+                let buf_dur_beats = audio
+                    .timeline_end_beat(bpm)
+                    .max(region_start + clip.loop_length_beats);
+                let ppb = self.detail_view.px_per_beat.max(1.0);
+                let total_w = (buf_dur_beats as f32) * ppb;
+                let view_w = self.detail_view.width();
+                if total_w <= view_w {
+                    self.detail_view.scroll_x = 0.0;
+                } else {
+                    let target = ((region_start as f32) * ppb - 32.0).max(0.0);
+                    self.detail_view.scroll_x = target.min((total_w - view_w).max(0.0));
+                }
+            }
+            ClipKind::Midi(midi) => {
+                let region_start = midi.offset_beats.max(0.0);
+                let ppb = self.detail_view.px_per_beat.max(1.0);
+                self.detail_view.scroll_x = if region_start > 0.0 {
+                    ((region_start as f32) * ppb - 32.0).max(0.0)
+                } else {
+                    0.0
+                };
+                self.center_piano_roll_on_clip(track_id, clip_id);
+            }
+        }
+    }
+
+    pub fn zoom_panel_selection(
+        &mut self,
+        panel: ActivePanel,
+        factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if panel == ActivePanel::ClipDetail {
+            self.sync_detail_zoom_limits();
+        }
+        let anchor_beat = self.selection_anchor_beat(panel);
+        let changed = self
+            .viewport_mut(panel)
+            .zoom_around_beat(factor, anchor_beat);
+        if changed {
+            match panel {
+                ActivePanel::Arrangement => self.notify_arrangement(cx),
+                ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+            }
+        }
+    }
+
+    pub(super) fn selection_anchor_beat(&self, panel: ActivePanel) -> f32 {
+        let sr = self.transport.sample_rate.max(1) as f64;
+        let bpm = self.project.bpm.max(1.0);
+        let playhead_beat = samples_to_beats(self.transport.sample_position, sr, bpm);
+
+        match panel {
+            ActivePanel::Arrangement => self
+                .project
+                .selected_clip
+                .and_then(|(tid, cid)| self.project.clip(tid, cid))
+                .map(|c| (c.start_beat + c.length_beats * 0.5) as f32)
+                .unwrap_or(playhead_beat as f32),
+            ActivePanel::ClipDetail => self
+                .project
+                .selected_clip
+                .and_then(|(tid, cid)| self.project.clip(tid, cid))
+                .and_then(|clip| {
+                    if let (ClipKind::Midi(midi), Some(&idx)) =
+                        (&clip.kind, self.selected_note_indices.iter().next())
+                    {
+                        if let Some(note) = midi.notes.get(idx) {
+                            return Some((note.start_beat + note.duration_beats * 0.5) as f32);
+                        }
+                    }
+                    Some(clip.timeline(bpm).playing_at(playhead_beat)? as f32)
+                })
+                .unwrap_or_else(|| self.detail_view.center_beat()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn viewport_mut(&mut self, panel: ActivePanel) -> &mut TimelineViewport {
+        match panel {
+            ActivePanel::Arrangement => &mut self.arrangement_view,
+            ActivePanel::ClipDetail => &mut self.detail_view,
+        }
+    }
+
+    pub fn handle_viewport_scroll(
+        &mut self,
+        panel: ActivePanel,
+        ev: &ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if panel == ActivePanel::ClipDetail {
+            self.sync_detail_zoom_limits();
+        }
+        match self.viewport_mut(panel).handle_scroll(ev) {
+            ScrollResult::Zoomed => {
+                cx.stop_propagation();
+                self.active_panel = panel;
+                match panel {
+                    ActivePanel::Arrangement => self.notify_arrangement(cx),
+                    ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+                }
+            }
+            ScrollResult::Scrolled => {
+                cx.stop_propagation();
+                self.pause_follow();
+                match panel {
+                    ActivePanel::Arrangement => self.notify_arrangement(cx),
+                    ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+                }
+            }
+            ScrollResult::Ignored => {
+                let dy: f32 = ev.delta.pixel_delta(px(24.0)).y.into();
+                if dy.abs() > 0.01 {
+                    let changed = match panel {
+                        ActivePanel::Arrangement => {
+                            self.set_arrangement_scroll_y(self.arrangement_scroll_y_managed - dy)
+                        }
+                        ActivePanel::ClipDetail => {
+                            self.set_piano_roll_scroll_y(self.piano_roll_scroll_y - dy)
+                        }
+                    };
+                    if changed {
+                        cx.stop_propagation();
+                        match panel {
+                            ActivePanel::Arrangement => self.notify_arrangement(cx),
+                            ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn start_pan(
+        &mut self,
+        panel: ActivePanel,
+        pos: Point<Pixels>,
+        vertical: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_panel = panel;
+        let mut pan = match panel {
+            ActivePanel::Arrangement => self.arrangement_view.begin_pan(pos, vertical),
+            ActivePanel::ClipDetail => self.detail_view.begin_pan(pos, vertical),
+        };
+        if vertical {
+            pan.orig_scroll_y = match panel {
+                ActivePanel::Arrangement => self.arrangement_scroll_y_managed,
+                ActivePanel::ClipDetail => self.piano_roll_scroll_y,
+            };
+        }
+        self.drag_state = Some(DragState::PanViewport { panel, pan });
+        match panel {
+            ActivePanel::Arrangement => self.notify_arrangement(cx),
+            ActivePanel::ClipDetail => self.notify_clip_detail(cx),
+        }
+    }
+
+    /// Effective Arrangement grid division (beats) at the current zoom level.
+    pub fn arrangement_grid_step(&self) -> f64 {
+        self.arrangement_grid.step_beats(
+            self.arrangement_view.px_per_beat,
+            self.project.beats_per_bar,
+        )
+    }
+
+    /// Arrangement snap step in beats (`0.0` when snapping is off or inverted by the modifier).
+    pub fn arrangement_snap_beats(&self) -> f64 {
+        self.arrangement_grid.snap_beats(
+            self.arrangement_view.px_per_beat,
+            self.project.beats_per_bar,
+            self.snap_bypass,
+        )
+    }
+
+    /// Effective Clip Detail grid division (beats) at the current zoom level.
+    pub fn detail_grid_step(&self) -> f64 {
+        self.detail_grid
+            .step_beats(self.detail_view.px_per_beat, self.project.beats_per_bar)
+    }
+
+    /// Clip Detail snap step in beats (`0.0` when snapping is off or inverted by the modifier).
+    pub fn detail_snap_beats(&self) -> f64 {
+        self.detail_grid.snap_beats(
+            self.detail_view.px_per_beat,
+            self.project.beats_per_bar,
+            self.snap_bypass,
+        )
+    }
+
+    pub fn set_arrangement_grid(&mut self, grid: GridSettings, cx: &mut Context<Self>) {
+        if self.arrangement_grid != grid {
+            self.arrangement_grid = grid;
+            self.notify_arrangement(cx);
+        }
+    }
+
+    pub fn set_detail_grid(&mut self, grid: GridSettings, cx: &mut Context<Self>) {
+        if self.detail_grid != grid {
+            self.detail_grid = grid;
+            self.notify_clip_detail(cx);
+        }
+    }
+
+    /// Track the snap-inversion modifier (no re-render: it only affects the next edit).
+    #[inline]
+    pub fn update_snap_bypass(&mut self, modifiers: &Modifiers) {
+        self.snap_bypass = is_primary_mod(modifiers);
+    }
+
+    pub(super) fn active_grid_mut(&mut self) -> &mut GridSettings {
+        match self.active_panel {
+            ActivePanel::Arrangement => &mut self.arrangement_grid,
+            ActivePanel::ClipDetail => &mut self.detail_grid,
+        }
+    }
+
+    /// Toggle Snap to Grid in the active panel.
+    pub fn toggle_snap_to_grid(&mut self, cx: &mut Context<Self>) {
+        let grid = self.active_grid_mut();
+        grid.snap = !grid.snap;
+        self.notify_active_panel(cx);
+    }
+
+    /// Narrow the active panel's grid.
+    pub fn narrow_grid(&mut self, cx: &mut Context<Self>) {
+        let grid = self.active_grid_mut();
+        *grid = grid.narrower();
+        self.notify_active_panel(cx);
+    }
+
+    /// Widen the active panel's grid.
+    pub fn widen_grid(&mut self, cx: &mut Context<Self>) {
+        let grid = self.active_grid_mut();
+        *grid = grid.wider();
+        self.notify_active_panel(cx);
+    }
+
+    /// Snap a beat value to the given grid step (`grid <= 0` disables snapping).
+    #[inline]
+    pub fn snap_beat(beat: f64, grid: f64) -> f64 {
+        if grid <= 0.0 {
+            return beat.max(0.0);
+        }
+        let g = grid.max(MIN_LENGTH_BEATS);
+        ((beat / g).round() * g).max(0.0)
+    }
+
+    pub(super) fn center_piano_roll_on_clip(&mut self, track_id: TrackId, clip_id: ClipId) {
+        let Some(clip) = self.project.clip(track_id, clip_id) else {
+            return;
+        };
+        let ClipKind::Midi(midi) = &clip.kind else {
+            return;
+        };
+        let center_pitch = if midi.notes.is_empty() {
+            64u8 // E4
+        } else {
+            let (lo, hi) = midi.notes.iter().fold((MAX_PITCH, MIN_PITCH), |(a, b), n| {
+                (a.min(n.pitch), b.max(n.pitch))
+            });
+            ((lo as u16 + hi as u16) / 2) as u8
+        };
+        let row = (MAX_PITCH.saturating_sub(center_pitch)) as f32;
+        let target_y = (row * PIANO_ROW_H - 65.0).max(0.0);
+        let _ = self.set_piano_roll_scroll_y(target_y);
+    }
+
+    pub fn toggle_mixer_io(&mut self, cx: &mut Context<Self>) {
+        self.show_mixer_io = !self.show_mixer_io;
+        let max_x = self.max_mixer_scroll_x();
+        self.mixer_scroll_x = self.mixer_scroll_x.clamp(0.0, max_x);
+        if self.open_routing_menu.take().is_some() {
+            cx.notify();
+        } else {
+            self.notify_mixer(cx);
+        }
+    }
+
+    pub fn toggle_mixer_devices(&mut self, cx: &mut Context<Self>) {
+        self.show_mixer_devices = !self.show_mixer_devices;
+        let max_x = self.max_mixer_scroll_x();
+        self.mixer_scroll_x = self.mixer_scroll_x.clamp(0.0, max_x);
+        self.notify_mixer(cx);
+    }
+}

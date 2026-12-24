@@ -1,0 +1,189 @@
+//! Undo, redo, and showing what they changed.
+
+use daw_core::{ClipKind, DawHost, DeviceStates, Edit, FocusTarget, HistoryRestore, Project};
+use gpui_kit::*;
+
+use super::follow;
+use super::{ActivePanel, DawApp};
+
+impl<H: DawHost> DawApp<H> {
+    pub fn begin_drag_undo(&mut self, label: impl Into<String>, focus: FocusTarget) {
+        self.pending_drag_undo = Some(Edit::new(label, self.project.clone(), focus));
+    }
+
+    /// Make the edit that led to the present project undoable.
+    pub(super) fn record_undo(&mut self, edit: Edit) {
+        if follow::edits_timeline(&edit.before, &self.project, &edit.focus_before, &edit.focus_after) {
+            self.pause_follow();
+        }
+        self.record_background_undo(edit);
+    }
+
+    /// [`Self::record_undo`] for changes the user does not make by hand (recorded takes, agent
+    /// edits), which leave the views following the playhead.
+    pub(super) fn record_background_undo(&mut self, edit: Edit) {
+        self.history.push(edit, self.project.clone());
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(restore) = self.history.undo() {
+            let removed = self.apply_history_step("Undid", restore, cx);
+            self.history.keep_states_for_redo(removed);
+        }
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(restore) = self.history.redo() {
+            let removed = self.apply_history_step("Redid", restore, cx);
+            self.history.keep_states_for_undo(removed);
+        }
+    }
+
+    /// Apply one undo/redo step; returns the final settings of devices it removed.
+    pub(super) fn apply_history_step(
+        &mut self,
+        verb: &str,
+        restore: HistoryRestore,
+        cx: &mut Context<Self>,
+    ) -> DeviceStates {
+        let focus = &restore.focus;
+        if follow::edits_timeline(&self.project, &restore.project, focus, focus) {
+            self.pause_follow();
+        }
+        let removed = self.apply_restored_project(restore.project, &restore.device_states, cx);
+        self.apply_param_changes(&restore.param_changes, cx);
+        self.reveal_focus_target(&restore.focus);
+        self.show_plugin_issues(Some(format!("{verb}: {}", restore.label)));
+        self.notify_all(cx);
+        removed
+    }
+
+    /// Replace `self.project`, reconcile live hosted plugin instances with the new
+    /// device chains, and sync the audio engine. Returns the final settings of stopped devices.
+    pub(super) fn apply_restored_project(
+        &mut self,
+        new_project: Project,
+        device_states: &DeviceStates,
+        cx: &mut Context<Self>,
+    ) -> DeviceStates {
+        let removed = self.stop_devices_missing_from(&new_project);
+
+        // Folded/unfolded automation, row height, and collapse are view state: keep them
+        // across undo/redo snapshots.
+        let mut new_project = new_project;
+        for track in new_project.tracks.iter_mut() {
+            if let Some(cur) = self.project.tracks.iter().find(|t| t.id == track.id) {
+                track.automation_expanded = cur.automation_expanded;
+                track.height = cur.height;
+                track.collapsed = cur.collapsed;
+            }
+        }
+        for ret in new_project.returns.iter_mut() {
+            if let Some(cur) = self.project.returns.iter().find(|r| r.id == ret.id) {
+                ret.automation_expanded = cur.automation_expanded;
+            }
+        }
+        new_project.master.automation_expanded = self.project.master.automation_expanded;
+        self.reuse_audio_renders(&mut new_project);
+        self.project = new_project;
+        self.open_automation_menu = None;
+        self.open_warp_mode_menu = None;
+        self.selected_warp_marker = None;
+        self.hovered_warp_marker = None;
+        self.transport.bpm = self.project.bpm;
+        self.selected_note_indices.clear();
+        self.selected_clips.clear();
+        if let Some(sel) = self.project.selected_clip {
+            self.selected_clips.insert(sel);
+        }
+        self.time_selection = None;
+        self.insert_marker_beat = 0.0;
+        self.last_stop_sample = None;
+        self.play_selection_stop_sample = None;
+        self.renaming_track = None;
+        self.pending_rename = None;
+        self.sync_engine();
+        self.schedule_all_audio_clip_renders(false);
+
+        self.load_missing_devices(device_states, cx);
+        removed
+    }
+
+    /// Switch selection and scroll Arrangement, Clip Detail, and Mixer to reveal `target`.
+    pub(super) fn reveal_focus_target(&mut self, target: &FocusTarget) {
+        match target {
+            FocusTarget::Global => {}
+            &FocusTarget::Track { track_id } | &FocusTarget::Device { track_id, .. } => {
+                if self.project.track(track_id).is_some() {
+                    self.project.selected_track = track_id;
+                    self.scroll_arrangement_to_track(track_id);
+                    self.scroll_mixer_to_track(track_id);
+                }
+            }
+            &FocusTarget::Clip {
+                track_id,
+                clip_id,
+                start_beat,
+            } => {
+                let switched_clip = self.project.selected_clip != Some((track_id, clip_id));
+                if self.project.track(track_id).is_some() {
+                    self.project.selected_track = track_id;
+                    self.scroll_arrangement_to_track(track_id);
+                    self.scroll_mixer_to_track(track_id);
+                }
+                if let Some((clip_start, clip_len)) = self
+                    .project
+                    .clip(track_id, clip_id)
+                    .map(|c| (c.start_beat, c.length_beats))
+                {
+                    self.project.selected_clip = Some((track_id, clip_id));
+                    self.scroll_arrangement_to_beat(clip_start, clip_len);
+                    if switched_clip {
+                        self.focus_detail_on_selected_clip(track_id, clip_id);
+                    }
+                } else {
+                    self.scroll_arrangement_to_beat(start_beat, 4.0);
+                }
+            }
+            FocusTarget::MidiNote {
+                track_id,
+                clip_id,
+                pitch,
+                start_beat,
+                note_indices,
+            } => {
+                let track_id = *track_id;
+                let clip_id = *clip_id;
+                let pitch = *pitch;
+                let start_beat = *start_beat;
+                let switched_clip = self.project.selected_clip != Some((track_id, clip_id));
+
+                if self.project.track(track_id).is_some() {
+                    self.project.selected_track = track_id;
+                    self.scroll_arrangement_to_track(track_id);
+                    self.scroll_mixer_to_track(track_id);
+                }
+                if let Some(clip) = self.project.clip(track_id, clip_id).cloned() {
+                    self.project.selected_clip = Some((track_id, clip_id));
+                    self.active_panel = ActivePanel::ClipDetail;
+                    self.scroll_arrangement_to_beat(clip.start_beat, clip.length_beats);
+
+                    // Highlight the undone/redone notes as selected so the user can
+                    // immediately see which notes were affected.
+                    self.selected_note_indices.clear();
+                    if let ClipKind::Midi(ref midi) = clip.kind {
+                        for &idx in note_indices {
+                            if idx < midi.notes.len() {
+                                self.selected_note_indices.insert(idx);
+                            }
+                        }
+                    }
+
+                    // Only scroll the piano roll if the note is actually outside the
+                    // current viewport (or if we just switched from a different clip).
+                    self.scroll_detail_to_note_if_needed(pitch, start_beat, switched_clip);
+                }
+            }
+        }
+    }
+}

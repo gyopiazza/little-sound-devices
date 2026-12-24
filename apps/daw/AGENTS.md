@@ -5,6 +5,9 @@ Desktop DAW (`crates/daw-{core,engine,host,ui}`, `apps/daw`).
 ## Domain Vocabulary
 Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A change that adds, renames or removes a user-facing concept must update it in the same commit: one or two sentences on what it is, no implementation details, and rejected synonyms under `_Avoid_`.
 
+## Code Layout
+`app.rs` holds the state of `DawApp`, its constructor and the root view. Its methods live by topic in `app/*.rs` (`transport`, `clips`, `notes`, `recording`, `gestures`, …): add a method to the topic it belongs to, not to `app.rs`.
+
 ## Launching & Profiling (Mandatory)
 - Always pass `DAW_NO_ACTIVATE=1 DAW_SILENT_OUTPUT=1` when launching or profiling `daw` (`scripts/profile-daw.py` sets both). Never steal OS focus or mute/bypass tracks to silence audio (invalidates CPU measurements).
 - Verify rendering/caching/audio changes on `--release` via `scripts/profile-daw.py` at both default (`1360x840`) and 4K (`--window-size 3360x1890`) windows: `present_hz = 0`, `overlay_hz ≈ 8`, flat `full_renders`.
@@ -15,7 +18,7 @@ Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A cha
 
 ## Real-Time Audio Thread (`crates/daw-engine`)
 - Strictly lock-free, allocation-free, and proportional to active audio work.
-- Never drop heap allocations on the audio thread — send replaced heap objects back over `drop_tx` (`RetiredResource`) for UI-thread cleanup.
+- Never drop heap allocations on the audio thread — hand replaced heap objects to `RetireQueue`, which the UI thread empties.
 - Call `processor.prepare(...)` on the UI thread before `EngineCommand::InsertDevice`.
 - Keep hot loops branch-free, use bulk `rtrb` chunk ops, and precompute routing/solo topology on state change only.
 
