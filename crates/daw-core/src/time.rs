@@ -6,6 +6,9 @@ pub const DEFAULT_BPM: f64 = 120.0;
 /// Sample rate to assume when no audio device says otherwise.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
+/// Shortest clip, loop, note and grid step: 1/64.
+pub const MIN_LENGTH_BEATS: f64 = 0.0625;
+
 /// Convert sample frames to musical beats at a given tempo and sample rate.
 #[inline]
 pub fn samples_to_beats(samples: u64, sample_rate: f64, bpm: f64) -> f64 {
@@ -46,7 +49,7 @@ pub fn format_mm_ss_mmm(seconds: f64) -> String {
 ///   (clamped at `0.0`).
 #[inline]
 pub fn nudge_beat_snapped(beat: f64, grid: f64, direction: i32) -> f64 {
-    let g = grid.max(0.0625);
+    let g = grid.max(MIN_LENGTH_BEATS);
     let b = beat.max(0.0);
     const EPS: f64 = 1e-6;
     if direction > 0 {

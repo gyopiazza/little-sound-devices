@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use daw_core::{
     APP_NAME, AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
-    ClipKind, DawSettings, DeviceId, EngineCommand, FocusTarget, HistoryRestore, MeterLevel, MeterSnapshot,
+    ClipKind, ClipTimeline, DawSettings, DeviceId, EngineCommand, FocusTarget, HistoryRestore, MIN_LENGTH_BEATS, MeterLevel, MeterSnapshot,
     MidiClip, MidiEventKind, MidiNote, MonitorMode, PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION,
     AutomationLane, AutomationTarget, PluginDescriptor, PluginFormat, PluginHost, PluginParamInfo, Project, ProjectFile, STANDARD_BUFFER_SIZES,
     STANDARD_SAMPLE_RATES, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
@@ -470,6 +470,26 @@ pub struct CopiedTrackSlice {
 }
 
 /// Internal DAW clipboard for Copy / Paste of clip selections, full clips, or MIDI notes.
+/// Notes of a clip that copying and duplicating are about, and the time they take.
+struct NoteSelection {
+    track_id: TrackId,
+    clip_id: ClipId,
+    timeline: ClipTimeline,
+    notes: Vec<MidiNote>,
+    /// In content beats, like the notes.
+    start: f64,
+    length: f64,
+    /// The time selection, if there is one.
+    range: Option<TimeSelection>,
+}
+
+/// From the start of the first note to the end of the last.
+fn notes_span(notes: &[MidiNote]) -> Option<(f64, f64)> {
+    let start = notes.iter().map(|n| n.start_beat).min_by(f64::total_cmp)?;
+    let ends = notes.iter().map(|n| n.start_beat + n.duration_beats);
+    Some((start, ends.max_by(f64::total_cmp)?))
+}
+
 #[derive(Debug, Clone)]
 pub enum DawClipboard {
     Clips {
@@ -1674,8 +1694,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.project.selected_clip = Some((track_id, clip_id));
                     self.scroll_arrangement_to_beat(clip_start, clip_len);
                     if switched_clip {
-                        self.detail_view.scroll_x = 0.0;
-                        self.center_piano_roll_on_clip(track_id, clip_id);
+                        self.focus_detail_on_selected_clip(track_id, clip_id);
                     }
                 } else {
                     self.scroll_arrangement_to_beat(start_beat, 4.0);
@@ -2750,7 +2769,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 {
                     return None;
                 }
-                let clip_len = length_beats.max(0.25);
+                let clip_len = length_beats.max(MIN_LENGTH_BEATS);
                 let notes = rec.finalize_notes(clip_len);
                 let track_name = self
                     .project
@@ -3070,7 +3089,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.loop_region_selected = true;
         self.begin_drag_undo("Edit Loop Region", FocusTarget::Global);
         let orig_start_beat = self.project.loop_start_beat;
-        let orig_length_beats = self.project.loop_length_beats.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let orig_length_beats = self.project.loop_length_beats.max(MIN_LENGTH_BEATS);
         let orig_end_beat = orig_start_beat + orig_length_beats;
         self.drag_state = Some(match mode {
             0 => DragState::DragLoopStart {
@@ -3100,7 +3119,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         let grid = self.arrangement_grid_step();
         let target_start = nudge_beat_snapped(self.project.loop_start_beat, grid, direction);
-        let len = self.project.loop_length_beats.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let len = self.project.loop_length_beats.max(MIN_LENGTH_BEATS);
         let before = self.project.clone();
         if self.project.set_loop_region(target_start, len) {
             self.record_undo(
@@ -3122,7 +3141,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if direction == 0 {
             return;
         }
-        let len = self.project.loop_length_beats.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let len = self.project.loop_length_beats.max(MIN_LENGTH_BEATS);
         let target_start = (self.project.loop_start_beat + (direction as f64) * len).max(0.0);
         let before = self.project.clone();
         if self.project.set_loop_region(target_start, len) {
@@ -3148,7 +3167,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let grid = self.arrangement_grid_step();
         let cur_end = self.project.loop_end_beat();
         let target_end = nudge_beat_snapped(cur_end, grid, direction);
-        let min_len = grid.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let min_len = grid.max(MIN_LENGTH_BEATS);
         let next_len = (target_end - self.project.loop_start_beat).max(min_len);
         let before = self.project.clone();
         if self.project.set_loop_region(self.project.loop_start_beat, next_len) {
@@ -3167,11 +3186,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     /// Double (`double == true`) or halve (`double == false`) the Arrangement loop region length.
     pub fn scale_loop_region_length(&mut self, double: bool, cx: &mut Context<Self>) {
-        let cur_len = self.project.loop_length_beats.max(Project::MIN_LOOP_LENGTH_BEATS);
+        let cur_len = self.project.loop_length_beats.max(MIN_LENGTH_BEATS);
         let next_len = if double {
             (cur_len * 2.0).min(16_384.0)
         } else {
-            (cur_len * 0.5).max(Project::MIN_LOOP_LENGTH_BEATS)
+            (cur_len * 0.5).max(MIN_LENGTH_BEATS)
         };
         let before = self.project.clone();
         if self.project.set_loop_region(self.project.loop_start_beat, next_len) {
@@ -4088,7 +4107,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let (orig_start, orig_end, region_dur) = match &clip.kind {
             ClipKind::Audio(audio) => {
                 let start = audio.region_start_secs(bpm);
-                let loop_secs = clip.loop_length_beats.max(0.01) * 60.0 / bpm;
+                let loop_secs = clip.loop_length_beats.max(MIN_LENGTH_BEATS) * 60.0 / bpm;
                 let buf_dur = audio.timeline_duration_secs(bpm).max(start + loop_secs);
                 if buf_dur <= 0.0 {
                     return;
@@ -4100,7 +4119,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             ClipKind::Midi(midi) => {
                 let start = midi.offset_beats.max(0.0);
-                let dur = clip.loop_length_beats.max(0.0625);
+                let dur = clip.loop_length_beats.max(MIN_LENGTH_BEATS);
                 (start, start + dur, dur)
             }
         };
@@ -4194,24 +4213,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             return Some((note.start_beat + note.duration_beats * 0.5) as f32);
                         }
                     }
-                    let region_start = match &clip.kind {
-                        ClipKind::Audio(audio) => audio.region_start_beat(bpm),
-                        ClipKind::Midi(midi) => midi.offset_beats.max(0.0),
-                    };
-                    if playhead_beat >= clip.start_beat
-                        && playhead_beat <= clip.start_beat + clip.length_beats
-                    {
-                        let rel = playhead_beat - clip.start_beat;
-                        let loop_b = clip.loop_length_beats.max(1e-4);
-                        let in_loop = if clip.length_beats > loop_b + 1e-4 {
-                            rel % loop_b
-                        } else {
-                            rel
-                        };
-                        Some((region_start + in_loop) as f32)
-                    } else {
-                        None
-                    }
+                    Some(clip.timeline(bpm).playing_at(playhead_beat)? as f32)
                 })
                 .unwrap_or_else(|| self.detail_view.center_beat()),
         }
@@ -4933,7 +4935,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if grid <= 0.0 {
             return beat.max(0.0);
         }
-        let g = grid.max(0.0625);
+        let g = grid.max(MIN_LENGTH_BEATS);
         ((beat / g).round() * g).max(0.0)
     }
 
@@ -5214,75 +5216,25 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return;
         }
         // 1. Piano roll MIDI notes / timespan when ClipDetail is active
-        if self.active_panel == ActivePanel::ClipDetail {
-            if let Some((tid, cid)) = self.project.selected_clip {
-                if let Some(clip) = self.project.clip(tid, cid) {
-                    if let ClipKind::Midi(midi) = &clip.kind {
-                        if let Some(sel) = self
-                            .time_selection
-                            .filter(|s| s.is_range() && s.lane.is_none() && s.track_id == tid)
-                        {
-                            let frame_start = (sel.start() - clip.start_beat).max(0.0);
-                            let frame_end = (sel.end() - clip.start_beat).max(frame_start);
-                            let frame_len = frame_end - frame_start;
-                            if frame_len > 1e-4 {
-                                let mut notes: Vec<MidiNote> = if !self.selected_note_indices.is_empty()
-                                {
-                                    self.selected_note_indices
-                                        .iter()
-                                        .filter_map(|&i| midi.notes.get(i).copied())
-                                        .collect()
-                                } else {
-                                    midi.notes
-                                        .iter()
-                                        .copied()
-                                        .filter(|n| {
-                                            n.start_beat + n.duration_beats > frame_start + 1e-4
-                                                && n.start_beat < frame_end - 1e-4
-                                        })
-                                        .collect()
-                                };
-                                for n in &mut notes {
-                                    n.start_beat = (n.start_beat - frame_start).max(0.0);
-                                }
-                                let count = notes.len();
-                                self.clipboard = Some(DawClipboard::MidiNotes {
-                                    notes,
-                                    frame_length_beats: Some(frame_len),
-                                });
-                                self.status_message = Some(format!(
-                                    "Copied {count} note(s) ({frame_len:.2} beat frame)"
-                                ));
-                                cx.notify();
-                                return;
-                            }
-                        } else if !self.selected_note_indices.is_empty() {
-                            let mut notes: Vec<MidiNote> = self
-                                .selected_note_indices
-                                .iter()
-                                .filter_map(|&i| midi.notes.get(i).copied())
-                                .collect();
-                            if !notes.is_empty() {
-                                let min_beat = notes
-                                    .iter()
-                                    .map(|n| n.start_beat)
-                                    .fold(f64::INFINITY, f64::min);
-                                for n in &mut notes {
-                                    n.start_beat = (n.start_beat - min_beat).max(0.0);
-                                }
-                                let count = notes.len();
-                                self.clipboard = Some(DawClipboard::MidiNotes {
-                                    notes,
-                                    frame_length_beats: None,
-                                });
-                                self.status_message = Some(format!("Copied {count} note(s)"));
-                                cx.notify();
-                                return;
-                            }
-                        }
-                    }
-                }
+        if self.active_panel == ActivePanel::ClipDetail
+            && let Some(selection) = self.note_selection()
+        {
+            let mut notes = selection.notes;
+            for note in &mut notes {
+                note.start_beat = (note.start_beat - selection.start).max(0.0);
             }
+            let count = notes.len();
+            let frame_length_beats = selection.range.map(|_| selection.length);
+            self.status_message = Some(match frame_length_beats {
+                Some(length) => format!("Copied {count} note(s) ({length:.2} beat frame)"),
+                None => format!("Copied {count} note(s)"),
+            });
+            self.clipboard = Some(DawClipboard::MidiNotes {
+                notes,
+                frame_length_beats,
+            });
+            cx.notify();
+            return;
         }
 
         // 2. Active time-range selection on one or more tracks (or inside one automation lane)
@@ -5378,7 +5330,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     }
                     if total_count > 0 {
                         self.clipboard = Some(DawClipboard::Clips {
-                            length_beats: (max_end - min_start).max(0.25),
+                            length_beats: (max_end - min_start).max(MIN_LENGTH_BEATS),
                             tracks,
                         });
                         self.status_message = Some(format!("Copied {total_count} clip(s)"));
@@ -5387,6 +5339,50 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
             }
         }
+    }
+
+    /// The notes that copying and duplicating in the Piano Roll are about: the selected ones or,
+    /// without any, those within the time selection.
+    fn note_selection(&self) -> Option<NoteSelection> {
+        let (track_id, clip_id) = self.project.selected_clip?;
+        let clip = self.project.clip(track_id, clip_id)?;
+        let ClipKind::Midi(midi) = &clip.kind else {
+            return None;
+        };
+        let timeline = clip.timeline(self.project.bpm);
+        let selected = self.selected_note_indices.iter();
+        let mut notes: Vec<MidiNote> =
+            selected.filter_map(|&i| midi.notes.get(i).copied()).collect();
+
+        let range = self
+            .time_selection
+            .filter(|s| s.is_range() && s.lane.is_none() && s.track_id == track_id);
+        let (start, end) = match range {
+            Some(sel) => {
+                let start = timeline.to_content(sel.start()).max(0.0);
+                let end = timeline.to_content(sel.end());
+                if end - start <= 1e-4 {
+                    return None;
+                }
+                if self.selected_note_indices.is_empty() {
+                    let within = |n: &&MidiNote| {
+                        n.start_beat + n.duration_beats > start + 1e-4 && n.start_beat < end - 1e-4
+                    };
+                    notes = midi.notes.iter().filter(within).copied().collect();
+                }
+                (start, end)
+            }
+            None => notes_span(&notes)?,
+        };
+        Some(NoteSelection {
+            track_id,
+            clip_id,
+            timeline,
+            notes,
+            start,
+            length: (end - start).max(MIN_LENGTH_BEATS),
+            range,
+        })
     }
 
     /// Paste copied clips/range at the active thin highlight line (or playhead), or paste MIDI notes.
@@ -5425,21 +5421,22 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let Some((track_id, clip_id)) = self.project.selected_clip else {
                     return;
                 };
-                let clip_start = self
-                    .project
-                    .clip(track_id, clip_id)
-                    .map(|c| c.start_beat)
-                    .unwrap_or(0.0);
-                let target_rel_beat = self
+                let Some(clip) = self.project.clip(track_id, clip_id) else {
+                    return;
+                };
+                let clip_start = clip.start_beat;
+                let timeline = clip.timeline(self.project.bpm);
+                let target_beat = self
                     .time_selection
                     .filter(|s| s.track_id == track_id)
-                    .map(|s| (s.start() - clip_start).max(0.0))
-                    .unwrap_or(0.0);
+                    .map_or(timeline.content_start, |s| {
+                        timeline.to_content(s.start()).max(0.0)
+                    });
 
                 let before = self.project.clone();
                 let mut added_indices = Vec::new();
                 for mut n in notes {
-                    n.start_beat += target_rel_beat;
+                    n.start_beat += target_beat;
                     if let Some(idx) = self.project.add_midi_note(track_id, clip_id, n) {
                         added_indices.push(idx);
                     }
@@ -5447,7 +5444,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 if !added_indices.is_empty() || frame_length_beats.is_some() {
                     self.selected_note_indices = added_indices.iter().copied().collect();
                     if let Some(frame_len) = frame_length_beats {
-                        let next_abs = clip_start + target_rel_beat + frame_len;
+                        let next_abs = timeline.to_arrangement(target_beat + frame_len).max(0.0);
                         self.time_selection = Some(TimeSelection::point(track_id, next_abs));
                         self.insert_marker_beat = next_abs;
                     }
@@ -5478,7 +5475,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                                 track_id,
                                 clip_id,
                                 pitch: first_pitch,
-                                start_beat: target_rel_beat,
+                                start_beat: target_beat,
                                 note_indices: added_indices,
                             },
                             HashMap::new(),
@@ -5771,72 +5768,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     /// Duplicate MIDI notes in the active Piano Roll clip, preserving the marquee timespan frame
     /// when a timespan range is active (or tightly following the selected notes otherwise).
     fn duplicate_midi_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((track_id, clip_id)) = self.project.selected_clip else {
-            return false;
-        };
-        let Some((clip_start, notes_to_dup, span, active_sel)) =
-            self.project.clip(track_id, clip_id).and_then(|clip| {
-                let ClipKind::Midi(midi) = &clip.kind else {
-                    return None;
-                };
-                if let Some(sel) = self
-                    .time_selection
-                    .filter(|s| s.is_range() && s.lane.is_none() && s.track_id == track_id)
-                {
-                    let frame_start = (sel.start() - clip.start_beat).max(0.0);
-                    let frame_end = (sel.end() - clip.start_beat).max(frame_start);
-                    let span = frame_end - frame_start;
-                    if span <= 1e-4 {
-                        return None;
-                    }
-                    let notes: Vec<MidiNote> = if !self.selected_note_indices.is_empty() {
-                        self.selected_note_indices
-                            .iter()
-                            .filter_map(|&i| midi.notes.get(i).copied())
-                            .collect()
-                    } else {
-                        midi.notes
-                            .iter()
-                            .copied()
-                            .filter(|n| {
-                                n.start_beat + n.duration_beats > frame_start + 1e-4
-                                    && n.start_beat < frame_end - 1e-4
-                            })
-                            .collect()
-                    };
-                    Some((clip.start_beat, notes, span, Some(sel)))
-                } else if !self.selected_note_indices.is_empty() {
-                    let notes: Vec<MidiNote> = self
-                        .selected_note_indices
-                        .iter()
-                        .filter_map(|&i| midi.notes.get(i).copied())
-                        .collect();
-                    if notes.is_empty() {
-                        return None;
-                    }
-                    let min_s = notes
-                        .iter()
-                        .map(|n| n.start_beat)
-                        .fold(f64::INFINITY, f64::min);
-                    let max_e = notes
-                        .iter()
-                        .map(|n| n.start_beat + n.duration_beats)
-                        .fold(0.0_f64, f64::max);
-                    let span = (max_e - min_s).max(0.0625);
-                    Some((clip.start_beat, notes, span, None))
-                } else {
-                    None
-                }
-            })
+        let Some(NoteSelection {
+            track_id,
+            clip_id,
+            timeline,
+            notes,
+            length: span,
+            range,
+            ..
+        }) = self.note_selection()
         else {
             return false;
         };
 
         let before = self.project.clone();
-        let mut added_indices = Vec::with_capacity(notes_to_dup.len());
+        let mut added_indices = Vec::with_capacity(notes.len());
         let mut first_pitch = 60u8;
         let mut first_start = 0.0f64;
-        for (i, mut n) in notes_to_dup.into_iter().enumerate() {
+        for (i, mut n) in notes.into_iter().enumerate() {
             n.start_beat += span;
             if i == 0 {
                 first_pitch = n.pitch;
@@ -5848,7 +5797,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
 
         self.selected_note_indices = added_indices.iter().copied().collect();
-        if let Some(sel) = active_sel {
+        if let Some(sel) = range {
             let next_start = sel.end();
             let next_end = sel.end() + span;
             self.time_selection = Some(TimeSelection::range(
@@ -5865,7 +5814,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 FocusTarget::Clip {
                     track_id,
                     clip_id,
-                    start_beat: clip_start,
+                    start_beat: timeline.start_beat,
                 },
                 FocusTarget::MidiNote {
                     track_id,
@@ -5918,18 +5867,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 return true;
             }
         }
-        if !self.selected_note_indices.is_empty() {
-            let mut min_s = f64::INFINITY;
-            let mut max_e = 0.0_f64;
-            for &idx in &self.selected_note_indices {
-                if let Some(n) = midi.notes.get(idx) {
-                    min_s = min_s.min(n.start_beat);
-                    max_e = max_e.max(n.start_beat + n.duration_beats);
-                }
-            }
-            if min_s.is_finite() && max_e > min_s + 1e-4 {
-                let s0 = clip.start_beat + min_s;
-                let s1 = clip.start_beat + max_e;
+        let selected = self.selected_note_indices.iter();
+        let notes: Vec<MidiNote> = selected.filter_map(|&i| midi.notes.get(i).copied()).collect();
+        if let Some((start, end)) = notes_span(&notes) {
+            let timeline = clip.timeline(self.project.bpm);
+            let s0 = timeline.to_arrangement(start).max(0.0);
+            let s1 = timeline.to_arrangement(end).max(0.0);
+            if s1 > s0 + 1e-4 {
                 self.time_selection = Some(TimeSelection::range(track_id, track_id, s0, s1));
                 self.insert_marker_beat = s0;
                 self.last_midi_timespan = Some((track_id, clip_id, s0, s1));
@@ -6012,7 +5956,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .iter()
             .map(|(_, c)| c.start_beat + c.length_beats)
             .fold(0.0_f64, f64::max);
-        let span = (max_end - min_start).max(0.25);
+        let span = (max_end - min_start).max(MIN_LENGTH_BEATS);
 
         let before = self.project.clone();
         let focus_before = FocusTarget::Clip {
@@ -7488,7 +7432,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             .find_cached_audio_buffer(&path)
                             .unwrap_or_else(|| Arc::new(buffer));
                         let before = app.project.clone();
-                        let length_beats = (buffer.duration_secs() * bpm / 60.0).max(0.25);
+                        let length_beats = (buffer.duration_secs() * bpm / 60.0).max(MIN_LENGTH_BEATS);
                         if let Some(cid) = app.project.add_clip(
                             track_id,
                             file_name.clone(),
@@ -7759,7 +7703,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 for res in decoded {
                     match res {
                         Ok(DecodedDrop::Audio { path, name, buffer }) => {
-                            let len_beats = (buffer.duration_secs() * bpm / 60.0).max(0.25);
+                            let len_beats = (buffer.duration_secs() * bpm / 60.0).max(MIN_LENGTH_BEATS);
                             let buffer = app
                                 .project
                                 .find_cached_audio_buffer(&path)
@@ -7783,7 +7727,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             imported += 1;
                         }
                         Ok(DecodedDrop::Midi { name, loaded }) => {
-                            let len_beats = loaded.length_beats.max(0.25);
+                            let len_beats = loaded.length_beats.max(MIN_LENGTH_BEATS);
                             app.project.delete_track_range(
                                 track_id,
                                 cursor_beat,
@@ -9020,9 +8964,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     } else {
                         BTreeSet::new()
                     };
-                    let mut clip_start = 0.0;
+                    let mut origin = 0.0;
                     if let Some(clip) = self.project.clip(track_id, clip_id) {
-                        clip_start = clip.start_beat;
+                        origin = clip.timeline(self.project.bpm).origin();
                         if let ClipKind::Midi(midi) = &clip.kind {
                             for (idx, note) in midi.notes.iter().enumerate() {
                                 let n_end = note.start_beat + note.duration_beats;
@@ -9035,8 +8979,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         }
                     }
                     if has_time_frame {
-                        let abs_start = (clip_start + snapped_start).max(0.0);
-                        let abs_cur = (clip_start + snapped_cur).max(0.0);
+                        let abs_start = (origin + snapped_start).max(0.0);
+                        let abs_cur = (origin + snapped_cur).max(0.0);
                         self.time_selection =
                             Some(TimeSelection::range(track_id, track_id, abs_start, abs_cur));
                         self.insert_marker_beat = abs_start.min(abs_cur);
@@ -9261,9 +9205,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let ppb = self.arrangement_view.px_per_beat.max(1.0);
                 let snap = self.arrangement_snap_beats();
                 let min_len = if snap > 0.0 {
-                    snap.max(Project::MIN_LOOP_LENGTH_BEATS)
+                    snap.max(MIN_LENGTH_BEATS)
                 } else {
-                    Project::MIN_LOOP_LENGTH_BEATS
+                    MIN_LENGTH_BEATS
                 };
                 let max_start = (orig_end_beat - min_len).max(0.0);
                 let mut new_start =
@@ -9285,9 +9229,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let ppb = self.arrangement_view.px_per_beat.max(1.0);
                 let snap = self.arrangement_snap_beats();
                 let min_len = if snap > 0.0 {
-                    snap.max(Project::MIN_LOOP_LENGTH_BEATS)
+                    snap.max(MIN_LENGTH_BEATS)
                 } else {
-                    Project::MIN_LOOP_LENGTH_BEATS
+                    MIN_LENGTH_BEATS
                 };
                 let min_end = orig_start_beat + min_len;
                 let mut new_end = (orig_end_beat + (dx as f64) / (ppb as f64)).max(min_end);
@@ -9467,10 +9411,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let clip_origin = self
                     .project
                     .clip(track_id, clip_id)
-                    .map(|c| match &c.kind {
-                        ClipKind::Midi(m) => c.start_beat - m.offset_beats.max(0.0),
-                        ClipKind::Audio(_) => c.start_beat,
-                    })
+                    .map(|c| c.timeline(self.project.bpm).origin())
                     .unwrap_or(0.0);
                 let arr_beat = (clip_origin + rel_beat).max(0.0);
                 self.time_selection = Some(TimeSelection::point(track_id, arr_beat));
@@ -11088,6 +11029,89 @@ pub(crate) mod tests {
             let restored = a.time_selection.expect("Enter should restore last timespan");
             assert!((restored.start() - 12.0).abs() < 1e-6);
             assert!((restored.end() - 16.0).abs() < 1e-6);
+        });
+    }
+
+    /// The clip plays its notes from beat 2 on, so content beat 2 is heard at beat 4.
+    #[gpui_kit::test]
+    fn notes_keep_their_place_in_a_clip_without_its_beginning(cx: &mut TestAppContext) {
+        use daw_core::{ClipKind, MidiClip, MidiNote};
+        use gpui_kit::{Bounds, Modifiers, MouseMoveEvent, point, px, size};
+
+        let (_handle, app) = open_test_daw(cx);
+        app.update(cx, |a, cx| {
+            a.detail_grid = daw_ui::GridSettings {
+                mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+                snap: true,
+            };
+            a.detail_view.px_per_beat = 40.0;
+            a.piano_roll_scroll_y = 0.0;
+            a.detail_grid_bounds
+                .set(Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(1200.0))));
+            let note = |start_beat| MidiNote {
+                pitch: 60,
+                start_beat,
+                duration_beats: 0.5,
+                velocity: 100,
+                probability: 1.0,
+            };
+            let mut midi = MidiClip::new(vec![note(0.25), note(2.25)]);
+            midi.offset_beats = 2.0;
+            let tid = a.project.add_track(TrackKind::Midi, None);
+            let cid = a.project.add_clip(tid, "Pattern", 4.0, 8.0, ClipKind::Midi(midi)).unwrap();
+            a.project.selected_clip = Some((tid, cid));
+            a.active_panel = ActivePanel::ClipDetail;
+            a.detail_view.scroll_x = 0.0;
+            let starts = |a: &DawApp<_>| -> Vec<f64> {
+                match &a.project.clip(tid, cid).unwrap().kind {
+                    ClipKind::Midi(m) => m.notes.iter().map(|n| n.start_beat).collect(),
+                    ClipKind::Audio(_) => unreachable!(),
+                }
+            };
+            let range = |a: &DawApp<_>| a.time_selection.map(|s| (s.start(), s.end()));
+
+            // A marquee over content beats 2 to 4 selects beats 4 to 6 of the arrangement.
+            let row = (crate::ui::clip_detail::MAX_PITCH - 60) as f32;
+            let y = |rows: f32| px((row + rows) * crate::ui::clip_detail::PIANO_ROW_H);
+            a.start_marquee_select_notes(tid, cid, point(px(80.0), y(0.1)), false, cx);
+            a.handle_mouse_move(
+                &MouseMoveEvent {
+                    position: point(px(160.0), y(0.9)),
+                    pressed_button: Some(gpui_kit::MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                },
+                cx,
+            );
+            a.handle_mouse_up(cx);
+            assert_eq!(range(a), Some((4.0, 6.0)));
+            assert_eq!(a.selected_note_indices.iter().copied().collect::<Vec<_>>(), [1]);
+
+            // Enter finds the time of the selected note again.
+            a.time_selection = None;
+            a.last_midi_timespan = None;
+            assert!(a.toggle_midi_timespan_selection(cx));
+            assert_eq!(range(a), Some((4.25, 4.75)));
+
+            // Copying a range without selected notes takes those heard in it.
+            a.selected_note_indices.clear();
+            a.time_selection = Some(TimeSelection::range(tid, tid, 4.0, 6.0));
+            a.copy_selection(cx);
+            a.time_selection = Some(TimeSelection::point(tid, 6.0));
+            a.paste_selection(cx);
+            assert_eq!(starts(a), [0.25, 2.25, 4.25]);
+            assert_eq!(range(a), Some((8.0, 8.0)));
+
+            // The same for duplicating.
+            a.selected_note_indices.clear();
+            a.time_selection = Some(TimeSelection::range(tid, tid, 6.0, 8.0));
+            a.duplicate_selection(cx);
+            assert_eq!(starts(a), [0.25, 2.25, 4.25, 6.25]);
+            assert_eq!(range(a), Some((8.0, 10.0)));
+
+            // Without a place to paste at, notes go where the clip starts to play.
+            a.time_selection = None;
+            a.paste_selection(cx);
+            assert_eq!(starts(a).last(), Some(&2.25));
         });
     }
 

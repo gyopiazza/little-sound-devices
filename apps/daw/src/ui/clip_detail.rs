@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use daw_core::{
-    AudioBuffer, AudioClip, Clip, ClipId, ClipKind, MidiClip, PluginHost, TrackColor, TrackId,
+    AudioBuffer, AudioClip, Clip, ClipId, ClipKind, MIN_LENGTH_BEATS, MidiClip, PluginHost, TrackColor, TrackId,
     WarpMap, WarpMarker, WarpMode, format_clip_gain_db, format_mm_ss_mmm,
     format_transpose_semitones,
 };
@@ -232,13 +232,8 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
             .into_any_element();
     };
 
-    let current_beat = app.current_playhead_beat();
-    let rel_playhead_beat =
-        if current_beat >= clip.start_beat && current_beat <= clip.start_beat + clip.length_beats {
-            Some(current_beat - clip.start_beat)
-        } else {
-            None
-        };
+    let timeline = clip.timeline(app.project.bpm);
+    let playhead_beat = timeline.playing_at(app.current_playhead_beat());
 
     let px_per_beat = app.detail_view.px_per_beat;
     let scroll_x = app.detail_view.scroll_x;
@@ -256,8 +251,8 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
         .time_selection
         .filter(|s| app.time_selection_includes_track(s, track_id) && s.end() >= clip.start_beat - 1e-4)
         .map(|s| {
-            let s0 = (s.start() - clip.start_beat).max(0.0);
-            let s1 = (s.end() - clip.start_beat).max(0.0);
+            let s0 = timeline.to_content(s.start()).max(0.0);
+            let s1 = timeline.to_content(s.end()).max(0.0);
             (s0, s1, s.is_range() && (s1 - s0) > 1e-4)
         });
     let marquee_rect = match app.drag_state {
@@ -388,20 +383,25 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
         cx,
     );
 
-    let insert_marker_beat = app.effective_insert_marker_beat();
-    let loop_b = clip.loop_length_beats.max(1e-4);
-    let wraps_loop = clip.length_beats > loop_b + 1e-4;
+    let insert_marker_beat = timeline.to_content(app.effective_insert_marker_beat());
+    // The overlay draws the moving playhead itself.
+    let playhead_beat = playhead_beat.filter(|_| !overlay_active);
+    {
+        let mut ov = overlay_layout.borrow_mut();
+        ov.detail_open = true;
+        ov.detail_clip_start_beat = timeline.start_beat;
+        ov.detail_clip_length_beats = timeline.length_beats;
+        ov.detail_clip_loop_beats = timeline.loop_beats;
+        ov.detail_wrap_loop = timeline.repeats();
+        ov.detail_px_per_beat = px_per_beat;
+        ov.detail_scroll_x = scroll_x - (timeline.content_start as f32) * px_per_beat;
+    }
     let body = match &clip.kind {
         ClipKind::Audio(audio) => {
-            let (buf_dur_beats, region_start_beat) = if audio.warp.enabled {
-                let start_b = audio.region_start_beat(bpm);
-                let end_b = start_b + clip.loop_length_beats.max(0.01);
-                let dur_b = audio.timeline_end_beat(bpm).max(end_b);
-                (dur_b, start_b)
+            let buf_dur_beats = if audio.warp.enabled {
+                audio.timeline_end_beat(bpm).max(timeline.content_end())
             } else {
-                let dur_b = audio.buffer.duration_secs() * bpm / 60.0;
-                let start_b = (audio.playback_offset_secs(bpm) * bpm / 60.0).clamp(0.0, dur_b);
-                (dur_b, start_b)
+                audio.timeline_end_beat(bpm)
             };
             let is_rendering = app.is_audio_clip_rendering(track_id, clip.id);
             let selected_warp_marker = app
@@ -412,32 +412,10 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 .hovered_warp_marker
                 .filter(|&(tid, cid, _)| tid == track_id && cid == clip.id)
                 .map(|(_, _, idx)| idx);
-            let audio_playhead_beat = if overlay_active {
-                None
-            } else {
-                rel_playhead_beat.map(|rel| {
-                    let in_loop = if wraps_loop { rel % loop_b } else { rel };
-                    (region_start_beat + in_loop).clamp(0.0, buf_dur_beats)
-                })
-            };
+            let audio_playhead_beat = playhead_beat.map(|b| b.clamp(0.0, buf_dur_beats));
             let audio_time_sel = clip_time_sel.map(|(s0, s1, is_range)| {
-                (
-                    (region_start_beat + s0).clamp(0.0, buf_dur_beats),
-                    (region_start_beat + s1).clamp(0.0, buf_dur_beats),
-                    is_range,
-                )
+                (s0.min(buf_dur_beats), s1.min(buf_dur_beats), is_range)
             });
-            let audio_insert_marker_beat = region_start_beat + (insert_marker_beat - clip.start_beat);
-            {
-                let mut ov = overlay_layout.borrow_mut();
-                ov.detail_open = true;
-                ov.detail_clip_start_beat = clip.start_beat;
-                ov.detail_clip_length_beats = clip.length_beats;
-                ov.detail_clip_loop_beats = loop_b;
-                ov.detail_wrap_loop = wraps_loop;
-                ov.detail_px_per_beat = px_per_beat;
-                ov.detail_scroll_x = scroll_x - (region_start_beat as f32) * px_per_beat;
-            }
             render_audio_waveform_detail(
                 track_id,
                 clip,
@@ -449,7 +427,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 view_w,
                 audio_playhead_beat,
                 audio_time_sel,
-                audio_insert_marker_beat,
+                insert_marker_beat,
                 is_rendering,
                 selected_warp_marker,
                 hovered_warp_marker,
@@ -461,29 +439,6 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
             .into_any_element()
         }
         ClipKind::Midi(midi) => {
-            let region_start_beat = midi.offset_beats.max(0.0);
-            let midi_playhead_beat = if overlay_active {
-                None
-            } else {
-                rel_playhead_beat.map(|rel| {
-                    let in_loop = if wraps_loop { rel % loop_b } else { rel };
-                    region_start_beat + in_loop
-                })
-            };
-            let midi_time_sel = clip_time_sel.map(|(s0, s1, is_range)| {
-                (region_start_beat + s0, region_start_beat + s1, is_range)
-            });
-            let midi_insert_marker_beat = region_start_beat + (insert_marker_beat - clip.start_beat);
-            {
-                let mut ov = overlay_layout.borrow_mut();
-                ov.detail_open = true;
-                ov.detail_clip_start_beat = clip.start_beat;
-                ov.detail_clip_length_beats = clip.length_beats;
-                ov.detail_clip_loop_beats = loop_b;
-                ov.detail_wrap_loop = wraps_loop;
-                ov.detail_px_per_beat = px_per_beat;
-                ov.detail_scroll_x = scroll_x - (region_start_beat as f32) * px_per_beat;
-            }
             render_midi_piano_roll(
                 track_id,
                 clip,
@@ -511,9 +466,9 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 vel_rand_amount,
                 prob_rand_amount,
                 active_lane_drag,
-                midi_playhead_beat,
-                midi_time_sel,
-                midi_insert_marker_beat,
+                playhead_beat,
+                clip_time_sel,
+                insert_marker_beat,
                 marquee_rect,
                 view_bounds_cell,
                 app.detail_vscroll_bounds.clone(),
@@ -1123,16 +1078,16 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     };
     let (buf_dur_beats, region_start_beat, region_end_beat) = if let Some(ref map) = warp_map {
         let start_b = audio.region_start_beat(bpm);
-        let end_b = start_b + clip.loop_length_beats.max(0.01);
+        let end_b = start_b + clip.loop_length_beats.max(MIN_LENGTH_BEATS);
         let dur_b = map.end_beat().max(end_b).max(0.0);
         (dur_b, start_b, end_b)
     } else {
         let dur_b = audio.buffer.duration_secs() / secs_per_beat;
         let start_b = (audio.playback_offset_secs(bpm) / secs_per_beat).clamp(0.0, dur_b);
-        let end_b = (start_b + clip.loop_length_beats.max(0.01)).clamp(start_b, dur_b);
+        let end_b = (start_b + clip.loop_length_beats.max(MIN_LENGTH_BEATS)).clamp(start_b, dur_b);
         (dur_b, start_b, end_b)
     };
-    // Origin beat so `clip_origin_beat + buf_beat == clip.start_beat + (buf_beat - region_start_beat)`.
+    // Arrangement beat of the start of the audio file.
     let clip_origin_beat = clip.start_beat - region_start_beat;
 
     let region_x0 = (region_start_beat as f32) * px_per_beat - scroll_x;
@@ -1879,11 +1834,9 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
     let beats_per_bar = grid_lines.1.max(1);
     let bpm = bpm.max(1.0);
     let px_per_sec = (px_per_beat as f64) * bpm / 60.0;
-    let loop_beats = clip.loop_length_beats.max(0.0625);
-    let region_start_beat = midi.offset_beats.max(0.0);
-    let region_end_beat = region_start_beat + loop_beats;
-    // Origin beat so `clip_origin_beat + content_beat == clip.start_beat + (content_beat - region_start_beat)`.
-    let clip_origin_beat = clip.start_beat - region_start_beat;
+    let timeline = clip.timeline(bpm);
+    let (region_start_beat, region_end_beat) = (timeline.content_start, timeline.content_end());
+    let clip_origin_beat = timeline.origin();
     let region_x0 = (region_start_beat as f32) * px_per_beat - scroll_x;
     let region_x1 = (region_end_beat as f32) * px_per_beat - scroll_x;
     let total_rows = (MAX_PITCH - MIN_PITCH) as usize + 1;

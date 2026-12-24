@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioBuffer;
 use crate::automation::{AutomationLane, AutomationTarget, MixerParam, move_automation_ranges};
 use crate::plugin::{PluginDescriptor, PluginFormat};
+use crate::time::MIN_LENGTH_BEATS;
 use crate::warp::{
     RenderCacheKey, WarpMap, WarpSettings, default_clip_gain, sanitize_clip_gain,
     sanitize_transpose_semitones,
@@ -891,7 +892,7 @@ pub struct Project {
     pub loop_enabled: bool,
     /// Start position of the arrangement loop region in beats (`>= 0.0`).
     pub loop_start_beat: f64,
-    /// Length of the arrangement loop region in beats (`>= MIN_LOOP_LENGTH_BEATS`).
+    /// Length of the arrangement loop region in beats (`>= MIN_LENGTH_BEATS`).
     pub loop_length_beats: f64,
     /// Ordered Audio and MIDI tracks (stacked vertically in Arrangement, left-to-right in Mixer).
     pub tracks: Vec<Track>,
@@ -907,7 +908,6 @@ pub struct Project {
 
 impl Project {
     pub const MASTER_ID: TrackId = TrackId(1);
-    pub const MIN_LOOP_LENGTH_BEATS: f64 = 0.0625;
     pub const DEFAULT_LOOP_LENGTH_BEATS: f64 = 16.0;
     pub const MIN_BPM: f64 = 30.0;
     pub const MAX_BPM: f64 = 300.0;
@@ -952,7 +952,7 @@ impl Project {
     /// End position of the arrangement loop region in beats.
     #[inline]
     pub fn loop_end_beat(&self) -> f64 {
-        self.loop_start_beat + self.loop_length_beats.max(Self::MIN_LOOP_LENGTH_BEATS)
+        self.loop_start_beat + self.loop_length_beats.max(MIN_LENGTH_BEATS)
     }
 
     /// Update the arrangement loop region by `(start_beat, length_beats)`.
@@ -962,7 +962,7 @@ impl Project {
             return false;
         }
         let next_start = start_beat.max(0.0);
-        let next_len = length_beats.max(Self::MIN_LOOP_LENGTH_BEATS);
+        let next_len = length_beats.max(MIN_LENGTH_BEATS);
         if (next_start - self.loop_start_beat).abs() < 1e-9
             && (next_len - self.loop_length_beats).abs() < 1e-9
         {
@@ -980,7 +980,7 @@ impl Project {
             return false;
         }
         let next_start = start_beat.max(0.0);
-        let next_len = (end_beat - next_start).max(Self::MIN_LOOP_LENGTH_BEATS);
+        let next_len = (end_beat - next_start).max(MIN_LENGTH_BEATS);
         self.set_loop_region(next_start, next_len)
     }
 
@@ -1337,7 +1337,7 @@ impl Project {
         let clip_id = ClipId(self.alloc_id());
         let track = self.tracks.iter_mut().find(|t| t.id == track_id)?;
         let color = track.color;
-        let len = length_beats.max(0.25);
+        let len = length_beats.max(MIN_LENGTH_BEATS);
         track.clips.push(Clip {
             id: clip_id,
             name: name.into(),
@@ -1363,7 +1363,7 @@ impl Project {
         kind: ClipKind,
     ) -> Option<ClipId> {
         let start = start_beat.max(0.0);
-        let len = length_beats.max(0.01);
+        let len = length_beats.max(MIN_LENGTH_BEATS);
         self.delete_track_range(track_id, start, start + len);
         let clip_id = ClipId(self.alloc_id());
         let track = self.tracks.iter_mut().find(|t| t.id == track_id)?;
@@ -1436,7 +1436,7 @@ impl Project {
     ) -> bool {
         if let Some(clip) = self.clip_mut(track_id, clip_id) {
             clip.start_beat = new_start_beat.max(0.0);
-            clip.length_beats = new_length_beats.max(0.01);
+            clip.length_beats = new_length_beats.max(MIN_LENGTH_BEATS);
             return true;
         }
         false
@@ -1492,7 +1492,7 @@ impl Project {
         let min_dur_secs = (0.01 * 60.0 / bpm).min(buf_dur);
         let start = region_start_secs.clamp(0.0, (buf_dur - min_dur_secs).max(0.0));
         let end = region_end_secs.clamp(start + min_dur_secs, buf_dur);
-        let new_loop_beats = ((end - start) * bpm / 60.0).max(0.01);
+        let new_loop_beats = ((end - start) * bpm / 60.0).max(MIN_LENGTH_BEATS);
 
         if audio.warp.enabled {
             let map = audio.warp_map();
@@ -1531,10 +1531,9 @@ impl Project {
         let ClipKind::Midi(midi) = &mut clip.kind else {
             return false;
         };
-        let min_len = 0.0625;
         let start = region_start_beats.max(0.0);
-        let end = region_end_beats.max(start + min_len);
-        let new_loop_beats = (end - start).max(min_len);
+        let end = region_end_beats.max(start + MIN_LENGTH_BEATS);
+        let new_loop_beats = (end - start).max(MIN_LENGTH_BEATS);
 
         midi.offset_beats = start;
         clip.loop_length_beats = new_loop_beats;
@@ -1558,7 +1557,7 @@ impl Project {
             pitch: note.pitch.min(127),
             velocity: note.velocity.clamp(1, 127),
             start_beat: note.start_beat.max(0.0),
-            duration_beats: note.duration_beats.max(0.0625),
+            duration_beats: note.duration_beats.max(MIN_LENGTH_BEATS),
             probability: sanitize_note_probability(note.probability),
         };
         midi.notes.push(sanitized);
@@ -1604,7 +1603,7 @@ impl Project {
         };
         note.pitch = pitch.min(127);
         note.start_beat = start_beat.max(0.0);
-        note.duration_beats = duration_beats.max(0.0625);
+        note.duration_beats = duration_beats.max(MIN_LENGTH_BEATS);
         true
     }
 
@@ -2163,14 +2162,14 @@ fn slice_clip_segment(
 ) -> Clip {
     let r0 = rel_start.clamp(0.0, clip.length_beats);
     let r1 = rel_end.clamp(r0, clip.length_beats);
-    let seg_len = (r1 - r0).max(0.0625);
-    let loop_len = clip.loop_length_beats.max(0.25);
+    let seg_len = (r1 - r0).max(MIN_LENGTH_BEATS);
+    let loop_len = clip.loop_length_beats.max(MIN_LENGTH_BEATS);
 
     let kind = match &clip.kind {
         ClipKind::Midi(midi) => {
             let mut notes = Vec::new();
-            let region_start = midi.offset_beats.max(0.0);
-            let region_end = region_start + loop_len;
+            let timeline = clip.timeline(bpm);
+            let (region_start, region_end) = (timeline.content_start, timeline.content_end());
             let first_iter = (r0 / loop_len).floor().max(0.0) as u64;
             let last_iter = (r1 / loop_len).floor().max(0.0) as u64;
             for iter in first_iter..=last_iter {

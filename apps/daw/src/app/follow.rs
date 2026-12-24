@@ -113,33 +113,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     fn detail_playhead_x(&self, beat: f64) -> Option<(f32, f32)> {
         let (track_id, clip_id) = self.project.selected_clip?;
         let clip = self.project.clip(track_id, clip_id)?;
-        let rel_beat = beat - clip.start_beat;
-        if !(0.0..=clip.length_beats).contains(&rel_beat) {
-            return None;
-        }
-        let loop_beats = clip.loop_length_beats.max(1e-4);
-        let in_loop = if clip.length_beats > loop_beats + 1e-4 {
-            rel_beat % loop_beats
-        } else {
-            rel_beat
-        };
-        let (content_beat, total_beats) = match &clip.kind {
-            ClipKind::Audio(audio) => {
-                let bpm = self.project.bpm.max(1.0);
-                let region_start = audio.region_start_beat(bpm);
-                let total = audio.timeline_end_beat(bpm).max(region_start + loop_beats);
-                ((region_start + in_loop).clamp(0.0, total), total)
-            }
-            ClipKind::Midi(midi) => {
-                let region_start = midi.offset_beats.max(0.0);
-                let total = (region_start + loop_beats).max(clip.length_beats);
-                (region_start + in_loop, total)
-            }
-        };
+        let bpm = self.project.bpm.max(1.0);
+        let timeline = clip.timeline(bpm);
+        let content_beat = timeline.playing_at(beat)?;
+        let content_end = timeline.content_end().max(match &clip.kind {
+            ClipKind::Audio(audio) => audio.timeline_end_beat(bpm),
+            ClipKind::Midi(_) => clip.length_beats,
+        });
         let px_per_beat = self.detail_view.px_per_beat;
         Some((
             content_beat as f32 * px_per_beat,
-            total_beats as f32 * px_per_beat,
+            content_end as f32 * px_per_beat,
         ))
     }
 }

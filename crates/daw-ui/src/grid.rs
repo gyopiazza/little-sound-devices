@@ -19,7 +19,7 @@ use gpui_kit::{
 use crate::theme::StudioPalette;
 
 /// Finest musical division the grid ever resolves to (`1/64` note).
-pub const MIN_GRID_BEATS: f64 = 0.0625;
+pub const MIN_GRID_BEATS: f64 = daw_core::MIN_LENGTH_BEATS;
 /// Minimum on-screen spacing between drawn grid lines; denser fixed grids
 /// are drawn coarser (snapping still uses the exact fixed value).
 pub const MIN_GRID_LINE_PX: f32 = 6.0;

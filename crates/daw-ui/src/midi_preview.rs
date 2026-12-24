@@ -180,7 +180,7 @@ pub fn paint_midi_clip_preview(
     };
     let beat_to_x = |beat: f64| -> f32 { clip_ox + ((beat - clip_start_beat) as f32) * px_per_beat };
 
-    let loop_len = loop_length_beats.max(0.0625);
+    let loop_len = loop_length_beats.max(daw_core::MIN_LENGTH_BEATS);
     let loop_px = (loop_len as f32) * px_per_beat;
     let merge_gap_beats = (MERGE_GAP_PX / px_per_beat) as f64;
     let first_iter = ((draw_start - clip_start_beat).max(0.0) / loop_len).floor() as u64;

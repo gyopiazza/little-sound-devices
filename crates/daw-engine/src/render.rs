@@ -430,7 +430,7 @@ fn render_beats(
     }
 
     let sr_f = sr as f64;
-    let slice_beats = slice_beats.max(0.0625);
+    let slice_beats = slice_beats.max(daw_core::MIN_LENGTH_BEATS);
     let pitch_rate = 2.0_f64.powf(transpose_semitones as f64 / 12.0);
     let env_amt = envelope.clamp(0.0, 1.0);
     let xfade_frames = ((0.0025 * sr_f).round() as usize).max(8);

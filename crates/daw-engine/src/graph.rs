@@ -3056,10 +3056,10 @@ fn collect_midi_events(
         let sorted = &stats.sorted;
         let max_dur = stats.max_duration_beats.max(0.0);
 
-        let clip_end_beat = clip.start_beat + clip.length_beats;
-        let loop_len = clip.loop_length_beats.max(0.0625);
-        let region_start = midi_clip.offset_beats.max(0.0);
-        let region_end = region_start + loop_len;
+        let clip_end_beat = clip.end_beat();
+        let timeline = clip.timeline(bpm);
+        let loop_len = timeline.loop_beats;
+        let (region_start, region_end) = (timeline.content_start, timeline.content_end());
 
         let first_iter = ((block_start_beat - clip.start_beat).max(0.0) / loop_len).floor() as u64;
         let last_iter =

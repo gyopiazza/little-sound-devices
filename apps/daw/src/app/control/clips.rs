@@ -11,7 +11,7 @@ use daw_control::tools::{
 use daw_control::{ToolError, ToolResult, params};
 use daw_core::{
     AudioClip, AutomationLane, AutomationPoint, AutomationTarget, Clip, ClipId, ClipKind, DeviceId,
-    FocusTarget, MidiClip, MidiNote, MixerParam, PluginHost, PluginInstance, Project, TrackId,
+    FocusTarget, MIN_LENGTH_BEATS, MidiClip, MidiNote, MixerParam, PluginHost, PluginInstance, Project, TrackId,
     TrackKind, db_to_clip_gain, sanitize_transpose_semitones,
 };
 use daw_engine::{is_audio_file, load_audio_file};
@@ -23,8 +23,6 @@ use super::{Draft, need, no_clip, no_track, num};
 use crate::app::DawApp;
 use crate::app::automation::mixer_param_label;
 
-/// Shortest note and clip.
-const MIN_LENGTH: f64 = 0.0625;
 /// Tolerance when comparing beats.
 const EPS: f64 = 1e-4;
 
@@ -147,7 +145,7 @@ fn edit_clips(draft: &mut Draft, edits: &[ClipEdit]) -> Result<Vec<ClipId>, Tool
             if let Some(length) = edit.length {
                 draft
                     .project
-                    .resize_clip(TrackId(track), id, start, length.max(MIN_LENGTH));
+                    .resize_clip(TrackId(track), id, start, length.max(MIN_LENGTH_BEATS));
             }
             new.push(id);
             placed.push(id);
@@ -252,10 +250,10 @@ fn set_clip(clip: &mut Clip, edit: &ClipEdit) -> Result<(), ToolError> {
     }
     if let Some(length) = edit.loop_length {
         midi_mut(clip).map_err(|_| "Only MIDI clips can change `loop_length`.")?;
-        clip.loop_length_beats = length.max(MIN_LENGTH);
+        clip.loop_length_beats = length.max(MIN_LENGTH_BEATS);
     }
     if let Some(length) = edit.length {
-        clip.length_beats = length.max(MIN_LENGTH);
+        clip.length_beats = length.max(MIN_LENGTH_BEATS);
     }
     if edit.db.is_some() || edit.transpose.is_some() {
         let ClipKind::Audio(audio) = &mut clip.kind else {
@@ -422,7 +420,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     pitch: n.pitch,
                     velocity: n.velocity,
                     start_beat: n.start + range.offset,
-                    duration_beats: n.length.max(MIN_LENGTH),
+                    duration_beats: n.length.max(MIN_LENGTH_BEATS),
                     probability: n.probability,
                 }));
             let count = midi.notes.len();
@@ -440,7 +438,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let changed = self.edit_project("Change Notes", cx, |draft| {
             let (_, clip) = draft.clip(args.clip)?;
             let range = NoteRange::new(clip, args.from, args.to);
-            let last_start = clip.loop_length_beats - MIN_LENGTH;
+            let last_start = clip.loop_length_beats - MIN_LENGTH_BEATS;
             let mut changed = 0;
             for note in midi_mut(clip)?.notes.make_mut() {
                 let picked = args.pitches.is_empty() || args.pitches.contains(&note.pitch);
@@ -454,7 +452,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     start = ((start / grid).round() * grid).min(last_line.max(0.0));
                 }
                 start += args.shift.unwrap_or(0.0);
-                if !(0.0..=last_start + MIN_LENGTH - EPS).contains(&start) {
+                if !(0.0..=last_start + MIN_LENGTH_BEATS - EPS).contains(&start) {
                     return Err("This would move notes outside the clip.".into());
                 }
                 let pitch = note.pitch as i32 + args.transpose.unwrap_or(0);
@@ -464,7 +462,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .ok_or("This would move notes outside the pitch range 0-127.")?;
                 note.start_beat = start + range.offset;
                 let length = note.duration_beats * args.length_scale.unwrap_or(1.0);
-                note.duration_beats = length.max(MIN_LENGTH);
+                note.duration_beats = length.max(MIN_LENGTH_BEATS);
                 let velocity = note.velocity as f64 * args.velocity_scale.unwrap_or(1.0);
                 note.velocity = velocity.round().clamp(1.0, 127.0) as u8;
             }

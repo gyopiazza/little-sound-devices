@@ -7,6 +7,7 @@
 pub mod atomic_file;
 pub mod audio;
 pub mod automation;
+pub mod clip_time;
 pub mod device_history;
 pub mod engine;
 pub mod history;
@@ -30,6 +31,7 @@ pub use automation::{
     AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind, MAX_TRACK_VOLUME,
     MixerParam, curve_shape, move_automation_ranges,
 };
+pub use clip_time::ClipTimeline;
 pub use device_history::{
     DeviceHistory, DeviceRestore, DeviceSnapshot, PARAM_EPSILON, ParamChange,
 };
@@ -60,7 +62,8 @@ pub use settings::{
     latency_ms,
 };
 pub use time::{
-    DEFAULT_BPM, DEFAULT_SAMPLE_RATE, beats_to_samples, format_bars_beats, format_mm_ss_mmm, nudge_beat_snapped, parse_bars_beats,
+    DEFAULT_BPM, DEFAULT_SAMPLE_RATE, MIN_LENGTH_BEATS, beats_to_samples, format_bars_beats,
+    format_mm_ss_mmm, nudge_beat_snapped, parse_bars_beats,
     parse_mm_ss_mmm, samples_to_beats,
 };
 pub use warp::{
