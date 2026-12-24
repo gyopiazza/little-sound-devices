@@ -4,6 +4,8 @@ mod digits;
 mod layers;
 mod meters;
 mod playhead;
+#[cfg(test)]
+mod tests;
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -37,7 +39,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::playhead::{GlideStep, PlayheadTarget, compute_playhead_target, samples_ahead};
 use super::{
-    MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS, OverlayColors, OverlayLayout, OverlayRect,
+    LaneGeometry, LanePath, MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS, OverlayColors, OverlayLayout, OverlayRect,
     PreviewPlayhead,
 };
 use digits::*;
@@ -51,53 +53,27 @@ struct OverlayInner {
     parent_layer: Retained<CALayer>,
     _window: Retained<NSWindow>,
     root: Retained<CALayer>,
-    root_hidden: Option<bool>,
+    root_hidden: bool,
     root_frame: Option<CGRect>,
     /// Cutout and root size the present mask was made for.
     masked: (OverlayRect, CGSize),
 
-    arr_clip: Retained<CALayer>,
-    arr_clip_cache: CachedLayerState,
-    arr_line: Retained<CALayer>,
-    arr_line_cache: CachedLayerState,
-    arr_cap: Retained<CALayer>,
-    arr_cap_cache: CachedLayerState,
-
-    detail_clip: Retained<CALayer>,
-    detail_clip_cache: CachedLayerState,
-    detail_line: Retained<CALayer>,
-    detail_line_cache: CachedLayerState,
-
-    time_container: Retained<CALayer>,
-    time_container_cache: CachedLayerState,
-    time_slots: Vec<DigitSlotLayer>,
-
-    bars_container: Retained<CALayer>,
-    bars_container_cache: CachedLayerState,
-    bars_slots: Vec<DigitSlotLayer>,
-
-    mixer_scroll_clip: Retained<CALayer>,
-    mixer_scroll_clip_cache: CachedLayerState,
-    scroll_meter_pool: Vec<MeterPairLayers>,
-
-    mixer_pinned_clip: Retained<CALayer>,
-    mixer_pinned_clip_cache: CachedLayerState,
-    pinned_meter_pool: Vec<MeterPairLayers>,
-
-    preview_clip: Retained<CALayer>,
-    preview_clip_cache: CachedLayerState,
-    preview_line: Retained<CALayer>,
-    /// What `preview_line` was last animated for.
-    preview_shown: (OverlayRect, Option<PreviewPlayhead>),
+    arrangement: PlayheadLane,
+    detail: PlayheadLane,
+    time: Readout,
+    bars: Readout,
+    scrolling_meters: MeterStrip,
+    pinned_meters: MeterStrip,
+    preview: PreviewLane,
 
     linear: Retained<CAMediaTimingFunction>,
-    time_atlas: DigitAtlas,
-    bars_atlas: DigitAtlas,
-    colors: LayerColors,
+    /// Pixels per point.
+    scale: f64,
+    /// For the mask, of which only the shape counts.
+    opaque: CFRetained<CGColor>,
+    meter_colors: MeterColors,
     tracker: PlayheadTracker,
     was_playing: bool,
-    last_arr_geom: (f32, f32, f32),
-    last_detail_geom: (f32, f32, f32, f64),
     meter_cache: MeterSnapshot,
     meters_active: bool,
     monitoring_active: bool,
@@ -167,7 +143,6 @@ impl LiveOverlay {
             DigitAtlas::new(scale, 13.0, unsafe { NSFontWeightSemibold }, colors.time);
         let bars_atlas =
             DigitAtlas::new(scale, 12.0, unsafe { NSFontWeightMedium }, colors.bars);
-        let colors = LayerColors::new(colors);
         let geom_flipped = !parent_layer.isGeometryFlipped();
 
         let root = CALayer::new();
@@ -179,38 +154,16 @@ impl LiveOverlay {
         root.setFrame(p_bounds);
         parent_layer.addSublayer(&root);
 
-        // Child clip/digit containers inherit `root`'s coordinate space (`geometryFlipped = false`)
-        // so coordinates stay top-left Y-down without double-flipping.
-        let arr_clip = make_clip_layer(true);
-        root.addSublayer(&arr_clip);
-        let arr_line = make_solid_layer(Some(&colors.playhead), true);
-        arr_clip.addSublayer(&arr_line);
-        let arr_cap = make_solid_layer(Some(&colors.playhead), true);
-        arr_clip.addSublayer(&arr_cap);
-
-        let detail_clip = make_clip_layer(true);
-        root.addSublayer(&detail_clip);
-        let detail_line = make_solid_layer(Some(&colors.playhead), true);
-        detail_clip.addSublayer(&detail_line);
-
-        let time_container = make_clip_layer(false);
-        root.addSublayer(&time_container);
-        let time_slots = make_digit_slots(&time_container, TIME_SLOTS, scale);
-
-        let bars_container = make_clip_layer(false);
-        root.addSublayer(&bars_container);
-        let bars_slots = make_digit_slots(&bars_container, BARS_SLOTS, scale);
-
-        let mixer_scroll_clip = make_clip_layer(true);
-        root.addSublayer(&mixer_scroll_clip);
-        let mixer_pinned_clip = make_clip_layer(true);
-        root.addSublayer(&mixer_pinned_clip);
-
-        // White: the waveform under it already has the accent colour.
-        let preview_clip = make_clip_layer(true);
-        root.addSublayer(&preview_clip);
-        let preview_line = make_solid_layer(Some(&colors.preview), false);
-        preview_clip.addSublayer(&preview_line);
+        // What is added to `root` inherits its coordinates, so that y stays top-down without
+        // being flipped twice. What comes later is drawn above.
+        let playhead = cg_color(colors.playhead);
+        let arrangement = PlayheadLane::new(&root, &playhead, true);
+        let detail = PlayheadLane::new(&root, &playhead, false);
+        let time = Readout::new(&root, TIME_SLOTS, time_atlas);
+        let bars = Readout::new(&root, BARS_SLOTS, bars_atlas);
+        let scrolling_meters = MeterStrip::new(&root);
+        let pinned_meters = MeterStrip::new(&root);
+        let preview = PreviewLane::new(&root, &cg_color(colors.preview_playhead));
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let inner = Rc::new_cyclic(|weak| {
@@ -220,90 +173,36 @@ impl LiveOverlay {
                 parent_layer,
                 _window: ns_window,
                 root,
-                root_hidden: Some(true),
+                root_hidden: true,
                 root_frame: Some(p_bounds),
                 masked: (OverlayRect::default(), p_bounds.size),
-            arr_clip,
-            arr_clip_cache: CachedLayerState {
-                hidden: Some(true),
-                ..Default::default()
-            },
-            arr_line,
-            arr_line_cache: CachedLayerState {
-                hidden: Some(true),
-                color_tag: 4,
-                ..Default::default()
-            },
-            arr_cap,
-            arr_cap_cache: CachedLayerState {
-                hidden: Some(true),
-                color_tag: 4,
-                ..Default::default()
-            },
-            detail_clip,
-            detail_clip_cache: CachedLayerState {
-                hidden: Some(true),
-                ..Default::default()
-            },
-            detail_line,
-            detail_line_cache: CachedLayerState {
-                hidden: Some(true),
-                color_tag: 4,
-                ..Default::default()
-            },
-            time_container,
-            time_container_cache: CachedLayerState {
-                hidden: Some(true),
-                ..Default::default()
-            },
-            time_slots,
-            bars_container,
-            bars_container_cache: CachedLayerState {
-                hidden: Some(true),
-                ..Default::default()
-            },
-            bars_slots,
-            mixer_scroll_clip,
-            mixer_scroll_clip_cache: CachedLayerState {
-                hidden: Some(true),
-                ..Default::default()
-            },
-            scroll_meter_pool: Vec::new(),
-            mixer_pinned_clip,
-            mixer_pinned_clip_cache: CachedLayerState {
-                hidden: Some(true),
-                ..Default::default()
-            },
-            pinned_meter_pool: Vec::new(),
-            preview_clip,
-            preview_clip_cache: CachedLayerState {
-                hidden: Some(true),
-                ..Default::default()
-            },
-            preview_line,
-            preview_shown: (OverlayRect::default(), None),
-            linear,
-            time_atlas,
-            bars_atlas,
-            colors,
-            tracker: PlayheadTracker::new(),
-            was_playing: false,
-            last_arr_geom: (0.0, 0.0, 0.0),
-            last_detail_geom: (0.0, 0.0, 0.0, 0.0),
-            meter_cache: MeterSnapshot::default(),
-            meters_active: false,
-            monitoring_active: false,
-            wake_grace_until: None,
-            pending_start_sample: None,
-            pending_stop_sample: None,
-            stop_at_sample: None,
-            initial_glide_active: false,
-            layout_dirty: true,
-            layout: OverlayLayout::default(),
-            transport,
-            meters,
-            ticks: Arc::clone(&ticks),
-            commits: Arc::clone(&commits),
+                arrangement,
+                detail,
+                time,
+                bars,
+                scrolling_meters,
+                pinned_meters,
+                preview,
+                linear,
+                scale,
+                opaque: playhead,
+                meter_colors: MeterColors::new(colors),
+                tracker: PlayheadTracker::new(),
+                was_playing: false,
+                meter_cache: MeterSnapshot::default(),
+                meters_active: false,
+                monitoring_active: false,
+                wake_grace_until: None,
+                pending_start_sample: None,
+                pending_stop_sample: None,
+                stop_at_sample: None,
+                initial_glide_active: false,
+                layout_dirty: true,
+                layout: OverlayLayout::default(),
+                transport,
+                meters,
+                ticks: Arc::clone(&ticks),
+                commits: Arc::clone(&commits),
                 ui_tick_tx,
                 shutdown: Arc::clone(&shutdown),
             })
@@ -516,45 +415,12 @@ impl OverlayInner {
         if ph.glide_duration_secs == 0.0 {
             return;
         }
-        let scale = self.time_atlas.scale;
-        let linear = &self.linear;
-        let mut tx_open = false;
-
-        let arr = self.layout.arr_clip;
-        if !arr.is_empty() && self.layout.arr_px_per_beat > 0.0 {
-            let path = self.layout.arrangement_path(&ph.steps);
-            if shows(&path, arr.w) && self.arr_line_cache.hidden == Some(false) {
-                for (layer, cache, w, h) in [
-                    (&self.arr_line, &mut self.arr_line_cache, 1.5, arr.h),
-                    (&self.arr_cap, &mut self.arr_cap_cache, 8.0, 6.0),
-                ] {
-                    move_playhead(
-                        layer, cache, &path, w, h, scale, &ph, linear, &mut tx_open,
-                    );
-                }
-            }
-        }
-
-        let det = self.layout.detail_clip;
-        if self.layout.detail_open && !det.is_empty() && self.layout.detail_px_per_beat > 0.0 {
-            let path = self.layout.detail_path(&ph.steps);
-            if shows(&path, det.w) && self.detail_line_cache.hidden == Some(false) {
-                move_playhead(
-                    &self.detail_line,
-                    &mut self.detail_line_cache,
-                    &path,
-                    1.5,
-                    det.h,
-                    scale,
-                    &ph,
-                    linear,
-                    &mut tx_open,
-                );
-            }
-        }
-
-        if tx_open {
-            CATransaction::commit();
+        let mut commit = Commit::new(&self.linear, self.scale);
+        let (arrangement, detail) =
+            (self.layout.arrangement_lane(&ph.steps), self.layout.detail_lane(&ph.steps));
+        self.arrangement.start_glide(arrangement, &ph, &mut commit);
+        self.detail.start_glide(detail, &ph, &mut commit);
+        if commit.finish() {
             self.commits.fetch_add(1, Ordering::Relaxed);
             self.initial_glide_active = true;
         }
@@ -628,18 +494,11 @@ impl OverlayInner {
             if let Some(mut rx) = self.meters.try_lock() {
                 self.meter_cache.clone_from(rx.read());
             }
-            self.meters_active = self.meter_cache.master_meter.left > 1e-4
-                || self.meter_cache.master_meter.right > 1e-4
-                || self
-                    .meter_cache
-                    .track_meters
-                    .iter()
-                    .any(|(_, m)| m.left > 1e-4 || m.right > 1e-4)
-                || self
-                    .meter_cache
-                    .return_meters
-                    .iter()
-                    .any(|(_, m)| m.left > 1e-4 || m.right > 1e-4);
+            let levels = &self.meter_cache;
+            let (tracks, returns) = (&levels.track_meters, &levels.return_meters);
+            self.meters_active = std::iter::once(&levels.master_meter)
+                .chain(tracks.iter().chain(returns).map(|(_, level)| level))
+                .any(|level| level.left > 1e-4 || level.right > 1e-4);
         }
 
         let keep_timer = !self.layout.occluded
@@ -657,30 +516,18 @@ impl OverlayInner {
 
         self.ticks.fetch_add(1, Ordering::Relaxed);
 
-        let scale = self.time_atlas.scale;
-        let linear = &self.linear;
-        let mut tx_open = false;
-
-        if let Some(bounds) = new_root_bounds {
-            if self.root_frame != Some(bounds) {
-                begin_tx(&mut tx_open, linear);
-                CATransaction::setDisableActions(true);
-                self.root.setFrame(bounds);
-                CATransaction::setDisableActions(false);
-                self.root_frame = Some(bounds);
-            }
+        let mut commit = Commit::new(&self.linear, self.scale);
+        if let Some(bounds) = new_root_bounds.filter(|bounds| self.root_frame != Some(*bounds)) {
+            commit.at_once(|| self.root.setFrame(bounds));
+            self.root_frame = Some(bounds);
         }
-
-        if self.layout.occluded {
-            if self.root_hidden != Some(true) {
-                begin_tx(&mut tx_open, linear);
-                CATransaction::setDisableActions(true);
-                self.root.setHidden(true);
-                CATransaction::setDisableActions(false);
-                self.root_hidden = Some(true);
-            }
-            if tx_open {
-                CATransaction::commit();
+        let occluded = self.layout.occluded;
+        if self.root_hidden != occluded {
+            commit.at_once(|| self.root.setHidden(occluded));
+            self.root_hidden = occluded;
+        }
+        if occluded {
+            if commit.finish() {
                 self.commits.fetch_add(1, Ordering::Relaxed);
             }
             self.was_playing = is_playing;
@@ -688,23 +535,12 @@ impl OverlayInner {
             return;
         }
 
-        if self.root_hidden != Some(false) {
-            begin_tx(&mut tx_open, linear);
-            CATransaction::setDisableActions(true);
-            self.root.setHidden(false);
-            CATransaction::setDisableActions(false);
-            self.root_hidden = Some(false);
-        }
-
         let masked = (self.layout.cutout, self.root.bounds().size);
         if self.masked != masked {
             let (cutout, size) = masked;
-            let mask = (!cutout.is_empty())
-                .then(|| make_cutout_mask(cutout, size, &self.colors.playhead));
-            begin_tx(&mut tx_open, linear);
-            CATransaction::setDisableActions(true);
-            unsafe { self.root.setMask(mask.as_deref()) };
-            CATransaction::setDisableActions(false);
+            let mask =
+                (!cutout.is_empty()).then(|| make_cutout_mask(cutout, size, &self.opaque));
+            commit.at_once(|| unsafe { self.root.setMask(mask.as_deref()) });
             self.masked = masked;
         }
 
@@ -722,376 +558,34 @@ impl OverlayInner {
             self.stop_at_sample,
             snap.loop_samples,
         );
-        let beat = ph.current_beat;
-        let secs = ph.current_secs;
-        // Whether an unrelated layout sync should leave the glide under way alone.
-        let gliding = from_layout && (self.initial_glide_active || is_playing) && !use_pending;
-        let cancel_glide = stop_just_happened || ph.clamped_to_stop;
+        let layout = &self.layout;
+        let playhead = PlayheadMove {
+            target: &ph,
+            // An unrelated change of the layout should leave the glide under way alone.
+            keep_glide: from_layout && (self.initial_glide_active || is_playing) && !use_pending,
+            cancel_glide: stop_just_happened || ph.clamped_to_stop,
+        };
+        self.arrangement.update(layout.arrangement_lane(&ph.steps), &playhead, &mut commit);
+        self.detail.update(layout.detail_lane(&ph.steps), &playhead, &mut commit);
 
-        // 1. Arrangement Playhead
-        let arr = self.layout.arr_clip;
-        let arr_geom = (self.layout.arr_px_per_beat, self.layout.arr_scroll_x, arr.h);
-        let arr_geom_changed = arr_geom != self.last_arr_geom;
-        if arr.is_empty() || self.layout.arr_px_per_beat <= 0.0 {
-            set_hidden_cached(
-                &self.arr_clip,
-                &mut self.arr_clip_cache,
-                true,
-                linear,
-                &mut tx_open,
-            );
-        } else {
-            set_hidden_cached(
-                &self.arr_clip,
-                &mut self.arr_clip_cache,
-                false,
-                linear,
-                &mut tx_open,
-            );
-            let clip_rect = snap_rect(arr.x, arr.y, arr.w, arr.h, scale);
-            set_frame_cached(
-                &self.arr_clip,
-                &mut self.arr_clip_cache,
-                clip_rect,
-                linear,
-                &mut tx_open,
-            );
+        let mut codes = [0u8; TIME_SLOTS];
+        format_time_codes(ph.current_secs, &mut codes);
+        self.time.update(layout.time_rect, &codes, &mut commit);
+        let mut codes = [0u8; BARS_SLOTS];
+        let used = format_bars_codes(ph.current_beat, layout.beats_per_bar.max(1), &mut codes);
+        self.bars.update(layout.bars_rect, &codes[..used], &mut commit);
 
-            let path = self.layout.arrangement_path(&ph.steps);
-            if !shows(&path, arr.w) {
-                set_hidden_cached(
-                    &self.arr_line,
-                    &mut self.arr_line_cache,
-                    true,
-                    linear,
-                    &mut tx_open,
-                );
-                set_hidden_cached(
-                    &self.arr_cap,
-                    &mut self.arr_cap_cache,
-                    true,
-                    linear,
-                    &mut tx_open,
-                );
-            } else {
-                let was_hidden = self.arr_line_cache.hidden != Some(false);
-                set_hidden_cached(
-                    &self.arr_line,
-                    &mut self.arr_line_cache,
-                    false,
-                    linear,
-                    &mut tx_open,
-                );
-                set_hidden_cached(
-                    &self.arr_cap,
-                    &mut self.arr_cap_cache,
-                    false,
-                    linear,
-                    &mut tx_open,
-                );
-                let restart = arr_geom_changed || was_hidden;
-                if !gliding || restart {
-                    for (layer, cache, w, h) in [
-                        (&self.arr_line, &mut self.arr_line_cache, 1.5, arr.h),
-                        (&self.arr_cap, &mut self.arr_cap_cache, 8.0, 6.0),
-                    ] {
-                        if ph.glide_duration_secs > 0.0 {
-                            move_playhead(
-                                layer, cache, &path, w, h, scale, &ph, linear, &mut tx_open,
-                            );
-                        } else {
-                            place_playhead(
-                                layer, cache, &path, w, h, scale, cancel_glide, linear,
-                                &mut tx_open,
-                            );
-                        }
-                    }
-                }
-            }
+        for (strip, rect, scrolls) in [
+            (&mut self.scrolling_meters, layout.mixer_scroll_clip, true),
+            (&mut self.pinned_meters, layout.mixer_pinned_clip, false),
+        ] {
+            let slots = layout.meter_slots.iter().filter(|s| s.clipped_to_scroll == scrolls);
+            let colors = &self.meter_colors;
+            strip.update(rect, slots, &self.meter_cache, colors, from_layout, &mut commit);
         }
-        self.last_arr_geom = arr_geom;
+        self.preview.update(layout.preview_clip, layout.preview, now, &mut commit);
 
-        // 2. Clip Detail Playhead (piano roll or audio clip detail)
-        let det = self.layout.detail_clip;
-        let detail_geom = (
-            self.layout.detail_px_per_beat,
-            self.layout.detail_scroll_x,
-            det.h,
-            self.layout.detail_clip_start_beat,
-        );
-        let detail_geom_changed = detail_geom != self.last_detail_geom;
-        if !self.layout.detail_open || det.is_empty() || self.layout.detail_px_per_beat <= 0.0 {
-            set_hidden_cached(
-                &self.detail_clip,
-                &mut self.detail_clip_cache,
-                true,
-                linear,
-                &mut tx_open,
-            );
-        } else {
-            let path = self.layout.detail_path(&ph.steps);
-            if shows(&path, det.w) {
-                let was_hidden = self.detail_clip_cache.hidden != Some(false)
-                    || self.detail_line_cache.hidden != Some(false);
-                set_hidden_cached(
-                    &self.detail_clip,
-                    &mut self.detail_clip_cache,
-                    false,
-                    linear,
-                    &mut tx_open,
-                );
-                let det_rect = snap_rect(det.x, det.y, det.w, det.h, scale);
-                set_frame_cached(
-                    &self.detail_clip,
-                    &mut self.detail_clip_cache,
-                    det_rect,
-                    linear,
-                    &mut tx_open,
-                );
-                set_hidden_cached(
-                    &self.detail_line,
-                    &mut self.detail_line_cache,
-                    false,
-                    linear,
-                    &mut tx_open,
-                );
-                let restart = detail_geom_changed || was_hidden;
-                if gliding && !restart {
-                    // Keep the in-flight glide uninterrupted.
-                } else if ph.glide_duration_secs > 0.0 {
-                    move_playhead(
-                        &self.detail_line,
-                        &mut self.detail_line_cache,
-                        &path,
-                        1.5,
-                        det.h,
-                        scale,
-                        &ph,
-                        linear,
-                        &mut tx_open,
-                    );
-                } else {
-                    place_playhead(
-                        &self.detail_line,
-                        &mut self.detail_line_cache,
-                        &path,
-                        1.5,
-                        det.h,
-                        scale,
-                        cancel_glide,
-                        linear,
-                        &mut tx_open,
-                    );
-                }
-            } else {
-                set_hidden_cached(
-                    &self.detail_clip,
-                    &mut self.detail_clip_cache,
-                    true,
-                    linear,
-                    &mut tx_open,
-                );
-            }
-        }
-        self.last_detail_geom = detail_geom;
-
-        // 3. Transport Digital Readouts (MM:SS.mmm and Bar.Beat.16th via system-font CGImage atlas)
-        if self.layout.time_rect.is_empty() {
-            set_hidden_cached(
-                &self.time_container,
-                &mut self.time_container_cache,
-                true,
-                linear,
-                &mut tx_open,
-            );
-        } else {
-            let mut codes = [12u8; TIME_SLOTS];
-            format_time_codes(secs, &mut codes);
-            update_digit_readout(
-                &self.time_container,
-                &mut self.time_container_cache,
-                &mut self.time_slots,
-                self.layout.time_rect,
-                &codes,
-                &self.time_atlas,
-                scale,
-                linear,
-                &mut tx_open,
-            );
-        }
-
-        if self.layout.bars_rect.is_empty() {
-            set_hidden_cached(
-                &self.bars_container,
-                &mut self.bars_container_cache,
-                true,
-                linear,
-                &mut tx_open,
-            );
-        } else {
-            let mut codes = [12u8; BARS_SLOTS];
-            let used = format_bars_codes(beat, self.layout.beats_per_bar.max(1), &mut codes);
-            update_digit_readout(
-                &self.bars_container,
-                &mut self.bars_container_cache,
-                &mut self.bars_slots,
-                self.layout.bars_rect,
-                &codes[..used],
-                &self.bars_atlas,
-                scale,
-                linear,
-                &mut tx_open,
-            );
-        }
-
-        // 4. Mixer Meter Bars (scroll + pinned pools)
-        let scroll_count = self
-            .layout
-            .meter_slots
-            .iter()
-            .filter(|s| s.clipped_to_scroll)
-            .count();
-        let pinned_count = self.layout.meter_slots.len() - scroll_count;
-
-        if self.layout.mixer_scroll_clip.is_empty() || scroll_count == 0 {
-            set_hidden_cached(
-                &self.mixer_scroll_clip,
-                &mut self.mixer_scroll_clip_cache,
-                true,
-                linear,
-                &mut tx_open,
-            );
-            for pair in &mut self.scroll_meter_pool {
-                pair.bound_slot = None;
-            }
-        } else {
-            set_hidden_cached(
-                &self.mixer_scroll_clip,
-                &mut self.mixer_scroll_clip_cache,
-                false,
-                linear,
-                &mut tx_open,
-            );
-            let r = snap_rect(
-                self.layout.mixer_scroll_clip.x,
-                self.layout.mixer_scroll_clip.y,
-                self.layout.mixer_scroll_clip.w,
-                self.layout.mixer_scroll_clip.h,
-                scale,
-            );
-            set_frame_cached(
-                &self.mixer_scroll_clip,
-                &mut self.mixer_scroll_clip_cache,
-                r,
-                linear,
-                &mut tx_open,
-            );
-            sync_meter_pool(
-                &self.mixer_scroll_clip,
-                &mut self.scroll_meter_pool,
-                self.layout
-                    .meter_slots
-                    .iter()
-                    .filter(|s| s.clipped_to_scroll),
-                self.layout.mixer_scroll_clip,
-                &self.meter_cache,
-                &self.colors,
-                scale,
-                from_layout,
-                linear,
-                &mut tx_open,
-            );
-        }
-
-        if self.layout.mixer_pinned_clip.is_empty() || pinned_count == 0 {
-            set_hidden_cached(
-                &self.mixer_pinned_clip,
-                &mut self.mixer_pinned_clip_cache,
-                true,
-                linear,
-                &mut tx_open,
-            );
-            for pair in &mut self.pinned_meter_pool {
-                pair.bound_slot = None;
-            }
-        } else {
-            set_hidden_cached(
-                &self.mixer_pinned_clip,
-                &mut self.mixer_pinned_clip_cache,
-                false,
-                linear,
-                &mut tx_open,
-            );
-            let r = snap_rect(
-                self.layout.mixer_pinned_clip.x,
-                self.layout.mixer_pinned_clip.y,
-                self.layout.mixer_pinned_clip.w,
-                self.layout.mixer_pinned_clip.h,
-                scale,
-            );
-            set_frame_cached(
-                &self.mixer_pinned_clip,
-                &mut self.mixer_pinned_clip_cache,
-                r,
-                linear,
-                &mut tx_open,
-            );
-            sync_meter_pool(
-                &self.mixer_pinned_clip,
-                &mut self.pinned_meter_pool,
-                self.layout
-                    .meter_slots
-                    .iter()
-                    .filter(|s| !s.clipped_to_scroll),
-                self.layout.mixer_pinned_clip,
-                &self.meter_cache,
-                &self.colors,
-                scale,
-                from_layout,
-                linear,
-                &mut tx_open,
-            );
-        }
-
-        // 5. Sample preview playhead: one animation to the end of the sample, so that a
-        // preview needs no ticks while it plays.
-        let preview = (self.layout.preview_clip, self.layout.preview);
-        if self.preview_shown != preview {
-            self.preview_shown = preview;
-            let (clip, playhead) = preview;
-            let playhead = playhead.filter(|_| !clip.is_empty());
-            set_hidden_cached(
-                &self.preview_clip,
-                &mut self.preview_clip_cache,
-                playhead.is_none(),
-                linear,
-                &mut tx_open,
-            );
-            if let Some(playhead) = playhead {
-                let frame = snap_rect(clip.x, clip.y, clip.w, clip.h, scale);
-                set_frame_cached(
-                    &self.preview_clip,
-                    &mut self.preview_clip_cache,
-                    frame,
-                    linear,
-                    &mut tx_open,
-                );
-                let line_at = |x: f32| snap_rect(x - 0.75, 0.0, 1.5, clip.h, scale);
-                begin_tx(&mut tx_open, linear);
-                CATransaction::setDisableActions(true);
-                animate_frame(
-                    &self.preview_line,
-                    line_at(playhead.position(now) * clip.w),
-                    line_at(clip.w),
-                    playhead.remaining(now).as_secs_f64(),
-                    linear,
-                );
-                CATransaction::setDisableActions(false);
-            }
-        }
-
-        if tx_open {
-            CATransaction::commit();
+        if commit.finish() {
             self.commits.fetch_add(1, Ordering::Relaxed);
         }
         self.was_playing = is_playing;

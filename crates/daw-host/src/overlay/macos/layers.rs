@@ -2,47 +2,160 @@
 
 use super::*;
 
-#[derive(Debug, Default, Clone)]
-pub(super) struct CachedLayerState {
-    pub(super) frame: Option<CGRect>,
-    pub(super) hidden: Option<bool>,
-    pub(super) color_tag: u8,
-    pub(super) glyph: u8,
+/// One update of the overlay. Its transaction starts with the first layer that changes, so that
+/// an update that changes nothing costs nothing.
+pub(super) struct Commit<'a> {
+    pub(super) linear: &'a CAMediaTimingFunction,
+    /// Pixels per point.
+    pub(super) scale: f64,
+    open: bool,
 }
 
-pub(super) fn cg_color(hex: u32) -> CFRetained<CGColor> {
-    let channel = |shift: u32| ((hex >> shift) & 0xFF) as f64 / 255.0;
-    CGColor::new_srgb(channel(16), channel(8), channel(0), 1.0)
-}
+impl<'a> Commit<'a> {
+    pub(super) fn new(linear: &'a CAMediaTimingFunction, scale: f64) -> Self {
+        Self { linear, scale, open: false }
+    }
 
-pub(super) struct LayerColors {
-    pub(super) playhead: CFRetained<CGColor>,
-    pub(super) preview: CFRetained<CGColor>,
-    pub(super) meter_low: CFRetained<CGColor>,
-    pub(super) meter_mid: CFRetained<CGColor>,
-    pub(super) meter_high: CFRetained<CGColor>,
-}
-
-impl LayerColors {
-    pub(super) fn new(colors: &OverlayColors) -> Self {
-        Self {
-            playhead: cg_color(colors.playhead),
-            preview: cg_color(colors.preview_playhead),
-            meter_low: cg_color(colors.meter_low),
-            meter_mid: cg_color(colors.meter_mid),
-            meter_high: cg_color(colors.meter_high),
+    fn begin(&mut self) {
+        if !self.open {
+            CATransaction::begin();
+            CATransaction::setDisableActions(false);
+            CATransaction::setAnimationDuration(OVERLAY_TICK_SECS);
+            CATransaction::setAnimationTimingFunction(Some(self.linear));
+            self.open = true;
         }
     }
 
-    #[inline]
-    pub(super) fn color_for_tag(&self, tag: u8) -> Option<&CGColor> {
-        match tag {
-            1 => Some(&self.meter_low),
-            2 => Some(&self.meter_mid),
-            3 => Some(&self.meter_high),
-            4 => Some(&self.playhead),
-            _ => None,
+    /// Change layers at once, without the animation Core Animation would add.
+    pub(super) fn at_once(&mut self, change: impl FnOnce()) {
+        self.begin();
+        CATransaction::setDisableActions(true);
+        change();
+        CATransaction::setDisableActions(false);
+    }
+
+    /// Change layers over one tick.
+    fn over_a_tick(&mut self, change: impl FnOnce()) {
+        self.begin();
+        change();
+    }
+
+    pub(super) fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> CGRect {
+        snap_rect(x, y, w, h, self.scale)
+    }
+
+    /// Whether anything changed.
+    pub(super) fn finish(self) -> bool {
+        if self.open {
+            CATransaction::commit();
         }
+        self.open
+    }
+}
+
+/// A layer and what it shows now. Starts hidden.
+pub(super) struct Layer {
+    pub(super) layer: Retained<CALayer>,
+    frame: Option<CGRect>,
+    hidden: bool,
+}
+
+impl Layer {
+    fn add_to(parent: &CALayer, layer: Retained<CALayer>) -> Self {
+        layer.setHidden(true);
+        parent.addSublayer(&layer);
+        Self { layer, frame: None, hidden: true }
+    }
+
+    pub(super) fn new(parent: &CALayer) -> Self {
+        Self::add_to(parent, CALayer::new())
+    }
+
+    /// A layer that cuts off what is outside of it.
+    pub(super) fn clip(parent: &CALayer) -> Self {
+        let layer = CALayer::new();
+        layer.setMasksToBounds(true);
+        Self::add_to(parent, layer)
+    }
+
+    pub(super) fn solid(parent: &CALayer, color: &CGColor) -> Self {
+        let layer = CALayer::new();
+        layer.setBackgroundColor(Some(color));
+        Self::add_to(parent, layer)
+    }
+
+    pub(super) fn frame(&self) -> Option<CGRect> {
+        self.frame
+    }
+
+    pub(super) fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub(super) fn set_hidden(&mut self, hidden: bool, commit: &mut Commit) {
+        if self.hidden != hidden {
+            commit.at_once(|| self.layer.setHidden(hidden));
+            self.hidden = hidden;
+        }
+    }
+
+    pub(super) fn set_frame(&mut self, frame: CGRect, commit: &mut Commit) {
+        if self.frame != Some(frame) {
+            commit.at_once(|| self.layer.setFrame(frame));
+            self.frame = Some(frame);
+        }
+    }
+
+    /// Show the layer in `rect`, or hide it if that is empty. Returns whether it shows.
+    pub(super) fn show_in(&mut self, rect: OverlayRect, commit: &mut Commit) -> bool {
+        self.set_hidden(rect.is_empty(), commit);
+        if !rect.is_empty() {
+            self.set_frame(commit.rect(rect.x, rect.y, rect.w, rect.h), commit);
+        }
+        !rect.is_empty()
+    }
+
+    /// Put the layer in `frame` in place of its animations for `keys`, which are left alone if it
+    /// is there already unless `cancel`.
+    pub(super) fn snap_to(
+        &mut self,
+        frame: CGRect,
+        keys: &[&NSString],
+        cancel: bool,
+        commit: &mut Commit,
+    ) {
+        let changed = self.frame != Some(frame);
+        if !changed && !cancel {
+            return;
+        }
+        commit.at_once(|| {
+            for key in keys {
+                self.layer.removeAnimationForKey(key);
+            }
+            if changed {
+                self.layer.setFrame(frame);
+            }
+        });
+        self.frame = Some(frame);
+    }
+
+    /// Move the layer to `frame` over one tick. Needs [`install_glides`].
+    pub(super) fn glide_to(&mut self, frame: CGRect, commit: &mut Commit) {
+        if self.frame != Some(frame) {
+            commit.over_a_tick(|| self.layer.setFrame(frame));
+            self.frame = Some(frame);
+        }
+    }
+
+    /// Run an animation of the layer that ends in `frame`.
+    pub(super) fn animate_to(
+        &mut self,
+        frame: CGRect,
+        commit: &mut Commit,
+        animate: impl FnOnce(&CALayer),
+    ) {
+        commit.at_once(|| animate(&self.layer));
+        self.frame = Some(frame);
     }
 }
 
@@ -67,17 +180,6 @@ pub(super) fn install_glides(layer: &CALayer, paths: &[&str], linear: &CAMediaTi
 }
 
 #[inline]
-pub(super) fn begin_tx(tx_open: &mut bool, linear: &CAMediaTimingFunction) {
-    if !*tx_open {
-        CATransaction::begin();
-        CATransaction::setDisableActions(false);
-        CATransaction::setAnimationDuration(OVERLAY_TICK_SECS);
-        CATransaction::setAnimationTimingFunction(Some(linear));
-        *tx_open = true;
-    }
-}
-
-#[inline]
 pub(super) fn snap_val(v: f32, scale: f64) -> f64 {
     ((v as f64) * scale).round() / scale
 }
@@ -92,87 +194,11 @@ pub(super) fn snap_rect(x: f32, y: f32, w: f32, h: f32, scale: f64) -> CGRect {
 }
 
 #[inline]
-pub(super) fn set_hidden_cached(
-    layer: &CALayer,
-    cache: &mut CachedLayerState,
-    hidden: bool,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    if cache.hidden != Some(hidden) {
-        begin_tx(tx_open, linear);
-        CATransaction::setDisableActions(true);
-        layer.setHidden(hidden);
-        CATransaction::setDisableActions(false);
-        cache.hidden = Some(hidden);
-    }
-}
-
-#[inline]
-pub(super) fn set_frame_cached(
-    layer: &CALayer,
-    cache: &mut CachedLayerState,
-    frame: CGRect,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    if cache.frame != Some(frame) {
-        begin_tx(tx_open, linear);
-        CATransaction::setDisableActions(true);
-        layer.setFrame(frame);
-        CATransaction::setDisableActions(false);
-        cache.frame = Some(frame);
-    }
-}
-
-#[inline]
-pub(super) fn set_frame_snapped(
-    layer: &CALayer,
-    cache: &mut CachedLayerState,
-    frame: CGRect,
-    remove_keys: &[&NSString],
-    force_cancel: bool,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    let changed = cache.frame != Some(frame);
-    if !changed && !force_cancel {
-        return;
-    }
-    begin_tx(tx_open, linear);
-    CATransaction::setDisableActions(true);
-    for key in remove_keys {
-        layer.removeAnimationForKey(key);
-    }
-    if changed {
-        layer.setFrame(frame);
-        cache.frame = Some(frame);
-    }
-    CATransaction::setDisableActions(false);
-}
-
-#[inline]
 pub(super) fn rect_center(frame: CGRect) -> CGPoint {
     CGPoint::new(
         frame.origin.x + frame.size.width * 0.5,
         frame.origin.y + frame.size.height * 0.5,
     )
-}
-
-#[inline]
-pub(super) fn set_frame_glided(
-    layer: &CALayer,
-    cache: &mut CachedLayerState,
-    frame: CGRect,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    if cache.frame != Some(frame) {
-        begin_tx(tx_open, linear);
-        CATransaction::setDisableActions(false);
-        layer.setFrame(frame);
-        cache.frame = Some(frame);
-    }
 }
 
 /// Move `layer` to `to`, starting at `from` and taking `secs`, in place of any move under
@@ -199,41 +225,17 @@ pub(super) fn animate_frame(
     layer.addAnimation_forKey(&anim, Some(pos_key));
 }
 
-pub(super) fn set_color_cached(
-    layer: &CALayer,
-    cache: &mut CachedLayerState,
-    tag: u8,
-    colors: &LayerColors,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    if cache.color_tag != tag {
-        if let Some(col) = colors.color_for_tag(tag) {
-            begin_tx(tx_open, linear);
-            CATransaction::setDisableActions(true);
-            layer.setBackgroundColor(Some(col));
-            CATransaction::setDisableActions(false);
-            cache.color_tag = tag;
-        }
-    }
-}
-
-pub(super) fn make_clip_layer(masks_to_bounds: bool) -> Retained<CALayer> {
-    let layer = CALayer::new();
-    layer.setMasksToBounds(masks_to_bounds);
-    layer.setHidden(true);
-    layer
-}
-
-pub(super) fn make_solid_layer(color: Option<&CGColor>, hidden: bool) -> Retained<CALayer> {
-    let layer = CALayer::new();
-    layer.setBackgroundColor(color);
-    layer.setHidden(hidden);
-    layer
+pub(super) fn cg_color(hex: u32) -> CFRetained<CGColor> {
+    let channel = |shift: u32| ((hex >> shift) & 0xFF) as f64 / 255.0;
+    CGColor::new_srgb(channel(16), channel(8), channel(0), 1.0)
 }
 
 /// Mask showing everything in `size` but `cutout`: four opaque layers around it.
-pub(super) fn make_cutout_mask(cutout: OverlayRect, size: CGSize, opaque: &CGColor) -> Retained<CALayer> {
+pub(super) fn make_cutout_mask(
+    cutout: OverlayRect,
+    size: CGSize,
+    opaque: &CGColor,
+) -> Retained<CALayer> {
     let (x, y) = (cutout.x as f64, cutout.y as f64);
     let (right, bottom) = (x + cutout.w as f64, y + cutout.h as f64);
     let mask = CALayer::new();
@@ -244,7 +246,8 @@ pub(super) fn make_cutout_mask(cutout: OverlayRect, size: CGSize, opaque: &CGCol
         (0.0, y, x, bottom - y),
         (right, y, size.width - right, bottom - y),
     ] {
-        let side = make_solid_layer(Some(opaque), false);
+        let side = CALayer::new();
+        side.setBackgroundColor(Some(opaque));
         side.setFrame(CGRect::new(
             CGPoint::new(left, top),
             CGSize::new(w.max(0.0), h.max(0.0)),

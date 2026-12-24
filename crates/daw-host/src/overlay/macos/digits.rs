@@ -97,85 +97,55 @@ impl DigitAtlas {
     }
 }
 
-pub(super) struct DigitSlotLayer {
-    pub(super) layer: Retained<CALayer>,
-    pub(super) cache: CachedLayerState,
+/// A number in the transport bar, one layer per digit.
+pub(super) struct Readout {
+    container: Layer,
+    /// Each with the glyph it shows.
+    digits: Vec<(Layer, Option<u8>)>,
+    atlas: DigitAtlas,
 }
 
-pub(super) fn make_digit_slots(parent: &CALayer, count: usize, scale: f64) -> Vec<DigitSlotLayer> {
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let layer = CALayer::new();
-        layer.setContentsScale(scale);
-        layer.setHidden(true);
-        parent.addSublayer(&layer);
-        out.push(DigitSlotLayer {
-            layer,
-            cache: CachedLayerState {
-                hidden: Some(true),
-                glyph: 255,
-                ..Default::default()
-            },
-        });
+impl Readout {
+    pub(super) fn new(root: &CALayer, slots: usize, atlas: DigitAtlas) -> Self {
+        let container = Layer::new(root);
+        let digits = (0..slots)
+            .map(|_| {
+                let digit = Layer::new(&container.layer);
+                digit.layer.setContentsScale(atlas.scale);
+                (digit, None)
+            })
+            .collect();
+        Self { container, digits, atlas }
     }
-    out
-}
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn update_digit_readout(
-    container: &CALayer,
-    container_cache: &mut CachedLayerState,
-    slots: &mut [DigitSlotLayer],
-    rect: OverlayRect,
-    codes: &[u8],
-    atlas: &DigitAtlas,
-    scale: f64,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    set_hidden_cached(container, container_cache, false, linear, tx_open);
-    let c_rect = snap_rect(rect.x, rect.y, rect.w, rect.h, scale);
-    set_frame_cached(container, container_cache, c_rect, linear, tx_open);
-
-    let slot_h = atlas.slot_h.min(rect.h);
-    let top_y = ((rect.h - slot_h) * 0.5).max(0.0);
-    let total_w: f32 = codes
-        .iter()
-        .copied()
-        .filter(|&c| c < 12)
-        .map(|c| atlas.advances[c as usize])
-        .sum();
-    let start_x = ((rect.w - total_w) * 0.5).max(0.0);
-    let mut cur_x = start_x;
-
-    for (i, slot) in slots.iter_mut().enumerate() {
-        let Some(&code) = codes.get(i) else {
-            set_hidden_cached(&slot.layer, &mut slot.cache, true, linear, tx_open);
-            continue;
-        };
-        if code >= 12 {
-            set_hidden_cached(&slot.layer, &mut slot.cache, true, linear, tx_open);
-            continue;
+    /// Show `codes` in the middle of `rect`, or nothing if that is empty.
+    pub(super) fn update(&mut self, rect: OverlayRect, codes: &[u8], commit: &mut Commit) {
+        if !self.container.show_in(rect, commit) {
+            return;
         }
-        let adv = atlas.advances[code as usize];
-        let rw = atlas.render_w[code as usize];
-        let slot_x = cur_x - (rw - adv) * 0.5;
-        set_hidden_cached(&slot.layer, &mut slot.cache, false, linear, tx_open);
-        let f = snap_rect(slot_x, top_y, rw, slot_h, scale);
-        cur_x += adv;
-        set_frame_cached(&slot.layer, &mut slot.cache, f, linear, tx_open);
-        if slot.cache.glyph != code {
-            begin_tx(tx_open, linear);
-            CATransaction::setDisableActions(true);
-            if let Some(img) = atlas.get(code) {
-                let obj: &objc2::runtime::AnyObject =
-                    unsafe { &*(img as *const CGImage as *const _) };
-                unsafe { slot.layer.setContents(Some(obj)) };
-            } else {
-                unsafe { slot.layer.setContents(None) };
+        let atlas = &self.atlas;
+        let slot_h = atlas.slot_h.min(rect.h);
+        let top = ((rect.h - slot_h) * 0.5).max(0.0);
+        let width: f32 = codes.iter().map(|&code| atlas.advances[code as usize]).sum();
+        let mut x = ((rect.w - width) * 0.5).max(0.0);
+        for (i, (digit, glyph)) in self.digits.iter_mut().enumerate() {
+            let Some(&code) = codes.get(i) else {
+                digit.set_hidden(true, commit);
+                continue;
+            };
+            let advance = atlas.advances[code as usize];
+            let w = atlas.render_w[code as usize];
+            digit.set_hidden(false, commit);
+            digit.set_frame(commit.rect(x - (w - advance) * 0.5, top, w, slot_h), commit);
+            x += advance;
+            if *glyph != Some(code) {
+                let image = atlas.get(code).map(|image| {
+                    let image: &AnyObject = unsafe { &*(image as *const CGImage as *const _) };
+                    image
+                });
+                commit.at_once(|| unsafe { digit.layer.setContents(image) });
+                *glyph = Some(code);
             }
-            CATransaction::setDisableActions(false);
-            slot.cache.glyph = code;
         }
     }
 }

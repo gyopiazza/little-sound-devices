@@ -39,6 +39,22 @@ pub struct OverlayColors {
 /// Where the playhead is drawn, out of sight, while it is outside the clip in Clip Detail.
 const OUTSIDE_X: f64 = -1000.0;
 
+/// What decides where a beat is drawn in a timeline, other than the beat.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct LaneGeometry {
+    px_per_beat: f32,
+    scroll_x: f32,
+    h: f32,
+    start_beat: f64,
+}
+
+/// The way of the playhead through a timeline, as x positions in `rect`.
+struct LanePath {
+    rect: OverlayRect,
+    geometry: LaneGeometry,
+    path: Vec<GlideStep>,
+}
+
 /// Logical window-space rectangle in top-left origin points.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct OverlayRect {
@@ -138,6 +154,36 @@ pub struct OverlayLayout {
 }
 
 impl OverlayLayout {
+    /// The arrangement, while it is in view, with a playhead that takes `steps`.
+    fn arrangement_lane(&self, steps: &[GlideStep]) -> Option<LanePath> {
+        let (rect, px_per_beat) = (self.arr_clip, self.arr_px_per_beat);
+        (!rect.is_empty() && px_per_beat > 0.0).then(|| LanePath {
+            rect,
+            geometry: LaneGeometry {
+                px_per_beat,
+                scroll_x: self.arr_scroll_x,
+                h: rect.h,
+                start_beat: 0.0,
+            },
+            path: self.arrangement_path(steps),
+        })
+    }
+
+    /// The clip in Clip Detail, likewise.
+    fn detail_lane(&self, steps: &[GlideStep]) -> Option<LanePath> {
+        let (rect, px_per_beat) = (self.detail_clip, self.detail_px_per_beat);
+        (self.detail_open && !rect.is_empty() && px_per_beat > 0.0).then(|| LanePath {
+            rect,
+            geometry: LaneGeometry {
+                px_per_beat,
+                scroll_x: self.detail_scroll_x,
+                h: rect.h,
+                start_beat: self.detail_clip_start_beat,
+            },
+            path: self.detail_path(steps),
+        })
+    }
+
     /// `steps` in the Arrangement's points.
     fn arrangement_path(&self, steps: &[GlideStep]) -> Vec<GlideStep> {
         let x = |beat: f64| beat * self.arr_px_per_beat as f64 - self.arr_scroll_x as f64;

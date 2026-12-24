@@ -46,64 +46,172 @@ impl PlayheadTracker {
     }
 }
 
+/// Part of a playhead, centred on it.
+struct Mark {
+    layer: Layer,
+    w: f32,
+    /// All of the lane if `None`.
+    h: Option<f32>,
+}
+
+impl Mark {
+    /// Go to the end of `path`.
+    fn place(&mut self, path: &[GlideStep], h: f32, cancel: bool, commit: &mut Commit) {
+        let Some(last) = path.last() else {
+            return;
+        };
+        let frame = commit.rect(last.to as f32 - self.w * 0.5, 0.0, self.w, h);
+        self.layer.snap_to(frame, &[ns_string!("position")], cancel, commit);
+    }
+
+    /// Move along `path`, in place of any glide under way.
+    fn glide(&mut self, path: &[GlideStep], h: f32, ph: &PlayheadTarget, commit: &mut Commit) {
+        let Some(last) = path.last() else {
+            return;
+        };
+        let left = last.to - self.w as f64 * 0.5;
+        let frame = if ph.clamped_to_stop {
+            commit.rect(left as f32, 0.0, self.w, h)
+        } else {
+            CGRect::new(
+                CGPoint::new(left, 0.0),
+                CGSize::new(self.w as f64, snap_val(h, commit.scale)),
+            )
+        };
+        let linear = commit.linear;
+        self.layer
+            .animate_to(frame, commit, |layer| animate_along(layer, frame, path, linear));
+    }
+}
+
+/// How the playhead moves this tick.
+pub(super) struct PlayheadMove<'a> {
+    pub(super) target: &'a PlayheadTarget,
+    /// Leave a glide that is under way alone, unless the lane itself changed.
+    pub(super) keep_glide: bool,
+    /// Stop a glide even if the playhead ends up where it is.
+    pub(super) cancel_glide: bool,
+}
+
+/// The playhead of one timeline.
+pub(super) struct PlayheadLane {
+    clip: Layer,
+    marks: Vec<Mark>,
+    geometry: LaneGeometry,
+}
+
+impl PlayheadLane {
+    /// A line, with a cap at its top if `capped`.
+    pub(super) fn new(root: &CALayer, color: &CGColor, capped: bool) -> Self {
+        let clip = Layer::clip(root);
+        let mark = |w, h| Mark { layer: Layer::solid(&clip.layer, color), w, h };
+        let mut marks = vec![mark(1.5, None)];
+        if capped {
+            marks.push(mark(8.0, Some(6.0)));
+        }
+        Self { clip, marks, geometry: LaneGeometry::default() }
+    }
+
+    /// `lane` is `None` while the timeline is not in view.
+    pub(super) fn update(
+        &mut self,
+        lane: Option<LanePath>,
+        playhead: &PlayheadMove,
+        commit: &mut Commit,
+    ) {
+        let Some(lane) = lane else {
+            self.clip.set_hidden(true, commit);
+            return;
+        };
+        let was_hidden = self.is_hidden();
+        self.clip.show_in(lane.rect, commit);
+        let visible = shows(&lane.path, lane.rect.w);
+        for mark in &mut self.marks {
+            mark.layer.set_hidden(!visible, commit);
+        }
+        let moved = self.geometry != lane.geometry;
+        self.geometry = lane.geometry;
+        if !visible || (playhead.keep_glide && !moved && !was_hidden) {
+            return;
+        }
+        for mark in &mut self.marks {
+            let h = mark.h.unwrap_or(lane.rect.h);
+            if playhead.target.glide_duration_secs > 0.0 {
+                mark.glide(&lane.path, h, playhead.target, commit);
+            } else {
+                mark.place(&lane.path, h, playhead.cancel_glide, commit);
+            }
+        }
+    }
+
+    /// Start gliding from where the playhead was just put.
+    pub(super) fn start_glide(
+        &mut self,
+        lane: Option<LanePath>,
+        target: &PlayheadTarget,
+        commit: &mut Commit,
+    ) {
+        let Some(lane) = lane.filter(|lane| shows(&lane.path, lane.rect.w)) else {
+            return;
+        };
+        if self.is_hidden() {
+            return;
+        }
+        for mark in &mut self.marks {
+            mark.glide(&lane.path, mark.h.unwrap_or(lane.rect.h), target, commit);
+        }
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.clip.is_hidden() || self.marks[0].layer.is_hidden()
+    }
+}
+
+/// The playhead of a sample preview: one animation to the end of the sample, so that a preview
+/// needs no ticks while it plays.
+pub(super) struct PreviewLane {
+    clip: Layer,
+    line: Layer,
+    /// What `line` was last animated for.
+    shown: (OverlayRect, Option<PreviewPlayhead>),
+}
+
+impl PreviewLane {
+    pub(super) fn new(root: &CALayer, color: &CGColor) -> Self {
+        let clip = Layer::clip(root);
+        let line = Layer::solid(&clip.layer, color);
+        Self { clip, line, shown: (OverlayRect::default(), None) }
+    }
+
+    pub(super) fn update(
+        &mut self,
+        rect: OverlayRect,
+        playhead: Option<PreviewPlayhead>,
+        now: Instant,
+        commit: &mut Commit,
+    ) {
+        if self.shown == (rect, playhead) {
+            return;
+        }
+        self.shown = (rect, playhead);
+        let Some(playhead) = playhead.filter(|_| !rect.is_empty()) else {
+            self.clip.set_hidden(true, commit);
+            return;
+        };
+        self.clip.show_in(rect, commit);
+        self.line.set_hidden(false, commit);
+        let line_at = |x: f32| snap_rect(x - 0.75, 0.0, 1.5, rect.h, commit.scale);
+        let (from, to) = (line_at(playhead.position(now) * rect.w), line_at(rect.w));
+        let (secs, linear) = (playhead.remaining(now).as_secs_f64(), commit.linear);
+        self.line
+            .animate_to(to, commit, |layer| animate_frame(layer, from, to, secs, linear));
+    }
+}
+
 /// Whether a playhead on `path` comes into a view `w` wide.
 pub(super) fn shows(path: &[GlideStep], w: f32) -> bool {
     path.iter()
         .any(|s| s.from.max(s.to) >= -4.0 && s.from.min(s.to) <= w as f64 + 4.0)
-}
-
-/// Put a playhead layer, `w` wide and centred on the playhead, at the end of `path`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn place_playhead(
-    layer: &CALayer,
-    cache: &mut CachedLayerState,
-    path: &[GlideStep],
-    w: f32,
-    h: f32,
-    scale: f64,
-    force_cancel: bool,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    let Some(last) = path.last() else {
-        return;
-    };
-    let frame = snap_rect(last.to as f32 - w * 0.5, 0.0, w, h, scale);
-    let keys = [ns_string!("position")];
-    set_frame_snapped(layer, cache, frame, &keys, force_cancel, linear, tx_open);
-}
-
-/// Move a playhead layer, `w` wide and centred on the playhead, along `path`, in
-/// place of any glide under way.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn move_playhead(
-    layer: &CALayer,
-    cache: &mut CachedLayerState,
-    path: &[GlideStep],
-    w: f32,
-    h: f32,
-    scale: f64,
-    ph: &PlayheadTarget,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    let Some(last) = path.last() else {
-        return;
-    };
-    let left = |x: f64| x - w as f64 * 0.5;
-    let frame = if ph.clamped_to_stop {
-        snap_rect(left(last.to) as f32, 0.0, w, h, scale)
-    } else {
-        CGRect::new(
-            CGPoint::new(left(last.to), 0.0),
-            CGSize::new(w as f64, snap_val(h, scale)),
-        )
-    };
-    begin_tx(tx_open, linear);
-    CATransaction::setDisableActions(true);
-    animate_along(layer, frame, path, linear);
-    CATransaction::setDisableActions(false);
-    cache.frame = Some(frame);
 }
 
 /// Move `layer` along `path`, which gives the x of its centre, to end up at `to`, in place of

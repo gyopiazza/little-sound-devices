@@ -2,167 +2,178 @@
 
 use super::*;
 
-pub(super) struct MeterPairLayers {
-    pub(super) bound_slot: Option<(TrackId, MeterSlotKind, OverlayRect)>,
-    pub(super) left: Retained<CALayer>,
-    pub(super) left_cache: CachedLayerState,
-    pub(super) right: Retained<CALayer>,
-    pub(super) right_cache: CachedLayerState,
+/// Space between the bars of the left and right channel.
+const GAP: f32 = 1.5;
+
+/// How close to clipping a level is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Zone {
+    Low,
+    Mid,
+    High,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sync_meter_pool<'a>(
-    clip_layer: &CALayer,
-    pool: &mut Vec<MeterPairLayers>,
-    slots: impl Iterator<Item = &'a MeterSlot>,
-    clip_rect: OverlayRect,
-    meter_snapshot: &MeterSnapshot,
-    colors: &LayerColors,
-    scale: f64,
-    from_layout: bool,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    let mut idx = 0usize;
-    for slot in slots {
-        if idx >= pool.len() {
-            let left = make_solid_layer(Some(&colors.meter_low), true);
-            let right = make_solid_layer(Some(&colors.meter_low), true);
-            install_glides(&left, &["position", "bounds"], linear);
-            install_glides(&right, &["position", "bounds"], linear);
-            clip_layer.addSublayer(&left);
-            clip_layer.addSublayer(&right);
-            pool.push(MeterPairLayers {
-                bound_slot: None,
-                left,
-                left_cache: CachedLayerState {
-                    hidden: Some(true),
-                    color_tag: 1,
-                    ..Default::default()
-                },
-                right,
-                right_cache: CachedLayerState {
-                    hidden: Some(true),
-                    color_tag: 1,
-                    ..Default::default()
-                },
-            });
-        }
-
-        let pair = &mut pool[idx];
-        idx += 1;
-
-        let lx = slot.bounds.x - clip_rect.x;
-        let ly = slot.bounds.y - clip_rect.y;
-        let sw = slot.bounds.w;
-        let sh = slot.bounds.h;
-        let local_rect = OverlayRect {
-            x: lx,
-            y: ly,
-            w: sw,
-            h: sh,
-        };
-        let key = (slot.id, slot.kind, local_rect);
-        let slot_changed = pair.bound_slot != Some(key);
-        if from_layout && !slot_changed && pair.left_cache.frame.is_some() {
-            continue;
-        }
-        pair.bound_slot = Some(key);
-
-        let level = lookup_meter(meter_snapshot, slot.kind, slot.id);
-        let gap = 1.5f32;
-        let bar_w = ((sw - gap) * 0.5).max(1.0);
-
-        update_single_meter_bar(
-            &pair.left,
-            &mut pair.left_cache,
-            lx,
-            ly,
-            bar_w,
-            sh,
-            level.left,
-            colors,
-            scale,
-            slot_changed,
-            linear,
-            tx_open,
-        );
-        update_single_meter_bar(
-            &pair.right,
-            &mut pair.right_cache,
-            lx + sw - bar_w,
-            ly,
-            bar_w,
-            sh,
-            level.right,
-            colors,
-            scale,
-            slot_changed,
-            linear,
-            tx_open,
-        );
-    }
-
-    for unused in &mut pool[idx..] {
-        unused.bound_slot = None;
-        set_hidden_cached(&unused.left, &mut unused.left_cache, true, linear, tx_open);
-        set_hidden_cached(
-            &unused.right,
-            &mut unused.right_cache,
-            true,
-            linear,
-            tx_open,
-        );
-    }
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn update_single_meter_bar(
-    layer: &CALayer,
-    cache: &mut CachedLayerState,
-    x: f32,
-    y: f32,
-    w: f32,
-    total_h: f32,
-    level: f32,
-    colors: &LayerColors,
-    scale: f64,
-    snap: bool,
-    linear: &CAMediaTimingFunction,
-    tx_open: &mut bool,
-) {
-    let clamped = level.clamp(0.0, 1.0);
-    let fill_h = clamped * total_h;
-    if fill_h < (1.0 / scale as f32) || total_h <= 0.0 {
-        if !snap
-            && cache.hidden == Some(false)
-            && total_h > 0.0
-            && cache.frame.is_some_and(|f| f.size.height > 0.0)
-        {
-            let zero_r = snap_rect(x, y + total_h, w, 0.0, scale);
-            set_frame_glided(layer, cache, zero_r, linear, tx_open);
+impl Zone {
+    fn of(level: f32) -> Self {
+        if level > 0.95 {
+            Self::High
+        } else if level > 0.72 {
+            Self::Mid
         } else {
-            set_hidden_cached(layer, cache, true, linear, tx_open);
+            Self::Low
         }
-        return;
     }
-    let was_hidden = cache.hidden != Some(false);
-    set_hidden_cached(layer, cache, false, linear, tx_open);
-    let tag = if clamped > 0.95 {
-        3u8
-    } else if clamped > 0.72 {
-        2u8
-    } else {
-        1u8
-    };
-    set_color_cached(layer, cache, tag, colors, linear, tx_open);
-    let r = snap_rect(x, y + (total_h - fill_h), w, fill_h, scale);
-    if snap || was_hidden {
-        let keys: [&NSString; 2] = [ns_string!("position"), ns_string!("bounds")];
-        set_frame_snapped(layer, cache, r, &keys, false, linear, tx_open);
-    } else {
-        set_frame_glided(layer, cache, r, linear, tx_open);
+}
+
+pub(super) struct MeterColors {
+    low: CFRetained<CGColor>,
+    mid: CFRetained<CGColor>,
+    high: CFRetained<CGColor>,
+}
+
+impl MeterColors {
+    pub(super) fn new(colors: &OverlayColors) -> Self {
+        Self {
+            low: cg_color(colors.meter_low),
+            mid: cg_color(colors.meter_mid),
+            high: cg_color(colors.meter_high),
+        }
+    }
+
+    fn of(&self, zone: Zone) -> &CGColor {
+        match zone {
+            Zone::Low => &self.low,
+            Zone::Mid => &self.mid,
+            Zone::High => &self.high,
+        }
+    }
+}
+
+/// The meter of one channel.
+struct Bar {
+    layer: Layer,
+    zone: Zone,
+}
+
+impl Bar {
+    fn new(parent: &CALayer, colors: &MeterColors, commit: &Commit) -> Self {
+        let layer = Layer::solid(parent, colors.of(Zone::Low));
+        install_glides(&layer.layer, &["position", "bounds"], commit.linear);
+        Self { layer, zone: Zone::Low }
+    }
+
+    /// Show `level` in `rect`: at once if `snap`, else over one tick.
+    fn update(
+        &mut self,
+        rect: OverlayRect,
+        level: f32,
+        colors: &MeterColors,
+        snap: bool,
+        commit: &mut Commit,
+    ) {
+        let level = level.clamp(0.0, 1.0);
+        let bottom = rect.y + rect.h;
+        let fill_h = level * rect.h;
+        let was_hidden = self.layer.is_hidden();
+        if fill_h < 1.0 / commit.scale as f32 || rect.h <= 0.0 {
+            let falls = self.layer.frame().is_some_and(|f| f.size.height > 0.0);
+            if falls && !snap && !was_hidden && rect.h > 0.0 {
+                self.layer.glide_to(commit.rect(rect.x, bottom, rect.w, 0.0), commit);
+            } else {
+                self.layer.set_hidden(true, commit);
+            }
+            return;
+        }
+        self.layer.set_hidden(false, commit);
+        let zone = Zone::of(level);
+        if self.zone != zone {
+            let color = colors.of(zone);
+            commit.at_once(|| self.layer.layer.setBackgroundColor(Some(color)));
+            self.zone = zone;
+        }
+        let frame = commit.rect(rect.x, bottom - fill_h, rect.w, fill_h);
+        if snap || was_hidden {
+            let keys = [ns_string!("position"), ns_string!("bounds")];
+            self.layer.snap_to(frame, &keys, false, commit);
+        } else {
+            self.layer.glide_to(frame, commit);
+        }
+    }
+}
+
+/// The meter of one track, or a spare one.
+struct Meter {
+    shown: Option<(TrackId, MeterSlotKind, OverlayRect)>,
+    left: Bar,
+    right: Bar,
+}
+
+/// Meters that are cut off together, such as those of the tracks that scroll.
+pub(super) struct MeterStrip {
+    clip: Layer,
+    meters: Vec<Meter>,
+}
+
+impl MeterStrip {
+    pub(super) fn new(root: &CALayer) -> Self {
+        Self { clip: Layer::clip(root), meters: Vec::new() }
+    }
+
+    /// Show the levels of `slots` in `rect`. With `layout_only`, meters that stay in place keep
+    /// their level until the next tick.
+    pub(super) fn update<'a>(
+        &mut self,
+        rect: OverlayRect,
+        slots: impl Iterator<Item = &'a MeterSlot>,
+        levels: &MeterSnapshot,
+        colors: &MeterColors,
+        layout_only: bool,
+        commit: &mut Commit,
+    ) {
+        let mut slots = slots.peekable();
+        let rect = if slots.peek().is_some() { rect } else { OverlayRect::default() };
+        if !self.clip.show_in(rect, commit) {
+            for meter in &mut self.meters {
+                meter.shown = None;
+            }
+            return;
+        }
+        let mut used = 0;
+        for slot in slots {
+            if used == self.meters.len() {
+                self.meters.push(Meter {
+                    shown: None,
+                    left: Bar::new(&self.clip.layer, colors, commit),
+                    right: Bar::new(&self.clip.layer, colors, commit),
+                });
+            }
+            let meter = &mut self.meters[used];
+            used += 1;
+
+            let place = OverlayRect {
+                x: slot.bounds.x - rect.x,
+                y: slot.bounds.y - rect.y,
+                ..slot.bounds
+            };
+            let shown = Some((slot.id, slot.kind, place));
+            let changed = meter.shown != shown;
+            if layout_only && !changed && meter.left.layer.frame().is_some() {
+                continue;
+            }
+            meter.shown = shown;
+
+            let level = lookup_meter(levels, slot.kind, slot.id);
+            let w = ((place.w - GAP) * 0.5).max(1.0);
+            let left = OverlayRect { w, ..place };
+            let right = OverlayRect { x: place.x + place.w - w, w, ..place };
+            meter.left.update(left, level.left, colors, changed, commit);
+            meter.right.update(right, level.right, colors, changed, commit);
+        }
+        for spare in &mut self.meters[used..] {
+            spare.shown = None;
+            spare.left.layer.set_hidden(true, commit);
+            spare.right.layer.set_hidden(true, commit);
+        }
     }
 }
 
