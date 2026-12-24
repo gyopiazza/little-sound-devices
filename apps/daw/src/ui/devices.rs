@@ -1,7 +1,7 @@
 //! Bottom resizable Devices Panel: shows the selected track's plugin chain
 //! and right-click context menu to insert VST3 / CLAP / AU plugins.
 
-use daw_core::{DeviceSlot, PluginHost, TrackColor, TrackId};
+use daw_core::{DawHost, DeviceSlot, TrackColor, TrackId};
 use daw_ui::{FormatBadge, TogglePill, track_rgb};
 use gpui_kit::{
     component::{
@@ -17,7 +17,7 @@ use gpui_kit::{
 use crate::app::{BrowserItem, DawApp, DeviceStatus};
 use crate::ui::widgets::{PALETTE, append_track_plugin_submenus};
 
-pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
+pub fn render_devices_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -173,7 +173,7 @@ pub fn render_devices_panel<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-fn render_device_card<H: PluginHost + Send + Sync + 'static>(
+fn render_device_card<H: DawHost>(
     track_id: TrackId,
     status: DeviceStatus,
     slot: DeviceSlot,

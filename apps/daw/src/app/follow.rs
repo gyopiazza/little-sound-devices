@@ -4,7 +4,7 @@
 //! pauses following until playback starts again, the playhead is placed by hand, or the switch
 //! is pressed.
 
-use daw_core::{AutomationLane, ClipId, ClipKind, FocusTarget, PluginHost, Project, TrackId};
+use daw_core::{AutomationLane, ClipId, ClipKind, DawHost, FocusTarget, Project, TrackId};
 use gpui_kit::Context;
 
 use super::{DawApp, DragState};
@@ -46,7 +46,7 @@ fn automation(project: &Project) -> impl Iterator<Item = &AutomationLane> {
     tracks.chain([&project.master]).flat_map(|t| &t.automation)
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     /// Press the Follow switch: resumes following if it is paused, else turns it on or off.
     pub fn toggle_follow(&mut self, cx: &mut Context<Self>) {
         if !self.follow_is_paused() {
@@ -144,7 +144,7 @@ fn holds_timeline(drag: DragState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use daw_core::{MidiClip, SharedNotes, TrackKind, beats_to_samples};
+    use daw_core::{Edit, MidiClip, SharedNotes, TrackKind, beats_to_samples};
     use gpui_kit::{
         AppContext as _, Bounds, Entity, Modifiers, MouseMoveEvent, ScrollDelta, ScrollEvent,
         TestAppContext, point, px, size, test::TestWindowExt as _,
@@ -290,7 +290,8 @@ mod tests {
             let before = a.project.clone();
             a.project.loop_start_beat += 1.0;
             let (from, to) = (FocusTarget::Global, FocusTarget::Global);
-            a.record_background_undo("Agent", before, from, to, Default::default(), Default::default());
+            a.record_background_undo(Edit::new("Agent", before, from)
+            .then_focus(to));
             assert!(!a.follow_is_paused());
         });
     }

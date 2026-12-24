@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use daw_core::{PluginHost, PluginKind};
+use daw_core::{DawHost, PluginKind};
 use daw_ui::{HorizontalSlider, KindLabel, TogglePill, format_db, paint_waveform_segment};
 use daw_host::OverlayRect;
 use gpui_kit::{
@@ -38,7 +38,7 @@ const fn library_view_name(view: BrowserView) -> &'static str {
     }
 }
 
-pub fn render_browser_panel<H: PluginHost + Send + Sync + 'static>(
+pub fn render_browser_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -154,7 +154,7 @@ pub fn render_browser_panel<H: PluginHost + Send + Sync + 'static>(
         .child(render_preview(app, cx))
 }
 
-fn render_sidebar<H: PluginHost + Send + Sync + 'static>(
+fn render_sidebar<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -260,7 +260,7 @@ fn sidebar_row(id: impl Into<ElementId>) -> Stateful<Div> {
         .hover(|s| s.bg(rgb(PALETTE.bg_surface)))
 }
 
-fn sidebar_label<H: PluginHost + Send + Sync + 'static>(
+fn sidebar_label<H: DawHost>(
     id: impl Into<ElementId>,
     label: SharedString,
     target: BrowserView,
@@ -275,7 +275,7 @@ fn sidebar_label<H: PluginHost + Send + Sync + 'static>(
         .child(div().min_w_0().truncate().child(label))
 }
 
-fn render_plugin_kinds<H: PluginHost + Send + Sync + 'static>(
+fn render_plugin_kinds<H: DawHost>(
     current: Option<PluginKind>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -304,7 +304,7 @@ fn render_plugin_kinds<H: PluginHost + Send + Sync + 'static>(
         }))
 }
 
-fn render_row<H: PluginHost + Send + Sync + 'static>(
+fn render_row<H: DawHost>(
     app: &DawApp<H>,
     ix: usize,
     cx: &mut Context<DawApp<H>>,
@@ -439,7 +439,7 @@ impl Render for DraggedItemPreview {
     }
 }
 
-fn render_empty_list<H: PluginHost + Send + Sync + 'static>(
+fn render_empty_list<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -488,7 +488,7 @@ fn render_empty_list<H: PluginHost + Send + Sync + 'static>(
         })
 }
 
-fn render_preview<H: PluginHost + Send + Sync + 'static>(
+fn render_preview<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {

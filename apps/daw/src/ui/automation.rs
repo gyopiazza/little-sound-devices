@@ -5,8 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use daw_core::{
-    AutomationLane, AutomationTarget, AutomationValueKind, MixerParam, PluginHost, Track,
-    TrackId,
+    AutomationLane, AutomationTarget, AutomationValueKind, DawHost, MixerParam, Track, TrackId,
 };
 use daw_ui::{
     AutomationLaneStyle, TogglePill, format_db, format_pan, is_pan_mod, paint_automation_lane,
@@ -74,7 +73,7 @@ fn format_lane_value(lane: &AutomationLane, v: f32) -> String {
 }
 
 /// Compact dropdown trigger used by the track header automation choosers.
-fn automation_chooser<H: PluginHost + Send + Sync + 'static>(
+fn automation_chooser<H: DawHost>(
     id: (&'static str, u64),
     label: String,
     automated: bool,
@@ -136,7 +135,7 @@ fn automation_chooser<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Device + parameter choosers and the "add lane" button shown in an unfolded track header.
-pub fn render_track_automation_choosers<H: PluginHost + Send + Sync + 'static>(
+pub fn render_track_automation_choosers<H: DawHost>(
     app: &DawApp<H>,
     track: &Track,
     cx: &mut Context<DawApp<H>>,
@@ -219,7 +218,7 @@ pub fn render_track_automation_choosers<H: PluginHost + Send + Sync + 'static>(
 
 /// One automation lane row: faint mirror of the track's clips, the editable envelope,
 /// and a right-anchored header with the parameter name, live value, and remove button.
-pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
+pub fn render_automation_lane<H: DawHost>(
     app: &DawApp<H>,
     track: &Track,
     lane: &AutomationLane,
@@ -531,7 +530,7 @@ fn lane_hash(target: AutomationTarget) -> u64 {
 }
 
 /// Root-level dropdown for the track header automation device / parameter choosers.
-pub fn render_automation_menu_overlay<H: PluginHost + Send + Sync + 'static>(
+pub fn render_automation_menu_overlay<H: DawHost>(
     app: &DawApp<H>,
     menu: AutomationMenuState,
     viewport_size: Size<Pixels>,

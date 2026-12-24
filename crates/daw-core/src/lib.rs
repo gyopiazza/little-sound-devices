@@ -22,9 +22,8 @@ pub mod warp;
 
 pub use atomic_file::write_atomic;
 pub use audio::{
-    AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES,
-    MidiBuffer, MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue,
-    ProcessContext,
+    AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES, MidiBuffer,
+    MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue, ProcessContext,
     WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
 };
 pub use automation::{
@@ -32,15 +31,15 @@ pub use automation::{
     MixerParam, curve_shape, move_automation_ranges,
 };
 pub use clip_time::ClipTimeline;
-pub use device_history::{
-    DeviceHistory, DeviceRestore, DeviceSnapshot, PARAM_EPSILON, ParamChange,
-};
+pub use device_history::{DeviceHistory, DeviceRestore, DeviceSnapshot, PARAM_EPSILON, ParamChange};
 pub use engine::{
     EngineCommand, MeterLevel, MeterSnapshot, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
     SetTrackRoutingPayload, SyncTracksPayload, TrackRuntimeState, TransportSnapshot,
 };
-pub use history::{DeviceParamChange, FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
+pub use history::{
+    DeviceParamChange, DeviceStates, Edit, FocusTarget, HistoryEntry, HistoryRestore, UndoHistory,
+};
 pub use identity::{APP_ID, APP_NAME, APP_VENDOR, APP_VERSION, app_config_dir};
 pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{
@@ -50,21 +49,18 @@ pub use model::{
     TrackKind, TrackRouting, TrackTapPoint, return_track_letter,
 };
 pub use plugin::{
-    EditorWindowId, PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind, PluginParamInfo,
-    PluginScanConfig, looks_bipolar,
+    DawHost, EditorWindowId, PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind,
+    PluginParamInfo, PluginScanConfig, looks_bipolar,
 };
-pub use project_file::{
-    LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile,
-};
+pub use project_file::{LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile};
 pub use settings::{
-    BrowserConfig, ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES,
-    default_clap_paths, default_plugin_scan_config, default_vst3_paths, is_plugin_path,
-    latency_ms,
+    BrowserConfig, ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES,
+    STANDARD_SAMPLE_RATES, default_clap_paths, default_plugin_scan_config, default_vst3_paths,
+    is_plugin_path, latency_ms,
 };
 pub use time::{
     DEFAULT_BPM, DEFAULT_SAMPLE_RATE, MIN_LENGTH_BEATS, beats_to_samples, format_bars_beats,
-    format_mm_ss_mmm, nudge_beat_snapped, parse_bars_beats,
-    parse_mm_ss_mmm, samples_to_beats,
+    format_mm_ss_mmm, nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm, samples_to_beats,
 };
 pub use warp::{
     BeatsLoopMode, BeatsPreserve, MAX_CLIP_GAIN_DB, MAX_CLIP_GAIN_LINEAR,

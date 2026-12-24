@@ -6,9 +6,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use daw_core::{
-    DeviceHistory, DeviceId, DeviceParamChange, DeviceRestore, DeviceSlot, DeviceSnapshot,
-    EditorWindowId, EngineCommand, FocusTarget, PARAM_EPSILON, ParamChange, PluginDescriptor,
-    PluginHost, PluginInstance, PluginKind, Project, TrackId, TrackKind,
+    DawHost, DeviceHistory, DeviceId, DeviceParamChange, DeviceRestore, DeviceSlot, DeviceSnapshot,
+    DeviceStates, Edit, EditorWindowId, EngineCommand, FocusTarget, PARAM_EPSILON, ParamChange,
+    PluginDescriptor, PluginInstance, PluginKind, Project, TrackId, TrackKind,
 };
 use daw_host::PluginWindowEvent;
 use gpui_kit::Context;
@@ -23,7 +23,6 @@ const SETTLE_TIME: Duration = Duration::from_millis(200);
 /// Block size plugins are prepared for when they do not feed an audio interface.
 pub(super) const OFFLINE_BLOCK_SIZE: usize = 512;
 
-pub(super) type DeviceStates = HashMap<DeviceId, Vec<u8>>;
 
 /// What is known about changes made to live plugins outside the project history.
 #[derive(Default)]
@@ -60,7 +59,7 @@ pub(super) fn device_slots(project: &Project) -> impl Iterator<Item = (TrackId, 
         .flat_map(|t| t.devices.iter().map(move |d| (t.id, d)))
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     // -------------------------------------------------------------------------
     // Starting and stopping devices
     // -------------------------------------------------------------------------
@@ -636,19 +635,17 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let Some(device_id) = self.project.add_device(track_id, descriptor) else {
             return false;
         };
-        self.record_undo(
+        self.record_undo(Edit::new(
             label,
             before,
             FocusTarget::Track {
                 track_id: focus_before,
             },
-            FocusTarget::Device {
+        )
+        .then_focus(FocusTarget::Device {
                 track_id,
                 device_id,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+            }));
         self.status_message = None;
         self.queue_device(device_id, cx);
         cx.notify();
@@ -670,17 +667,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             eng.drain_retired();
         }
         self.sync_track_automation(track_id);
-        self.record_undo(
+        self.record_undo(Edit::new(
             "Remove Device",
             before,
             FocusTarget::Device {
                 track_id,
                 device_id,
             },
-            FocusTarget::Track { track_id },
-            states,
-            HashMap::new(),
-        );
+        )
+        .then_focus(FocusTarget::Track { track_id })
+        .device_states(states, DeviceStates::new()));
         self.show_plugin_issues(None);
         cx.notify();
     }

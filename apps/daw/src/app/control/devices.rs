@@ -11,8 +11,8 @@ use daw_control::tools::{
 };
 use daw_control::{ToolError, ToolResult};
 use daw_core::{
-    DeviceId, DeviceParamChange, FocusTarget, PARAM_EPSILON, ParamChange, PluginHost,
-    PluginInstance, PluginKind, PluginParamInfo, TrackId,
+    DawHost, DeviceId, DeviceParamChange, FocusTarget, PARAM_EPSILON, ParamChange, PluginInstance,
+    PluginKind, PluginParamInfo, TrackId,
 };
 use gpui_kit::Context;
 use serde_json::{Value, json};
@@ -86,7 +86,7 @@ fn page(key: &str, items: Vec<Value>, total: usize, offset: usize) -> Value {
     out
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     /// The running plugin of a device.
     pub(super) fn live_device(&self, id: u64) -> Result<&H::Instance, ToolError> {
         let track = self

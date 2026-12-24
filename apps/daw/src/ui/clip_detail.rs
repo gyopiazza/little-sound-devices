@@ -11,18 +11,18 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use daw_core::{
-    AudioBuffer, AudioClip, Clip, ClipId, ClipKind, MIN_LENGTH_BEATS, MidiClip, PluginHost, TrackColor, TrackId,
-    WarpMap, WarpMarker, WarpMode, format_clip_gain_db, format_mm_ss_mmm,
+    AudioBuffer, AudioClip, Clip, ClipId, ClipKind, DawHost, MIN_LENGTH_BEATS, MidiClip, TrackColor,
+    TrackId, WarpMap, WarpMarker, WarpMode, format_clip_gain_db, format_mm_ss_mmm,
     format_transpose_semitones,
 };
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
     GridSelect, GridSettings, KindLabel, TogglePill, WaveformTiles, is_pan_mod,
-    paint_region_marker_triangle,
-    paint_scrub_area_canvas, paint_text_cached, paint_time_selection_overlay, paint_timeline_grid,
-    paint_waveform_segment, snap_to_grid, snap_to_grid_floor, track_rgb,
+    paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
+    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, snap_to_grid,
+    snap_to_grid_floor, track_rgb,
 };
-use gpui_kit::{prelude::FluentBuilder, *};
+use gpui_kit::{*, prelude::FluentBuilder};
 
 use crate::app::{
     ActivePanel, ClipParamDragKind, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge,
@@ -164,7 +164,7 @@ fn piano_roll_grid_cursor(
     }
 }
 
-pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
+pub fn render_clip_detail_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -518,7 +518,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_detail_header<H: PluginHost + Send + Sync + 'static>(
+fn render_detail_header<H: DawHost>(
     clip: &Clip,
     is_midi: bool,
     draw_mode: bool,
@@ -650,7 +650,7 @@ fn render_detail_header<H: PluginHost + Send + Sync + 'static>(
 
 /// Shared Clip Detail Time Ruler (bars/beats/subdivisions/timestamps; click & drag to scrub).
 #[allow(clippy::too_many_arguments)]
-fn render_detail_time_ruler<H: PluginHost + Send + Sync + 'static>(
+fn render_detail_time_ruler<H: DawHost>(
     id: &'static str,
     is_midi: bool,
     clip_origin_beat: f64,
@@ -770,7 +770,7 @@ fn render_detail_time_ruler<H: PluginHost + Send + Sync + 'static>(
 /// Shared Clip Region marker lane (start/end region markers + draggable slide brace) for both
 /// Audio and MIDI clips.
 #[allow(clippy::too_many_arguments)]
-fn render_detail_clip_region_lane<H: PluginHost + Send + Sync + 'static>(
+fn render_detail_clip_region_lane<H: DawHost>(
     track_id: TrackId,
     clip_id: ClipId,
     clip_color: TrackColor,
@@ -935,7 +935,7 @@ fn render_detail_clip_region_lane<H: PluginHost + Send + Sync + 'static>(
 /// Shared Clip Detail Scrub Area below the Clip Region lane (click/drag to jump & launch playback,
 /// showing start/end selection markers or the Insert Marker `▼`).
 #[allow(clippy::too_many_arguments)]
-fn render_detail_scrub_area<H: PluginHost + Send + Sync + 'static>(
+fn render_detail_scrub_area<H: DawHost>(
     id: &'static str,
     is_midi: bool,
     clip_origin_beat: f64,
@@ -1046,7 +1046,7 @@ fn render_detail_clip_region_lines(region_x0: f32, region_x1: f32) -> impl IntoE
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
+fn render_audio_waveform_detail<H: DawHost>(
     track_id: TrackId,
     clip: &Clip,
     audio: &AudioClip,
@@ -1796,7 +1796,7 @@ fn hit_test_midi_lane_marker(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
+fn render_midi_piano_roll<H: DawHost>(
     track_id: TrackId,
     clip: &Clip,
     midi: &MidiClip,
@@ -2585,7 +2585,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-fn render_midi_lane_gutter<H: PluginHost + Send + Sync + 'static>(
+fn render_midi_lane_gutter<H: DawHost>(
     track_id: TrackId,
     clip_id: ClipId,
     lane: MidiLaneKind,
@@ -2690,7 +2690,7 @@ fn render_midi_lane_gutter<H: PluginHost + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_midi_lane_canvas<H: PluginHost + Send + Sync + 'static>(
+fn render_midi_lane_canvas<H: DawHost>(
     track_id: TrackId,
     clip_id: ClipId,
     lane: MidiLaneKind,
@@ -3359,7 +3359,7 @@ fn paint_piano_roll_canvas(
 
 /// Helper: compact vertically-draggable numeric pill (`Seg. BPM`, `Pitch`, `Gain`, mode params).
 #[allow(clippy::too_many_arguments)]
-fn render_clip_drag_param_pill<H: PluginHost + Send + Sync + 'static>(
+fn render_clip_drag_param_pill<H: DawHost>(
     id: &'static str,
     label: &'static str,
     value_text: String,
@@ -3417,7 +3417,7 @@ fn render_clip_drag_param_pill<H: PluginHost + Send + Sync + 'static>(
 
 /// Secondary 26 px Audio Clip controls bar:
 /// `Warp` toggle · `Seg. BPM` (`÷2` / `×2`) · `Warp Mode` + mode params · `Pitch` · `Gain` · Render status.
-fn render_audio_warp_controls_bar<H: PluginHost + Send + Sync + 'static>(
+fn render_audio_warp_controls_bar<H: DawHost>(
     track_id: TrackId,
     clip_id: ClipId,
     audio: &AudioClip,
@@ -3836,7 +3836,7 @@ fn hit_test_warp_marker(
 
 /// Single-canvas interactive Warp Marker lane mounted above the waveform when `warp.enabled == true`.
 #[allow(clippy::too_many_arguments)]
-fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
+fn render_audio_warp_marker_lane<H: DawHost>(
     track_id: TrackId,
     clip_id: ClipId,
     markers: Vec<WarpMarker>,
@@ -4065,7 +4065,7 @@ fn render_audio_warp_marker_lane<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Root-anchored floating dropdown overlay for selecting any of the 6 Ableton Warp Modes.
-pub fn render_warp_mode_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
+pub fn render_warp_mode_dropdown_overlay<H: DawHost>(
     app: &DawApp<H>,
     menu: WarpModeMenuState,
     viewport: Size<Pixels>,

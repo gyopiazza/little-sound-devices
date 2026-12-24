@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use daw_core::{
-    AudioChannel, AudioInputSource, AudioOutputDest, DeviceSlot, MeterLevel, MidiChannelFilter,
-    MidiInputSource, MidiOutputDest, MonitorMode, PluginDescriptor, PluginFormat, PluginHost,
+    AudioChannel, AudioInputSource, AudioOutputDest, DawHost, DeviceSlot, MeterLevel,
+    MidiChannelFilter, MidiInputSource, MidiOutputDest, MonitorMode, PluginDescriptor, PluginFormat,
     Track, TrackId, TrackKind, TrackTapPoint, return_track_letter,
 };
 use daw_host::{MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
@@ -35,7 +35,7 @@ const MIXER_MUTE_PILL_W: f32 = 24.0;
 const MIXER_SOLO_PILL_W: f32 = 20.0;
 const MIXER_ARM_PILL_W: f32 = 20.0;
 
-pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
+pub fn render_mixer_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -364,7 +364,7 @@ pub fn render_mixer_panel<H: PluginHost + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_channel_strip<H: PluginHost + Send + Sync + 'static>(
+fn render_channel_strip<H: DawHost>(
     app: &DawApp<H>,
     track: &Track,
     activator_label: Option<String>,
@@ -777,7 +777,7 @@ const MIXER_DEVICE_SECTION_PAD_Y: f32 = 6.0;
 
 /// Compact vertical list of Device slots on a Mixer strip with direct on/off
 /// bypass and Plugin Editor buttons (usable without selecting the track).
-fn render_devices_section<H: PluginHost + Send + Sync + 'static>(
+fn render_devices_section<H: DawHost>(
     app: &DawApp<H>,
     track: &Track,
     visible_rows: usize,
@@ -817,7 +817,7 @@ fn render_devices_section<H: PluginHost + Send + Sync + 'static>(
         .children(rows)
 }
 
-fn render_mixer_device_slot<H: PluginHost + Send + Sync + 'static>(
+fn render_mixer_device_slot<H: DawHost>(
     track_id: TrackId,
     slot: &DeviceSlot,
     status: DeviceStatus,
@@ -967,7 +967,7 @@ fn render_mixer_device_slot<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Compact Ableton-inspired I/O routing block inside a mixer channel strip.
-fn render_io_section<H: PluginHost + Send + Sync + 'static>(
+fn render_io_section<H: DawHost>(
     app: &DawApp<H>,
     track: &Track,
     cx: &mut Context<DawApp<H>>,
@@ -1202,7 +1202,7 @@ fn io_label(text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-fn io_chooser<H: PluginHost + Send + Sync + 'static>(
+fn io_chooser<H: DawHost>(
     id: (&'static str, u64),
     label: String,
     enabled: bool,
@@ -1274,7 +1274,7 @@ fn io_chooser<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-fn render_monitor_row<H: PluginHost + Send + Sync + 'static>(
+fn render_monitor_row<H: DawHost>(
     track_id: TrackId,
     current: MonitorMode,
     visible: bool,
@@ -1347,7 +1347,7 @@ fn render_monitor_row<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-fn audio_in_source_label<H: PluginHost + Send + Sync + 'static>(
+fn audio_in_source_label<H: DawHost>(
     app: &DawApp<H>,
     src: &AudioInputSource,
 ) -> String {
@@ -1363,7 +1363,7 @@ fn audio_in_source_label<H: PluginHost + Send + Sync + 'static>(
     }
 }
 
-fn audio_out_dest_label<H: PluginHost + Send + Sync + 'static>(
+fn audio_out_dest_label<H: DawHost>(
     app: &DawApp<H>,
     dest: &AudioOutputDest,
 ) -> String {
@@ -1379,7 +1379,7 @@ fn audio_out_dest_label<H: PluginHost + Send + Sync + 'static>(
     }
 }
 
-fn midi_in_source_label<H: PluginHost + Send + Sync + 'static>(
+fn midi_in_source_label<H: DawHost>(
     app: &DawApp<H>,
     src: &MidiInputSource,
 ) -> String {
@@ -1395,7 +1395,7 @@ fn midi_in_source_label<H: PluginHost + Send + Sync + 'static>(
     }
 }
 
-fn midi_out_dest_label<H: PluginHost + Send + Sync + 'static>(
+fn midi_out_dest_label<H: DawHost>(
     app: &DawApp<H>,
     dest: &MidiOutputDest,
 ) -> String {
@@ -1411,7 +1411,7 @@ fn midi_out_dest_label<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Root-level anchored dropdown menu overlay for any mixer routing chooser.
-pub fn render_routing_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
+pub fn render_routing_dropdown_overlay<H: DawHost>(
     app: &DawApp<H>,
     menu: RoutingMenuState,
     cx: &mut Context<DawApp<H>>,

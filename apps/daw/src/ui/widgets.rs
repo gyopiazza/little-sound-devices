@@ -1,6 +1,6 @@
 //! Thin DAW-specific wiring adapters over reusable `daw_ui` components.
 
-use daw_core::{PluginDescriptor, PluginHost, TrackId};
+use daw_core::{DawHost, PluginDescriptor, TrackId};
 use daw_ui::{
     HorizontalSlider, InlineTextInput, StudioPalette, VerticalFader, append_plugin_submenus,
     format_db, format_pan,
@@ -17,7 +17,7 @@ pub const HEADER_WIDTH: f32 = 220.0;
 pub const MAX_VOLUME: f32 = daw_core::MAX_TRACK_VOLUME;
 
 /// Horizontal volume slider wired to `DawApp::drag_state` (double-click resets to 0.0 dB).
-pub fn volume_h_slider<H: PluginHost + Send + Sync + 'static>(
+pub fn volume_h_slider<H: DawHost>(
     id: impl Into<ElementId>,
     track_id: TrackId,
     volume: f32,
@@ -39,7 +39,7 @@ pub fn volume_h_slider<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Vertical volume fader wired to `DawApp::drag_state` (double-click resets to 0.0 dB).
-pub fn volume_v_fader<H: PluginHost + Send + Sync + 'static>(
+pub fn volume_v_fader<H: DawHost>(
     id: impl Into<ElementId>,
     track_id: TrackId,
     volume: f32,
@@ -58,7 +58,7 @@ pub fn volume_v_fader<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Horizontal send level slider wired to `DawApp::drag_state` (double-click resets to 0%).
-pub fn send_h_slider<H: PluginHost + Send + Sync + 'static>(
+pub fn send_h_slider<H: DawHost>(
     id: impl Into<ElementId>,
     label: &str,
     track_id: TrackId,
@@ -87,7 +87,7 @@ pub fn send_h_slider<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Bipolar horizontal pan slider wired to `DawApp::drag_state` (double-click resets to Center).
-pub fn pan_h_slider<H: PluginHost + Send + Sync + 'static>(
+pub fn pan_h_slider<H: DawHost>(
     id: impl Into<ElementId>,
     track_id: TrackId,
     pan: f32,
@@ -108,7 +108,7 @@ pub fn pan_h_slider<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Compact inline text input for in-place track/return renaming (used in Arrangement & Mixer).
-pub fn inline_rename_input<H: PluginHost + Send + Sync + 'static>(
+pub fn inline_rename_input<H: DawHost>(
     id: impl Into<ElementId>,
     input: &Entity<InputState>,
     height: f32,
@@ -131,7 +131,7 @@ pub fn inline_rename_input<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Append submenus of the plugins that fit `track_id`, wired to `DawApp::insert_plugin`.
-pub fn append_track_plugin_submenus<H: PluginHost + Send + Sync + 'static>(
+pub fn append_track_plugin_submenus<H: DawHost>(
     menu: PopupMenu,
     track_id: TrackId,
     plugins: &[PluginDescriptor],

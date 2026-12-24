@@ -1,6 +1,6 @@
 //! Modal dialogs (Unsaved Changes confirmation on Quit / New Project / Open Project).
 
-use daw_core::PluginHost;
+use daw_core::DawHost;
 use daw_ui::ModalBackdrop;
 use gpui_kit::{
     component::{
@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::app::{DawApp, PendingUnsavedAction};
 use crate::ui::widgets::PALETTE;
 
-pub fn render_unsaved_changes_dialog<H: PluginHost + Send + Sync + 'static>(
+pub fn render_unsaved_changes_dialog<H: DawHost>(
     app: &DawApp<H>,
     action: PendingUnsavedAction,
     cx: &mut Context<DawApp<H>>,

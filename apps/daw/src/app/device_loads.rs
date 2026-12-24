@@ -10,12 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daw_core::{
-    DeviceId, PluginDescriptor, PluginHost, PluginInstance as _, Project, TrackId,
+    DawHost, DeviceId, DeviceStates, PluginDescriptor, PluginInstance as _, Project, TrackId,
 };
 use gpui_kit::Context;
 
 use super::DawApp;
-use super::plugins::{DeviceStates, device_slots};
+use super::plugins::device_slots;
 
 /// Time for the window to show that a plugin is loading, and to handle input between plugins.
 pub(super) const BREATHER: Duration = Duration::from_millis(40);
@@ -80,7 +80,7 @@ struct Load {
     audio_format: (f64, usize),
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     pub fn device_status(&self, id: DeviceId) -> DeviceStatus {
         if self.plugin_instances.contains_key(&id) {
             DeviceStatus::Ready
@@ -281,9 +281,7 @@ mod tests {
         unlabelled_synth_descriptor,
     };
     use crate::app::tests::open_test_daw;
-    use daw_core::{
-        DeviceParamChange, FocusTarget, ParamChange, PluginKind, TrackKind,
-    };
+    use daw_core::{DeviceParamChange, FocusTarget, ParamChange, PluginHost, PluginKind, TrackKind};
     use gpui_kit::{Entity, TestAppContext};
 
     type TestApp = Entity<DawApp<TestPluginHost>>;

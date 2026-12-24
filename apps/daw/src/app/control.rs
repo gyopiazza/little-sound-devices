@@ -14,14 +14,14 @@ use std::time::Duration;
 use daw_control::server::{Call, ControlServer};
 use daw_control::{Command, ToolError, ToolResult};
 use daw_core::{
-    AudioClip, Clip, ClipId, ClipKind, DeviceId, EngineCommand, FocusTarget, MIN_CLIP_GAIN_DB,
-    PluginHost, PluginInstance as _, Project, Track, TrackId, clip_gain_to_db,
+    AudioClip, Clip, ClipId, ClipKind, DawHost, DeviceId, DeviceStates, Edit, EngineCommand,
+    FocusTarget, MIN_CLIP_GAIN_DB, PluginInstance as _, Project, Track, TrackId, clip_gain_to_db,
 };
 use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
 use serde_json::{Value, json};
 
 use super::DawApp;
-use super::plugins::{DeviceStates, device_slots};
+use super::plugins::device_slots;
 
 /// Marks steps made by an agent in the undo history the user sees.
 const AGENT_LABEL: &str = "Agent";
@@ -129,7 +129,7 @@ fn seconds(project: &Project, beats: f64) -> f64 {
     beats * 60.0 / project.bpm
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     // -------------------------------------------------------------------------
     // Connection
     // -------------------------------------------------------------------------
@@ -337,14 +337,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.update_ui_targets(&before, edited_notes);
 
         let added_states = self.capture_device_states(&added);
-        self.record_background_undo(
-            label.clone(),
-            before,
-            focus.clone(),
-            focus,
-            removed_states,
-            added_states,
-        );
+        self.record_background_undo(Edit::new(label.clone(), before, focus)
+        .device_states(removed_states, added_states));
         self.show_plugin_issues(Some(label));
         self.notify_all(cx);
         Ok(())

@@ -299,3 +299,8 @@ pub trait PluginHost {
         max_block_size: usize,
     ) -> Result<Self::Instance, Self::Error>;
 }
+
+/// A plugin host that the threads of the app can share.
+pub trait DawHost: PluginHost + Send + Sync + 'static {}
+
+impl<T: PluginHost + Send + Sync + 'static> DawHost for T {}

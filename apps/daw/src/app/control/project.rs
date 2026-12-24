@@ -7,8 +7,8 @@ use daw_control::tools::{
     Transport,
 };
 use daw_core::{
-    AutomationLane, AutomationTarget, Clip, ClipKind, FocusTarget, MAX_TRACK_VOLUME, MixerParam,
-    PluginHost, Project, Track, TrackId, TrackKind, db_to_clip_gain,
+    AutomationLane, AutomationTarget, Clip, ClipKind, DawHost, FocusTarget, MAX_TRACK_VOLUME,
+    MixerParam, Project, Track, TrackId, TrackKind, db_to_clip_gain,
 };
 use gpui_kit::Context;
 use serde_json::{Value, json};
@@ -154,7 +154,7 @@ fn lane_json(lane: &AutomationLane, args: &ProjectGet) -> Value {
     out
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     pub(super) fn project_get(&self, args: &ProjectGet) -> ToolResult {
         let project = &self.project;
         if let Some(id) = args.track {

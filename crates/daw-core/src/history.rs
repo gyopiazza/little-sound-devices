@@ -39,6 +39,48 @@ pub enum FocusTarget {
     },
 }
 
+/// Serialized plugin settings by device.
+pub type DeviceStates = HashMap<DeviceId, Vec<u8>>;
+
+/// A change of the project that becomes one undo step.
+#[derive(Debug, Clone)]
+pub struct Edit {
+    pub label: String,
+    /// The project without the change.
+    pub before: Project,
+    pub focus_before: FocusTarget,
+    pub focus_after: FocusTarget,
+    /// Settings of the devices that the edit removes, to bring them back with undo.
+    pub device_states_before: DeviceStates,
+    /// Settings of the devices that the edit adds.
+    pub device_states_after: DeviceStates,
+}
+
+impl Edit {
+    pub fn new(label: impl Into<String>, before: Project, focus: FocusTarget) -> Self {
+        Self {
+            label: label.into(),
+            before,
+            focus_before: focus.clone(),
+            focus_after: focus,
+            device_states_before: DeviceStates::new(),
+            device_states_after: DeviceStates::new(),
+        }
+    }
+
+    /// Show `focus` after the edit or redo, instead of what undo shows.
+    pub fn then_focus(mut self, focus: FocusTarget) -> Self {
+        self.focus_after = focus;
+        self
+    }
+
+    pub fn device_states(mut self, before: DeviceStates, after: DeviceStates) -> Self {
+        self.device_states_before = before;
+        self.device_states_after = after;
+        self
+    }
+}
+
 /// A plugin parameter changed as part of a project edit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeviceParamChange {
@@ -152,20 +194,20 @@ impl UndoHistory {
         self.redo_stack.last().map(|e| e.label.as_str())
     }
 
-    /// Record a completed mutation. Clears the redo stack and advances the revision.
+    /// Record a completed edit that made the project `after`. Clears the redo stack and advances
+    /// the revision.
     ///
     /// The kept states share the decoded source audio but not the rendered (warped, transposed)
     /// buffers: almost every step has other ones, and together they would fill the memory.
-    pub fn push(
-        &mut self,
-        label: impl Into<String>,
-        mut before: Project,
-        mut after: Project,
-        focus_before: FocusTarget,
-        focus_after: FocusTarget,
-        device_states_before: HashMap<DeviceId, Vec<u8>>,
-        device_states_after: HashMap<DeviceId, Vec<u8>>,
-    ) {
+    pub fn push(&mut self, edit: Edit, mut after: Project) {
+        let Edit {
+            label,
+            mut before,
+            focus_before,
+            focus_after,
+            device_states_before,
+            device_states_after,
+        } = edit;
         for (_, _, audio) in before.audio_clips_mut().chain(after.audio_clips_mut()) {
             audio.drop_render();
         }
@@ -176,7 +218,7 @@ impl UndoHistory {
 
         self.redo_stack.clear();
         self.undo_stack.push_back(HistoryEntry {
-            label: label.into(),
+            label,
             before: Arc::new(before),
             after: Arc::new(after),
             focus_before,
@@ -201,15 +243,7 @@ impl UndoHistory {
         focus: FocusTarget,
         param_changes: Vec<DeviceParamChange>,
     ) {
-        self.push(
-            label,
-            project.clone(),
-            project,
-            focus.clone(),
-            focus,
-            HashMap::new(),
-            HashMap::new(),
-        );
+        self.push(Edit::new(label, project.clone(), focus), project);
         if let Some(entry) = self.undo_stack.back_mut() {
             entry.param_changes = param_changes;
         }
@@ -302,19 +336,12 @@ mod tests {
                 ClipKind::Midi(MidiClip::new(Vec::new())),
             )
             .unwrap();
-        history.push(
-            "Add Clip 1",
-            p0.clone(),
-            p1.clone(),
-            FocusTarget::Track { track_id: tid },
-            FocusTarget::Clip {
+        history.push(Edit::new("Add Clip 1", p0.clone(), FocusTarget::Track { track_id: tid })
+        .then_focus(FocusTarget::Clip {
                 track_id: tid,
                 clip_id: cid1,
                 start_beat: 0.0,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+            }), p1.clone());
         assert!(history.is_dirty());
 
         // Second edit on another track/clip
@@ -329,23 +356,20 @@ mod tests {
                 ClipKind::Midi(MidiClip::new(Vec::new())),
             )
             .unwrap();
-        history.push(
+        history.push(Edit::new(
             "Add Clip 2",
             p1.clone(),
-            p2.clone(),
             FocusTarget::Clip {
                 track_id: tid,
                 clip_id: cid1,
                 start_beat: 0.0,
             },
-            FocusTarget::Clip {
+        )
+        .then_focus(FocusTarget::Clip {
                 track_id: tid2,
                 clip_id: cid2,
                 start_beat: 8.0,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+            }), p2.clone());
 
         // Undo second edit -> returns focus to Clip 1
         let r1 = history.undo().unwrap();
@@ -407,8 +431,7 @@ mod tests {
 
         let mut history = UndoHistory::new();
         let focus = FocusTarget::Global;
-        let none = HashMap::new;
-        history.push("Edit", project.clone(), project, focus.clone(), focus, none(), none());
+        history.push(Edit::new("Edit", project.clone(), focus), project);
         assert_eq!(Arc::strong_count(&rendered), 1);
 
         let mut restored = history.undo().unwrap().project;

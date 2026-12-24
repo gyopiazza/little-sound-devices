@@ -10,9 +10,9 @@ use daw_control::tools::{
 };
 use daw_control::{ToolError, ToolResult, params};
 use daw_core::{
-    AudioClip, AutomationLane, AutomationPoint, AutomationTarget, Clip, ClipId, ClipKind, DeviceId,
-    FocusTarget, MIN_LENGTH_BEATS, MidiClip, MidiNote, MixerParam, PluginHost, PluginInstance, Project, TrackId,
-    TrackKind, db_to_clip_gain, sanitize_transpose_semitones,
+    AudioClip, AutomationLane, AutomationPoint, AutomationTarget, Clip, ClipId, ClipKind, DawHost,
+    DeviceId, FocusTarget, MIN_LENGTH_BEATS, MidiClip, MidiNote, MixerParam, PluginInstance,
+    Project, TrackId, TrackKind, db_to_clip_gain, sanitize_transpose_semitones,
 };
 use daw_engine::{is_audio_file, load_audio_file};
 use gpui_kit::{Context, Task};
@@ -269,7 +269,7 @@ fn set_clip(clip: &mut Clip, edit: &ClipEdit) -> Result<(), ToolError> {
     Ok(())
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     pub(super) fn clip_get(&self, args: &ClipGet) -> ToolResult {
         let id = ClipId(args.clip);
         let track = self

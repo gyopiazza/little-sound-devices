@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use daw_core::PluginHost;
+use daw_core::DawHost;
 use daw_engine::write_wav_f32;
 
 use super::DawApp;
@@ -36,7 +36,7 @@ pub(super) fn new_wav_path(dir: &Path, name: &str, index: usize) -> PathBuf {
     dir.join(format!("{name}_{stamp}_{index}.wav"))
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     /// Give every clip whose audio is only in memory a file next to `project_path`.
     ///
     /// Must succeed before the project file is written, or that audio would be lost.
@@ -76,7 +76,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use daw_core::{AudioBuffer, AudioClip, ClipId, ClipKind, Project, ProjectFile, TrackId, TrackKind};
+    use daw_core::{
+        AudioBuffer, AudioClip, ClipId, ClipKind, Project, ProjectFile, TrackId, TrackKind,
+    };
     use daw_engine::load_audio_file;
     use gpui_kit::{Entity, TestAppContext};
 

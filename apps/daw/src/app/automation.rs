@@ -1,12 +1,11 @@
 //! Arrangement automation: lane management, device/parameter choosers, and
 //! breakpoint editing (add / move / delete points, Alt-drag segment curves).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use daw_core::{
-    AutomationLane, AutomationTarget, AutomationValueKind, ClipId, DeviceId, FocusTarget,
-    MixerParam, PluginHost, PluginInstance as _, PluginParamInfo, Project, Track, TrackId,
+    AutomationLane, AutomationTarget, AutomationValueKind, ClipId, DawHost, DeviceId, Edit,
+    FocusTarget, MixerParam, PluginInstance as _, PluginParamInfo, Project, Track, TrackId,
     TrackKind,
 };
 use daw_ui::{automation_value_to_y, automation_y_to_value, hit_test_automation_point};
@@ -130,7 +129,7 @@ pub fn automation_fallback_value(track: &Track, lane: &AutomationLane) -> f32 {
     }
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     /// Fold / unfold a track's automation lanes (view state only, no undo entry).
     pub fn toggle_track_automation_expanded(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
         let Some(track) = self.project.track_mut(track_id) else {
@@ -348,14 +347,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             self.ensure_arrangement_track_visible(track_id, true);
             let focus = FocusTarget::Track { track_id };
-            self.record_undo(
-                "Add Automation Lane",
-                before,
-                focus.clone(),
-                focus,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Add Automation Lane", before, focus));
             self.notify_arrangement(cx);
         }
     }
@@ -370,14 +362,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         if self.project.remove_automation_lane(track_id, target) {
             self.sync_track_automation(track_id);
             let focus = FocusTarget::Track { track_id };
-            self.record_undo(
-                "Remove Automation Lane",
-                before,
-                focus.clone(),
-                focus,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Remove Automation Lane", before, focus));
             self.notify_arrangement(cx);
         }
     }
@@ -403,14 +388,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         lane.points.clear();
         self.sync_track_automation(track_id);
         let focus = FocusTarget::Track { track_id };
-        self.record_undo(
-            "Clear Automation",
-            before,
-            focus.clone(),
-            focus,
-            HashMap::new(),
-            HashMap::new(),
-        );
+        self.record_undo(Edit::new("Clear Automation", before, focus));
         self.notify_arrangement(cx);
     }
 
@@ -864,14 +842,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     ) {
         self.sync_track_automation(track_id);
         let focus = FocusTarget::Track { track_id };
-        self.record_undo(
-            label,
-            before,
-            focus.clone(),
-            focus,
-            HashMap::new(),
-            HashMap::new(),
-        );
+        self.record_undo(Edit::new(label, before, focus));
         self.status_message = None;
         self.notify_arrangement(cx);
         self.notify_transport(cx);

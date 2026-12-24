@@ -1,11 +1,11 @@
 //! Metronome options, and starting the transport with or without a count-in.
 
-use daw_core::{EngineCommand, MetronomeConfig, PluginHost};
+use daw_core::{DawHost, EngineCommand, MetronomeConfig};
 use gpui_kit::*;
 
 use super::DawApp;
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     /// Start the engine from its current position, after the count-in if there is one.
     pub(super) fn start_engine_playback(&mut self) {
         let bars = self

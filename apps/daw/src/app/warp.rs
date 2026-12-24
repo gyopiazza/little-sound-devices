@@ -1,12 +1,11 @@
 //! Audio clip warping, pitch/transpose, clip gain, and background render orchestration.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use daw_core::{
-    ClipId, ClipKind, FocusTarget, MAX_SEG_BPM, MIN_SEG_BPM, PluginHost, Project, TrackId, WarpMode, clip_gain_to_db, db_to_clip_gain,
-    sanitize_clip_gain, sanitize_transpose_semitones,
+    ClipId, ClipKind, DawHost, Edit, FocusTarget, MAX_SEG_BPM, MIN_SEG_BPM, Project, TrackId,
+    WarpMode, clip_gain_to_db, db_to_clip_gain, sanitize_clip_gain, sanitize_transpose_semitones,
 };
 use daw_engine::AudioRenderRequest;
 use daw_ui::snap_to_grid;
@@ -59,7 +58,7 @@ impl ClipParamDragKind {
     }
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     #[inline]
     pub fn engine_sample_rate(&self) -> u32 {
         self.engine
@@ -258,7 +257,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.selected_warp_marker = None;
 
         self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
-        self.record_undo(
+        self.record_undo(Edit::new(
             if new_enabled { "Enable Warp" } else { "Disable Warp" },
             before,
             FocusTarget::Clip {
@@ -266,14 +265,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 start_beat,
             },
-            FocusTarget::Clip {
-                track_id,
-                clip_id,
-                start_beat,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+        ));
         self.notify_arrangement(cx);
         self.notify_clip_detail(cx);
     }
@@ -329,7 +321,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         audio.warp.mode = mode;
 
         self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
-        self.record_undo(
+        self.record_undo(Edit::new(
             format!("Set Warp Mode: {}", mode.label()),
             before,
             FocusTarget::Clip {
@@ -337,14 +329,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 start_beat,
             },
-            FocusTarget::Clip {
-                track_id,
-                clip_id,
-                start_beat,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+        ));
         self.notify_clip_detail(cx);
         cx.notify();
     }
@@ -370,7 +355,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         audio.warp.scale_tempo(factor);
         self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
-        self.record_undo(
+        self.record_undo(Edit::new(
             if factor < 1.0 {
                 "Halve Segment BPM"
             } else {
@@ -382,14 +367,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 start_beat,
             },
-            FocusTarget::Clip {
-                track_id,
-                clip_id,
-                start_beat,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+        ));
         self.notify_arrangement(cx);
         self.notify_clip_detail(cx);
     }
@@ -414,7 +392,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         *preserve = preserve.next();
         self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
-        self.record_undo(
+        self.record_undo(Edit::new(
             "Change Beats Preserve",
             before,
             FocusTarget::Clip {
@@ -422,14 +400,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 start_beat,
             },
-            FocusTarget::Clip {
-                track_id,
-                clip_id,
-                start_beat,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+        ));
         self.notify_clip_detail(cx);
     }
 
@@ -453,7 +424,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         *loop_mode = loop_mode.next();
         self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
-        self.record_undo(
+        self.record_undo(Edit::new(
             "Change Beats Loop Mode",
             before,
             FocusTarget::Clip {
@@ -461,14 +432,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 start_beat,
             },
-            FocusTarget::Clip {
-                track_id,
-                clip_id,
-                start_beat,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+        ));
         self.notify_clip_detail(cx);
     }
 
@@ -529,7 +493,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
             self.notify_arrangement(cx);
         }
-        self.record_undo(
+        self.record_undo(Edit::new(
             "Add Warp Marker",
             before,
             FocusTarget::Clip {
@@ -537,14 +501,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 start_beat,
             },
-            FocusTarget::Clip {
-                track_id,
-                clip_id,
-                start_beat,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+        ));
         self.notify_clip_detail(cx);
     }
 
@@ -574,7 +531,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.selected_warp_marker = None;
         self.hovered_warp_marker = None;
         self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
-        self.record_undo(
+        self.record_undo(Edit::new(
             "Delete Warp Marker",
             before,
             FocusTarget::Clip {
@@ -582,14 +539,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 start_beat,
             },
-            FocusTarget::Clip {
-                track_id,
-                clip_id,
-                start_beat,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+        ));
         self.notify_arrangement(cx);
         self.notify_clip_detail(cx);
     }
@@ -1043,7 +993,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.sync_track_clips_only(track_id);
             self.notify_arrangement(cx);
         }
-        self.record_undo(
+        self.record_undo(Edit::new(
             kind.undo_label(),
             before,
             FocusTarget::Clip {
@@ -1051,14 +1001,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 clip_id,
                 start_beat,
             },
-            FocusTarget::Clip {
-                track_id,
-                clip_id,
-                start_beat,
-            },
-            HashMap::new(),
-            HashMap::new(),
-        );
+        ));
         self.notify_clip_detail(cx);
     }
 }

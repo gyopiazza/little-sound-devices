@@ -12,23 +12,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use daw_core::{
-    APP_ID, APP_NAME, AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
-    ClipKind, ClipTimeline, DEFAULT_SAMPLE_RATE, DawSettings, DeviceId, EngineCommand, FocusTarget, HistoryRestore, MIN_LENGTH_BEATS, MeterLevel, MeterSnapshot,
-    MidiClip, MidiEventKind, MidiNote, MonitorMode, PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION,
-    AutomationLane, AutomationTarget, PluginDescriptor, PluginFormat, PluginHost, PluginParamInfo, Project, ProjectFile, STANDARD_BUFFER_SIZES,
-    STANDARD_SAMPLE_RATES, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
-    app_config_dir, beats_to_samples, default_plugin_scan_config, format_bars_beats, format_mm_ss_mmm,
-    is_plugin_path, latency_ms, nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm,
-    samples_to_beats,
+    APP_ID, APP_NAME, AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest,
+    AutomationLane, AutomationTarget, Clip, ClipId, ClipKind, ClipTimeline, DEFAULT_SAMPLE_RATE,
+    DawHost, DawSettings, DeviceId, DeviceStates, Edit, EngineCommand, FocusTarget, HistoryRestore,
+    MIN_LENGTH_BEATS, MeterLevel, MeterSnapshot, MidiClip, MidiEventKind, MidiNote, MonitorMode,
+    PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION, PluginDescriptor, PluginFormat, PluginParamInfo,
+    Project, ProjectFile, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES, TrackId, TrackKind,
+    TrackRouting, TransportSnapshot, UndoHistory, app_config_dir, beats_to_samples,
+    default_plugin_scan_config, format_bars_beats, format_mm_ss_mmm, is_plugin_path, latency_ms,
+    nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm, samples_to_beats,
 };
 use daw_engine::{
-    AUDIO_EXTENSIONS, AudioEngine, AudioRenderService, MIDI_EXTENSIONS, is_audio_file, is_midi_file, load_audio_file, load_midi_file,
-    write_wav_f32,
+    AUDIO_EXTENSIONS, AudioEngine, AudioRenderService, MIDI_EXTENSIONS, is_audio_file, is_midi_file,
+    load_audio_file, load_midi_file, write_wav_f32,
 };
 use daw_host::{LiveOverlay, OverlayLayout, OverlayRect, PluginWindowMonitor};
 use daw_ui::{
-    SliderDrag,
-    GridSettings, PANEL_GUTTER, PanSession, PlayheadClock, ScrollResult, StudioPalette,
+    GridSettings, PANEL_GUTTER, PanSession, PlayheadClock, ScrollResult, SliderDrag, StudioPalette,
     TimelineViewport, WaveformTiles, edge_autoscroll_velocity, is_primary_mod, min_length,
     panel_divider_appearance, snap_to_grid, snap_to_grid_ceil,
 };
@@ -60,14 +60,14 @@ mod warp;
 pub use warp::{ClipParamDragKind, WarpModeMenuState};
 
 pub use automation::{
-    AutomationDevice, AutomationMenuKind, AutomationMenuState,
-    AutomationPick, LaneHover, automation_fallback_value, automation_lane_labels,
+    AutomationDevice, AutomationMenuKind, AutomationMenuState, AutomationPick, LaneHover,
+    automation_fallback_value, automation_lane_labels,
 };
 pub use browser::{BrowserItem, BrowserRow, BrowserState, BrowserView, EntryKind};
 use audio_files::WrittenAudio;
 use device_loads::DeviceLoads;
 pub use device_loads::DeviceStatus;
-use plugins::{DeviceStates, PluginEdits};
+use plugins::PluginEdits;
 use profile::ProfileState;
 
 use crate::ui::{
@@ -97,11 +97,11 @@ const PIANO_CONTENT_H: f32 = (MAX_PITCH as usize - MIN_PITCH as usize + 1) as f3
 
 /// Outer shell view mounting `DawApp` as a cached view so GPUI's `splice_cached`
 /// path splices consecutive single-panel updates without alternating full `DawApp::render` passes.
-pub struct DawShell<H: PluginHost + Send + Sync + 'static> {
+pub struct DawShell<H: DawHost> {
     pub app: Entity<DawApp<H>>,
 }
 
-impl<H: PluginHost + Send + Sync + 'static> Render for DawShell<H> {
+impl<H: DawHost> Render for DawShell<H> {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         self.app
             .clone()
@@ -110,11 +110,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawShell<H> {
 }
 
 /// Cached sub-view wrapper for the top Transport bar so spliced updates skip sibling panels.
-pub struct TransportPanelView<H: PluginHost + Send + Sync + 'static> {
+pub struct TransportPanelView<H: DawHost> {
     daw: WeakEntity<DawApp<H>>,
 }
 
-impl<H: PluginHost + Send + Sync + 'static> Render for TransportPanelView<H> {
+impl<H: DawHost> Render for TransportPanelView<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.daw.upgrade() else {
             return div().w_full().h(px(38.0)).into_any_element();
@@ -134,11 +134,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for TransportPanelView<H> {
 }
 
 /// Cached sub-view wrapper for the Arrangement panel.
-pub struct ArrangementPanelView<H: PluginHost + Send + Sync + 'static> {
+pub struct ArrangementPanelView<H: DawHost> {
     daw: WeakEntity<DawApp<H>>,
 }
 
-impl<H: PluginHost + Send + Sync + 'static> Render for ArrangementPanelView<H> {
+impl<H: DawHost> Render for ArrangementPanelView<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.daw.upgrade() else {
             return div().size_full().into_any_element();
@@ -181,11 +181,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for ArrangementPanelView<H> {
 }
 
 /// Cached sub-view wrapper for the Clip Detail / Piano Roll panel.
-pub struct ClipDetailPanelView<H: PluginHost + Send + Sync + 'static> {
+pub struct ClipDetailPanelView<H: DawHost> {
     daw: WeakEntity<DawApp<H>>,
 }
 
-impl<H: PluginHost + Send + Sync + 'static> Render for ClipDetailPanelView<H> {
+impl<H: DawHost> Render for ClipDetailPanelView<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.daw.upgrade() else {
             return div().size_full().into_any_element();
@@ -214,11 +214,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for ClipDetailPanelView<H> {
 }
 
 /// Cached sub-view wrapper for the Mixer panel.
-pub struct MixerPanelView<H: PluginHost + Send + Sync + 'static> {
+pub struct MixerPanelView<H: DawHost> {
     daw: WeakEntity<DawApp<H>>,
 }
 
-impl<H: PluginHost + Send + Sync + 'static> Render for MixerPanelView<H> {
+impl<H: DawHost> Render for MixerPanelView<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.daw.upgrade() else {
             return div().size_full().into_any_element();
@@ -237,11 +237,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for MixerPanelView<H> {
 }
 
 /// Cached sub-view wrapper for the Devices chain panel.
-pub struct DevicesPanelView<H: PluginHost + Send + Sync + 'static> {
+pub struct DevicesPanelView<H: DawHost> {
     daw: WeakEntity<DawApp<H>>,
 }
 
-impl<H: PluginHost + Send + Sync + 'static> Render for DevicesPanelView<H> {
+impl<H: DawHost> Render for DevicesPanelView<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.daw.upgrade() else {
             return div().size_full().into_any_element();
@@ -260,11 +260,11 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DevicesPanelView<H> {
 }
 
 /// Cached sub-view wrapper for the Browser panel.
-pub struct BrowserPanelView<H: PluginHost + Send + Sync + 'static> {
+pub struct BrowserPanelView<H: DawHost> {
     daw: WeakEntity<DawApp<H>>,
 }
 
-impl<H: PluginHost + Send + Sync + 'static> Render for BrowserPanelView<H> {
+impl<H: DawHost> Render for BrowserPanelView<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.daw.upgrade() else {
             return div().size_full().into_any_element();
@@ -987,12 +987,12 @@ pub enum DragState {
     },
 }
 
-pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
+pub struct DawApp<H: DawHost> {
     pub focus_handle: FocusHandle,
     pub project: Project,
     pub project_path: Option<PathBuf>,
     pub history: UndoHistory,
-    pending_drag_undo: Option<(String, Project, FocusTarget)>,
+    pending_drag_undo: Option<Edit>,
     pub settings: DawSettings,
     pub audio_devices: Vec<AudioDeviceInfo>,
     pub audio_input_devices: Vec<AudioDeviceInfo>,
@@ -1120,7 +1120,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub profile: Option<Box<ProfileState>>,
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     pub fn new(host: Arc<H>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_inner(host, window, true, cx)
     }
@@ -1519,52 +1519,22 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     // Global Undo / Redo & Automatic View Switching / Scrolling
     // -------------------------------------------------------------------------
 
-    pub fn begin_drag_undo(&mut self, label: impl Into<String>, focus_before: FocusTarget) {
-        self.pending_drag_undo = Some((label.into(), self.project.clone(), focus_before));
+    pub fn begin_drag_undo(&mut self, label: impl Into<String>, focus: FocusTarget) {
+        self.pending_drag_undo = Some(Edit::new(label, self.project.clone(), focus));
     }
 
-    fn record_undo(
-        &mut self,
-        label: impl Into<String>,
-        before: Project,
-        focus_before: FocusTarget,
-        focus_after: FocusTarget,
-        dev_before: HashMap<DeviceId, Vec<u8>>,
-        dev_after: HashMap<DeviceId, Vec<u8>>,
-    ) {
-        if follow::edits_timeline(&before, &self.project, &focus_before, &focus_after) {
+    /// Make the edit that led to the present project undoable.
+    fn record_undo(&mut self, edit: Edit) {
+        if follow::edits_timeline(&edit.before, &self.project, &edit.focus_before, &edit.focus_after) {
             self.pause_follow();
         }
-        self.record_background_undo(
-            label,
-            before,
-            focus_before,
-            focus_after,
-            dev_before,
-            dev_after,
-        );
+        self.record_background_undo(edit);
     }
 
     /// [`Self::record_undo`] for changes the user does not make by hand (recorded takes, agent
     /// edits), which leave the views following the playhead.
-    fn record_background_undo(
-        &mut self,
-        label: impl Into<String>,
-        before: Project,
-        focus_before: FocusTarget,
-        focus_after: FocusTarget,
-        dev_before: HashMap<DeviceId, Vec<u8>>,
-        dev_after: HashMap<DeviceId, Vec<u8>>,
-    ) {
-        self.history.push(
-            label,
-            before,
-            self.project.clone(),
-            focus_before,
-            focus_after,
-            dev_before,
-            dev_after,
-        );
+    fn record_background_undo(&mut self, edit: Edit) {
+        self.history.push(edit, self.project.clone());
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
@@ -2817,23 +2787,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     clip_id: cid,
                     start_beat,
                 };
-                self.record_background_undo(
+                self.record_background_undo(Edit::new(
                     "Record",
                     session.before_project,
                     FocusTarget::Track { track_id: tid },
-                    focus_after,
-                    HashMap::new(),
-                    HashMap::new(),
-                );
+                )
+                .then_focus(focus_after));
             } else {
-                self.record_background_undo(
-                    "Record",
-                    session.before_project,
-                    FocusTarget::Global,
-                    FocusTarget::Global,
-                    HashMap::new(),
-                    HashMap::new(),
-                );
+                self.record_background_undo(Edit::new("Record", session.before_project, FocusTarget::Global));
             }
             if let Some(ref mut eng) = self.engine {
                 eng.sync_project(&self.project);
@@ -3053,14 +3014,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.project.loop_enabled = false;
         }
         if region_changed {
-            self.record_undo(
-                "Set Loop Region",
-                before,
-                FocusTarget::Global,
-                FocusTarget::Global,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Set Loop Region", before, FocusTarget::Global));
         }
         self.sync_loop_to_engine();
         self.notify_transport(cx);
@@ -3106,14 +3060,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let len = self.project.loop_length_beats.max(MIN_LENGTH_BEATS);
         let before = self.project.clone();
         if self.project.set_loop_region(target_start, len) {
-            self.record_undo(
-                "Move Loop Region",
-                before,
-                FocusTarget::Global,
-                FocusTarget::Global,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Move Loop Region", before, FocusTarget::Global));
             self.sync_loop_to_engine();
             self.notify_arrangement(cx);
         }
@@ -3129,14 +3076,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let target_start = (self.project.loop_start_beat + (direction as f64) * len).max(0.0);
         let before = self.project.clone();
         if self.project.set_loop_region(target_start, len) {
-            self.record_undo(
-                "Move Loop Region",
-                before,
-                FocusTarget::Global,
-                FocusTarget::Global,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Move Loop Region", before, FocusTarget::Global));
             self.sync_loop_to_engine();
             self.notify_arrangement(cx);
         }
@@ -3155,14 +3095,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let next_len = (target_end - self.project.loop_start_beat).max(min_len);
         let before = self.project.clone();
         if self.project.set_loop_region(self.project.loop_start_beat, next_len) {
-            self.record_undo(
-                "Resize Loop Region",
-                before,
-                FocusTarget::Global,
-                FocusTarget::Global,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Resize Loop Region", before, FocusTarget::Global));
             self.sync_loop_to_engine();
             self.notify_arrangement(cx);
         }
@@ -3178,14 +3111,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         let before = self.project.clone();
         if self.project.set_loop_region(self.project.loop_start_beat, next_len) {
-            self.record_undo(
-                "Resize Loop Region",
-                before,
-                FocusTarget::Global,
-                FocusTarget::Global,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Resize Loop Region", before, FocusTarget::Global));
             self.sync_loop_to_engine();
             self.notify_arrangement(cx);
         }
@@ -3678,9 +3604,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .map(|&(tid, cid, _)| (tid, cid))
                     .collect()
             };
-            if let Some((label, before, focus)) = self.pending_drag_undo.take() {
-                self.carry_clip_automation(&before, &keys);
-                self.pending_drag_undo = Some((label, before, focus));
+            if let Some(edit) = self.pending_drag_undo.take() {
+                self.carry_clip_automation(&edit.before, &keys);
+                self.pending_drag_undo = Some(edit);
             }
             self.sync_time_selection_to_selected_clips_silent();
         }
@@ -4003,14 +3929,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         };
         self.schedule_all_audio_clip_renders_with_debounce(true, debounce);
         if let Some(before) = before {
-            self.record_undo(
-                "Change BPM",
-                before,
-                FocusTarget::Global,
-                FocusTarget::Global,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Change BPM", before, FocusTarget::Global));
         }
         self.notify_transport(cx);
         self.notify_arrangement(cx);
@@ -4735,7 +4654,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 MidiLaneKind::Velocity => "Randomize MIDI Velocities",
                 MidiLaneKind::Probability => "Randomize MIDI Probabilities",
             };
-            self.record_undo(
+            self.record_undo(Edit::new(
                 label,
                 before,
                 FocusTarget::Clip {
@@ -4743,14 +4662,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     clip_id,
                     start_beat: 0.0,
                 },
-                FocusTarget::Clip {
-                    track_id,
-                    clip_id,
-                    start_beat: 0.0,
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+            ));
             self.sync_track_clips_only(track_id);
             self.notify_clip_detail(cx);
         }
@@ -4781,7 +4693,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 MidiLaneKind::Velocity => "Reset MIDI Velocity",
                 MidiLaneKind::Probability => "Reset MIDI Probability",
             };
-            self.record_undo(
+            self.record_undo(Edit::new(
                 label,
                 before,
                 FocusTarget::Clip {
@@ -4789,14 +4701,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     clip_id,
                     start_beat: 0.0,
                 },
-                FocusTarget::Clip {
-                    track_id,
-                    clip_id,
-                    start_beat: 0.0,
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+            ));
             self.sync_track_clips_only(track_id);
             self.notify_clip_detail(cx);
         }
@@ -5071,7 +4976,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             if let Some((pt, pc, pb)) = primary {
                 self.project.selected_clip = Some((pt, pc));
                 self.project.selected_track = pt;
-                self.record_undo(
+                self.record_undo(Edit::new(
                     if self.selected_clips.len() > 1 {
                         "Split Clips"
                     } else {
@@ -5081,14 +4986,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     FocusTarget::Track {
                         track_id: sel.track_id,
                     },
-                    FocusTarget::Clip {
+                )
+                .then_focus(FocusTarget::Clip {
                         track_id: pt,
                         clip_id: pc,
                         start_beat: pb,
-                    },
-                    HashMap::new(),
-                    HashMap::new(),
-                );
+                    }));
             }
             self.selected_note_indices.clear();
             for tid in split_tracks {
@@ -5113,7 +5016,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.selected_clips.clear();
             self.selected_clips.insert((track_id, r));
             self.selected_note_indices.clear();
-            self.record_undo(
+            self.record_undo(Edit::new(
                 "Split Clip",
                 before,
                 FocusTarget::Clip {
@@ -5121,14 +5024,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     clip_id,
                     start_beat: split_beat,
                 },
-                FocusTarget::Clip {
+            )
+            .then_focus(FocusTarget::Clip {
                     track_id,
                     clip_id: r,
                     start_beat: split_beat,
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+                }));
             self.sync_track_clips_only(track_id);
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
@@ -5176,18 +5077,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.project.selected_clip = Some((track_id, new_cid));
             self.time_selection = None;
             self.selected_note_indices.clear();
-            self.record_undo(
-                "Join Clips",
-                before,
-                FocusTarget::Track { track_id },
-                FocusTarget::Clip {
+            self.record_undo(Edit::new("Join Clips", before, FocusTarget::Track { track_id })
+            .then_focus(FocusTarget::Clip {
                     track_id,
                     clip_id: new_cid,
                     start_beat,
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+                }));
             self.sync_engine();
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
@@ -5447,7 +5342,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                                 }
                             })
                             .unwrap_or(60);
-                        self.record_undo(
+                        self.record_undo(Edit::new(
                             "Paste MIDI Notes",
                             before,
                             FocusTarget::Clip {
@@ -5455,16 +5350,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                                 clip_id,
                                 start_beat: clip_start,
                             },
-                            FocusTarget::MidiNote {
+                        )
+                        .then_focus(FocusTarget::MidiNote {
                                 track_id,
                                 clip_id,
                                 pitch: first_pitch,
                                 start_beat: target_beat,
                                 note_indices: added_indices,
-                            },
-                            HashMap::new(),
-                            HashMap::new(),
-                        );
+                            }));
                         self.sync_engine();
                     }
                     cx.notify();
@@ -5578,20 +5471,18 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     self.time_selection = Some(TimeSelection::point(target_track, next_beat));
                     self.insert_marker_beat = next_beat;
                     self.selected_note_indices.clear();
-                    self.record_undo(
+                    self.record_undo(Edit::new(
                         "Paste Clip",
                         before,
                         FocusTarget::Track {
                             track_id: target_track,
                         },
-                        FocusTarget::Clip {
+                    )
+                    .then_focus(FocusTarget::Clip {
                             track_id: first_tid,
                             clip_id: first_cid,
                             start_beat: first_start,
-                        },
-                        HashMap::new(),
-                        HashMap::new(),
-                    );
+                        }));
                     self.status_message = None;
                     self.sync_engine();
                     cx.notify();
@@ -5602,14 +5493,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     let next_beat = target_beat + length_beats;
                     self.time_selection = Some(TimeSelection::point(target_track, next_beat));
                     self.insert_marker_beat = next_beat;
-                    self.record_undo(
-                        "Paste Automation",
-                        before,
-                        focus.clone(),
-                        focus,
-                        HashMap::new(),
-                        HashMap::new(),
-                    );
+                    self.record_undo(Edit::new("Paste Automation", before, focus));
                     self.status_message = None;
                     self.sync_engine();
                     cx.notify();
@@ -5733,16 +5617,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .unwrap_or(FocusTarget::Track {
                     track_id: sel.track_id,
                 });
-            self.record_undo(
+            self.record_undo(Edit::new(
                 "Duplicate Selection",
                 before,
                 FocusTarget::Track {
                     track_id: sel.track_id,
                 },
-                focus_after,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            )
+            .then_focus(focus_after));
             self.sync_engine();
         }
         self.notify_arrangement(cx);
@@ -5792,7 +5674,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
 
         if !added_indices.is_empty() {
-            self.record_undo(
+            self.record_undo(Edit::new(
                 "Duplicate MIDI Notes",
                 before,
                 FocusTarget::Clip {
@@ -5800,16 +5682,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     clip_id,
                     start_beat: timeline.start_beat,
                 },
-                FocusTarget::MidiNote {
+            )
+            .then_focus(FocusTarget::MidiNote {
                     track_id,
                     clip_id,
                     pitch: first_pitch,
                     start_beat: first_start,
                     note_indices: added_indices,
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+                }));
             self.sync_track_clips_only(track_id);
         }
         self.notify_clip_detail(cx);
@@ -5902,16 +5782,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.scroll_arrangement_to_track(new_track_id);
         self.scroll_mixer_to_track(new_track_id);
 
-        self.record_undo(
-            "Duplicate Track",
-            before,
-            FocusTarget::Track { track_id },
-            FocusTarget::Track {
+        self.record_undo(Edit::new("Duplicate Track", before, FocusTarget::Track { track_id })
+        .then_focus(FocusTarget::Track {
                 track_id: new_track_id,
-            },
-            HashMap::new(),
-            new_device_states,
-        );
+            })
+        .device_states(DeviceStates::new(), new_device_states));
         cx.notify();
     }
 
@@ -6000,18 +5875,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } else {
                 "Duplicate Clips"
             };
-            self.record_undo(
-                label,
-                before,
-                focus_before,
-                FocusTarget::Clip {
+            self.record_undo(Edit::new(label, before, focus_before)
+            .then_focus(FocusTarget::Clip {
                     track_id: first_tid,
                     clip_id: first_cid,
                     start_beat: first_start,
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+                }));
             self.status_message = None;
             self.sync_tracks_clips_only(created.iter().map(|&(tid, _, _)| tid));
             self.notify_arrangement(cx);
@@ -6074,7 +5943,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } else {
                 "Move Clips"
             };
-            self.record_undo(
+            self.record_undo(Edit::new(
                 label,
                 before,
                 FocusTarget::Clip {
@@ -6082,14 +5951,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     clip_id: first_cid,
                     start_beat: first_orig,
                 },
-                FocusTarget::Clip {
+            )
+            .then_focus(FocusTarget::Clip {
                     track_id: first_tid,
                     clip_id: first_cid,
                     start_beat: (first_orig + applied_shift).max(0.0),
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+                }));
             self.sync_tracks_clips_only(origs.iter().map(|&(tid, _, _)| tid));
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
@@ -6194,7 +6061,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let new_first_pitch = (first_orig.pitch as i32 + applied_pitch)
                 .clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
             let new_first_start = (first_orig.start_beat + applied_beats).max(0.0);
-            self.record_undo(
+            self.record_undo(Edit::new(
                 label,
                 before,
                 FocusTarget::MidiNote {
@@ -6204,16 +6071,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     start_beat: first_orig.start_beat,
                     note_indices: affected_indices.clone(),
                 },
-                FocusTarget::MidiNote {
+            )
+            .then_focus(FocusTarget::MidiNote {
                     track_id,
                     clip_id,
                     pitch: new_first_pitch,
                     start_beat: new_first_start,
                     note_indices: affected_indices,
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+                }));
             self.sync_track_clips_only(track_id);
             self.notify_clip_detail(cx);
             self.notify_arrangement(cx);
@@ -6256,18 +6121,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 self.selected_clips
                     .retain(|&(tid, cid)| self.project.clip(tid, cid).is_some());
                 self.selected_note_indices.clear();
-                self.record_undo(
+                self.record_undo(Edit::new(
                     "Delete Selection",
                     before,
                     FocusTarget::Track {
                         track_id: sel.track_id,
                     },
-                    FocusTarget::Track {
-                        track_id: sel.track_id,
-                    },
-                    HashMap::new(),
-                    HashMap::new(),
-                );
+                ));
                 self.sync_engine();
                 cx.notify();
                 return;
@@ -6314,18 +6174,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } else {
                 "Delete Clips"
             };
-            self.record_undo(
+            self.record_undo(Edit::new(
                 label,
                 before,
                 FocusTarget::Track {
                     track_id: first_track,
                 },
-                FocusTarget::Track {
-                    track_id: first_track,
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+            ));
             self.sync_engine();
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
@@ -6500,14 +6355,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 start_beat: note.start_beat,
                 note_indices: vec![idx],
             };
-            self.record_undo(
-                "Add MIDI Note",
-                before,
-                focus_before,
-                focus_after,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Add MIDI Note", before, focus_before)
+            .then_focus(focus_after));
             self.sync_track_clips_only(track_id);
             self.notify_clip_detail(cx);
             self.notify_arrangement(cx);
@@ -6591,14 +6440,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } else {
                 "Delete MIDI Notes"
             };
-            self.record_undo(
-                label,
-                before,
-                focus_before,
-                focus_after,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new(label, before, focus_before)
+            .then_focus(focus_after));
             self.sync_track_clips_only(track_id);
             self.notify_clip_detail(cx);
             self.notify_arrangement(cx);
@@ -6847,14 +6690,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let before = self.project.clone();
         if self.project.rename_track(track_id, new_name) {
             let focus = FocusTarget::Track { track_id };
-            self.record_undo(
-                "Rename Track",
-                before,
-                focus.clone(),
-                focus,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Rename Track", before, focus));
             cx.notify();
         }
     }
@@ -6864,16 +6700,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let prev_track = self.project.selected_track;
         let new_id = self.project.add_track(kind, None);
         self.focus_new_track(new_id);
-        self.record_undo(
+        self.record_undo(Edit::new(
             "Add Track",
             before,
             FocusTarget::Track {
                 track_id: prev_track,
             },
-            FocusTarget::Track { track_id: new_id },
-            HashMap::new(),
-            HashMap::new(),
-        );
+        )
+        .then_focus(FocusTarget::Track { track_id: new_id }));
         self.sync_engine();
         self.notify_all(cx);
     }
@@ -6941,16 +6775,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.automation_picks.remove(&track_id);
             let next_track = self.project.selected_track;
             self.track_selection_active = next_track != Project::MASTER_ID;
-            self.record_undo(
-                "Delete Track",
-                before,
-                FocusTarget::Track { track_id },
-                FocusTarget::Track {
+            self.record_undo(Edit::new("Delete Track", before, FocusTarget::Track { track_id })
+            .then_focus(FocusTarget::Track {
                     track_id: next_track,
-                },
-                dev_before,
-                HashMap::new(),
-            );
+                })
+            .device_states(dev_before, DeviceStates::new()));
             self.sync_engine();
             self.notify_all(cx);
         }
@@ -6973,14 +6802,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let focus = FocusTarget::Track {
                 track_id: dragged_id,
             };
-            self.record_undo(
-                "Reorder Track",
-                before,
-                focus.clone(),
-                focus,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Reorder Track", before, focus));
             self.sync_engine();
             self.notify_all(cx);
         }
@@ -7014,14 +6836,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let before = self.project.clone();
         self.set_track_volume(track_id, 1.0, cx);
         let focus = FocusTarget::Track { track_id };
-        self.record_undo(
-            "Reset Volume",
-            before,
-            focus.clone(),
-            focus,
-            HashMap::new(),
-            HashMap::new(),
-        );
+        self.record_undo(Edit::new("Reset Volume", before, focus));
     }
 
     pub fn set_track_pan(&mut self, track_id: TrackId, pan: f32, cx: &mut Context<Self>) {
@@ -7052,14 +6867,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let before = self.project.clone();
         self.set_track_pan(track_id, 0.0, cx);
         let focus = FocusTarget::Track { track_id };
-        self.record_undo(
-            "Reset Pan",
-            before,
-            focus.clone(),
-            focus,
-            HashMap::new(),
-            HashMap::new(),
-        );
+        self.record_undo(Edit::new("Reset Pan", before, focus));
     }
 
     pub fn toggle_mute(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
@@ -7071,14 +6879,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 eng.send(EngineCommand::SetMute { track_id, muted });
             }
             let focus = FocusTarget::Track { track_id };
-            self.record_undo(
-                "Toggle Mute",
-                before,
-                focus.clone(),
-                focus,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Toggle Mute", before, focus));
             self.notify_mixer(cx);
             self.notify_arrangement(cx);
         }
@@ -7099,14 +6900,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
         let focus = FocusTarget::Track { track_id };
-        self.record_undo(
-            "Toggle Solo",
-            before,
-            focus.clone(),
-            focus,
-            HashMap::new(),
-            HashMap::new(),
-        );
+        self.record_undo(Edit::new("Toggle Solo", before, focus));
         self.notify_mixer(cx);
         self.notify_arrangement(cx);
     }
@@ -7188,14 +6982,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.meters = MeterSnapshot::default();
         }
         let focus = FocusTarget::Track { track_id };
-        self.record_undo(
-            "Toggle Record Arm",
-            before,
-            focus.clone(),
-            focus,
-            HashMap::new(),
-            HashMap::new(),
-        );
+        self.record_undo(Edit::new("Toggle Record Arm", before, focus));
         self.sync_overlay_monitoring();
         self.notify_mixer(cx);
         self.notify_arrangement(cx);
@@ -7221,14 +7008,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
             }
             let focus = FocusTarget::Track { track_id };
-            self.record_undo(
-                "Change Monitor Mode",
-                before,
-                focus.clone(),
-                focus,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new("Change Monitor Mode", before, focus));
             self.sync_overlay_monitoring();
             self.notify_mixer(cx);
             self.notify_arrangement(cx);
@@ -7275,14 +7055,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 )));
             }
             let focus = FocusTarget::Track { track_id };
-            self.record_undo(
-                label,
-                before,
-                focus.clone(),
-                focus,
-                HashMap::new(),
-                HashMap::new(),
-            );
+            self.record_undo(Edit::new(label, before, focus));
         }
         self.sync_overlay_monitoring();
         if was_menu_open {
@@ -7382,14 +7155,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let before = self.project.clone();
         self.set_send(track_id, return_id, 0.0, cx);
         let focus = FocusTarget::Track { track_id };
-        self.record_undo(
-            "Reset Send",
-            before,
-            focus.clone(),
-            focus,
-            HashMap::new(),
-            HashMap::new(),
-        );
+        self.record_undo(Edit::new("Reset Send", before, focus));
     }
 
     /// Open native file dialog and decode an audio file on a background thread.
@@ -7434,18 +7200,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         ) {
                             app.schedule_audio_clip_render(track_id, cid, Duration::ZERO);
                             app.sync_detail_zoom_limits();
-                            app.record_undo(
+                            app.record_undo(Edit::new(
                                 "Add Audio Clip",
                                 before,
                                 FocusTarget::Track { track_id },
-                                FocusTarget::Clip {
+                            )
+                            .then_focus(FocusTarget::Clip {
                                     track_id,
                                     clip_id: cid,
                                     start_beat,
-                                },
-                                HashMap::new(),
-                                HashMap::new(),
-                            );
+                                }));
                         }
                         app.status_message = None;
                         app.sync_engine();
@@ -7474,18 +7238,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.selected_clips = BTreeSet::from([(track_id, cid)]);
             self.selected_note_indices.clear();
             self.center_piano_roll_on_clip(track_id, cid);
-            self.record_undo(
-                "Add MIDI Clip",
-                before,
-                FocusTarget::Track { track_id },
-                FocusTarget::Clip {
+            self.record_undo(Edit::new("Add MIDI Clip", before, FocusTarget::Track { track_id })
+            .then_focus(FocusTarget::Clip {
                     track_id,
                     clip_id: cid,
                     start_beat,
-                },
-                HashMap::new(),
-                HashMap::new(),
-            );
+                }));
         }
         self.sync_engine();
         self.notify_all(cx);
@@ -7500,7 +7258,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         let before = self.project.clone();
         if self.project.remove_clip(track_id, clip_id) {
             self.selected_note_indices.clear();
-            self.record_undo(
+            self.record_undo(Edit::new(
                 "Delete Clip",
                 before,
                 FocusTarget::Clip {
@@ -7508,10 +7266,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     clip_id,
                     start_beat,
                 },
-                FocusTarget::Track { track_id },
-                HashMap::new(),
-                HashMap::new(),
-            );
+            )
+            .then_focus(FocusTarget::Track { track_id }));
             self.sync_track_clips_only(track_id);
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
@@ -7552,18 +7308,16 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                             ClipKind::Midi(loaded.clip),
                         ) {
                             app.center_piano_roll_on_clip(track_id, cid);
-                            app.record_undo(
+                            app.record_undo(Edit::new(
                                 "Import MIDI Clip",
                                 before,
                                 FocusTarget::Track { track_id },
-                                FocusTarget::Clip {
+                            )
+                            .then_focus(FocusTarget::Clip {
                                     track_id,
                                     clip_id: cid,
                                     start_beat,
-                                },
-                                HashMap::new(),
-                                HashMap::new(),
-                            );
+                                }));
                         }
                         app.selected_note_indices.clear();
                         app.status_message = None;
@@ -7743,16 +7497,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                         },
                         None => FocusTarget::Track { track_id },
                     };
-                    app.record_undo(
+                    app.record_undo(Edit::new(
                         "Import Clip",
                         before,
                         FocusTarget::Track {
                             track_id: target.unwrap_or(selected_before),
                         },
-                        focus_after,
-                        HashMap::new(),
-                        HashMap::new(),
-                    );
+                    )
+                    .then_focus(focus_after));
                     app.sync_engine();
                 } else if let Some(err) = last_err {
                     app.status_message = Some(format!("Import failed: {err}"));
@@ -7902,14 +7654,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     track_id,
                     device_id,
                 };
-                self.record_undo(
-                    "Toggle Device Bypass",
-                    before,
-                    focus.clone(),
-                    focus,
-                    HashMap::new(),
-                    HashMap::new(),
-                );
+                self.record_undo(Edit::new("Toggle Device Bypass", before, focus));
                 cx.notify();
             }
         }
@@ -9319,7 +9064,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             {
                 if self.delete_automation_point(track_id, target, point_idx) {
                     self.automation_point_just_deleted = true;
-                    if let Some((label, _, _)) = pending_undo.as_mut() {
+                    if let Some(Edit { label, .. }) = pending_undo.as_mut() {
                         *label = "Delete Automation Point".to_string();
                     }
                 }
@@ -9409,17 +9154,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
             }
 
-            if let Some((label, before, focus_before)) = pending_undo {
-                let (changed, focus_after) = self.evaluate_drag_change(drag, &before);
+            if let Some(edit) = pending_undo {
+                let (changed, focus_after) = self.evaluate_drag_change(drag, &edit.before);
                 if changed {
-                    self.record_undo(
-                        label,
-                        before,
-                        focus_before,
-                        focus_after,
-                        HashMap::new(),
-                        HashMap::new(),
-                    );
+                    self.record_undo(edit.then_focus(focus_after));
                 }
             }
             let move_tracks: Vec<TrackId> = self.drag_orig_clips.iter().map(|&(tid, _, _)| tid).collect();
@@ -9877,13 +9615,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 }
 
-impl<H: PluginHost + Send + Sync + 'static> Focusable for DawApp<H> {
+impl<H: DawHost> Focusable for DawApp<H> {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     /// The arrangement, with the browser on its left while shown.
     fn render_arrangement_area(&self, cx: &mut Context<Self>) -> AnyElement {
         let arrangement = self
@@ -9923,7 +9661,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 }
 
-impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
+impl<H: DawHost> Render for DawApp<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.profile_begin_render(true, window, cx);
         self.sync_window_title(window);
@@ -10303,9 +10041,7 @@ pub(crate) mod tests {
     use super::test_support::TestPluginHost;
     use super::{ActivePanel, DawApp, DawShell, TimeSelection};
     use crate::actions::{DeleteSelection, setup_menus_and_keybindings};
-    use daw_core::{
-        ClipKind, MidiClip, Project, SharedNotes, TrackKind,
-    };
+    use daw_core::{ClipKind, MidiClip, Project, SharedNotes, TrackKind};
     use gpui_kit::{
         AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions,
         component::{Theme, ThemeMode},

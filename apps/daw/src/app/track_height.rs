@@ -1,16 +1,14 @@
 //! Arrangement track row sizing: `Alt`+scroll and header-border drag resizing,
 //! optimize-to-fit (`H`), and collapse / uncollapse all tracks (`Alt`+`U`).
 
-use daw_core::{PluginHost, TrackId};
+use daw_core::{DawHost, TrackId};
 use gpui_kit::*;
 
-use crate::ui::arrangement::{
-    apply_track_row_height, optimized_track_row_height, track_main_height,
-};
+use crate::ui::arrangement::{apply_track_row_height, optimized_track_row_height, track_main_height};
 
 use super::{DawApp, DragState};
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     fn user_track_index(&self, track_id: TrackId) -> Option<usize> {
         self.project.tracks.iter().position(|t| t.id == track_id)
     }

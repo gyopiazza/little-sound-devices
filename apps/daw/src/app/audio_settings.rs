@@ -2,13 +2,13 @@
 
 use std::time::Instant;
 
-use daw_core::{EngineCommand, PluginHost};
+use daw_core::{DawHost, EngineCommand};
 use daw_engine::AudioEngine;
 use gpui_kit::Context;
 
 use super::DawApp;
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     pub fn set_audio_device(&mut self, device_name: Option<String>, cx: &mut Context<Self>) {
         self.settings.audio.output_device_name = device_name;
         self.apply_audio_settings(cx);

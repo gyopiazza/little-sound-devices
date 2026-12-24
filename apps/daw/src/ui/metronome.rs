@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use daw_core::{CountIn, MetronomeConfig, PluginHost};
+use daw_core::{CountIn, DawHost, MetronomeConfig};
 use daw_host::OverlayRect;
 use daw_ui::{HorizontalSlider, TogglePill, format_db};
 use gpui_kit::{
@@ -21,7 +21,7 @@ use crate::ui::widgets::PALETTE;
 type Measured = Rc<Cell<Bounds<Pixels>>>;
 
 /// On/off button that continues into the menu button on its right.
-pub fn render_metronome_button<H: PluginHost + Send + Sync + 'static>(
+pub fn render_metronome_button<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -83,7 +83,7 @@ pub fn render_metronome_button<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-fn metronome_menu<H: PluginHost + Send + Sync + 'static>(
+fn metronome_menu<H: DawHost>(
     menu: PopupMenu,
     app: WeakEntity<DawApp<H>>,
     trigger: Measured,
@@ -133,7 +133,7 @@ fn metronome_menu<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-fn volume_slider<H: PluginHost + Send + Sync + 'static>(
+fn volume_slider<H: DawHost>(
     app: &Entity<DawApp<H>>,
     cx: &App,
 ) -> impl IntoElement + use<H> {
@@ -158,7 +158,7 @@ fn volume_slider<H: PluginHost + Send + Sync + 'static>(
 /// Keep the playhead, counters and meters, which are drawn above GPUI, out of the open menu.
 ///
 /// Belongs in the last row: the menu spans from below its trigger to the padding around it.
-fn cut_out_of_overlay<H: PluginHost + Send + Sync + 'static>(
+fn cut_out_of_overlay<H: DawHost>(
     app: &WeakEntity<DawApp<H>>,
     trigger: &Measured,
 ) -> impl IntoElement + use<H> {

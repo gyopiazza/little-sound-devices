@@ -3,16 +3,16 @@
 
 use std::rc::Rc;
 
-use daw_core::{PluginHost, format_bars_beats, format_mm_ss_mmm};
+use daw_core::{DawHost, format_bars_beats, format_mm_ss_mmm};
 use daw_host::OverlayRect;
 use daw_ui::{EditableReadout, TogglePill};
-use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
+use gpui_kit::{*, component::tooltip::Tooltip, prelude::FluentBuilder};
 
 use crate::app::{DawApp, DragState, SettingsTab, TransportEditField};
 use crate::ui::metronome::render_metronome_button;
 use crate::ui::widgets::PALETTE;
 
-pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
+pub fn render_transport_bar<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -348,7 +348,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
 
 /// Follow switch, next to the position like in Live. Only its arrow is coloured while an
 /// edit or a scroll holds it back.
-fn render_follow_button<H: PluginHost + Send + Sync + 'static>(
+fn render_follow_button<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {

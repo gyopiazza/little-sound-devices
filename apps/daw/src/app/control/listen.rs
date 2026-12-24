@@ -8,8 +8,8 @@ use daw_control::limits::{DEFAULT_RENDER_SECS, MAX_RENDER_SECS};
 use daw_control::tools::RenderAnalyze;
 use daw_control::{ToolError, ToolResult};
 use daw_core::{
-    AudioInputSource, AudioOutputDest, ClipKind, DeviceSlot, MidiInputSource, MidiOutputDest,
-    PluginHost, PluginInstance, Project, Track, TrackId, TrackKind,
+    AudioInputSource, AudioOutputDest, ClipKind, DawHost, DeviceSlot, MidiInputSource,
+    MidiOutputDest, PluginInstance, Project, Track, TrackId, TrackKind,
 };
 use daw_engine::{AudioEngine, BANDS, OfflineDevice, analyze};
 use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
@@ -79,7 +79,7 @@ fn one_decimal(value: f64) -> Value {
     num((value * 10.0).round() / 10.0)
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     pub(super) fn render_analyze(
         &mut self,
         args: RenderAnalyze,

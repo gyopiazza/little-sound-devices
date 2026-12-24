@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use daw_core::{
-    ClipId, ClipKind, DeviceId, MonitorMode, PluginDescriptor, PluginHost, PluginKind, TrackColor,
+    ClipId, ClipKind, DawHost, DeviceId, MonitorMode, PluginDescriptor, PluginKind, TrackColor,
     TrackId, TrackKind,
 };
 use daw_ui::{ModalBackdrop, track_rgb};
@@ -25,8 +25,8 @@ use crate::actions::{
     ContinuePlay, CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
     NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
     PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, SaveProject,
-    SaveProjectAs, SplitClip, StopAndRewind, ToggleCollapseAllTracks, ToggleFollow, ToggleLoop, TogglePlay,
-    ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
+    SaveProjectAs, SplitClip, StopAndRewind, ToggleCollapseAllTracks, ToggleFollow, ToggleLoop,
+    TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
 };
 use crate::app::{ActivePanel, DawApp, MidiLaneKind, SettingsTab, TransportEditField};
 use crate::ui::widgets::PALETTE;
@@ -135,7 +135,7 @@ fn track_kind_badge(kind: TrackKind) -> &'static str {
 }
 
 /// Build the smart, context-prioritized command list for the current `DawApp` state.
-pub fn build_palette_model<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H>) -> PaletteModel {
+pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
     let mut groups: Vec<CommandGroup> = Vec::new();
     let mut commands: Vec<Vec<PaletteCommand>> = Vec::new();
 
@@ -1050,7 +1050,7 @@ pub fn build_palette_model<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H
 }
 
 /// Execute a confirmed [`PaletteCommand`] against `DawApp`.
-pub fn execute_palette_command<H: PluginHost + Send + Sync + 'static>(
+pub fn execute_palette_command<H: DawHost>(
     app: &mut DawApp<H>,
     cmd: PaletteCommand,
     window: &mut Window,
@@ -1120,7 +1120,7 @@ pub fn execute_palette_command<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Render the Command Palette modal overlay at root.
-pub fn render_command_palette<H: PluginHost + Send + Sync + 'static>(
+pub fn render_command_palette<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {

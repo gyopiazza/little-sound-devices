@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use daw_core::{ClipKind, PluginHost};
+use daw_core::{ClipKind, DawHost};
 use daw_host::DisplayDriver;
 use gpui_kit::*;
 
@@ -235,7 +235,7 @@ pub fn env_open_path() -> Option<PathBuf> {
     std::env::var_os("DAW_OPEN").map(PathBuf::from)
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     pub fn profile_begin_render(
         &mut self,
         is_root: bool,

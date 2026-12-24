@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use daw_core::{PluginFormat, PluginHost, latency_ms};
+use daw_core::{DawHost, PluginFormat, latency_ms};
 use daw_ui::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, TogglePill};
 use gpui_kit::{
     component::{
@@ -23,7 +23,7 @@ use gpui_kit::{
 use crate::app::{DawApp, SettingsTab};
 use crate::ui::widgets::PALETTE;
 
-pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
+pub fn render_settings_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -193,7 +193,7 @@ fn render_settings_modal_shell(
     ModalBackdrop::new("settings-modal-backdrop", card).on_dismiss(on_dismiss)
 }
 
-fn render_general_settings_tab<H: PluginHost + Send + Sync + 'static>(
+fn render_general_settings_tab<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -223,7 +223,7 @@ fn render_general_settings_tab<H: PluginHost + Send + Sync + 'static>(
         .child(render_agent_settings(app.settings.control.enabled, cx))
 }
 
-fn render_agent_settings<H: PluginHost + Send + Sync + 'static>(
+fn render_agent_settings<H: DawHost>(
     enabled: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -300,7 +300,7 @@ fn render_general_settings_content(
         )
 }
 
-fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
+fn render_audio_settings_tab<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -406,7 +406,7 @@ fn render_audio_settings_tab<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-fn render_midi_settings_tab<H: PluginHost + Send + Sync + 'static>(
+fn render_midi_settings_tab<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -517,7 +517,7 @@ fn render_midi_settings_tab<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-fn render_plugins_settings_tab<H: PluginHost + Send + Sync + 'static>(
+fn render_plugins_settings_tab<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -652,7 +652,7 @@ fn render_plugins_settings_tab<H: PluginHost + Send + Sync + 'static>(
         )
 }
 
-fn render_path_list_section<H: PluginHost + Send + Sync + 'static>(
+fn render_path_list_section<H: DawHost>(
     title: &'static str,
     id_prefix: &'static str,
     paths: &[PathBuf],

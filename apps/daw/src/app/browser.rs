@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use daw_core::{
-    AudioBuffer, BrowserConfig, EngineCommand, PluginDescriptor, PluginHost, PluginKind, TrackId,
+    AudioBuffer, BrowserConfig, DawHost, EngineCommand, PluginDescriptor, PluginKind, TrackId,
     TrackKind,
 };
 use daw_engine::{is_audio_file, is_midi_file, load_audio_file};
@@ -133,7 +133,7 @@ pub struct BrowserState {
 }
 
 impl BrowserState {
-    pub(super) fn new<H: PluginHost + Send + Sync + 'static>(
+    pub(super) fn new<H: DawHost>(
         config: &BrowserConfig,
         window: &mut Window,
         cx: &mut Context<DawApp<H>>,
@@ -265,7 +265,7 @@ fn push_group(
     }
 }
 
-impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
+impl<H: DawHost> DawApp<H> {
     // -------------------------------------------------------------------------
     // Panel, views and search
     // -------------------------------------------------------------------------
@@ -772,8 +772,8 @@ mod tests {
     use daw_core::{ClipKind, PluginDescriptor, PluginKind, Project, TrackKind};
     use daw_engine::{AudioEngine, write_wav_f32};
     use gpui_kit::{
-        AnyWindowHandle, App, AppContext as _, ElementId, Entity, TestAppContext, Window, point,
-        px, test::TestWindowExt as _,
+        AnyWindowHandle, App, AppContext as _, ElementId, Entity, TestAppContext, Window, point, px,
+        test::TestWindowExt as _,
     };
 
     use super::{BrowserItem, BrowserRow, BrowserView, EntryKind, GROUP_ROWS};

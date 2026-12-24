@@ -11,17 +11,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use daw_core::{
-    AudioBuffer, ClipId, ClipKind, PEAK_BLOCK_SIZE, PluginDescriptor, PluginHost, Project,
-    SharedNotes, Track, TrackColor, TrackId, TrackKind, format_mm_ss_mmm, return_track_letter,
+    AudioBuffer, ClipId, ClipKind, DawHost, PEAK_BLOCK_SIZE, PluginDescriptor, Project, SharedNotes,
+    Track, TrackColor, TrackId, TrackKind, format_mm_ss_mmm, return_track_letter,
 };
 use daw_host::OverlayRect;
 use daw_ui::{
-    PeakColumns,
-    GridSelect, GridSettings, KindLabel, TogglePill, WaveformTiles, is_pan_mod, is_primary_mod,
-    paint_midi_clip_preview,
-    paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
-    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, shape_line_cached,
-    track_rgb,
+    GridSelect, GridSettings, KindLabel, PeakColumns, TogglePill, WaveformTiles, is_pan_mod,
+    is_primary_mod, paint_midi_clip_preview, paint_region_marker_triangle, paint_scrub_area_canvas,
+    paint_text_cached, paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment,
+    shape_line_cached, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -676,7 +674,7 @@ impl Render for DraggedTrackPreview {
     }
 }
 
-pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
+pub fn render_arrangement_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
@@ -1258,7 +1256,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Beat under the pointer, on the grid. Track headers count as the start.
-fn drop_beat<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H>, window: &Window) -> f64 {
+fn drop_beat<H: DawHost>(app: &DawApp<H>, window: &Window) -> f64 {
     let local_x = app.arrangement_view.local_x(window.mouse_position().x);
     if local_x > app.arrangement_view.width() {
         return 0.0;
@@ -1267,7 +1265,7 @@ fn drop_beat<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H>, window: &Wi
     DawApp::<H>::snap_beat(beat, app.arrangement_snap_beats())
 }
 
-fn render_arrangement_toolbar<H: PluginHost + Send + Sync + 'static>(
+fn render_arrangement_toolbar<H: DawHost>(
     grid: GridSettings,
     grid_step: f64,
     beats_per_bar: u32,
@@ -1307,7 +1305,7 @@ fn render_arrangement_toolbar<H: PluginHost + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_loop_region_row<H: PluginHost + Send + Sync + 'static>(
+fn render_loop_region_row<H: DawHost>(
     beats_per_bar: u32,
     px_per_beat: f32,
     scroll_x: f32,
@@ -1570,7 +1568,7 @@ fn render_loop_region_row<H: PluginHost + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_scrub_area_row<H: PluginHost + Send + Sync + 'static>(
+fn render_scrub_area_row<H: DawHost>(
     beats_per_bar: u32,
     px_per_beat: f32,
     scroll_x: f32,
@@ -1659,7 +1657,7 @@ fn render_scrub_area_row<H: PluginHost + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
+fn render_time_ruler<H: DawHost>(
     bpm: f64,
     beats_per_bar: u32,
     px_per_beat: f32,
@@ -1841,7 +1839,7 @@ fn render_time_ruler<H: PluginHost + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
+fn render_user_track_row<H: DawHost>(
     track: &Track,
     track_number: usize,
     selected_id: TrackId,
@@ -2719,7 +2717,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
 }
 
 /// Return or Master track row rendered inside the unified Arrangement scroll stack.
-fn render_fixed_track_row<H: PluginHost + Send + Sync + 'static>(
+fn render_fixed_track_row<H: DawHost>(
     track: &Track,
     return_index: Option<usize>,
     selected_id: TrackId,
@@ -3190,9 +3188,9 @@ mod tests {
     use daw_core::{AutomationLane, AutomationTarget, MixerParam, Project};
 
     use super::{
-        AUTOMATION_LANE_H, ArrRowKind, COLLAPSED_TRACK_ROW_H, RETURN_DIVIDER_H,
-        EXPANDED_MASTER_ROW_H, EXPANDED_RETURN_ROW_H, EXPANDED_TRACK_ROW_H, MASTER_ROW_H,
-        MAX_TRACK_ROW_H, RETURN_ROW_H, TRACK_ROW_H, apply_track_row_height,
+        AUTOMATION_LANE_H, ArrRowKind, COLLAPSED_TRACK_ROW_H, EXPANDED_MASTER_ROW_H,
+        EXPANDED_RETURN_ROW_H, EXPANDED_TRACK_ROW_H, MASTER_ROW_H, MAX_TRACK_ROW_H,
+        RETURN_DIVIDER_H, RETURN_ROW_H, TRACK_ROW_H, apply_track_row_height,
         arrangement_natural_content_height, arrangement_track_y_range, build_arrangement_rows,
         optimized_track_row_height, track_main_height, track_total_height,
     };
