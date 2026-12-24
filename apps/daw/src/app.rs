@@ -43,6 +43,7 @@ use gpui_kit::{
 };
 
 mod audio_files;
+mod audio_settings;
 mod automation;
 mod browser;
 mod control;
@@ -1071,7 +1072,6 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     overlay: Rc<RefCell<Option<LiveOverlay>>>,
     pub overlay_layout: Rc<RefCell<OverlayLayout>>,
     overlay_attach_attempted: bool,
-    overlay_ui_tick_spawned: bool,
     panel_transport: Entity<TransportPanelView<H>>,
     panel_arrangement: Entity<ArrangementPanelView<H>>,
     panel_clip_detail: Entity<ClipDetailPanelView<H>>,
@@ -1418,7 +1418,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             overlay: Rc::new(RefCell::new(None)),
             overlay_layout: Rc::new(RefCell::new(OverlayLayout::default())),
             overlay_attach_attempted: false,
-            overlay_ui_tick_spawned: false,
             panel_transport,
             panel_arrangement,
             panel_clip_detail,
@@ -2025,10 +2024,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.control_server = None;
         self.transport.is_playing = false;
         self.profile = None;
-        if let Some(ref mut overlay) = *self.overlay.borrow_mut() {
-            overlay.shutdown();
-        }
-        *self.overlay.borrow_mut() = None;
+        self.detach_overlay();
         self.close_all_plugins();
         self.engine = None;
     }
@@ -2436,76 +2432,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.save_settings();
         if let Some(ref mut eng) = self.engine {
             eng.reconfigure_midi(&self.settings.midi, &self.project);
-        }
-        cx.notify();
-    }
-
-    pub fn set_audio_device(&mut self, device_name: Option<String>, cx: &mut Context<Self>) {
-        self.settings.audio.output_device_name = device_name;
-        self.apply_audio_settings(cx);
-    }
-
-    pub fn set_audio_input_device(
-        &mut self,
-        input_device_name: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.audio.input_device_name = input_device_name;
-        self.apply_audio_settings(cx);
-    }
-
-    pub fn set_audio_sample_rate(&mut self, sample_rate: Option<u32>, cx: &mut Context<Self>) {
-        self.settings.audio.sample_rate = sample_rate;
-        self.apply_audio_settings(cx);
-    }
-
-    pub fn set_audio_buffer_size(&mut self, buffer_size: Option<u32>, cx: &mut Context<Self>) {
-        self.settings.audio.buffer_size = buffer_size;
-        self.apply_audio_settings(cx);
-    }
-
-    fn apply_audio_settings(&mut self, cx: &mut Context<Self>) {
-        if self.recording.is_some() {
-            self.stop_recording(cx);
-        }
-        self.save_settings();
-        let was_playing = self.transport.is_playing;
-        let saved_pos = self.transport.sample_position;
-        let device_states = self.capture_all_device_states();
-
-        self.close_all_plugins();
-        self.stop_preview(cx);
-        self.engine = None;
-
-        match AudioEngine::start_with_configs(&self.settings.audio, &self.settings.midi) {
-            Ok(mut eng) => {
-                Self::collect_retired_resources(&mut eng, cx);
-                let sr = eng.sample_rate();
-                let name = eng.output_device_name().to_string();
-                self.project.sample_rate = sr;
-                self.transport.sample_rate = sr;
-                self.output_device_name = name;
-                eng.sync_project(&self.project);
-                eng.send(EngineCommand::SeekSamples(saved_pos));
-                self.engine = Some(eng);
-                self.sync_metronome_to_engine();
-
-                // Re-instantiate plugins prepared for the new sample rate / block size.
-                self.apply_restored_project(self.project.clone(), &device_states, cx);
-
-                if was_playing {
-                    self.transport.is_playing = true;
-                    if let Some(ref mut eng) = self.engine {
-                        eng.send(EngineCommand::Play);
-                    }
-                }
-                self.status_message = Some(format!("Audio: {} ({} Hz)", self.output_device_name, sr));
-            }
-            Err(err) => {
-                // Without sound, plugins still keep their settings and can be edited.
-                self.apply_restored_project(self.project.clone(), &device_states, cx);
-                self.status_message = Some(format!("Audio config failed: {err}"));
-            }
         }
         cx.notify();
     }
@@ -8264,18 +8190,26 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         {
             overlay.set_monitoring_active(self.has_any_monitoring_track());
             *self.overlay.borrow_mut() = Some(overlay);
-            if !self.overlay_ui_tick_spawned {
-                self.overlay_ui_tick_spawned = true;
-                cx.spawn(async move |this, cx| {
-                    while rx.recv().await.is_ok() {
-                        let _ = this.update(cx, |app, cx| {
-                            app.on_overlay_ui_tick(cx);
-                        });
-                    }
-                })
-                .detach();
-            }
+            // Ends when this overlay is gone, which closes the channel.
+            cx.spawn(async move |this, cx| {
+                while rx.recv().await.is_ok() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.on_overlay_ui_tick(cx);
+                    });
+                }
+            })
+            .detach();
+            self.wake_overlay();
         }
+    }
+
+    /// Remove the overlay, which shows the present engine's position and levels. The next frame
+    /// attaches one to whatever engine runs then.
+    fn detach_overlay(&mut self) {
+        if let Some(mut overlay) = self.overlay.borrow_mut().take() {
+            overlay.shutdown();
+        }
+        self.overlay_attach_attempted = false;
     }
 
     pub fn wake_overlay(&self) {
