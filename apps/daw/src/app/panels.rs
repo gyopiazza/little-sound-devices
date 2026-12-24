@@ -191,7 +191,11 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn notify_active_panel(&self, cx: &mut Context<Self>) {
-        match self.active_panel {
+        self.notify_panel(self.active_panel, cx);
+    }
+
+    pub(super) fn notify_panel(&self, panel: ActivePanel, cx: &mut Context<Self>) {
+        match panel {
             ActivePanel::Arrangement => self.notify_arrangement(cx),
             ActivePanel::ClipDetail => self.notify_clip_detail(cx),
         }

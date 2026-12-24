@@ -17,15 +17,15 @@ use daw_core::{
 };
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
-    GridSelect, GridSettings, KindLabel, TogglePill, WaveformTiles, is_pan_mod,
-    paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
-    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, snap_to_grid,
-    snap_to_grid_floor, track_rgb,
+    GridSelect, GridSettings, KindLabel, OverlayScrollbar, RegionHandle, RegionHandles, RegionPress,
+    TogglePill, WaveformTiles, is_pan_mod, paint_region_marker_triangle, paint_scrub_area_canvas,
+    paint_text_cached, paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment,
+    snap_to_grid, snap_to_grid_floor, track_rgb,
 };
 use gpui_kit::{*, prelude::FluentBuilder};
 
 use crate::app::{
-    ActivePanel, ClipParamDragKind, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge,
+    ActivePanel, ClipParamDragKind, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge, Scrollbar,
     WarpModeMenuState,
 };
 use crate::ui::widgets::PALETTE;
@@ -295,11 +295,12 @@ pub fn render_clip_detail_panel<H: DawHost>(
             ..
         })
     );
-    let is_dragging_marker = matches!(
-        app.drag.state,
-        Some(DragState::DragClipRegionStart { .. } | DragState::DragClipRegionEnd { .. })
-    );
-    let is_sliding_region = matches!(app.drag.state, Some(DragState::DragClipRegionSlide { .. }));
+    let region_handle = match app.drag.state {
+        Some(DragState::ClipRegion { region, .. }) => Some(region.handle),
+        _ => None,
+    };
+    let is_dragging_marker = matches!(region_handle, Some(RegionHandle::Start | RegionHandle::End));
+    let is_sliding_region = region_handle == Some(RegionHandle::Whole);
     let is_resizing_note = matches!(app.drag.state, Some(DragState::ResizeMidiNote { .. }));
     let is_moving_note = matches!(app.drag.state, Some(DragState::MoveMidiNote { .. }));
     let is_drawing_note = matches!(app.drag.state, Some(DragState::DrawMidiNote { .. }));
@@ -781,9 +782,6 @@ fn render_detail_clip_region_lane<H: DawHost>(
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let eff_view_w = if view_w > 1.0 { view_w } else { 1600.0 };
-    let brace_left = region_x0.max(0.0);
-    let brace_right = region_x1.min(eff_view_w + 40.0);
-    let brace_w = (brace_right - brace_left).max(0.0);
 
     div()
         .id("clip-region-marker-lane")
@@ -848,88 +846,19 @@ fn render_detail_clip_region_lane<H: DawHost>(
             )
             .size_full(),
         )
-        // Draggable region brace between Start and End markers (slides window)
-        .when(brace_w > 12.0, |el| {
-            el.child(
-                div()
-                    .id(("clip-region-slide", clip_id.0))
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(brace_left))
-                    .w(px(brace_w))
-                    .cursor_grab()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                            if is_pan_mod(&ev.modifiers) {
-                                this.start_pan(ActivePanel::ClipDetail, ev.position, is_midi, cx);
-                                return;
-                            }
-                            this.start_drag_clip_region(
-                                track_id,
-                                clip_id,
-                                2,
-                                ev.position.x,
-                                cx,
-                            );
-                        }),
-                    ),
-            )
-        })
-        // Draggable Start marker handle (▶)
-        .when(region_x0 >= -18.0 && region_x0 <= eff_view_w + 18.0, |el| {
-            el.child(
-                div()
-                    .id(("clip-region-start-marker", clip_id.0))
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(region_x0 - 4.0))
-                    .w(px(16.0))
-                    .cursor_ew_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                            this.start_drag_clip_region(
-                                track_id,
-                                clip_id,
-                                0,
-                                ev.position.x,
-                                cx,
-                            );
-                        }),
-                    ),
-            )
-        })
-        // Draggable End marker handle (◀)
-        .when(region_x1 >= -18.0 && region_x1 <= eff_view_w + 18.0, |el| {
-            el.child(
-                div()
-                    .id(("clip-region-end-marker", clip_id.0))
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(region_x1 - 12.0))
-                    .w(px(16.0))
-                    .cursor_ew_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                            this.start_drag_clip_region(
-                                track_id,
-                                clip_id,
-                                1,
-                                ev.position.x,
-                                cx,
-                            );
-                        }),
-                    ),
-            )
-        })
+        .child(RegionHandles::new(
+            ("clip-region", clip_id.0),
+            (region_x0, region_x1),
+            eff_view_w,
+            cx.processor(move |this, press: RegionPress, _w, cx| {
+                let ev = &press.event;
+                if press.handle == RegionHandle::Whole && is_pan_mod(&ev.modifiers) {
+                    this.start_pan(ActivePanel::ClipDetail, ev.position, is_midi, cx);
+                    return;
+                }
+                this.start_drag_clip_region(track_id, clip_id, press.handle, ev.position.x, cx);
+            }),
+        ))
 }
 
 /// Shared Clip Detail Scrub Area below the Clip Region lane (click/drag to jump & launch playback,
@@ -2045,21 +1974,6 @@ fn render_midi_piano_roll<H: DawHost>(
         selected_notes.push((x, y, w));
     }
 
-    let show_vscroll = raw_view_h > 1.0 && total_h > raw_view_h + 0.5;
-    let vscroll_geom = if show_vscroll {
-        let rail_h = raw_view_h.max(24.0);
-        let thumb_h = ((raw_view_h / total_h) * rail_h).clamp(24.0, rail_h);
-        let travel = (rail_h - thumb_h).max(0.0);
-        let thumb_y = if max_scroll_y > 0.0 {
-            (clamped_scroll_y / max_scroll_y) * travel
-        } else {
-            0.0
-        };
-        Some((thumb_h, thumb_y, travel))
-    } else {
-        None
-    };
-
     let overlay_detail_clip = overlay_layout;
 
     div()
@@ -2505,41 +2419,21 @@ fn render_midi_piano_roll<H: DawHost>(
                                     .inset_0(),
                                 ),
                         )
-                        .when_some(vscroll_geom, |el, (thumb_h, thumb_y, travel)| {
-                            el.child(
-                                div()
-                                    .id("pr-vscroll-rail")
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .right_0()
-                                    .w(px(7.0))
-                                    .bg(rgba(0x0D0F12AA))
-                                    .child(
-                                        div()
-                                            .id("pr-vscroll-thumb")
-                                            .absolute()
-                                            .left(px(1.0))
-                                            .right(px(1.0))
-                                            .top(px(thumb_y))
-                                            .h(px(thumb_h))
-                                            .rounded(px(3.0))
-                                            .bg(rgba(0x8B949E88))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    this.drag.state = Some(DragState::ScrollPianoY {
-                                                        start_y: ev.position.y,
-                                                        start_scroll_y: this.detail.scroll_y,
-                                                        travel_px: travel.max(1.0),
-                                                        max_scroll_y,
-                                                    });
-                                                }),
-                                            ),
-                                    ),
+                        .child(
+                            OverlayScrollbar::new(
+                                "pr-vscroll",
+                                Axis::Vertical,
+                                raw_view_h,
+                                total_h,
+                                clamped_scroll_y,
                             )
-                        }),
+                            .on_drag_start(cx.processor(|this, drag, _, _| {
+                                this.drag.state = Some(DragState::Scroll {
+                                    bar: Scrollbar::PianoRoll,
+                                    drag,
+                                });
+                            })),
+                        ),
                 )
                 .when(show_velocity_lane, |el| {
                     el.child(render_midi_lane_canvas(

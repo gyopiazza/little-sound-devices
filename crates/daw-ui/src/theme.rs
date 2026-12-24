@@ -179,6 +179,9 @@ pub struct StudioPalette {
     /// Translucent white lift laid over every other bar (zebra columns); a lift
     /// rather than a shade so it reads on near-black editor backgrounds too.
     pub bar_shade: u32,
+    /// Scrollbars over content (`0xRRGGBBAA`).
+    pub scroll_rail: u32,
+    pub scroll_thumb: u32,
 }
 
 impl StudioPalette {
@@ -211,6 +214,8 @@ impl StudioPalette {
         grid_beat: 0xFFFFFF1C,
         grid_sub: 0xFFFFFF10,
         bar_shade: 0xFFFFFF0F,
+        scroll_rail: 0x0D0F12AA,
+        scroll_thumb: 0x8B949E88,
     };
 
     /// Grid line color for a bar, beat, or subdivision line.

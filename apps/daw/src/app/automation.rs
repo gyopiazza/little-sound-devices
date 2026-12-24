@@ -14,6 +14,7 @@ use gpui_kit::*;
 use crate::ui::arrangement::{AUTOMATION_LANE_H, arrangement_track_y_range};
 
 use super::{ActivePanel, AutomationSection, DawApp, DawClipboard, DragState, TimeSelection};
+use super::gestures::DRAG_THRESHOLD_PX;
 
 /// Vertical distance (px) from the envelope line that still counts as "on the line".
 const LINE_HIT_PX: f32 = 5.0;
@@ -867,7 +868,6 @@ impl<H: DawHost> DawApp<H> {
                 has_dragged,
             } => {
                 // Ignore tiny jitter so clicking a point (to delete it) never nudges it.
-                const DRAG_THRESHOLD_PX: f32 = 4.0;
                 if !has_dragged
                     && f32::from(pos.x - start.x).abs() < DRAG_THRESHOLD_PX
                     && f32::from(pos.y - start.y).abs() < DRAG_THRESHOLD_PX

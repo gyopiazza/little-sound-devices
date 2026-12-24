@@ -7,7 +7,7 @@
 use daw_core::{AutomationLane, ClipId, ClipKind, DawHost, FocusTarget, Project, TrackId};
 use gpui_kit::Context;
 
-use super::{DawApp, DragState};
+use super::{DawApp, DragState, Scrollbar};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct FollowPause {
@@ -138,7 +138,7 @@ fn holds_timeline(drag: DragState) -> bool {
             | DragState::Bpm { .. }
             | DragState::MetronomeVolume { .. }
             | DragState::PreviewVolume { .. }
-            | DragState::ScrollMixerX { .. }
+            | DragState::Scroll { bar: Scrollbar::Mixer, .. }
     )
 }
 
@@ -301,7 +301,7 @@ mod tests {
         let (_handle, app) = open_test_daw(cx);
         play_long_clip(&app, cx);
         app.update(cx, |a, cx| {
-            a.start_drag_loop_region(2, px(10.0), cx);
+            a.start_drag_loop_region(daw_ui::RegionHandle::Whole, px(10.0), cx);
             assert_eq!(play_to(a, 30.0, cx), (0.0, 0.0));
             a.handle_mouse_up(cx);
             assert!(play_to(a, 30.0, cx).0 > 20.0);

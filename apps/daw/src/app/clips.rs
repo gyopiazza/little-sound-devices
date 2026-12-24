@@ -12,7 +12,7 @@ use daw_core::{
 use daw_engine::{
     AUDIO_EXTENSIONS, MIDI_EXTENSIONS, is_audio_file, is_midi_file, load_audio_file, load_midi_file,
 };
-use daw_ui::snap_to_grid;
+use daw_ui::{RegionDrag, RegionHandle, snap_to_grid};
 use gpui_kit::*;
 
 use super::{ActivePanel, DawApp, DragState};
@@ -81,7 +81,7 @@ impl<H: DawHost> DawApp<H> {
         &mut self,
         track_id: TrackId,
         clip_id: ClipId,
-        mode: u8, // 0 = start marker, 1 = end marker, 2 = slide whole region
+        handle: RegionHandle,
         start_x: Pixels,
         cx: &mut Context<Self>,
     ) {
@@ -90,32 +90,25 @@ impl<H: DawHost> DawApp<H> {
         let Some(clip) = self.project.clip(track_id, clip_id) else {
             return;
         };
-        let (orig_start, orig_end, region_dur) = match &clip.kind {
+        let length = clip.loop_length_beats.max(MIN_LENGTH_BEATS);
+        let (start, end) = match &clip.kind {
             ClipKind::Audio(audio) => {
-                let start = audio.region_start_secs(bpm);
-                let loop_secs = clip.loop_length_beats.max(MIN_LENGTH_BEATS) * 60.0 / bpm;
-                let buf_dur = audio.timeline_duration_secs(bpm).max(start + loop_secs);
-                if buf_dur <= 0.0 {
-                    return;
-                }
-                let start = start.clamp(0.0, buf_dur);
-                let dur = loop_secs.clamp(0.0, (buf_dur - start).max(0.0));
-                let end = (start + dur).clamp(start, buf_dur);
-                (start, end, dur)
+                let secs_to_beats = bpm / 60.0;
+                let start = audio.region_start_secs(bpm).max(0.0) * secs_to_beats;
+                (start, start + length)
             }
             ClipKind::Midi(midi) => {
                 let start = midi.offset_beats.max(0.0);
-                let dur = clip.loop_length_beats.max(MIN_LENGTH_BEATS);
-                (start, start + dur, dur)
+                (start, start + length)
             }
         };
         let sync_clip_length = (clip.length_beats - clip.loop_length_beats).abs() < 1e-2;
         let start_beat = clip.start_beat;
 
-        let label = match mode {
-            0 => "Edit Clip Region Start",
-            1 => "Edit Clip Region End",
-            _ => "Move Clip Region",
+        let label = match handle {
+            RegionHandle::Start => "Edit Clip Region Start",
+            RegionHandle::End => "Edit Clip Region End",
+            RegionHandle::Whole => "Move Clip Region",
         };
         self.begin_drag_undo(
             label,
@@ -125,31 +118,11 @@ impl<H: DawHost> DawApp<H> {
                 start_beat,
             },
         );
-        self.drag.state = Some(match mode {
-            0 => DragState::DragClipRegionStart {
-                track_id,
-                clip_id,
-                orig_start,
-                orig_end,
-                sync_clip_length,
-                start_x,
-            },
-            1 => DragState::DragClipRegionEnd {
-                track_id,
-                clip_id,
-                orig_start,
-                orig_end,
-                sync_clip_length,
-                start_x,
-            },
-            _ => DragState::DragClipRegionSlide {
-                track_id,
-                clip_id,
-                orig_start,
-                region_dur,
-                sync_clip_length,
-                start_x,
-            },
+        self.drag.state = Some(DragState::ClipRegion {
+            track_id,
+            clip_id,
+            region: RegionDrag::new(handle, start, end, start_x),
+            sync_clip_length,
         });
         self.notify_clip_detail(cx);
     }

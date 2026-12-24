@@ -16,10 +16,11 @@ use daw_core::{
 };
 use daw_host::OverlayRect;
 use daw_ui::{
-    GridSelect, GridSettings, KindLabel, PeakColumns, TogglePill, WaveformTiles, is_pan_mod,
-    is_primary_mod, paint_midi_clip_preview, paint_region_marker_triangle, paint_scrub_area_canvas,
-    paint_text_cached, paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment,
-    shape_line_cached, track_rgb,
+    GridSelect, GridSettings, KindLabel, OverlayScrollbar, PeakColumns, RegionHandle, RegionHandles,
+    RegionPress, TogglePill, WaveformTiles, is_pan_mod, is_primary_mod, paint_midi_clip_preview,
+    paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
+    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, shape_line_cached,
+    track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -31,7 +32,7 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    ActivePanel, ActiveTrackRecording, BrowserItem, DawApp, DragState, RenameLocation,
+    ActivePanel, ActiveTrackRecording, BrowserItem, DawApp, DragState, RenameLocation, Scrollbar,
     TimeSelection,
 };
 use crate::ui::automation::{LaneView, render_automation_lane, render_track_automation_choosers};
@@ -870,21 +871,6 @@ pub fn render_arrangement_panel<H: DawHost>(
         }
     }
 
-    let show_vscroll = raw_view_h > 1.0 && natural_content_h > raw_view_h + 0.5;
-    let vscroll_geom = if show_vscroll {
-        let rail_h = raw_view_h.max(24.0);
-        let thumb_h = ((raw_view_h / natural_content_h) * rail_h).clamp(24.0, rail_h);
-        let travel = (rail_h - thumb_h).max(0.0);
-        let thumb_y = if max_scroll_y > 0.0 {
-            (scroll_y / max_scroll_y) * travel
-        } else {
-            0.0
-        };
-        Some((thumb_h, thumb_y, travel))
-    } else {
-        None
-    };
-
     let is_panning = matches!(
         app.drag.state,
         Some(DragState::PanViewport {
@@ -899,11 +885,12 @@ pub fn render_arrangement_panel<H: DawHost>(
             ..
         })
     );
-    let is_dragging_loop_edge = matches!(
-        app.drag.state,
-        Some(DragState::DragLoopStart { .. } | DragState::DragLoopEnd { .. })
-    );
-    let is_sliding_loop = matches!(app.drag.state, Some(DragState::DragLoopSlide { .. }));
+    let loop_handle = match app.drag.state {
+        Some(DragState::LoopRegion(region)) => Some(region.handle),
+        _ => None,
+    };
+    let is_dragging_loop_edge = matches!(loop_handle, Some(RegionHandle::Start | RegionHandle::End));
+    let is_sliding_loop = loop_handle == Some(RegionHandle::Whole);
     let is_resizing_track = matches!(app.drag.state, Some(DragState::ResizeTrackHeight { .. }));
     let loop_enabled = app.project.loop_enabled;
     let loop_start_beat = app.project.loop_start_beat;
@@ -1114,45 +1101,22 @@ pub fn render_arrangement_panel<H: DawHost>(
                                     el.child(div().flex_none().w_full().h(px(bot_spacer_h)))
                                 }),
                         )
-                        .when_some(vscroll_geom, |el, (thumb_h, thumb_y, travel)| {
-                            el.child(
-                                div()
-                                    .id("arr-vscroll-rail")
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .right(px(HEADER_WIDTH + 1.0))
-                                    .w(px(7.0))
-                                    .bg(rgba(0x0D0F12AA))
-                                    .child(
-                                        div()
-                                            .id("arr-vscroll-thumb")
-                                            .absolute()
-                                            .left(px(1.0))
-                                            .right(px(1.0))
-                                            .top(px(thumb_y))
-                                            .h(px(thumb_h))
-                                            .rounded(px(3.0))
-                                            .bg(rgba(0x8B949E88))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    move |this, ev: &MouseDownEvent, _w, cx| {
-                                                        cx.stop_propagation();
-                                                        this.drag.state =
-                                                            Some(DragState::ScrollArrY {
-                                                                start_y: ev.position.y,
-                                                                start_scroll_y: this
-                                                                    .arrangement.scroll_y,
-                                                                travel_px: travel.max(1.0),
-                                                                max_scroll_y,
-                                                            });
-                                                    },
-                                                ),
-                                            ),
-                                    ),
+                        .child(
+                            OverlayScrollbar::new(
+                                "arr-vscroll",
+                                Axis::Vertical,
+                                raw_view_h,
+                                natural_content_h,
+                                scroll_y,
                             )
-                        })
+                            .inset(px(HEADER_WIDTH + 1.0))
+                            .on_drag_start(cx.processor(|this, drag, _, _| {
+                                this.drag.state = Some(DragState::Scroll {
+                                    bar: Scrollbar::Arrangement,
+                                    drag,
+                                });
+                            })),
+                        )
                         .when_some(marquee_rect, |el, (mx, my, mw, mh)| {
                             el.child(
                                 div()
@@ -1330,9 +1294,6 @@ fn render_loop_region_row<H: DawHost>(
     let end_bar = first_bar + visible_bars;
     let bpb_usize = beats_per_bar as usize;
 
-    let brace_left = loop_x0.max(0.0);
-    let brace_right = loop_x1.min(view_w + 40.0);
-    let brace_w = (brace_right - brace_left).max(0.0);
 
     div()
         .id("arrangement-loop-row")
@@ -1454,80 +1415,26 @@ fn render_loop_region_row<H: DawHost>(
                     )
                     .size_full(),
                 )
-                // Draggable loop region body (slides without changing length; double-click toggles loop)
-                .when(brace_w > 6.0, |el| {
-                    el.child(
-                        div()
-                            .id("arr-loop-region-slide")
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(brace_left))
-                            .w(px(brace_w))
-                            .cursor_grab()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                                    cx.stop_propagation();
-                                    if is_pan_mod(&ev.modifiers) {
-                                        this.start_pan(
-                                            ActivePanel::Arrangement,
-                                            ev.position,
-                                            true,
-                                            cx,
-                                        );
-                                        return;
-                                    }
-                                    if ev.click_count >= 2 {
-                                        this.selection.loop_region = true;
-                                        this.toggle_loop(cx);
-                                        return;
-                                    }
-                                    this.start_drag_loop_region(2, ev.position.x, cx);
-                                }),
-                            ),
-                    )
-                })
-                // Draggable Start edge handle (▶)
-                .when(loop_x0 >= -18.0 && loop_x0 <= view_w + 18.0, |el| {
-                    el.child(
-                        div()
-                            .id("arr-loop-region-start")
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(loop_x0 - 4.0))
-                            .w(px(14.0))
-                            .cursor_ew_resize()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.start_drag_loop_region(0, ev.position.x, cx);
-                                }),
-                            ),
-                    )
-                })
-                // Draggable End edge handle (◀)
-                .when(loop_x1 >= -18.0 && loop_x1 <= view_w + 18.0, |el| {
-                    el.child(
-                        div()
-                            .id("arr-loop-region-end")
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(loop_x1 - 10.0))
-                            .w(px(14.0))
-                            .cursor_ew_resize()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.start_drag_loop_region(1, ev.position.x, cx);
-                                }),
-                            ),
-                    )
-                }),
+                .child(RegionHandles::new(
+                    "arr-loop-region",
+                    (loop_x0, loop_x1),
+                    view_w,
+                    cx.processor(|this, press: RegionPress, _w, cx| {
+                        let ev = &press.event;
+                        if press.handle == RegionHandle::Whole {
+                            if is_pan_mod(&ev.modifiers) {
+                                this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
+                                return;
+                            }
+                            if ev.click_count >= 2 {
+                                this.selection.loop_region = true;
+                                this.toggle_loop(cx);
+                                return;
+                            }
+                        }
+                        this.start_drag_loop_region(press.handle, ev.position.x, cx);
+                    }),
+                )),
         )
         // Right header-column cap aligned with Track Headers
         .child(

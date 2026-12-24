@@ -11,6 +11,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::{ActivePanel, DawApp, DragState};
+use daw_ui::{RegionDrag, RegionHandle};
 
 /// Which transport bar readout is currently being edited inline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,30 +246,17 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Begin dragging the Arrangement loop region (`mode`: 0 = start edge, 1 = end edge, 2 = slide).
-    pub fn start_drag_loop_region(&mut self, mode: u8, start_x: Pixels, cx: &mut Context<Self>) {
+    pub fn start_drag_loop_region(
+        &mut self,
+        handle: RegionHandle,
+        start_x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
         self.active_panel = ActivePanel::Arrangement;
         self.selection.loop_region = true;
         self.begin_drag_undo("Edit Loop Region", FocusTarget::Global);
-        let orig_start_beat = self.project.loop_start_beat;
-        let orig_length_beats = self.project.loop_length_beats.max(MIN_LENGTH_BEATS);
-        let orig_end_beat = orig_start_beat + orig_length_beats;
-        self.drag.state = Some(match mode {
-            0 => DragState::DragLoopStart {
-                orig_start_beat,
-                orig_end_beat,
-                start_x,
-            },
-            1 => DragState::DragLoopEnd {
-                orig_start_beat,
-                orig_end_beat,
-                start_x,
-            },
-            _ => DragState::DragLoopSlide {
-                orig_start_beat,
-                orig_length_beats,
-                start_x,
-            },
-        });
+        let (start, end) = (self.project.loop_start_beat, self.project.loop_end_beat());
+        self.drag.state = Some(DragState::LoopRegion(RegionDrag::new(handle, start, end, start_x)));
         self.notify_arrangement(cx);
     }
 

@@ -11,7 +11,7 @@ use daw_core::{
     Track, TrackId, TrackKind, TrackTapPoint, return_track_letter,
 };
 use daw_host::{MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
-use daw_ui::{PeakMeter, TogglePill, WrenchIcon, format_db, track_rgb};
+use daw_ui::{OverlayScrollbar, PeakMeter, TogglePill, WrenchIcon, format_db, track_rgb};
 use gpui_kit::{
     component::{
         input::InputState,
@@ -23,6 +23,7 @@ use gpui_kit::{
 
 use crate::app::{
     BrowserItem, DawApp, DeviceStatus, DragState, RenameLocation, RoutingMenuKind, RoutingMenuState,
+    Scrollbar,
 };
 use crate::ui::widgets::{
     PALETTE, append_track_plugin_submenus, inline_rename_input, pan_h_slider, send_h_slider,
@@ -159,21 +160,6 @@ pub fn render_mixer_panel<H: DawHost>(
     let layout_scroll_clip = Rc::clone(&overlay_layout);
     let layout_pinned_clip = Rc::clone(&overlay_layout);
 
-    let show_hscroll = raw_view_w > 1.0 && total_w > raw_view_w + 0.5;
-    let hscroll_geom = if show_hscroll {
-        let rail_w = raw_view_w.max(32.0);
-        let thumb_w = ((raw_view_w / total_w) * rail_w).clamp(24.0, rail_w);
-        let travel = (rail_w - thumb_w).max(0.0);
-        let thumb_x = if max_scroll_x > 0.0 {
-            (scroll_x / max_scroll_x) * travel
-        } else {
-            0.0
-        };
-        Some((rail_w, thumb_w, thumb_x, travel))
-    } else {
-        None
-    };
-
     div()
         .id("daw-mixer-panel")
         .size_full()
@@ -242,58 +228,21 @@ pub fn render_mixer_panel<H: DawHost>(
                             el.child(div().flex_none().w(px(right_spacer_w)).h_full())
                         }),
                 )
-                .when_some(hscroll_geom, |el, (rail_w, thumb_w, thumb_x, travel)| {
-                    el.child(
-                        div()
-                            .id("mixer-hscroll-rail")
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(7.0))
-                            .bg(rgba(0x0D0F12AA))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                    cx.stop_propagation();
-                                    let thumb_rel = (f32::from(ev.position.x)
-                                        - thumb_x.clamp(0.0, rail_w))
-                                    .abs();
-                                    let _ = thumb_rel;
-                                    this.drag.state = Some(DragState::ScrollMixerX {
-                                        start_x: ev.position.x,
-                                        start_scroll_x: this.mixer.scroll_x,
-                                        travel_px: travel.max(1.0),
-                                        max_scroll_x,
-                                    });
-                                    this.notify_mixer(cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .id("mixer-hscroll-thumb")
-                                    .absolute()
-                                    .top(px(1.0))
-                                    .bottom(px(1.0))
-                                    .left(px(thumb_x))
-                                    .w(px(thumb_w))
-                                    .rounded(px(3.0))
-                                    .bg(rgba(0x8B949E88))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                            cx.stop_propagation();
-                                            this.drag.state = Some(DragState::ScrollMixerX {
-                                                start_x: ev.position.x,
-                                                start_scroll_x: this.mixer.scroll_x,
-                                                travel_px: travel.max(1.0),
-                                                max_scroll_x,
-                                            });
-                                        }),
-                                    ),
-                            ),
+                .child(
+                    OverlayScrollbar::new(
+                        "mixer-hscroll",
+                        Axis::Horizontal,
+                        raw_view_w,
+                        total_w,
+                        scroll_x,
                     )
-                }),
+                    .on_drag_start(cx.processor(|this, drag, _, _| {
+                        this.drag.state = Some(DragState::Scroll {
+                            bar: Scrollbar::Mixer,
+                            drag,
+                        });
+                    })),
+                ),
         )
         // Right-anchored Returns + Master + I-O toggle pinned section
         .child(

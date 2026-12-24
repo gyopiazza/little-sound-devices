@@ -64,7 +64,7 @@ pub(crate) mod tests;
 
 pub use clipboard::{AutomationSection, DawClipboard};
 use clipboard::notes_span;
-pub use gestures::{Drag, DragState};
+pub use gestures::{Drag, DragState, Scrollbar};
 pub use notes::{MidiLaneKind, MidiLanes, MidiNoteResizeEdge};
 use notes::{resize_midi_note_start, shift_midi_note_start};
 pub use panels::{Menus, PanelView, PanelWaveforms};
