@@ -72,11 +72,11 @@ impl<H: DawHost> DawApp<H> {
         self.sync_engine();
         self.load_missing_devices(&new_device_states, cx);
 
-        self.selected_clips.clear();
+        self.selection.clips.clear();
         self.project.selected_clip = None;
-        self.time_selection = None;
-        self.selected_note_indices.clear();
-        self.track_selection_active = true;
+        self.selection.time = None;
+        self.selection.notes.clear();
+        self.selection.track_active = true;
         self.active_panel = ActivePanel::Arrangement;
         self.scroll_arrangement_to_track(new_track_id);
         self.scroll_mixer_to_track(new_track_id);
@@ -92,7 +92,7 @@ impl<H: DawHost> DawApp<H> {
     /// Request in-place rename for the currently selected track (or return track).
     /// Safe to invoke from global keybindings / native menu bar without re-borrowing `Window`.
     pub fn request_rename_selected_track(&mut self, cx: &mut Context<Self>) {
-        if self.settings_open || self.pending_unsaved_action.is_some() {
+        if self.settings_window.open || self.pending_unsaved_action.is_some() {
             return;
         }
         let track_id = self.project.selected_track;
@@ -143,7 +143,7 @@ impl<H: DawHost> DawApp<H> {
             self.commit_rename_track_without_window(cx);
         }
 
-        self.open_routing_menu = None;
+        self.menus.routing = None;
         self.last_rename_location = location;
         self.project.selected_track = track_id;
         match location {
@@ -233,11 +233,11 @@ impl<H: DawHost> DawApp<H> {
 
     /// Drop every other selection in favor of the track just added.
     pub(super) fn focus_new_track(&mut self, new_id: TrackId) {
-        self.selected_clips.clear();
+        self.selection.clips.clear();
         self.project.selected_clip = None;
-        self.time_selection = None;
-        self.selected_note_indices.clear();
-        self.track_selection_active = new_id != Project::MASTER_ID;
+        self.selection.time = None;
+        self.selection.notes.clear();
+        self.selection.track_active = new_id != Project::MASTER_ID;
         self.active_panel = ActivePanel::Arrangement;
     }
 
@@ -266,34 +266,34 @@ impl<H: DawHost> DawApp<H> {
             dev_before.extend(self.stop_device(track_id, dev_id));
         }
         if self.project.remove_track(track_id) {
-            self.selected_clips.retain(|&(tid, _)| tid != track_id);
+            self.selection.clips.retain(|&(tid, _)| tid != track_id);
             if self
-                .time_selection
+                .selection.time
                 .is_some_and(|s| s.track_id == track_id || s.end_track_id == track_id)
             {
-                self.time_selection = None;
+                self.selection.time = None;
             }
             if self.project.selected_clip.is_some_and(|(tid, _)| tid == track_id) {
                 self.project.selected_clip = None;
             }
-            self.selected_note_indices.clear();
+            self.selection.notes.clear();
             if self
-                .open_automation_menu
+                .menus.automation
                 .as_ref()
                 .is_some_and(|m| m.track_id == track_id)
             {
-                self.open_automation_menu = None;
+                self.menus.automation = None;
             }
             if self
-                .open_routing_menu
+                .menus.routing
                 .as_ref()
                 .is_some_and(|m| m.track_id == track_id)
             {
-                self.open_routing_menu = None;
+                self.menus.routing = None;
             }
             self.automation_picks.remove(&track_id);
             let next_track = self.project.selected_track;
-            self.track_selection_active = next_track != Project::MASTER_ID;
+            self.selection.track_active = next_track != Project::MASTER_ID;
             self.record_undo(Edit::new("Delete Track", before, FocusTarget::Track { track_id })
             .then_focus(FocusTarget::Track {
                     track_id: next_track,
@@ -554,7 +554,7 @@ impl<H: DawHost> DawApp<H> {
         } else {
             None
         };
-        let was_menu_open = self.open_routing_menu.take().is_some();
+        let was_menu_open = self.menus.routing.take().is_some();
         if let Some(routing) = updated {
             if let Some(ref mut eng) = self.engine {
                 if let Some(err) = eng.update_audio_inputs(&self.project) {
@@ -592,17 +592,17 @@ impl<H: DawHost> DawApp<H> {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(existing) = self.open_routing_menu {
+        if let Some(existing) = self.menus.routing {
             if existing.track_id == track_id && existing.kind == kind {
-                self.open_routing_menu = None;
+                self.menus.routing = None;
                 cx.notify();
                 return;
             }
         }
         if kind == RoutingMenuKind::AudioInType {
-            self.hardware.inputs = AudioEngine::list_input_devices();
+            self.settings_window.hardware.inputs = AudioEngine::list_input_devices();
         }
-        self.open_routing_menu = Some(RoutingMenuState {
+        self.menus.routing = Some(RoutingMenuState {
             track_id,
             kind,
             anchor,
@@ -611,7 +611,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn close_routing_dropdown(&mut self, cx: &mut Context<Self>) {
-        if self.open_routing_menu.take().is_some() {
+        if self.menus.routing.take().is_some() {
             cx.notify();
         }
     }

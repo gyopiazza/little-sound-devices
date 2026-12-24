@@ -681,20 +681,20 @@ pub fn render_arrangement_panel<H: DawHost>(
     let p = PALETTE;
     let bpm = app.project.bpm.max(1.0);
     let bpb = app.project.beats_per_bar.max(1);
-    let px_per_beat = app.arrangement_view.px_per_beat;
-    let scroll_x = app.arrangement_view.scroll_x;
-    let view_w = app.arrangement_view.width();
+    let px_per_beat = app.arrangement.view.px_per_beat;
+    let scroll_x = app.arrangement.view.scroll_x;
+    let view_w = app.arrangement.view.width();
     let current_beat = app.current_playhead_beat();
-    let playhead_x = app.arrangement_view.beat_to_local_x(current_beat);
+    let playhead_x = app.arrangement.view.beat_to_local_x(current_beat);
 
     let selected_id = app.project.selected_track;
     let selected_clip = app.project.selected_clip;
-    let selected_clips = &app.selected_clips;
+    let selected_clips = &app.selection.clips;
     let hovered_clip = app
-        .hovered_arrangement_clip
+        .hover.clip
         .map(|(tid, cid, _)| (tid, cid));
-    let time_selection = app.time_selection;
-    let grid = app.arrangement_grid;
+    let time_selection = app.selection.time;
+    let grid = app.arrangement.grid;
     let grid_step = app.arrangement_grid_step();
     let grid_line_step = grid.line_step_beats(px_per_beat, bpb);
     let plugins = &app.scanned_plugins;
@@ -719,7 +719,7 @@ pub fn render_arrangement_panel<H: DawHost>(
 
     // Vertical virtualization: build lightweight unified row geometry table (user tracks,
     // bottom-alignment gap, bus divider, Return tracks, Master, and unfolded automation lanes).
-    let raw_view_h = f32::from(app.arrangement_tracks_bounds.get().size.height);
+    let raw_view_h = f32::from(app.arrangement.bounds.get().size.height);
     let (row_specs, total_content_h, natural_content_h) =
         build_arrangement_rows(&app.project, raw_view_h);
     let eff_view_h = if raw_view_h > 1.0 { raw_view_h } else { 900.0 };
@@ -728,7 +728,7 @@ pub fn render_arrangement_panel<H: DawHost>(
     } else {
         natural_content_h
     };
-    let scroll_y = app.arrangement_scroll_y_managed.clamp(0.0, max_scroll_y);
+    let scroll_y = app.arrangement.scroll_y.clamp(0.0, max_scroll_y);
 
     let first_vis = row_specs
         .partition_point(|r| r.top + r.height <= scroll_y)
@@ -767,7 +767,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                     .automation_lanes_visible()
                     .then(|| render_track_automation_choosers(app, track, cx));
                 let hovered_zone = app
-                    .hovered_arrangement_clip
+                    .hover.clip
                     .filter(|(tid, _, _)| *tid == track.id)
                     .map(|(_, _, z)| z);
                 let track_time_sel =
@@ -886,43 +886,43 @@ pub fn render_arrangement_panel<H: DawHost>(
     };
 
     let is_panning = matches!(
-        app.drag_state,
+        app.drag.state,
         Some(DragState::PanViewport {
             panel: ActivePanel::Arrangement,
             ..
         })
     );
     let is_scrubbing = matches!(
-        app.drag_state,
+        app.drag.state,
         Some(DragState::ScrubPlayhead {
             panel: ActivePanel::Arrangement,
             ..
         })
     );
     let is_dragging_loop_edge = matches!(
-        app.drag_state,
+        app.drag.state,
         Some(DragState::DragLoopStart { .. } | DragState::DragLoopEnd { .. })
     );
-    let is_sliding_loop = matches!(app.drag_state, Some(DragState::DragLoopSlide { .. }));
-    let is_resizing_track = matches!(app.drag_state, Some(DragState::ResizeTrackHeight { .. }));
+    let is_sliding_loop = matches!(app.drag.state, Some(DragState::DragLoopSlide { .. }));
+    let is_resizing_track = matches!(app.drag.state, Some(DragState::ResizeTrackHeight { .. }));
     let loop_enabled = app.project.loop_enabled;
     let loop_start_beat = app.project.loop_start_beat;
     let loop_end_beat = app.project.loop_end_beat();
-    let loop_selected = app.loop_region_selected;
-    let loop_x0 = app.arrangement_view.beat_to_local_x(loop_start_beat);
-    let loop_x1 = app.arrangement_view.beat_to_local_x(loop_end_beat);
+    let loop_selected = app.selection.loop_region;
+    let loop_x0 = app.arrangement.view.beat_to_local_x(loop_start_beat);
+    let loop_x1 = app.arrangement.view.beat_to_local_x(loop_end_beat);
     let insert_marker_x = app
-        .arrangement_view
+        .arrangement.view
         .beat_to_local_x(app.effective_insert_marker_beat());
-    let selection_range_x = app.time_selection.filter(|s| s.is_range()).map(|s| {
+    let selection_range_x = app.selection.time.filter(|s| s.is_range()).map(|s| {
         (
-            app.arrangement_view.beat_to_local_x(s.start()),
-            app.arrangement_view.beat_to_local_x(s.end()),
+            app.arrangement.view.beat_to_local_x(s.start()),
+            app.arrangement.view.beat_to_local_x(s.end()),
         )
     });
-    let lane_bounds_cell = app.arrangement_view.bounds.clone();
-    let tracks_bounds_cell = app.arrangement_tracks_bounds.clone();
-    let marquee_rect = match app.drag_state {
+    let lane_bounds_cell = app.arrangement.view.bounds.clone();
+    let tracks_bounds_cell = app.arrangement.bounds.clone();
+    let marquee_rect = match app.drag.state {
         Some(DragState::MarqueeSelectClips {
             start_content_x,
             start_content_y,
@@ -931,11 +931,11 @@ pub fn render_arrangement_panel<H: DawHost>(
             has_dragged: true,
             ..
         }) => {
-            let tracks_b = app.arrangement_tracks_bounds.get();
+            let tracks_b = app.arrangement.bounds.get();
             let tracks_h = f32::from(tracks_b.size.height);
             let scroll_y = app.arrangement_scroll_y();
             let x0 = start_content_x - scroll_x;
-            let x1 = app.arrangement_view.local_x(current_window_x);
+            let x1 = app.arrangement.view.local_x(current_window_x);
             let y0 = start_content_y - scroll_y;
             let y1 = f32::from(current_window_y - tracks_b.origin.y);
             let left = x0.min(x1).clamp(0.0, view_w);
@@ -1085,8 +1085,8 @@ pub fn render_arrangement_panel<H: DawHost>(
                                             );
                                             return;
                                         }
-                                        let lx = this.arrangement_view.local_x(ev.position.x);
-                                        if lx >= 0.0 && lx <= this.arrangement_view.width() {
+                                        let lx = this.arrangement.view.local_x(ev.position.x);
+                                        if lx >= 0.0 && lx <= this.arrangement.view.width() {
                                             cx.stop_propagation();
                                             this.start_marquee_select_clips(
                                                 None,
@@ -1139,11 +1139,11 @@ pub fn render_arrangement_panel<H: DawHost>(
                                                 cx.listener(
                                                     move |this, ev: &MouseDownEvent, _w, cx| {
                                                         cx.stop_propagation();
-                                                        this.drag_state =
+                                                        this.drag.state =
                                                             Some(DragState::ScrollArrY {
                                                                 start_y: ev.position.y,
                                                                 start_scroll_y: this
-                                                                    .arrangement_scroll_y_managed,
+                                                                    .arrangement.scroll_y,
                                                                 travel_px: travel.max(1.0),
                                                                 max_scroll_y,
                                                             });
@@ -1257,11 +1257,11 @@ pub fn render_arrangement_panel<H: DawHost>(
 
 /// Beat under the pointer, on the grid. Track headers count as the start.
 fn drop_beat<H: DawHost>(app: &DawApp<H>, window: &Window) -> f64 {
-    let local_x = app.arrangement_view.local_x(window.mouse_position().x);
-    if local_x > app.arrangement_view.width() {
+    let local_x = app.arrangement.view.local_x(window.mouse_position().x);
+    if local_x > app.arrangement.view.width() {
         return 0.0;
     }
-    let beat = app.arrangement_view.beat_at_local_x(local_x);
+    let beat = app.arrangement.view.beat_at_local_x(local_x);
     DawApp::<H>::snap_beat(beat, app.arrangement_snap_beats())
 }
 
@@ -1479,7 +1479,7 @@ fn render_loop_region_row<H: DawHost>(
                                         return;
                                     }
                                     if ev.click_count >= 2 {
-                                        this.loop_region_selected = true;
+                                        this.selection.loop_region = true;
                                         this.toggle_loop(cx);
                                         return;
                                     }
@@ -1940,7 +1940,7 @@ fn render_user_track_row<H: DawHost>(
                 })
                 .when_some(lane_cursor, |el, c| el.cursor(c))
                 .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
-                    if this.drag_state.is_some() {
+                    if this.drag.state.is_some() {
                         return;
                     }
                     let lb = lane_rect_hover.get();
@@ -1955,13 +1955,13 @@ fn render_user_track_row<H: DawHost>(
                                 lx,
                                 ly,
                                 row_h,
-                                this.arrangement_view.px_per_beat,
-                                this.arrangement_view.scroll_x,
+                                this.arrangement.view.px_per_beat,
+                                this.arrangement.view.scroll_x,
                             )
                         })
                         .map(|hit| (track_id, hit.clip_id, hit.zone));
-                    if this.hovered_arrangement_clip != next {
-                        this.hovered_arrangement_clip = next;
+                    if this.hover.clip != next {
+                        this.hover.clip = next;
                         this.notify_arrangement(cx);
                     }
                 }))
@@ -1984,8 +1984,8 @@ fn render_user_track_row<H: DawHost>(
                                 lx,
                                 ly,
                                 row_h,
-                                this.arrangement_view.px_per_beat,
-                                this.arrangement_view.scroll_x,
+                                this.arrangement.view.px_per_beat,
+                                this.arrangement.view.scroll_x,
                             )
                         });
                         if let Some(hit) = hit {
@@ -2004,7 +2004,7 @@ fn render_user_track_row<H: DawHost>(
                                             start_beat,
                                         },
                                     );
-                                    this.drag_state = Some(DragState::ResizeClipRight {
+                                    this.drag.state = Some(DragState::ResizeClipRight {
                                         track_id,
                                         clip_id,
                                         orig_start_beat: start_beat,
@@ -2033,7 +2033,7 @@ fn render_user_track_row<H: DawHost>(
                                             ClipKind::Midi(m) => Some(m.offset_beats),
                                         })
                                         .unwrap_or(0.0);
-                                    this.drag_state = Some(DragState::ResizeClipLeft {
+                                    this.drag.state = Some(DragState::ResizeClipLeft {
                                         track_id,
                                         clip_id,
                                         orig_start_beat: start_beat,
@@ -2048,13 +2048,13 @@ fn render_user_track_row<H: DawHost>(
                                         this.select_clip_with_shift(track_id, clip_id, true, cx);
                                         return;
                                     }
-                                    if !this.selected_clips.contains(&(track_id, clip_id)) {
+                                    if !this.selection.clips.contains(&(track_id, clip_id)) {
                                         this.select_clip(track_id, clip_id, cx);
                                     } else {
                                         this.sync_time_selection_to_selected_clips(cx);
                                     }
                                     this.snapshot_selected_clips_for_drag();
-                                    let label = if this.selected_clips.len() > 1 {
+                                    let label = if this.selection.clips.len() > 1 {
                                         "Move Clips"
                                     } else {
                                         "Move Clip"
@@ -2067,13 +2067,13 @@ fn render_user_track_row<H: DawHost>(
                                             start_beat,
                                         },
                                     );
-                                    this.last_drag_autoscroll = std::time::Instant::now();
-                                    this.drag_state = Some(DragState::MoveClip {
+                                    this.drag.last_scroll = std::time::Instant::now();
+                                    this.drag.state = Some(DragState::MoveClip {
                                         track_id,
                                         clip_id,
                                         start_beat,
                                         start_x: ev.position.x,
-                                        start_scroll_x: this.arrangement_view.scroll_x,
+                                        start_scroll_x: this.arrangement.view.scroll_x,
                                         current_x: ev.position.x,
                                         has_dragged: false,
                                     });
@@ -2137,8 +2137,8 @@ fn render_user_track_row<H: DawHost>(
                                     lx,
                                     ly,
                                     row_h,
-                                    st.arrangement_view.px_per_beat,
-                                    st.arrangement_view.scroll_x,
+                                    st.arrangement.view.px_per_beat,
+                                    st.arrangement.view.scroll_x,
                                 )
                             });
                             (st.clipboard_has_clip_automation(), hc)
@@ -2160,7 +2160,7 @@ fn render_user_track_row<H: DawHost>(
                         return menu
                             .item(PopupMenuItem::new("Split Clip").on_click(move |_, _w, cx| {
                                 let _ = a_split.update(cx, |this, cx| {
-                                    if this.time_selection.is_some() {
+                                    if this.selection.time.is_some() {
                                         this.split_at_selection(cx);
                                     } else {
                                         let mid = start_beat + length_beats * 0.5;
@@ -2199,8 +2199,8 @@ fn render_user_track_row<H: DawHost>(
                             })
                             .item(PopupMenuItem::new("Duplicate").on_click(move |_, _w, cx| {
                                 let _ = a_dup.update(cx, |this, cx| {
-                                    if this.selected_clips.contains(&(track_id, clip_id))
-                                        && this.selected_clips.len() > 1
+                                    if this.selection.clips.contains(&(track_id, clip_id))
+                                        && this.selection.clips.len() > 1
                                     {
                                         this.duplicate_selection(cx);
                                     } else {
@@ -2211,8 +2211,8 @@ fn render_user_track_row<H: DawHost>(
                             .separator()
                             .item(PopupMenuItem::new("Delete").on_click(move |_, _w, cx| {
                                 let _ = a_del_sel.update(cx, |this, cx| {
-                                    if this.time_selection.is_some_and(|s| s.is_range())
-                                        || this.selected_clips.len() > 1
+                                    if this.selection.time.is_some_and(|s| s.is_range())
+                                        || this.selection.clips.len() > 1
                                     {
                                         this.delete_selection(cx);
                                     } else {

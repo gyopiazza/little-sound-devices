@@ -4,21 +4,21 @@
 //! (0% idle CPU when stopped), keyboard shortcuts, and smooth drag interactions.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use daw_core::{
-    AutomationTarget, ClipId, DEFAULT_SAMPLE_RATE, DawHost, DawSettings, DeviceId, DeviceStates,
-    Edit, EngineCommand, MeterSnapshot, MidiNote, PluginDescriptor, PluginParamInfo, Project,
-    TrackId, TransportSnapshot, UndoHistory,
+    ClipId, DEFAULT_SAMPLE_RATE, DawHost, DawSettings, DeviceId, DeviceStates, EngineCommand,
+    MeterSnapshot, PluginDescriptor, PluginParamInfo, Project, TrackId, TransportSnapshot,
+    UndoHistory,
 };
 use daw_engine::{AudioEngine, AudioRenderService};
 use daw_host::{LiveOverlay, OverlayLayout, PluginWindowMonitor};
 use daw_ui::{
-    GridSettings, PANEL_GUTTER, PlayheadClock, StudioPalette, TimelineViewport, is_primary_mod,
+    PANEL_GUTTER, PlayheadClock, StudioPalette, TimelineViewport, is_primary_mod,
     panel_divider_appearance,
 };
 use gpui_kit::{
@@ -64,18 +64,18 @@ pub(crate) mod tests;
 
 pub use clipboard::{AutomationSection, DawClipboard};
 use clipboard::notes_span;
-pub use gestures::DragState;
-pub use notes::{MidiLaneKind, MidiNoteResizeEdge};
+pub use gestures::{Drag, DragState};
+pub use notes::{MidiLaneKind, MidiLanes, MidiNoteResizeEdge};
 use notes::{resize_midi_note_start, shift_midi_note_start};
-pub use panels::{PanelView, PanelWaveforms};
+pub use panels::{Menus, PanelView, PanelWaveforms};
 use panels::{Panels, filling};
 pub use project_files::PendingUnsavedAction;
 pub use recording::{ActiveTrackRecording, RecordingSession};
-pub use selection::TimeSelection;
-pub use settings::{AudioHardware, AudioSettingsSelects, SettingsTab};
+pub use selection::{Selection, TimeSelection};
+pub use settings::{AudioHardware, CommandPalette, SettingsTab, SettingsWindow};
 pub use tracks::{RenameLocation, RoutingMenuKind, RoutingMenuState, TrackRenameState};
 pub use transport::{TransportEditField, TransportEditState};
-pub use view::ActivePanel;
+pub use view::{ActivePanel, Hover, MixerPanel, TimelinePanel};
 pub use warp::{ClipParamDragKind, WarpModeMenuState};
 
 pub use automation::{
@@ -90,8 +90,7 @@ use plugins::PluginEdits;
 use profile::ProfileState;
 
 use crate::ui::{
-    arrangement::ArrHoverZone, automation::render_automation_menu_overlay,
-    clip_detail::PianoNoteHoverZone, command_palette::render_command_palette,
+    automation::render_automation_menu_overlay, command_palette::render_command_palette,
     dialogs::render_unsaved_changes_dialog, mixer::render_routing_dropdown_overlay,
     settings::render_settings_panel,
 };
@@ -134,36 +133,23 @@ pub struct DawApp<H: DawHost> {
     pub project: Project,
     pub project_path: Option<PathBuf>,
     pub history: UndoHistory,
-    pending_drag_undo: Option<Edit>,
+    pub selection: Selection,
+    pub drag: Drag,
+    pub hover: Hover,
+    pub clipboard: Option<DawClipboard>,
     pub settings: DawSettings,
-    pub hardware: AudioHardware,
-    pub settings_open: bool,
-    pub settings_tab: SettingsTab,
-    pub command_palette_open: bool,
-    command_palette_focus_pending: bool,
+    pub settings_window: SettingsWindow,
+    pub palette: CommandPalette,
+    pub menus: Menus,
     restore_focus_pending: bool,
-    pub command_palette_state: Entity<CommandState>,
     pub browser: BrowserState,
-    pub audio_selects: AudioSettingsSelects,
-    audio_selects_dirty: bool,
-    pub show_mixer_io: bool,
-    pub show_mixer_devices: bool,
-    pub open_routing_menu: Option<RoutingMenuState>,
-    pub open_automation_menu: Option<AutomationMenuState>,
-    pub open_warp_mode_menu: Option<WarpModeMenuState>,
     pub(crate) audio_render: AudioRenderService,
     pub(crate) audio_render_gen: HashMap<(TrackId, ClipId), u64>,
     written_audio: WrittenAudio,
-    pub selected_warp_marker: Option<(TrackId, ClipId, usize)>,
-    pub hovered_warp_marker: Option<(TrackId, ClipId, usize)>,
-    pub(crate) drag_orig_warp: Option<daw_core::WarpSettings>,
-    pub(crate) drag_orig_warp_map: Option<daw_core::WarpMap>,
     /// Per-track automation chooser selection (device + parameter).
     pub automation_picks: HashMap<TrackId, AutomationPick>,
     /// Cached automatable parameters per hosted plugin (refreshed when choosers open).
     pub plugin_param_cache: HashMap<DeviceId, Arc<[PluginParamInfo]>>,
-    /// What the pointer is over in an automation lane (drives the lane cursor).
-    pub automation_hover: Option<(TrackId, AutomationTarget, LaneHover)>,
     /// Set when a click just deleted a breakpoint, so the second click of a habitual
     /// double-click does not add a new point.
     automation_point_just_deleted: bool,
@@ -186,27 +172,11 @@ pub struct DawApp<H: DawHost> {
     pub playhead_samples: f64,
     pub meters: MeterSnapshot,
     pub active_panel: ActivePanel,
-    pub arrangement_view: TimelineViewport,
-    pub arrangement_tracks_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub arrangement_scroll_y_managed: f32,
-    pub arrangement_grid: GridSettings,
-    pub detail_view: TimelineViewport,
+    pub arrangement: TimelinePanel,
+    pub detail: TimelinePanel,
+    pub midi_lanes: MidiLanes,
+    pub mixer: MixerPanel,
     pub detail_vscroll_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub detail_grid_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub velocity_lane_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub probability_lane_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub show_velocity_lane: bool,
-    pub show_probability_lane: bool,
-    pub velocity_randomize_amount: u8,
-    pub probability_randomize_amount: f32,
-    midi_randomize_seed: u64,
-    pub piano_roll_scroll_y: f32,
-    pub mixer_scroll_x: f32,
-    pub mixer_viewport_w: Rc<Cell<f32>>,
-    pub detail_grid: GridSettings,
-    pub hovered_arrangement_clip: Option<(TrackId, ClipId, ArrHoverZone)>,
-    pub hovered_piano_note: Option<(TrackId, ClipId, usize, PianoNoteHoverZone)>,
-    pub hovered_midi_lane_note: Option<(TrackId, ClipId, MidiLaneKind, usize)>,
     overlay: Rc<RefCell<Option<LiveOverlay>>>,
     pub overlay_layout: Rc<RefCell<OverlayLayout>>,
     overlay_attach_attempted: bool,
@@ -215,14 +185,6 @@ pub struct DawApp<H: DawHost> {
     /// Snap-inversion modifier (`Cmd` on macOS, `Ctrl` elsewhere) currently held.
     pub snap_bypass: bool,
     pub piano_roll_draw_mode: bool,
-    pub selected_clips: BTreeSet<(TrackId, ClipId)>,
-    pub track_selection_active: bool,
-    pub drag_orig_clips: Vec<(TrackId, ClipId, f64)>,
-    pub drag_marquee_orig_clips: BTreeSet<(TrackId, ClipId)>,
-    pub time_selection: Option<TimeSelection>,
-    /// Most recent Piano Roll timespan `(track_id, clip_id, start_beat, end_beat)` in Arrangement
-    /// beats so pressing `Enter` can toggle between timespan+notes and notes-only selection.
-    pub last_midi_timespan: Option<(TrackId, ClipId, f64, f64)>,
     /// Arrangement Insert Marker beat where normal playback (`Space` / Play) starts.
     pub insert_marker_beat: f64,
     /// Exact sample position where playback last stopped (for `Shift+Space` Continue Play).
@@ -230,22 +192,12 @@ pub struct DawApp<H: DawHost> {
     /// Active sample-accurate stop target when `PlaySelection` (`Option/Ctrl+Space`) is running.
     play_selection_stop_sample: Option<u64>,
     follow_pause: follow::FollowPause,
-    /// True when the Arrangement loop brace is focused/selected for keyboard editing.
-    pub loop_region_selected: bool,
-    pub clipboard: Option<DawClipboard>,
-    pub selected_note_indices: BTreeSet<usize>,
-    pub drag_orig_notes: Vec<(usize, MidiNote)>,
-    pub drag_marquee_orig_notes: BTreeSet<usize>,
     pub status_message: Option<String>,
-    pub drag_state: Option<DragState>,
     pub last_rename_location: RenameLocation,
     pending_rename: Option<(TrackId, RenameLocation)>,
     pub renaming_track: Option<TrackRenameState>,
     pub editing_transport: Option<TransportEditState>,
     next_frame_scheduled: bool,
-    scrub_autoscroll_scheduled: bool,
-    drag_autoscroll_scheduled: bool,
-    pub last_drag_autoscroll: Instant,
     last_playback_frame: Instant,
     last_window_title: String,
     _plugin_window_monitor: Option<PluginWindowMonitor>,
@@ -358,7 +310,6 @@ impl<H: DawHost> DawApp<H> {
             .detach();
         }
 
-        let command_palette_state = cx.new(|cx| CommandState::new(window, cx));
         let browser = BrowserState::new(&settings.browser, window, cx);
 
         let mut app = Self {
@@ -366,33 +317,20 @@ impl<H: DawHost> DawApp<H> {
             project,
             project_path: None,
             history: UndoHistory::new(),
-            pending_drag_undo: None,
+            selection: Selection::default(),
+            drag: Drag::default(),
+            hover: Hover::default(),
             settings,
-            hardware,
-            settings_open: false,
-            settings_tab: SettingsTab::General,
-            command_palette_open: false,
-            command_palette_focus_pending: false,
+            settings_window: SettingsWindow::new(hardware, window, cx),
+            palette: CommandPalette::new(window, cx),
+            menus: Menus::default(),
             restore_focus_pending: false,
-            command_palette_state,
             browser,
-            audio_selects: AudioSettingsSelects::new(window, cx),
-            audio_selects_dirty: true,
-            show_mixer_io: true,
-            show_mixer_devices: true,
-            open_routing_menu: None,
-            open_automation_menu: None,
-            open_warp_mode_menu: None,
             audio_render,
             audio_render_gen: HashMap::new(),
             written_audio: WrittenAudio::default(),
-            selected_warp_marker: None,
-            hovered_warp_marker: None,
-            drag_orig_warp: None,
-            drag_orig_warp_map: None,
             automation_picks: HashMap::new(),
             plugin_param_cache: HashMap::new(),
-            automation_hover: None,
             automation_point_just_deleted: false,
             pending_unsaved_action: None,
             force_quit: false,
@@ -411,27 +349,11 @@ impl<H: DawHost> DawApp<H> {
             playhead_samples: 0.0,
             meters: MeterSnapshot::default(),
             active_panel: ActivePanel::Arrangement,
-            arrangement_view: TimelineViewport::new(36.0, 8.0, 320.0),
-            arrangement_tracks_bounds: Rc::new(Cell::new(Bounds::default())),
-            arrangement_scroll_y_managed: 0.0,
-            arrangement_grid: GridSettings::default(),
-            detail_view: TimelineViewport::new(64.0, 16.0, 480.0),
+            arrangement: TimelinePanel::new(TimelineViewport::new(36.0, 8.0, 320.0)),
+            detail: TimelinePanel::new(TimelineViewport::new(64.0, 16.0, 480.0)),
+            midi_lanes: MidiLanes::default(),
+            mixer: MixerPanel::default(),
             detail_vscroll_bounds: Rc::new(Cell::new(Bounds::default())),
-            detail_grid_bounds: Rc::new(Cell::new(Bounds::default())),
-            velocity_lane_bounds: Rc::new(Cell::new(Bounds::default())),
-            probability_lane_bounds: Rc::new(Cell::new(Bounds::default())),
-            show_velocity_lane: true,
-            show_probability_lane: false,
-            velocity_randomize_amount: 20,
-            probability_randomize_amount: 0.25,
-            midi_randomize_seed: 0x5A17_C0DE_1234_5678,
-            piano_roll_scroll_y: 0.0,
-            mixer_scroll_x: 0.0,
-            mixer_viewport_w: Rc::new(Cell::new(0.0)),
-            detail_grid: GridSettings::default(),
-            hovered_arrangement_clip: None,
-            hovered_piano_note: None,
-            hovered_midi_lane_note: None,
             overlay: Rc::new(RefCell::new(None)),
             overlay_layout: Rc::new(RefCell::new(OverlayLayout::default())),
             overlay_attach_attempted: false,
@@ -439,31 +361,17 @@ impl<H: DawHost> DawApp<H> {
             waveforms: PanelWaveforms::default(),
             snap_bypass: false,
             piano_roll_draw_mode: false,
-            selected_clips: BTreeSet::new(),
-            track_selection_active: false,
-            drag_orig_clips: Vec::new(),
-            drag_marquee_orig_clips: BTreeSet::new(),
-            time_selection: None,
-            last_midi_timespan: None,
             insert_marker_beat: 0.0,
             last_stop_sample: None,
             play_selection_stop_sample: None,
             follow_pause: Default::default(),
-            loop_region_selected: false,
             clipboard: None,
-            selected_note_indices: BTreeSet::new(),
-            drag_orig_notes: Vec::new(),
-            drag_marquee_orig_notes: BTreeSet::new(),
             status_message,
-            drag_state: None,
             last_rename_location: RenameLocation::Arrangement,
             pending_rename: None,
             renaming_track: None,
             editing_transport: None,
             next_frame_scheduled: false,
-            scrub_autoscroll_scheduled: false,
-            drag_autoscroll_scheduled: false,
-            last_drag_autoscroll: Instant::now(),
             last_playback_frame: Instant::now(),
             last_window_title: String::new(),
             _plugin_window_monitor: plugin_window_monitor,
@@ -541,12 +449,12 @@ impl<H: DawHost> Render for DawApp<H> {
             self.begin_rename_track(track_id, location, window, cx);
         }
 
-        if self.command_palette_focus_pending {
-            self.command_palette_focus_pending = false;
+        if self.palette.focus_pending {
+            self.palette.focus_pending = false;
             // Create a fresh CommandState so query, scroll offset, and default
             // first-item selection (preserve_no_selection = false) reset cleanly.
-            self.command_palette_state = cx.new(|cx| CommandState::new(window, cx));
-            self.command_palette_state.update(cx, |state, cx| {
+            self.palette.state = cx.new(|cx| CommandState::new(window, cx));
+            self.palette.state.update(cx, |state, cx| {
                 state.focus(window, cx);
             });
         } else if self.restore_focus_pending {
@@ -555,7 +463,7 @@ impl<H: DawHost> Render for DawApp<H> {
         }
         self.focus_browser_search_if_pending(window, cx);
 
-        if self.settings_open && self.settings_tab == SettingsTab::Audio && self.audio_selects_dirty
+        if self.settings_window.open && self.settings_window.tab == SettingsTab::Audio && self.settings_window.selects_dirty
         {
             self.sync_audio_selects(window, cx);
         }
@@ -601,11 +509,11 @@ impl<H: DawHost> Render for DawApp<H> {
             self.schedule_next_playback_frame(window, cx);
         }
 
-        if matches!(self.drag_state, Some(DragState::ScrubPlayhead { .. })) {
+        if matches!(self.drag.state, Some(DragState::ScrubPlayhead { .. })) {
             self.schedule_scrub_autoscroll(window, cx);
         }
         if matches!(
-            self.drag_state,
+            self.drag.state,
             Some(
                 DragState::MoveClip {
                     has_dragged: true,
@@ -619,8 +527,8 @@ impl<H: DawHost> Render for DawApp<H> {
             self.schedule_arrangement_drag_autoscroll(window, cx);
         }
 
-        let settings_open = self.settings_open;
-        let command_palette_open = self.command_palette_open;
+        let settings_open = self.settings_window.open;
+        let command_palette_open = self.palette.open;
         let pending_unsaved = self.pending_unsaved_action;
         let drag_entity = cx.entity().downgrade();
 
@@ -665,7 +573,7 @@ impl<H: DawHost> Render for DawApp<H> {
                                 if phase == DispatchPhase::Bubble
                                     && move_entity
                                         .upgrade()
-                                        .is_some_and(|ent| ent.read(cx).drag_state.is_some())
+                                        .is_some_and(|ent| ent.read(cx).drag.state.is_some())
                                 {
                                     let _ = move_entity.update(cx, |this, cx| {
                                         this.handle_mouse_move(ev, cx);
@@ -679,7 +587,7 @@ impl<H: DawHost> Render for DawApp<H> {
                                 && ev.button == MouseButton::Left
                                 && up_entity
                                     .upgrade()
-                                    .is_some_and(|ent| ent.read(cx).drag_state.is_some())
+                                    .is_some_and(|ent| ent.read(cx).drag.state.is_some())
                             {
                                 let _ = up_entity.update(cx, |this, cx| {
                                     this.handle_mouse_up(cx);
@@ -703,31 +611,31 @@ impl<H: DawHost> Render for DawApp<H> {
                             this.cancel_edit_transport(window, cx);
                         } else if this.renaming_track.is_some() {
                             this.cancel_rename_track(window, cx);
-                        } else if this.open_warp_mode_menu.is_some() {
-                            this.open_warp_mode_menu = None;
+                        } else if this.menus.warp_mode.is_some() {
+                            this.menus.warp_mode = None;
                             cx.notify();
-                        } else if this.open_automation_menu.is_some() {
+                        } else if this.menus.automation.is_some() {
                             this.close_automation_chooser(cx);
-                        } else if this.open_routing_menu.is_some() {
+                        } else if this.menus.routing.is_some() {
                             this.close_routing_dropdown(cx);
                         } else if this.pending_unsaved_action.is_some() {
                             this.cancel_pending_unsaved_action(cx);
-                        } else if this.command_palette_open {
+                        } else if this.palette.open {
                             this.close_command_palette_with_window(window, cx);
-                        } else if this.settings_open {
+                        } else if this.settings_window.open {
                             this.close_settings(cx);
-                        } else if this.time_selection.is_some() {
+                        } else if this.selection.time.is_some() {
                             this.clear_time_selection(cx);
-                        } else if this.loop_region_selected {
-                            this.loop_region_selected = false;
+                        } else if this.selection.loop_region {
+                            this.selection.loop_region = false;
                             this.notify_arrangement(cx);
                         }
                     }
                     "enter"
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
-                            && !this.command_palette_open
-                            && !this.settings_open
+                            && !this.palette.open
+                            && !this.settings_window.open
                             && this.pending_unsaved_action.is_none() =>
                     {
                         this.toggle_midi_timespan_selection(cx);
@@ -735,8 +643,8 @@ impl<H: DawHost> Render for DawApp<H> {
                     "+" | "="
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
-                            && !this.command_palette_open
-                            && !this.settings_open
+                            && !this.palette.open
+                            && !this.settings_window.open
                             && this.pending_unsaved_action.is_none() =>
                     {
                         this.zoom_panel_selection(this.active_panel, 1.25, cx);
@@ -744,8 +652,8 @@ impl<H: DawHost> Render for DawApp<H> {
                     "-" | "_"
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
-                            && !this.command_palette_open
-                            && !this.settings_open
+                            && !this.palette.open
+                            && !this.settings_window.open
                             && this.pending_unsaved_action.is_none() =>
                     {
                         this.zoom_panel_selection(this.active_panel, 1.0 / 1.25, cx);
@@ -753,10 +661,10 @@ impl<H: DawHost> Render for DawApp<H> {
                     "left" | "right"
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
-                            && !this.command_palette_open
-                            && !this.settings_open
+                            && !this.palette.open
+                            && !this.settings_window.open
                             && this.pending_unsaved_action.is_none()
-                            && this.open_routing_menu.is_none()
+                            && this.menus.routing.is_none()
                             && !ev.keystroke.modifiers.alt =>
                     {
                         let dir = if ev.keystroke.key == "left" { -1 } else { 1 };
@@ -765,9 +673,9 @@ impl<H: DawHost> Render for DawApp<H> {
                             ActivePanel::Arrangement => {
                                 if primary {
                                     this.resize_loop_region_by_grid(dir, cx);
-                                } else if this.loop_region_selected {
+                                } else if this.selection.loop_region {
                                     this.nudge_loop_region(dir, cx);
-                                } else if !this.selected_clips.is_empty()
+                                } else if !this.selection.clips.is_empty()
                                     || this.project.selected_clip.is_some()
                                 {
                                     this.nudge_selected_clips(dir, cx);
@@ -784,10 +692,10 @@ impl<H: DawHost> Render for DawApp<H> {
                     "up" | "down"
                         if this.renaming_track.is_none()
                             && this.editing_transport.is_none()
-                            && !this.command_palette_open
-                            && !this.settings_open
+                            && !this.palette.open
+                            && !this.settings_window.open
                             && this.pending_unsaved_action.is_none()
-                            && this.open_routing_menu.is_none()
+                            && this.menus.routing.is_none()
                             && !ev.keystroke.modifiers.alt =>
                     {
                         let primary = is_primary_mod(&ev.keystroke.modifiers);
@@ -795,7 +703,7 @@ impl<H: DawHost> Render for DawApp<H> {
                             ActivePanel::Arrangement => {
                                 if primary {
                                     this.scale_loop_region_length(ev.keystroke.key == "up", cx);
-                                } else if this.loop_region_selected || this.project.loop_enabled {
+                                } else if this.selection.loop_region || this.project.loop_enabled {
                                     let dir = if ev.keystroke.key == "up" { -1 } else { 1 };
                                     this.shift_loop_region_by_length(dir, cx);
                                 }
@@ -835,11 +743,11 @@ impl<H: DawHost> Render for DawApp<H> {
                 ),
             )
             // Routing Dropdown Overlay (anchored at root so it never clips)
-            .when_some(self.open_routing_menu, |el, menu| {
+            .when_some(self.menus.routing, |el, menu| {
                 el.child(render_routing_dropdown_overlay(self, menu, cx))
             })
             // Automation device/parameter chooser overlay
-            .when_some(self.open_automation_menu, |el, menu| {
+            .when_some(self.menus.automation, |el, menu| {
                 el.child(render_automation_menu_overlay(
                     self,
                     menu,
@@ -848,7 +756,7 @@ impl<H: DawHost> Render for DawApp<H> {
                 ))
             })
             // Warp Mode dropdown overlay (anchored at root so it never clips)
-            .when_some(self.open_warp_mode_menu, |el, menu| {
+            .when_some(self.menus.warp_mode, |el, menu| {
                 el.child(crate::ui::clip_detail::render_warp_mode_dropdown_overlay(
                     self,
                     menu,

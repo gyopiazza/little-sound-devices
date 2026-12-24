@@ -235,27 +235,27 @@ pub fn render_clip_detail_panel<H: DawHost>(
     let timeline = clip.timeline(app.project.bpm);
     let playhead_beat = timeline.playing_at(app.current_playhead_beat());
 
-    let px_per_beat = app.detail_view.px_per_beat;
-    let scroll_x = app.detail_view.scroll_x;
-    let view_w = app.detail_view.width();
+    let px_per_beat = app.detail.view.px_per_beat;
+    let scroll_x = app.detail.view.scroll_x;
+    let view_w = app.detail.view.width();
     let bpb = app.project.beats_per_bar.max(1);
-    let grid = app.detail_grid;
+    let grid = app.detail.grid;
     let grid_step = app.detail_grid_step();
     // (visible line spacing in beats, beats per bar) for grid painting.
     let grid_lines = (grid.line_step_beats(px_per_beat, bpb), bpb);
     let draw_mode = app.piano_roll_draw_mode;
     let bpm = app.project.bpm.max(1.0);
-    let selected_note_indices = &app.selected_note_indices;
+    let selected_note_indices = &app.selection.notes;
     let is_midi = matches!(clip.kind, ClipKind::Midi(_));
     let clip_time_sel = app
-        .time_selection
+        .selection.time
         .filter(|s| app.time_selection_includes_track(s, track_id) && s.end() >= clip.start_beat - 1e-4)
         .map(|s| {
             let s0 = timeline.to_content(s.start()).max(0.0);
             let s1 = timeline.to_content(s.end()).max(0.0);
             (s0, s1, s.is_range() && (s1 - s0) > 1e-4)
         });
-    let marquee_rect = match app.drag_state {
+    let marquee_rect = match app.drag.state {
         Some(DragState::MarqueeSelectNotes {
             track_id: tid,
             clip_id: cid,
@@ -266,7 +266,7 @@ pub fn render_clip_detail_panel<H: DawHost>(
             has_dragged: true,
             ..
         }) if tid == track_id && cid == clip.id => {
-            let b = app.detail_grid_bounds.get();
+            let b = app.detail.bounds.get();
             let x0 = f32::from(start_x - b.origin.x);
             let y0 = f32::from(start_y - b.origin.y);
             let x1 = f32::from(current_x - b.origin.x);
@@ -282,51 +282,51 @@ pub fn render_clip_detail_panel<H: DawHost>(
     };
     let audition_pitch = app.active_audition_pitch();
     let is_panning = matches!(
-        app.drag_state,
+        app.drag.state,
         Some(DragState::PanViewport {
             panel: ActivePanel::ClipDetail,
             ..
         })
     );
     let is_scrubbing = matches!(
-        app.drag_state,
+        app.drag.state,
         Some(DragState::ScrubPlayhead {
             panel: ActivePanel::ClipDetail,
             ..
         })
     );
     let is_dragging_marker = matches!(
-        app.drag_state,
+        app.drag.state,
         Some(DragState::DragClipRegionStart { .. } | DragState::DragClipRegionEnd { .. })
     );
-    let is_sliding_region = matches!(app.drag_state, Some(DragState::DragClipRegionSlide { .. }));
-    let is_resizing_note = matches!(app.drag_state, Some(DragState::ResizeMidiNote { .. }));
-    let is_moving_note = matches!(app.drag_state, Some(DragState::MoveMidiNote { .. }));
-    let is_drawing_note = matches!(app.drag_state, Some(DragState::DrawMidiNote { .. }));
+    let is_sliding_region = matches!(app.drag.state, Some(DragState::DragClipRegionSlide { .. }));
+    let is_resizing_note = matches!(app.drag.state, Some(DragState::ResizeMidiNote { .. }));
+    let is_moving_note = matches!(app.drag.state, Some(DragState::MoveMidiNote { .. }));
+    let is_drawing_note = matches!(app.drag.state, Some(DragState::DrawMidiNote { .. }));
     let is_editing_lane_marker = matches!(
-        app.drag_state,
+        app.drag.state,
         Some(
             DragState::EditMidiLaneMarker { .. } | DragState::AdjustMidiLaneRandomAmount { .. }
         )
     );
-    let is_drawing_lane = matches!(app.drag_state, Some(DragState::DrawMidiLane { .. }));
+    let is_drawing_lane = matches!(app.drag.state, Some(DragState::DrawMidiLane { .. }));
     let hovered_piano_zone = app
-        .hovered_piano_note
+        .hover.note
         .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
         .map(|(_, _, _, zone)| zone);
     let hovered_piano_note_idx = app
-        .hovered_piano_note
+        .hover.note
         .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
         .map(|(_, _, idx, _)| idx);
     let hovered_lane_note = app
-        .hovered_midi_lane_note
+        .hover.lane_note
         .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
         .map(|(_, _, lane, idx)| (lane, idx));
-    let show_velocity_lane = app.show_velocity_lane;
-    let show_probability_lane = app.show_probability_lane;
-    let vel_rand_amount = app.velocity_randomize_amount;
-    let prob_rand_amount = app.probability_randomize_amount;
-    let active_lane_drag = match app.drag_state {
+    let show_velocity_lane = app.midi_lanes.show_velocity;
+    let show_probability_lane = app.midi_lanes.show_probability;
+    let vel_rand_amount = app.midi_lanes.velocity_amount;
+    let prob_rand_amount = app.midi_lanes.probability_amount;
+    let active_lane_drag = match app.drag.state {
         Some(DragState::EditMidiLaneMarker {
             track_id: tid,
             clip_id: cid,
@@ -359,7 +359,7 @@ pub fn render_clip_detail_panel<H: DawHost>(
         }),
         _ => None,
     };
-    let view_bounds_cell = app.detail_view.bounds.clone();
+    let view_bounds_cell = app.detail.view.bounds.clone();
 
     let loop_info = if clip.length_beats > clip.loop_length_beats + 0.01 {
         format!(
@@ -405,11 +405,11 @@ pub fn render_clip_detail_panel<H: DawHost>(
             };
             let is_rendering = app.is_audio_clip_rendering(track_id, clip.id);
             let selected_warp_marker = app
-                .selected_warp_marker
+                .selection.warp_marker
                 .filter(|&(tid, cid, _)| tid == track_id && cid == clip.id)
                 .map(|(_, _, idx)| idx);
             let hovered_warp_marker = app
-                .hovered_warp_marker
+                .hover.warp_marker
                 .filter(|&(tid, cid, _)| tid == track_id && cid == clip.id)
                 .map(|(_, _, idx)| idx);
             let audio_playhead_beat = playhead_beat.map(|b| b.clamp(0.0, buf_dur_beats));
@@ -446,7 +446,7 @@ pub fn render_clip_detail_panel<H: DawHost>(
                 bpm,
                 px_per_beat,
                 scroll_x,
-                app.piano_roll_scroll_y,
+                app.detail.scroll_y,
                 view_w,
                 grid_lines,
                 piano_roll_grid_cursor(
@@ -472,9 +472,9 @@ pub fn render_clip_detail_panel<H: DawHost>(
                 marquee_rect,
                 view_bounds_cell,
                 app.detail_vscroll_bounds.clone(),
-                app.detail_grid_bounds.clone(),
-                app.velocity_lane_bounds.clone(),
-                app.probability_lane_bounds.clone(),
+                app.detail.bounds.clone(),
+                app.midi_lanes.velocity_bounds.clone(),
+                app.midi_lanes.probability_bounds.clone(),
                 Rc::clone(&overlay_layout),
                 cx,
             )
@@ -1316,7 +1316,7 @@ fn render_audio_waveform_detail<H: DawHost>(
                                             this.start_pan(ActivePanel::ClipDetail, ev.position, false, cx);
                                             return;
                                         }
-                                        this.selected_warp_marker = None;
+                                        this.selection.warp_marker = None;
                                         this.start_time_range_select(
                                             ActivePanel::ClipDetail,
                                             track_id,
@@ -2264,7 +2264,7 @@ fn render_midi_piano_roll<H: DawHost>(
                                 .overflow_hidden()
                                 .when_some(grid_cursor, |el, c| el.cursor(c))
                                 .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
-                                    if this.drag_state.is_some() {
+                                    if this.drag.state.is_some() {
                                         return;
                                     }
                                     let b = grid_bounds_hover.get();
@@ -2278,20 +2278,20 @@ fn render_midi_piano_roll<H: DawHost>(
                                                 m,
                                                 lx_vis,
                                                 content_y,
-                                                this.detail_view.px_per_beat,
-                                                this.detail_view.scroll_x,
+                                                this.detail.view.px_per_beat,
+                                                this.detail.view.scroll_x,
                                             ),
                                             _ => None,
                                         })
                                         .map(|hit| (track_id, clip_id, hit.idx, hit.zone));
-                                    if this.hovered_piano_note != next {
-                                        this.hovered_piano_note = next;
+                                    if this.hover.note != next {
+                                        this.hover.note = next;
                                         this.notify_clip_detail(cx);
                                     }
                                 }))
                                 .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
-                                    if !*hovered && this.hovered_piano_note.is_some() {
-                                        this.hovered_piano_note = None;
+                                    if !*hovered && this.hover.note.is_some() {
+                                        this.hover.note = None;
                                         this.notify_clip_detail(cx);
                                     }
                                 }))
@@ -2320,8 +2320,8 @@ fn render_midi_piano_roll<H: DawHost>(
                                                     m,
                                                     lx_vis,
                                                     content_y,
-                                                    this.detail_view.px_per_beat,
-                                                    this.detail_view.scroll_x,
+                                                    this.detail.view.px_per_beat,
+                                                    this.detail.view.scroll_x,
                                                 ),
                                                 _ => None,
                                             });
@@ -2329,13 +2329,13 @@ fn render_midi_piano_roll<H: DawHost>(
                                         if let Some(hit) = hit {
                                             let idx = hit.idx;
                                             if let Some(edge) = hit.zone.resize_edge() {
-                                                if !this.selected_note_indices.contains(&idx) {
-                                                    this.selected_note_indices.clear();
-                                                    this.selected_note_indices.insert(idx);
+                                                if !this.selection.notes.contains(&idx) {
+                                                    this.selection.notes.clear();
+                                                    this.selection.notes.insert(idx);
                                                 }
                                                 this.snapshot_selected_notes_for_drag(track_id, clip_id);
                                                 let sel_indices: Vec<usize> =
-                                                    this.selected_note_indices.iter().copied().collect();
+                                                    this.selection.notes.iter().copied().collect();
                                                 let label = if sel_indices.len() > 1 {
                                                     "Resize MIDI Notes"
                                                 } else {
@@ -2351,7 +2351,7 @@ fn render_midi_piano_roll<H: DawHost>(
                                                         note_indices: sel_indices,
                                                     },
                                                 );
-                                                this.drag_state = Some(DragState::ResizeMidiNote {
+                                                this.drag.state = Some(DragState::ResizeMidiNote {
                                                     track_id,
                                                     clip_id,
                                                     note_idx: idx,
@@ -2367,24 +2367,24 @@ fn render_midi_piano_roll<H: DawHost>(
                                             }
 
                                             if ev.modifiers.shift {
-                                                if this.selected_note_indices.contains(&idx) {
-                                                    this.selected_note_indices.remove(&idx);
+                                                if this.selection.notes.contains(&idx) {
+                                                    this.selection.notes.remove(&idx);
                                                 } else {
-                                                    this.selected_note_indices.insert(idx);
+                                                    this.selection.notes.insert(idx);
                                                 }
-                                                this.time_selection = None;
+                                                this.selection.time = None;
                                                 this.notify_clip_detail(cx);
                                                 this.notify_arrangement(cx);
                                                 return;
                                             }
-                                            if !this.selected_note_indices.contains(&idx) {
-                                                this.selected_note_indices.clear();
-                                                this.selected_note_indices.insert(idx);
+                                            if !this.selection.notes.contains(&idx) {
+                                                this.selection.notes.clear();
+                                                this.selection.notes.insert(idx);
                                             }
                                             this.drop_time_selection(cx);
                                             this.snapshot_selected_notes_for_drag(track_id, clip_id);
                                             let sel_indices: Vec<usize> =
-                                                this.selected_note_indices.iter().copied().collect();
+                                                this.selection.notes.iter().copied().collect();
                                             let label = if sel_indices.len() > 1 {
                                                 "Move MIDI Notes"
                                             } else {
@@ -2400,7 +2400,7 @@ fn render_midi_piano_roll<H: DawHost>(
                                                     note_indices: sel_indices,
                                                 },
                                             );
-                                            this.drag_state = Some(DragState::MoveMidiNote {
+                                            this.drag.state = Some(DragState::MoveMidiNote {
                                                 track_id,
                                                 clip_id,
                                                 note_idx: idx,
@@ -2417,7 +2417,7 @@ fn render_midi_piano_roll<H: DawHost>(
 
                                         let effective_write = this.piano_roll_draw_mode ^ ev.modifiers.alt;
                                         if effective_write {
-                                            let lx = lx_vis.max(0.0) + this.detail_view.scroll_x;
+                                            let lx = lx_vis.max(0.0) + this.detail.view.scroll_x;
                                             let raw_beat = (lx / px_per_beat.max(1.0)) as f64;
                                             let snapped_beat =
                                                 snap_to_grid_floor(raw_beat, this.detail_snap_beats())
@@ -2450,7 +2450,7 @@ fn render_midi_piano_roll<H: DawHost>(
                                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                                         cx.stop_propagation();
                                         this.active_panel = ActivePanel::ClipDetail;
-                                        let b = grid_bounds_click_r(&this.detail_grid_bounds);
+                                        let b = grid_bounds_click_r(&this.detail.bounds);
                                         let lx_vis = f32::from(ev.position.x - b.origin.x);
                                         let content_y = this.detail_content_y(ev.position.y);
                                         let hit = this
@@ -2461,8 +2461,8 @@ fn render_midi_piano_roll<H: DawHost>(
                                                     m,
                                                     lx_vis,
                                                     content_y,
-                                                    this.detail_view.px_per_beat,
-                                                    this.detail_view.scroll_x,
+                                                    this.detail.view.px_per_beat,
+                                                    this.detail.view.scroll_x,
                                                 ),
                                                 _ => None,
                                             });
@@ -2529,9 +2529,9 @@ fn render_midi_piano_roll<H: DawHost>(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                                                     cx.stop_propagation();
-                                                    this.drag_state = Some(DragState::ScrollPianoY {
+                                                    this.drag.state = Some(DragState::ScrollPianoY {
                                                         start_y: ev.position.y,
-                                                        start_scroll_y: this.piano_roll_scroll_y,
+                                                        start_scroll_y: this.detail.scroll_y,
                                                         travel_px: travel.max(1.0),
                                                         max_scroll_y,
                                                     });
@@ -2740,7 +2740,7 @@ fn render_midi_lane_canvas<H: DawHost>(
         .border_t_1()
         .border_color(rgb(p.border))
         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
-            if this.drag_state.is_some() {
+            if this.drag.state.is_some() {
                 return;
             }
             let b = bounds_hover.get();
@@ -2757,23 +2757,23 @@ fn render_midi_lane_canvas<H: DawHost>(
                         lx,
                         ly,
                         h,
-                        this.detail_view.px_per_beat,
-                        this.detail_view.scroll_x,
-                        &this.selected_note_indices,
+                        this.detail.view.px_per_beat,
+                        this.detail.view.scroll_x,
+                        &this.selection.notes,
                     ),
                     _ => None,
                 })
                 .map(|idx| (track_id, clip_id, lane, idx));
-            if this.hovered_midi_lane_note != next {
-                this.hovered_midi_lane_note = next;
+            if this.hover.lane_note != next {
+                this.hover.lane_note = next;
                 this.notify_clip_detail(cx);
             }
         }))
         .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
             if !*hovered {
-                if let Some((_, _, l, _)) = this.hovered_midi_lane_note {
+                if let Some((_, _, l, _)) = this.hover.lane_note {
                     if l == lane {
-                        this.hovered_midi_lane_note = None;
+                        this.hover.lane_note = None;
                         this.notify_clip_detail(cx);
                     }
                 }
@@ -2806,9 +2806,9 @@ fn render_midi_lane_canvas<H: DawHost>(
                             lx,
                             ly,
                             h,
-                            this.detail_view.px_per_beat,
-                            this.detail_view.scroll_x,
-                            &this.selected_note_indices,
+                            this.detail.view.px_per_beat,
+                            this.detail.view.scroll_x,
+                            &this.selection.notes,
                         ),
                         _ => None,
                     });
@@ -2820,10 +2820,10 @@ fn render_midi_lane_canvas<H: DawHost>(
                     }
                     if !this.piano_roll_draw_mode {
                         if ev.modifiers.shift {
-                            if this.selected_note_indices.contains(&idx) {
-                                this.selected_note_indices.remove(&idx);
+                            if this.selection.notes.contains(&idx) {
+                                this.selection.notes.remove(&idx);
                             } else {
-                                this.selected_note_indices.insert(idx);
+                                this.selection.notes.insert(idx);
                             }
                             this.drop_time_selection(cx);
                             this.notify_clip_detail(cx);
@@ -3905,7 +3905,7 @@ fn render_audio_warp_marker_lane<H: DawHost>(
                     };
                     this.insert_audio_warp_marker(track_id, clip_id, beat, raw_beat, cx);
                 } else {
-                    this.selected_warp_marker = None;
+                    this.selection.warp_marker = None;
                     this.notify_clip_detail(cx);
                 }
             }),
@@ -3936,8 +3936,8 @@ fn render_audio_warp_marker_lane<H: DawHost>(
                 scroll_x,
             )
             .map(|idx| (track_id, clip_id, idx));
-            if this.hovered_warp_marker != next_hover {
-                this.hovered_warp_marker = next_hover;
+            if this.hover.warp_marker != next_hover {
+                this.hover.warp_marker = next_hover;
                 this.notify_clip_detail(cx);
             }
         }))
@@ -4100,7 +4100,7 @@ pub fn render_warp_mode_dropdown_overlay<H: DawHost>(
             MouseButton::Left,
             cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
                 cx.stop_propagation();
-                this.open_warp_mode_menu = None;
+                this.menus.warp_mode = None;
                 cx.notify();
             }),
         )

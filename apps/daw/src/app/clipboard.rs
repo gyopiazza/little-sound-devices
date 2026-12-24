@@ -72,7 +72,7 @@ pub enum DawClipboard {
 impl<H: DawHost> DawApp<H> {
     /// Copy the active time-range selection, selected clips, or selected MIDI notes.
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        if self.settings_open || self.pending_unsaved_action.is_some() {
+        if self.settings_window.open || self.pending_unsaved_action.is_some() {
             return;
         }
         // 1. Piano roll MIDI notes / timespan when ClipDetail is active
@@ -98,7 +98,7 @@ impl<H: DawHost> DawApp<H> {
         }
 
         // 2. Active time-range selection on one or more tracks (or inside one automation lane)
-        if let Some(sel) = self.time_selection.filter(|s| s.is_range()) {
+        if let Some(sel) = self.selection.time.filter(|s| s.is_range()) {
             if sel.lane.is_some() {
                 self.copy_lane_selection(sel, cx);
                 return;
@@ -142,8 +142,8 @@ impl<H: DawHost> DawApp<H> {
         }
 
         // 3. Selected clip(s) in Arrangement
-        let clip_keys: Vec<(TrackId, ClipId)> = if !self.selected_clips.is_empty() {
-            self.selected_clips.iter().copied().collect()
+        let clip_keys: Vec<(TrackId, ClipId)> = if !self.selection.clips.is_empty() {
+            self.selection.clips.iter().copied().collect()
         } else if let Some(sel) = self.project.selected_clip {
             vec![sel]
         } else {
@@ -210,12 +210,12 @@ impl<H: DawHost> DawApp<H> {
             return None;
         };
         let timeline = clip.timeline(self.project.bpm);
-        let selected = self.selected_note_indices.iter();
+        let selected = self.selection.notes.iter();
         let mut notes: Vec<MidiNote> =
             selected.filter_map(|&i| midi.notes.get(i).copied()).collect();
 
         let range = self
-            .time_selection
+            .selection.time
             .filter(|s| s.is_range() && s.lane.is_none() && s.track_id == track_id);
         let (start, end) = match range {
             Some(sel) => {
@@ -224,7 +224,7 @@ impl<H: DawHost> DawApp<H> {
                 if end - start <= 1e-4 {
                     return None;
                 }
-                if self.selected_note_indices.is_empty() {
+                if self.selection.notes.is_empty() {
                     let within = |n: &&MidiNote| {
                         n.start_beat + n.duration_beats > start + 1e-4 && n.start_beat < end - 1e-4
                     };
@@ -266,7 +266,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn paste_clipboard(&mut self, with_automation: bool, cx: &mut Context<Self>) {
-        if self.settings_open || self.pending_unsaved_action.is_some() {
+        if self.settings_window.open || self.pending_unsaved_action.is_some() {
             return;
         }
         let Some(clipboard) = self.clipboard.clone() else {
@@ -287,7 +287,7 @@ impl<H: DawHost> DawApp<H> {
                 let clip_start = clip.start_beat;
                 let timeline = clip.timeline(self.project.bpm);
                 let target_beat = self
-                    .time_selection
+                    .selection.time
                     .filter(|s| s.track_id == track_id)
                     .map_or(timeline.content_start, |s| {
                         timeline.to_content(s.start()).max(0.0)
@@ -302,10 +302,10 @@ impl<H: DawHost> DawApp<H> {
                     }
                 }
                 if !added_indices.is_empty() || frame_length_beats.is_some() {
-                    self.selected_note_indices = added_indices.iter().copied().collect();
+                    self.selection.notes = added_indices.iter().copied().collect();
                     if let Some(frame_len) = frame_length_beats {
                         let next_abs = timeline.to_arrangement(target_beat + frame_len).max(0.0);
-                        self.time_selection = Some(TimeSelection::point(track_id, next_abs));
+                        self.selection.time = Some(TimeSelection::point(track_id, next_abs));
                         self.insert_marker_beat = next_abs;
                     }
                     if !added_indices.is_empty() {
@@ -356,7 +356,7 @@ impl<H: DawHost> DawApp<H> {
                 if tracks.is_empty() {
                     return;
                 }
-                let (target_track, target_beat) = if let Some(sel) = self.time_selection {
+                let (target_track, target_beat) = if let Some(sel) = self.selection.time {
                     (sel.track_id, sel.start())
                 } else {
                     let beat = Self::snap_beat(
@@ -443,15 +443,15 @@ impl<H: DawHost> DawApp<H> {
                 }
 
                 if let Some(&(first_tid, first_cid, first_start)) = pasted_ids.first() {
-                    self.selected_clips.clear();
+                    self.selection.clips.clear();
                     for &(tid, cid, _) in &pasted_ids {
-                        self.selected_clips.insert((tid, cid));
+                        self.selection.clips.insert((tid, cid));
                     }
                     self.project.selected_clip = Some((first_tid, first_cid));
                     let next_beat = target_beat + length_beats;
-                    self.time_selection = Some(TimeSelection::point(target_track, next_beat));
+                    self.selection.time = Some(TimeSelection::point(target_track, next_beat));
                     self.insert_marker_beat = next_beat;
-                    self.selected_note_indices.clear();
+                    self.selection.notes.clear();
                     self.record_undo(Edit::new(
                         "Paste Clip",
                         before,
@@ -472,7 +472,7 @@ impl<H: DawHost> DawApp<H> {
                         track_id: target_track,
                     };
                     let next_beat = target_beat + length_beats;
-                    self.time_selection = Some(TimeSelection::point(target_track, next_beat));
+                    self.selection.time = Some(TimeSelection::point(target_track, next_beat));
                     self.insert_marker_beat = next_beat;
                     self.record_undo(Edit::new("Paste Automation", before, focus));
                     self.status_message = None;
@@ -486,7 +486,7 @@ impl<H: DawHost> DawApp<H> {
     /// Duplicate the active MIDI timespan/notes (in Clip Detail), active Arrangement time-frame
     /// selection, selected clip(s), or selected track (`Cmd/Ctrl+D`, Edit menu, or context menu).
     pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
-        if self.settings_open || self.pending_unsaved_action.is_some() {
+        if self.settings_window.open || self.pending_unsaved_action.is_some() {
             return;
         }
         if self.active_panel == ActivePanel::ClipDetail {
@@ -495,25 +495,25 @@ impl<H: DawHost> DawApp<H> {
             }
         }
         if let Some(sel) = self
-            .time_selection
+            .selection.time
             .filter(|s| s.is_range() && s.lane.is_some())
         {
             self.duplicate_lane_selection(sel, cx);
             return;
         }
         if let Some(sel) = self
-            .time_selection
+            .selection.time
             .filter(|s| s.is_range() && s.lane.is_none())
         {
             self.duplicate_time_selection(sel, cx);
             return;
         }
-        if self.track_selection_active {
+        if self.selection.track_active {
             self.duplicate_track(self.project.selected_track, cx);
             return;
         }
-        let targets: Vec<(TrackId, ClipId)> = if !self.selected_clips.is_empty() {
-            self.selected_clips.iter().copied().collect()
+        let targets: Vec<(TrackId, ClipId)> = if !self.selection.clips.is_empty() {
+            self.selection.clips.iter().copied().collect()
         } else if let Some(sel) = self.project.selected_clip {
             vec![sel]
         } else {
@@ -569,23 +569,23 @@ impl<H: DawHost> DawApp<H> {
             }
         }
 
-        self.track_selection_active = false;
-        self.selected_clips.clear();
+        self.selection.track_active = false;
+        self.selection.clips.clear();
         for &(tid, cid, _) in &created {
-            self.selected_clips.insert((tid, cid));
+            self.selection.clips.insert((tid, cid));
         }
         if let Some(&(first_tid, first_cid, _)) = created.first() {
             self.project.selected_clip = Some((first_tid, first_cid));
             self.project.selected_track = first_tid;
         }
-        self.time_selection = Some(TimeSelection::range(
+        self.selection.time = Some(TimeSelection::range(
             sel.track_id,
             sel.end_track_id,
             dest_start,
             dest_end,
         ));
         self.insert_marker_beat = dest_start;
-        self.selected_note_indices.clear();
+        self.selection.notes.clear();
 
         if any_changed {
             let focus_after = created
@@ -643,15 +643,15 @@ impl<H: DawHost> DawApp<H> {
             }
         }
 
-        self.selected_note_indices = added_indices.iter().copied().collect();
+        self.selection.notes = added_indices.iter().copied().collect();
         if let Some(sel) = range {
             let next_start = sel.end();
             let next_end = sel.end() + span;
-            self.time_selection = Some(TimeSelection::range(
+            self.selection.time = Some(TimeSelection::range(
                 track_id, track_id, next_start, next_end,
             ));
             self.insert_marker_beat = next_start;
-            self.last_midi_timespan = Some((track_id, clip_id, next_start, next_end));
+            self.selection.last_midi_timespan = Some((track_id, clip_id, next_start, next_end));
         }
 
         if !added_indices.is_empty() {
@@ -749,15 +749,15 @@ impl<H: DawHost> DawApp<H> {
         }
 
         if let Some(&(first_tid, first_cid, first_start)) = created.first() {
-            self.track_selection_active = false;
-            self.selected_clips.clear();
+            self.selection.track_active = false;
+            self.selection.clips.clear();
             for &(tid, cid, _) in &created {
-                self.selected_clips.insert((tid, cid));
+                self.selection.clips.insert((tid, cid));
             }
             self.project.selected_clip = Some((first_tid, first_cid));
             self.project.selected_track = first_tid;
-            self.time_selection = None;
-            self.selected_note_indices.clear();
+            self.selection.time = None;
+            self.selection.notes.clear();
             let label = if created.len() == 1 {
                 "Duplicate Clip"
             } else {
@@ -779,20 +779,20 @@ impl<H: DawHost> DawApp<H> {
     /// Context-aware Delete (`Backspace` / `Delete` / Edit menu / Context menu):
     /// deletes selected MIDI notes, active time-range selection, or selected clip(s).
     pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
-        if self.settings_open || self.pending_unsaved_action.is_some() {
+        if self.settings_window.open || self.pending_unsaved_action.is_some() {
             return;
         }
         if self.active_panel == ActivePanel::ClipDetail {
-            if let Some((tid, cid, midx)) = self.selected_warp_marker {
+            if let Some((tid, cid, midx)) = self.selection.warp_marker {
                 self.delete_audio_warp_marker(tid, cid, midx, cx);
                 return;
             }
-            if !self.selected_note_indices.is_empty() {
+            if !self.selection.notes.is_empty() {
                 self.delete_selected_midi_note(cx);
                 return;
             }
         }
-        if let Some(sel) = self.time_selection.filter(|s| s.is_range()) {
+        if let Some(sel) = self.selection.time.filter(|s| s.is_range()) {
             if sel.lane.is_some() {
                 self.delete_lane_selection(sel, cx);
                 return;
@@ -808,10 +808,10 @@ impl<H: DawHost> DawApp<H> {
                         .clear_track_automation(tid, sel.start(), sel.end());
             }
             if clips_changed || automation_changed {
-                self.time_selection = Some(TimeSelection::point(sel.track_id, sel.start()));
-                self.selected_clips
+                self.selection.time = Some(TimeSelection::point(sel.track_id, sel.start()));
+                self.selection.clips
                     .retain(|&(tid, cid)| self.project.clip(tid, cid).is_some());
-                self.selected_note_indices.clear();
+                self.selection.notes.clear();
                 self.record_undo(Edit::new(
                     "Delete Selection",
                     before,
@@ -824,15 +824,15 @@ impl<H: DawHost> DawApp<H> {
                 return;
             }
         }
-        if !self.selected_clips.is_empty() || self.project.selected_clip.is_some() {
-            if self.track_selection_active {
+        if !self.selection.clips.is_empty() || self.project.selected_clip.is_some() {
+            if self.selection.track_active {
                 self.delete_track(self.project.selected_track, cx);
                 return;
             }
             self.delete_selected_clips(cx);
-        } else if self.track_selection_active {
+        } else if self.selection.track_active {
             self.delete_track(self.project.selected_track, cx);
-        } else if !self.selected_note_indices.is_empty() {
+        } else if !self.selection.notes.is_empty() {
             self.delete_selected_midi_note(cx);
         }
     }

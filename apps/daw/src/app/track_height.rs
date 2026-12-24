@@ -15,7 +15,7 @@ impl<H: DawHost> DawApp<H> {
 
     /// Re-clamp vertical scroll after row heights changed and repaint the Arrangement.
     fn track_heights_changed(&mut self, cx: &mut Context<Self>) {
-        self.set_arrangement_scroll_y(self.arrangement_scroll_y_managed);
+        self.set_arrangement_scroll_y(self.arrangement.scroll_y);
         self.notify_arrangement(cx);
     }
 
@@ -50,7 +50,7 @@ impl<H: DawHost> DawApp<H> {
         let Some(idx) = self.user_track_index(track_id) else {
             return;
         };
-        self.drag_state = Some(DragState::ResizeTrackHeight {
+        self.drag.state = Some(DragState::ResizeTrackHeight {
             track_id,
             start_y,
             start_h: track_main_height(&self.project.tracks[idx]),
@@ -78,7 +78,7 @@ impl<H: DawHost> DawApp<H> {
     /// `H`: fit all user tracks into the Arrangement viewport; pressing again while they
     /// are already fitted restores the default height.
     pub fn toggle_optimize_track_heights(&mut self, cx: &mut Context<Self>) {
-        let view_h = f32::from(self.arrangement_tracks_bounds.get().size.height);
+        let view_h = f32::from(self.arrangement.bounds.get().size.height);
         let Some(fit_h) = optimized_track_row_height(&self.project, view_h) else {
             return;
         };
@@ -101,7 +101,7 @@ impl<H: DawHost> DawApp<H> {
         for track in &mut self.project.tracks {
             track.collapsed = collapse;
         }
-        self.open_automation_menu = None;
+        self.menus.automation = None;
         let selected = self.project.selected_track;
         if self.user_track_index(selected).is_some() {
             self.ensure_arrangement_track_visible(selected, false);

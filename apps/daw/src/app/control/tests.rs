@@ -420,12 +420,12 @@ fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
     app.update(cx, |a, _| {
         let key = (TrackId(first), ClipId(clip));
         a.project.selected_clip = Some(key);
-        a.selected_clips = [key].into();
-        a.selected_note_indices = [0, 2].into();
+        a.selection.clips = [key].into();
+        a.selection.notes = [0, 2].into();
     });
     let selected = |cx: &mut TestAppContext| {
         app.read_with(cx, |a, _| {
-            a.selected_note_indices.iter().copied().collect::<Vec<_>>()
+            a.selection.notes.iter().copied().collect::<Vec<_>>()
         })
     };
 
@@ -441,7 +441,7 @@ fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
     ok(&app, "clip_edit", other_track, cx);
     assert_eq!(selected(cx), [1]);
     // Stored as 63, 65, 66 and 48; the left half has 48 and 63, in the order they play.
-    app.update(cx, |a, _| a.selected_note_indices = [0, 1].into());
+    app.update(cx, |a, _| a.selection.notes = [0, 1].into());
     let split = json!({ "edits": [{ "action": "split", "clip": clip, "start": 2 }] });
     ok(&app, "clip_edit", split, cx);
     let left = ok(&app, "clip_get", json!({ "clip": clip }), cx);
@@ -450,7 +450,7 @@ fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
     app.read_with(cx, |a, _| {
         let key = (TrackId(second), ClipId(clip));
         assert_eq!(a.project.selected_clip, Some(key));
-        assert!(a.selected_clips.iter().eq([&key]));
+        assert!(a.selection.clips.iter().eq([&key]));
     });
 }
 
@@ -765,7 +765,7 @@ fn transport_reports_the_resulting_state(cx: &mut TestAppContext) {
 
     // Where the user last clicked does not matter once the agent has moved the playhead.
     app.update(cx, |a, _| {
-        a.time_selection = Some(TimeSelection::point(a.project.selected_track, 8.0));
+        a.selection.time = Some(TimeSelection::point(a.project.selected_track, 8.0));
     });
     ok(&app, "transport", json!({ "beat": 2 }), cx);
     let out = ok(&app, "transport", json!({ "playback": "play" }), cx);
@@ -782,7 +782,7 @@ fn calls_wait_until_the_user_lets_go(cx: &mut TestAppContext) {
     app.update(cx, |a, cx| {
         let (server, calls) = ControlServer::start_in(&dir).unwrap();
         a.serve_agents(server, calls, cx);
-        a.drag_state = Some(DragState::Bpm {
+        a.drag.state = Some(DragState::Bpm {
             start_bpm: 120.0,
             start_y: Default::default(),
         });
@@ -804,7 +804,7 @@ fn calls_wait_until_the_user_lets_go(cx: &mut TestAppContext) {
     pump(cx);
     app.update(cx, |a, _| {
         assert_eq!(a.project.tracks[0].pan, 0.0, "must not change mid-drag");
-        a.drag_state = None;
+        a.drag.state = None;
     });
     pump(cx);
     let result = agent.join().unwrap();

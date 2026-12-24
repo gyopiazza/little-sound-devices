@@ -72,6 +72,23 @@ impl TimeSelection {
     }
 }
 
+/// What the user has selected. The selected track is part of the project.
+#[derive(Default)]
+pub struct Selection {
+    pub clips: BTreeSet<(TrackId, ClipId)>,
+    /// Notes of the clip shown in the Clip Detail, by index.
+    pub notes: BTreeSet<usize>,
+    pub time: Option<TimeSelection>,
+    /// The selected track itself, and not what is on it, was selected last: delete removes it.
+    pub track_active: bool,
+    /// The loop brace, for editing it with the keyboard.
+    pub loop_region: bool,
+    pub warp_marker: Option<(TrackId, ClipId, usize)>,
+    /// Latest piano roll timespan `(track_id, clip_id, start_beat, end_beat)` in arrangement beats,
+    /// so that `Enter` can toggle between timespan with notes and notes only.
+    pub last_midi_timespan: Option<(TrackId, ClipId, f64, f64)>,
+}
+
 impl<H: DawHost> DawApp<H> {
     /// Begin a marquee selection drag in the Arrangement tracks panel.
     pub fn start_marquee_select_clips(
@@ -82,19 +99,19 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.active_panel = ActivePanel::Arrangement;
-        self.loop_region_selected = false;
+        self.selection.loop_region = false;
         if additive {
-            self.drag_marquee_orig_clips = self.selected_clips.clone();
+            self.drag.marquee_clips = self.selection.clips.clone();
         } else {
-            self.drag_marquee_orig_clips.clear();
+            self.drag.marquee_clips.clear();
         }
-        let tracks_b = self.arrangement_tracks_bounds.get();
+        let tracks_b = self.arrangement.bounds.get();
         let start_content_x =
-            (self.arrangement_view.local_x(pos.x) + self.arrangement_view.scroll_x).max(0.0);
+            (self.arrangement.view.local_x(pos.x) + self.arrangement.view.scroll_x).max(0.0);
         let start_content_y =
             (f32::from(pos.y - tracks_b.origin.y) + self.arrangement_scroll_y()).max(0.0);
-        self.last_drag_autoscroll = Instant::now();
-        self.drag_state = Some(DragState::MarqueeSelectClips {
+        self.drag.last_scroll = Instant::now();
+        self.drag.state = Some(DragState::MarqueeSelectClips {
             start_content_x,
             start_content_y,
             start_window_x: pos.x,
@@ -171,11 +188,11 @@ impl<H: DawHost> DawApp<H> {
         current_window_y: Pixels,
         additive: bool,
     ) {
-        let tracks_b = self.arrangement_tracks_bounds.get();
-        let ppb = self.arrangement_view.px_per_beat.max(1.0);
-        let scroll_x = self.arrangement_view.scroll_x;
+        let tracks_b = self.arrangement.bounds.get();
+        let ppb = self.arrangement.view.px_per_beat.max(1.0);
+        let scroll_x = self.arrangement.view.scroll_x;
         let scroll_y = self.arrangement_scroll_y();
-        let cur_cx = (self.arrangement_view.local_x(current_window_x) + scroll_x).max(0.0);
+        let cur_cx = (self.arrangement.view.local_x(current_window_x) + scroll_x).max(0.0);
         let cur_cy = (f32::from(current_window_y - tracks_b.origin.y) + scroll_y).max(0.0);
 
         let raw_start = (start_content_x / ppb).max(0.0) as f64;
@@ -195,8 +212,8 @@ impl<H: DawHost> DawApp<H> {
         let y_min = start_content_y.min(cur_cy);
         let y_max = start_content_y.max(cur_cy);
 
-        self.selected_clips = if additive {
-            self.drag_marquee_orig_clips.clone()
+        self.selection.clips = if additive {
+            self.drag.marquee_clips.clone()
         } else {
             BTreeSet::new()
         };
@@ -218,18 +235,18 @@ impl<H: DawHost> DawApp<H> {
             for clip in &track.clips {
                 let clip_end = clip.start_beat + clip.length_beats;
                 if clip_end > beat_min && clip.start_beat < beat_max {
-                    self.selected_clips.insert((track.id, clip.id));
-                    self.track_selection_active = false;
+                    self.selection.clips.insert((track.id, clip.id));
+                    self.selection.track_active = false;
                 }
             }
         }
 
         if let Some(cur_sel) = self.project.selected_clip {
-            if !self.selected_clips.contains(&cur_sel) {
-                self.project.selected_clip = self.selected_clips.iter().next().copied();
+            if !self.selection.clips.contains(&cur_sel) {
+                self.project.selected_clip = self.selection.clips.iter().next().copied();
             }
         } else {
-            self.project.selected_clip = self.selected_clips.iter().next().copied();
+            self.project.selected_clip = self.selection.clips.iter().next().copied();
         }
         if let Some((tid, _)) = self.project.selected_clip {
             self.project.selected_track = tid;
@@ -238,15 +255,15 @@ impl<H: DawHost> DawApp<H> {
         }
         if let (Some(t0), Some(t1)) = (first_spanned_track, last_spanned_track) {
             if has_time_frame {
-                self.time_selection = Some(TimeSelection::range(t0, t1, snapped_start, snapped_cur));
+                self.selection.time = Some(TimeSelection::range(t0, t1, snapped_start, snapped_cur));
                 self.insert_marker_beat = sel_min;
             } else {
-                self.time_selection = None;
+                self.selection.time = None;
             }
         } else {
-            self.time_selection = None;
+            self.selection.time = None;
         }
-        self.selected_note_indices.clear();
+        self.selection.notes.clear();
     }
 
     /// Update `time_selection` and `insert_marker_beat` to match the bounding `[start, end]`
@@ -258,8 +275,8 @@ impl<H: DawHost> DawApp<H> {
         let mut max_track_idx = 0usize;
         let mut found = false;
 
-        let keys: Vec<(TrackId, ClipId)> = if !self.selected_clips.is_empty() {
-            self.selected_clips.iter().copied().collect()
+        let keys: Vec<(TrackId, ClipId)> = if !self.selection.clips.is_empty() {
+            self.selection.clips.iter().copied().collect()
         } else if let Some(sel) = self.project.selected_clip {
             vec![sel]
         } else {
@@ -282,11 +299,11 @@ impl<H: DawHost> DawApp<H> {
         if found && max_end > min_start + 1e-4 {
             let t0 = self.project.tracks[min_track_idx].id;
             let t1 = self.project.tracks[max_track_idx].id;
-            self.time_selection = Some(TimeSelection::range(t0, t1, min_start, max_end));
+            self.selection.time = Some(TimeSelection::range(t0, t1, min_start, max_end));
             self.insert_marker_beat = min_start;
             Some(min_start)
         } else {
-            self.time_selection = None;
+            self.selection.time = None;
             None
         }
     }
@@ -309,22 +326,22 @@ impl<H: DawHost> DawApp<H> {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
-        self.track_selection_active = false;
-        self.loop_region_selected = false;
+        self.selection.track_active = false;
+        self.selection.loop_region = false;
         self.project.selected_track = track_id;
         let key = (track_id, clip_id);
         if shift {
-            if self.selected_clips.contains(&key) {
-                self.selected_clips.remove(&key);
+            if self.selection.clips.contains(&key) {
+                self.selection.clips.remove(&key);
                 if self.project.selected_clip == Some(key) {
-                    self.project.selected_clip = self.selected_clips.iter().next_back().copied();
+                    self.project.selected_clip = self.selection.clips.iter().next_back().copied();
                 }
             } else {
-                self.selected_clips.insert(key);
+                self.selection.clips.insert(key);
                 let changed = self.project.selected_clip != Some(key);
                 self.project.selected_clip = Some(key);
                 if changed {
-                    self.selected_note_indices.clear();
+                    self.selection.notes.clear();
                     self.focus_detail_on_selected_clip(track_id, clip_id);
                 }
             }
@@ -336,12 +353,12 @@ impl<H: DawHost> DawApp<H> {
             return;
         }
 
-        self.selected_clips.clear();
-        self.selected_clips.insert(key);
+        self.selection.clips.clear();
+        self.selection.clips.insert(key);
         let changed = self.project.selected_clip != Some(key);
         if changed {
             self.project.selected_clip = Some(key);
-            self.selected_note_indices.clear();
+            self.selection.notes.clear();
             self.focus_detail_on_selected_clip(track_id, clip_id);
         }
         self.sync_time_selection_to_selected_clips(cx);
@@ -362,19 +379,19 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.active_panel = panel;
-        self.track_selection_active = false;
-        self.loop_region_selected = false;
+        self.selection.track_active = false;
+        self.selection.loop_region = false;
         self.project.selected_track = track_id;
         let snapped_beat = match panel {
             ActivePanel::Arrangement => {
-                let lx = self.arrangement_view.local_x(window_x);
-                let raw = self.arrangement_view.beat_at_local_x(lx);
+                let lx = self.arrangement.view.local_x(window_x);
+                let raw = self.arrangement.view.beat_at_local_x(lx);
                 Self::snap_beat(raw, self.arrangement_snap_beats())
             }
             ActivePanel::ClipDetail => {
-                let lx = self.detail_view.local_x(window_x);
+                let lx = self.detail.view.local_x(window_x);
                 let rel = Self::snap_beat(
-                    self.detail_view.beat_at_local_x(lx),
+                    self.detail.view.beat_at_local_x(lx),
                     self.detail_snap_beats(),
                 );
                 (clip_start_beat + rel).max(0.0)
@@ -382,7 +399,7 @@ impl<H: DawHost> DawApp<H> {
         };
         if panel == ActivePanel::Arrangement {
             self.last_rename_location = RenameLocation::Arrangement;
-            self.selected_clips.clear();
+            self.selection.clips.clear();
             // Select the clip under the click (if any) in Clip Detail so its waveform/piano roll stays synced.
             if let Some(clip_id) = self.project.track(track_id).and_then(|t| {
                 t.clips
@@ -396,14 +413,14 @@ impl<H: DawHost> DawApp<H> {
                 let changed = self.project.selected_clip != Some((track_id, clip_id));
                 self.project.selected_clip = Some((track_id, clip_id));
                 if changed {
-                    self.selected_note_indices.clear();
+                    self.selection.notes.clear();
                     self.focus_detail_on_selected_clip(track_id, clip_id);
                 }
             }
         }
-        self.time_selection = Some(TimeSelection::point(track_id, snapped_beat));
+        self.selection.time = Some(TimeSelection::point(track_id, snapped_beat));
         self.set_insert_marker_beat(snapped_beat, cx);
-        self.drag_state = Some(DragState::SelectTimeRange {
+        self.drag.state = Some(DragState::SelectTimeRange {
             panel,
             track_id,
             clip_start_beat,
@@ -435,34 +452,34 @@ impl<H: DawHost> DawApp<H> {
             return false;
         };
         if let Some(sel) = self
-            .time_selection
+            .selection.time
             .filter(|s| s.is_range() && s.lane.is_none() && s.track_id == track_id)
         {
-            self.last_midi_timespan = Some((track_id, clip_id, sel.start(), sel.end()));
-            self.time_selection = None;
+            self.selection.last_midi_timespan = Some((track_id, clip_id, sel.start(), sel.end()));
+            self.selection.time = None;
             self.notify_clip_detail(cx);
             self.notify_arrangement(cx);
             return true;
         }
-        if let Some((ltid, lcid, s0, s1)) = self.last_midi_timespan {
+        if let Some((ltid, lcid, s0, s1)) = self.selection.last_midi_timespan {
             if ltid == track_id && lcid == clip_id && s1 - s0 > 1e-4 {
-                self.time_selection = Some(TimeSelection::range(track_id, track_id, s0, s1));
+                self.selection.time = Some(TimeSelection::range(track_id, track_id, s0, s1));
                 self.insert_marker_beat = s0;
                 self.notify_clip_detail(cx);
                 self.notify_arrangement(cx);
                 return true;
             }
         }
-        let selected = self.selected_note_indices.iter();
+        let selected = self.selection.notes.iter();
         let notes: Vec<MidiNote> = selected.filter_map(|&i| midi.notes.get(i).copied()).collect();
         if let Some((start, end)) = notes_span(&notes) {
             let timeline = clip.timeline(self.project.bpm);
             let s0 = timeline.to_arrangement(start).max(0.0);
             let s1 = timeline.to_arrangement(end).max(0.0);
             if s1 > s0 + 1e-4 {
-                self.time_selection = Some(TimeSelection::range(track_id, track_id, s0, s1));
+                self.selection.time = Some(TimeSelection::range(track_id, track_id, s0, s1));
                 self.insert_marker_beat = s0;
-                self.last_midi_timespan = Some((track_id, clip_id, s0, s1));
+                self.selection.last_midi_timespan = Some((track_id, clip_id, s0, s1));
                 self.notify_clip_detail(cx);
                 self.notify_arrangement(cx);
                 return true;
@@ -472,15 +489,15 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn select_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
-        self.track_selection_active = true;
+        self.selection.track_active = true;
         let left_clip_detail = self.active_panel != ActivePanel::Arrangement;
         self.active_panel = ActivePanel::Arrangement;
-        let had_notes = !self.selected_note_indices.is_empty();
-        self.selected_note_indices.clear();
+        let had_notes = !self.selection.notes.is_empty();
+        self.selection.notes.clear();
 
-        let prev_clip_count = self.selected_clips.len();
-        self.selected_clips.retain(|(tid, _)| *tid == track_id);
-        let cleared_other_clips = self.selected_clips.len() != prev_clip_count;
+        let prev_clip_count = self.selection.clips.len();
+        self.selection.clips.retain(|(tid, _)| *tid == track_id);
+        let cleared_other_clips = self.selection.clips.len() != prev_clip_count;
 
         let cleared_detail_clip = if self
             .project
@@ -493,7 +510,7 @@ impl<H: DawHost> DawApp<H> {
             false
         };
 
-        let cleared_time_sel = self.time_selection.take().is_some();
+        let cleared_time_sel = self.selection.time.take().is_some();
 
         if self.project.selected_track != track_id
             || cleared_other_clips
@@ -523,15 +540,15 @@ impl<H: DawHost> DawApp<H> {
     /// Hide any active thin highlight line / time-range selection.
     /// Drop the time selection, which both timelines show.
     pub fn drop_time_selection(&mut self, cx: &mut Context<Self>) {
-        if self.time_selection.take().is_some() {
+        if self.selection.time.take().is_some() {
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
         }
     }
 
     pub fn clear_time_selection(&mut self, cx: &mut Context<Self>) {
-        if self.time_selection.is_some() {
-            self.time_selection = None;
+        if self.selection.time.is_some() {
+            self.selection.time = None;
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
         }

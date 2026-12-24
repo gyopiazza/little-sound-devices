@@ -4,11 +4,11 @@ use daw_core::{ClipKind, DawHost, DeviceStates, Edit, FocusTarget, HistoryRestor
 use gpui_kit::*;
 
 use super::follow;
-use super::{ActivePanel, DawApp};
+use super::{ActivePanel, DawApp, Menus};
 
 impl<H: DawHost> DawApp<H> {
     pub fn begin_drag_undo(&mut self, label: impl Into<String>, focus: FocusTarget) {
-        self.pending_drag_undo = Some(Edit::new(label, self.project.clone(), focus));
+        self.drag.undo = Some(Edit::new(label, self.project.clone(), focus));
     }
 
     /// Make the edit that led to the present project undoable.
@@ -89,17 +89,16 @@ impl<H: DawHost> DawApp<H> {
         let removed = self.stop_devices_missing_from(&new_project);
         self.reuse_audio_renders(&mut new_project);
         self.project = new_project;
-        self.open_automation_menu = None;
-        self.open_warp_mode_menu = None;
-        self.selected_warp_marker = None;
-        self.hovered_warp_marker = None;
+        self.menus = Menus::default();
+        self.selection.warp_marker = None;
+        self.hover.warp_marker = None;
         self.transport.bpm = self.project.bpm;
-        self.selected_note_indices.clear();
-        self.selected_clips.clear();
+        self.selection.notes.clear();
+        self.selection.clips.clear();
         if let Some(sel) = self.project.selected_clip {
-            self.selected_clips.insert(sel);
+            self.selection.clips.insert(sel);
         }
-        self.time_selection = None;
+        self.selection.time = None;
         self.insert_marker_beat = 0.0;
         self.last_stop_sample = None;
         self.play_selection_stop_sample = None;
@@ -173,11 +172,11 @@ impl<H: DawHost> DawApp<H> {
 
                     // Highlight the undone/redone notes as selected so the user can
                     // immediately see which notes were affected.
-                    self.selected_note_indices.clear();
+                    self.selection.notes.clear();
                     if let ClipKind::Midi(ref midi) = clip.kind {
                         for &idx in note_indices {
                             if idx < midi.notes.len() {
-                                self.selected_note_indices.insert(idx);
+                                self.selection.notes.insert(idx);
                             }
                         }
                     }

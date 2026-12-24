@@ -4,7 +4,9 @@ use daw_core::DawHost;
 use daw_ui::WaveformTiles;
 use gpui_kit::*;
 
-use super::{ActivePanel, DawApp, DragState};
+use super::{
+    ActivePanel, AutomationMenuState, DawApp, DragState, RoutingMenuState, WarpModeMenuState,
+};
 use crate::ui::arrangement::render_arrangement_panel;
 use crate::ui::browser::render_browser_panel;
 use crate::ui::clip_detail::render_clip_detail_panel;
@@ -88,7 +90,7 @@ fn arrangement<H: DawHost>(
 ) -> AnyElement {
     app.scroll_while_scrubbing(ActivePanel::Arrangement, window, cx);
     if matches!(
-        app.drag_state,
+        app.drag.state,
         Some(
             DragState::MoveClip { has_dragged: true, .. }
                 | DragState::MarqueeSelectClips { has_dragged: true, .. }
@@ -129,6 +131,14 @@ fn browser<H: DawHost>(
         .into_any_element()
 }
 
+/// Menus drawn above all panels.
+#[derive(Default)]
+pub struct Menus {
+    pub routing: Option<RoutingMenuState>,
+    pub automation: Option<AutomationMenuState>,
+    pub warp_mode: Option<WarpModeMenuState>,
+}
+
 /// Waveform tiles on screen, per panel that paints waveforms.
 #[derive(Default)]
 pub struct PanelWaveforms {
@@ -144,7 +154,7 @@ impl<H: DawHost> DawApp<H> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(DragState::ScrubPlayhead { panel, .. }) = self.drag_state
+        if let Some(DragState::ScrubPlayhead { panel, .. }) = self.drag.state
             && panel == in_panel
         {
             self.schedule_scrub_autoscroll(window, cx);

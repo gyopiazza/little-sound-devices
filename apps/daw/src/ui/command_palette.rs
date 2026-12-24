@@ -154,8 +154,8 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
     // Resolve active clip selection
     let primary_clip_ref = app.project.selected_clip;
     let primary_clip = primary_clip_ref.and_then(|(tid, cid)| app.project.clip(tid, cid));
-    let selected_clip_count = if !app.selected_clips.is_empty() {
-        app.selected_clips.len()
+    let selected_clip_count = if !app.selection.clips.is_empty() {
+        app.selection.clips.len()
     } else if primary_clip.is_some() {
         1
     } else {
@@ -164,7 +164,7 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
     let in_midi_piano_roll = app.active_panel == ActivePanel::ClipDetail
         && matches!(primary_clip.map(|c| &c.kind), Some(ClipKind::Midi(_)));
     let selected_note_count = if in_midi_piano_roll {
-        app.selected_note_indices.len()
+        app.selection.notes.len()
     } else {
         0
     };
@@ -188,9 +188,9 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
             ClipKind::Audio(_) => format!("Audio Clip · {}", clip.name),
             ClipKind::Midi(_) => format!("MIDI Clip · {}", clip.name),
         }
-    } else if app.time_selection.is_some() {
+    } else if app.selection.time.is_some() {
         "Time Selection".to_string()
-    } else if app.loop_region_selected {
+    } else if app.selection.loop_region {
         "Loop Region".to_string()
     } else {
         format!("{} Track", track_kind_badge(track_kind))
@@ -274,24 +274,24 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
         );
         g.push(
             CommandItem::new()
-                .label(if app.show_velocity_lane {
+                .label(if app.midi_lanes.show_velocity {
                     "Hide Velocity Lane"
                 } else {
                     "Show Velocity Lane"
                 })
                 .keywords(["piano roll", "midi", "velocity", "lane"])
-                .checked(app.show_velocity_lane),
+                .checked(app.midi_lanes.show_velocity),
             PaletteCommand::ToggleVelocityLane,
         );
         g.push(
             CommandItem::new()
-                .label(if app.show_probability_lane {
+                .label(if app.midi_lanes.show_probability {
                     "Hide Probability Lane"
                 } else {
                     "Show Probability Lane"
                 })
                 .keywords(["piano roll", "midi", "probability", "chance", "lane"])
-                .checked(app.show_probability_lane),
+                .checked(app.midi_lanes.show_probability),
             PaletteCommand::ToggleProbabilityLane,
         );
         g.push(
@@ -420,13 +420,13 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
     }
 
     // 3. Time Selection / Loop Region
-    if app.time_selection.is_some() || app.loop_region_selected {
-        let mut g = GroupBuilder::new(if app.loop_region_selected {
+    if app.selection.time.is_some() || app.selection.loop_region {
+        let mut g = GroupBuilder::new(if app.selection.loop_region {
             "Loop Region"
         } else {
             "Time Selection"
         });
-        if app.time_selection.is_some() {
+        if app.selection.time.is_some() {
             if !play_selection_shown {
                 g.push(
                     CommandItem::new()
@@ -460,7 +460,7 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                 PaletteCommand::ClearTimeSelection,
             );
         }
-        if app.loop_region_selected || app.project.loop_enabled {
+        if app.selection.loop_region || app.project.loop_enabled {
             g.push(
                 CommandItem::new()
                     .label("Double Loop Length (×2)")
@@ -919,24 +919,24 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
         );
         vg.push(
             CommandItem::new()
-                .label(if app.show_mixer_io {
+                .label(if app.mixer.show_io {
                     "Hide Mixer I/O Routing"
                 } else {
                     "Show Mixer I/O Routing"
                 })
                 .keywords(["mixer", "io", "routing", "inputs", "outputs"])
-                .checked(app.show_mixer_io),
+                .checked(app.mixer.show_io),
             PaletteCommand::ToggleMixerIo,
         );
         vg.push(
             CommandItem::new()
-                .label(if app.show_mixer_devices {
+                .label(if app.mixer.show_devices {
                     "Hide Mixer Device Lists"
                 } else {
                     "Show Mixer Device Lists"
                 })
                 .keywords(["mixer", "devices", "plugins", "inserts"])
-                .checked(app.show_mixer_devices),
+                .checked(app.mixer.show_devices),
             PaletteCommand::ToggleMixerDevices,
         );
         vg.push(
@@ -1142,7 +1142,7 @@ pub fn render_command_palette<H: DawHost>(
     let app_cancel = cx.entity().downgrade();
     let app_dismiss = cx.entity().downgrade();
 
-    let mut palette = Command::new(&app.command_palette_state)
+    let mut palette = Command::new(&app.palette.state)
         .bordered(false)
         .highlight_matches(true)
         .max_h(px(380.0))

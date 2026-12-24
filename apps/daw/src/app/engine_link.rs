@@ -81,8 +81,8 @@ impl<H: DawHost> DawApp<H> {
     pub fn update_overlay_layout_state(&self) {
         let mut layout = self.overlay_layout.borrow_mut();
         layout.beats_per_bar = self.project.beats_per_bar;
-        layout.arr_px_per_beat = self.arrangement_view.px_per_beat;
-        layout.arr_scroll_x = self.arrangement_view.scroll_x;
+        layout.arr_px_per_beat = self.arrangement.view.px_per_beat;
+        layout.arr_scroll_x = self.arrangement.view.scroll_x;
         if self.project.selected_clip.is_none() {
             layout.detail_open = false;
             layout.detail_clip = OverlayRect::default();
@@ -91,12 +91,12 @@ impl<H: DawHost> DawApp<H> {
         if !self.settings.browser.visible || self.browser.preview.is_none() {
             layout.preview_clip = OverlayRect::default();
         }
-        layout.occluded = self.settings_open
-            || self.command_palette_open
+        layout.occluded = self.settings_window.open
+            || self.palette.open
             || self.pending_unsaved_action.is_some()
-            || self.open_routing_menu.is_some()
-            || self.open_automation_menu.is_some()
-            || self.open_warp_mode_menu.is_some();
+            || self.menus.routing.is_some()
+            || self.menus.automation.is_some()
+            || self.menus.warp_mode.is_some();
         layout.needs_ui_tick = self.needs_ui_tick();
         if self
             .editing_transport

@@ -443,8 +443,8 @@ impl<H: DawHost> DawApp<H> {
 
         if session.committed_any {
             if let Some((tid, cid, start_beat)) = last_committed {
-                self.selected_clips.clear();
-                self.selected_clips.insert((tid, cid));
+                self.selection.clips.clear();
+                self.selection.clips.insert((tid, cid));
                 self.project.selected_track = tid;
                 self.project.selected_clip = Some((tid, cid));
                 let focus_after = FocusTarget::Clip {

@@ -284,7 +284,7 @@ impl<H: DawHost> DawApp<H> {
 
     /// Show the browser and search everything.
     pub fn search_browser(&mut self, cx: &mut Context<Self>) {
-        if self.settings_open || self.command_palette_open || self.pending_unsaved_action.is_some()
+        if self.settings_window.open || self.palette.open || self.pending_unsaved_action.is_some()
         {
             return;
         }
@@ -1064,7 +1064,7 @@ mod tests {
             a.show_browser_view(BrowserView::Samples, cx);
             let track = a.project.tracks[0].id;
             a.select_track(track, cx);
-            a.track_selection_active = true;
+            a.selection.track_active = true;
             (track, a.project.tracks.len())
         });
 
@@ -1076,14 +1076,14 @@ mod tests {
         });
 
         step(cx, handle, |w, cx| {
-            let lane = app.read(cx).arrangement_tracks_bounds.get();
+            let lane = app.read(cx).arrangement.bounds.get();
             let from = lane.origin + point(px(200.0), px(10.0));
             w.drag(from, from, cx);
         });
         app.update(cx, |a, cx| {
             a.clear_time_selection(cx);
             a.select_track(track, cx);
-            a.track_selection_active = true;
+            a.selection.track_active = true;
         });
         step(cx, handle, |w, cx| w.press("backspace", cx));
         app.read_with(cx, |a, _| assert_eq!(a.project.tracks.len(), tracks - 1));
@@ -1094,7 +1094,7 @@ mod tests {
         let (handle, app) = open_test_daw(cx);
         let layout = |cx: &mut TestAppContext| {
             step(cx, handle, |_, _| {});
-            app.read_with(cx, |a, _| a.arrangement_tracks_bounds.get())
+            app.read_with(cx, |a, _| a.arrangement.bounds.get())
         };
         let mixer = |cx: &mut TestAppContext| {
             app.read_with(cx, |a, _| a.overlay_layout.borrow().mixer_scroll_clip)

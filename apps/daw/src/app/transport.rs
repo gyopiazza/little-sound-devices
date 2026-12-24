@@ -39,7 +39,7 @@ impl<H: DawHost> DawApp<H> {
     /// Canonical Arrangement Insert Marker beat where normal playback starts.
     #[inline]
     pub fn effective_insert_marker_beat(&self) -> f64 {
-        self.time_selection
+        self.selection.time
             .map(|sel| sel.start())
             .unwrap_or(self.insert_marker_beat)
             .max(0.0)
@@ -184,13 +184,13 @@ impl<H: DawHost> DawApp<H> {
     /// (or selected clips span) and automatically stop at its end.
     pub fn play_selection(&mut self, cx: &mut Context<Self>) {
         let range = self
-            .time_selection
+            .selection.time
             .filter(|s| s.is_range())
             .map(|s| (s.start(), s.end()))
             .or_else(|| {
                 let mut min_start = f64::INFINITY;
                 let mut max_end = 0.0f64;
-                for &(tid, cid) in &self.selected_clips {
+                for &(tid, cid) in &self.selection.clips {
                     if let Some(clip) = self.project.clip(tid, cid) {
                         min_start = min_start.min(clip.start_beat);
                         max_end = max_end.max(clip.start_beat + clip.length_beats);
@@ -225,7 +225,7 @@ impl<H: DawHost> DawApp<H> {
         let before = self.project.clone();
         let mut region_changed = false;
         if !self.project.loop_enabled {
-            if let Some(sel) = self.time_selection {
+            if let Some(sel) = self.selection.time {
                 let s0 = sel.anchor_beat.min(sel.head_beat);
                 let s1 = sel.anchor_beat.max(sel.head_beat);
                 if s1 > s0 + 1e-6 {
@@ -247,12 +247,12 @@ impl<H: DawHost> DawApp<H> {
     /// Begin dragging the Arrangement loop region (`mode`: 0 = start edge, 1 = end edge, 2 = slide).
     pub fn start_drag_loop_region(&mut self, mode: u8, start_x: Pixels, cx: &mut Context<Self>) {
         self.active_panel = ActivePanel::Arrangement;
-        self.loop_region_selected = true;
+        self.selection.loop_region = true;
         self.begin_drag_undo("Edit Loop Region", FocusTarget::Global);
         let orig_start_beat = self.project.loop_start_beat;
         let orig_length_beats = self.project.loop_length_beats.max(MIN_LENGTH_BEATS);
         let orig_end_beat = orig_start_beat + orig_length_beats;
-        self.drag_state = Some(match mode {
+        self.drag.state = Some(match mode {
             0 => DragState::DragLoopStart {
                 orig_start_beat,
                 orig_end_beat,
@@ -351,7 +351,7 @@ impl<H: DawHost> DawApp<H> {
         self.insert_marker_beat = 0.0;
         self.last_stop_sample = None;
         self.play_selection_stop_sample = None;
-        self.time_selection = None;
+        self.selection.time = None;
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::Stop);
             eng.send(EngineCommand::SeekSamples(0));
@@ -444,7 +444,7 @@ impl<H: DawHost> DawApp<H> {
         if self.renaming_track.is_some() {
             self.commit_rename_track(window, cx);
         }
-        self.open_routing_menu = None;
+        self.menus.routing = None;
 
         let sr = self.transport.sample_rate.max(1) as f64;
         let initial_value = match field {
@@ -546,7 +546,7 @@ impl<H: DawHost> DawApp<H> {
         self.active_panel = panel;
         self.update_snap_bypass(modifiers);
         self.resume_follow();
-        self.drag_state = Some(DragState::ScrubPlayhead {
+        self.drag.state = Some(DragState::ScrubPlayhead {
             panel,
             clip_start_beat,
             last_window_x: window_x,
@@ -571,7 +571,7 @@ impl<H: DawHost> DawApp<H> {
         if self.transport.is_playing {
             self.stop_playback(cx);
         }
-        self.drag_state = Some(DragState::ScrubPlayhead {
+        self.drag.state = Some(DragState::ScrubPlayhead {
             panel: ActivePanel::Arrangement,
             clip_start_beat: 0.0,
             last_window_x: window_x,
@@ -593,11 +593,11 @@ impl<H: DawHost> DawApp<H> {
     ) {
         self.active_panel = ActivePanel::ClipDetail;
         self.update_snap_bypass(modifiers);
-        self.time_selection = None;
+        self.selection.time = None;
         if self.transport.is_playing {
             self.stop_playback(cx);
         }
-        self.drag_state = Some(DragState::ScrubPlayhead {
+        self.drag.state = Some(DragState::ScrubPlayhead {
             panel: ActivePanel::ClipDetail,
             clip_start_beat,
             last_window_x: window_x,
@@ -625,33 +625,33 @@ impl<H: DawHost> DawApp<H> {
     ) {
         let raw_beat = match panel {
             ActivePanel::Arrangement => {
-                let lx = self.arrangement_view.local_x(window_x);
-                if lx < 0.0 && self.arrangement_view.scroll_x > 0.0 {
+                let lx = self.arrangement.view.local_x(window_x);
+                if lx < 0.0 && self.arrangement.view.scroll_x > 0.0 {
                     let step = (-lx).clamp(6.0, 96.0);
-                    self.arrangement_view.scroll_x =
-                        (self.arrangement_view.scroll_x - step).max(0.0);
+                    self.arrangement.view.scroll_x =
+                        (self.arrangement.view.scroll_x - step).max(0.0);
                 } else {
-                    let vw = self.arrangement_view.width();
+                    let vw = self.arrangement.view.width();
                     if lx > vw {
                         let step = (lx - vw).clamp(6.0, 96.0);
-                        self.arrangement_view.scroll_x += step;
+                        self.arrangement.view.scroll_x += step;
                     }
                 }
-                self.arrangement_view.beat_at_local_x(lx)
+                self.arrangement.view.beat_at_local_x(lx)
             }
             ActivePanel::ClipDetail => {
-                let lx = self.detail_view.local_x(window_x);
-                if lx < 0.0 && self.detail_view.scroll_x > 0.0 {
+                let lx = self.detail.view.local_x(window_x);
+                if lx < 0.0 && self.detail.view.scroll_x > 0.0 {
                     let step = (-lx).clamp(6.0, 96.0);
-                    self.detail_view.scroll_x = (self.detail_view.scroll_x - step).max(0.0);
+                    self.detail.view.scroll_x = (self.detail.view.scroll_x - step).max(0.0);
                 } else {
-                    let vw = self.detail_view.width();
+                    let vw = self.detail.view.width();
                     if lx > vw {
                         let step = (lx - vw).clamp(6.0, 96.0);
-                        self.detail_view.scroll_x += step;
+                        self.detail.view.scroll_x += step;
                     }
                 }
-                clip_start_beat + self.detail_view.beat_at_local_x(lx)
+                clip_start_beat + self.detail.view.beat_at_local_x(lx)
             }
         };
         let beat = if snap {
@@ -665,7 +665,7 @@ impl<H: DawHost> DawApp<H> {
         };
         if launch_playback {
             if panel == ActivePanel::ClipDetail {
-                self.time_selection = None;
+                self.selection.time = None;
                 self.insert_marker_beat = beat.max(0.0);
             }
             // Scrub Area: move playhead silently while dragging; playback launches cleanly on
@@ -682,7 +682,7 @@ impl<H: DawHost> DawApp<H> {
             }
         } else {
             if panel == ActivePanel::ClipDetail {
-                self.time_selection = None;
+                self.selection.time = None;
             }
             self.seek_to_beat(beat, cx);
         }
@@ -691,45 +691,45 @@ impl<H: DawHost> DawApp<H> {
     /// Keep auto-scrolling the viewport while the user holds the playhead scrub cursor
     /// outside the left or right edge of the timeline/window so scrubbing always reaches beat 0.
     pub(super) fn schedule_scrub_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.scrub_autoscroll_scheduled {
+        if self.drag.scrub_scroll_scheduled {
             return;
         }
         let Some(DragState::ScrubPlayhead {
             panel,
             last_window_x,
             ..
-        }) = self.drag_state
+        }) = self.drag.state
         else {
             return;
         };
         let (lx, scroll_x, vw) = match panel {
             ActivePanel::Arrangement => (
-                self.arrangement_view.local_x(last_window_x),
-                self.arrangement_view.scroll_x,
-                self.arrangement_view.width(),
+                self.arrangement.view.local_x(last_window_x),
+                self.arrangement.view.scroll_x,
+                self.arrangement.view.width(),
             ),
             ActivePanel::ClipDetail => (
-                self.detail_view.local_x(last_window_x),
-                self.detail_view.scroll_x,
-                self.detail_view.width(),
+                self.detail.view.local_x(last_window_x),
+                self.detail.view.scroll_x,
+                self.detail.view.width(),
             ),
         };
         let needs_scroll = (lx < 0.0 && scroll_x > 0.0) || lx > vw;
         if !needs_scroll {
             return;
         }
-        self.scrub_autoscroll_scheduled = true;
+        self.drag.scrub_scroll_scheduled = true;
         let entity = cx.entity().downgrade();
         window.on_next_frame(move |_window, cx| {
             let _ = entity.update(cx, |this, cx| {
-                this.scrub_autoscroll_scheduled = false;
+                this.drag.scrub_scroll_scheduled = false;
                 if let Some(DragState::ScrubPlayhead {
                     panel: p,
                     clip_start_beat: csb,
                     last_window_x: lwx,
                     snap,
                     launch_playback,
-                }) = this.drag_state
+                }) = this.drag.state
                 {
                     this.scrub_to_window_x(p, csb, lwx, snap, launch_playback, cx);
                 }
@@ -742,7 +742,7 @@ impl<H: DawHost> DawApp<H> {
         if (self.project.bpm - clamped).abs() < 1e-6 {
             return;
         }
-        let record = self.pending_drag_undo.is_none();
+        let record = self.drag.undo.is_none();
         let before = if record {
             Some(self.project.clone())
         } else {
@@ -753,7 +753,7 @@ impl<H: DawHost> DawApp<H> {
         if let Some(ref mut eng) = self.engine {
             eng.send(EngineCommand::SetBpm(clamped));
         }
-        let debounce = if self.pending_drag_undo.is_some() {
+        let debounce = if self.drag.undo.is_some() {
             Duration::from_millis(150)
         } else {
             Duration::ZERO

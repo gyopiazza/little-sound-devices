@@ -337,7 +337,7 @@ impl<H: DawHost> DawApp<H> {
         }
         if let Some(beat) = args.beat {
             // Playback would start at the selection instead.
-            self.time_selection = None;
+            self.selection.time = None;
             self.seek_to_beat(beat, cx);
         }
         match args.playback {

@@ -12,7 +12,8 @@ use daw_engine::AudioEngine;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectItem, SelectState};
 use gpui_kit::*;
 
-use super::DawApp;
+use super::{DawApp, Menus};
+use gpui_kit::component::command::CommandState;
 
 /// Active tab inside the Settings modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +64,7 @@ impl<T: Clone + PartialEq + 'static> SettingSelect<T> {
             move |app, _, event: &SelectEvent<Options<T>>, _, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     set(app, value.clone(), cx);
-                    app.audio_selects_dirty = true;
+                    app.settings_window.selects_dirty = true;
                 }
             },
         );
@@ -142,6 +143,47 @@ impl AudioHardware {
     }
 }
 
+pub struct SettingsWindow {
+    pub open: bool,
+    pub tab: SettingsTab,
+    pub hardware: AudioHardware,
+    pub selects: AudioSettingsSelects,
+    /// The dropdowns no longer show the present devices and settings.
+    pub(super) selects_dirty: bool,
+}
+
+impl SettingsWindow {
+    pub(super) fn new<H: DawHost>(
+        hardware: AudioHardware,
+        window: &mut Window,
+        cx: &mut Context<DawApp<H>>,
+    ) -> Self {
+        Self {
+            open: false,
+            tab: SettingsTab::General,
+            hardware,
+            selects: AudioSettingsSelects::new(window, cx),
+            selects_dirty: true,
+        }
+    }
+}
+
+pub struct CommandPalette {
+    pub open: bool,
+    pub(super) focus_pending: bool,
+    pub state: Entity<CommandState>,
+}
+
+impl CommandPalette {
+    pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            open: false,
+            focus_pending: false,
+            state: cx.new(|cx| CommandState::new(window, cx)),
+        }
+    }
+}
+
 impl<H: DawHost> DawApp<H> {
     /// Persist settings. Tests must never touch the settings of the person running them.
     pub(super) fn save_settings(&self) {
@@ -151,28 +193,28 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.open_settings_tab(self.settings_tab, cx);
+        self.open_settings_tab(self.settings_window.tab, cx);
     }
 
     pub fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.commit_rename_track_without_window(cx);
         self.commit_edit_transport_without_window(cx);
         self.close_command_palette(cx);
-        self.hardware = AudioHardware::list();
-        self.open_routing_menu = None;
-        self.audio_selects_dirty = true;
-        self.settings_tab = tab;
-        self.settings_open = true;
+        self.settings_window.hardware = AudioHardware::list();
+        self.menus.routing = None;
+        self.settings_window.selects_dirty = true;
+        self.settings_window.tab = tab;
+        self.settings_window.open = true;
         cx.notify();
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings_open = false;
+        self.settings_window.open = false;
         cx.notify();
     }
 
     pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
-        if self.command_palette_open {
+        if self.palette.open {
             self.close_command_palette(cx);
         } else {
             self.open_command_palette(cx);
@@ -185,22 +227,20 @@ impl<H: DawHost> DawApp<H> {
         }
         self.commit_rename_track_without_window(cx);
         self.commit_edit_transport_without_window(cx);
-        self.open_routing_menu = None;
-        self.open_automation_menu = None;
-        self.open_warp_mode_menu = None;
-        self.settings_open = false;
-        self.command_palette_open = true;
-        self.command_palette_focus_pending = true;
+        self.menus = Menus::default();
+        self.settings_window.open = false;
+        self.palette.open = true;
+        self.palette.focus_pending = true;
         self.restore_focus_pending = false;
         cx.notify();
     }
 
     pub fn close_command_palette(&mut self, cx: &mut Context<Self>) {
-        if !self.command_palette_open {
+        if !self.palette.open {
             return;
         }
-        self.command_palette_open = false;
-        self.command_palette_focus_pending = false;
+        self.palette.open = false;
+        self.palette.focus_pending = false;
         self.restore_focus_pending = true;
         cx.notify();
     }
@@ -210,8 +250,8 @@ impl<H: DawHost> DawApp<H> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.command_palette_open = false;
-        self.command_palette_focus_pending = false;
+        self.palette.open = false;
+        self.palette.focus_pending = false;
         self.restore_focus_pending = false;
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -224,13 +264,13 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
-        self.hardware.refresh_audio();
-        self.audio_selects_dirty = true;
+        self.settings_window.hardware.refresh_audio();
+        self.settings_window.selects_dirty = true;
         cx.notify();
     }
 
     pub(super) fn sync_audio_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.audio_selects_dirty = false;
+        self.settings_window.selects_dirty = false;
         let audio = &self.settings.audio;
         let device = |d: &AudioDeviceInfo| {
             let default = if d.is_default { " · Default" } else { "" };
@@ -240,23 +280,23 @@ impl<H: DawHost> DawApp<H> {
             );
             (d.name.clone(), label)
         };
-        self.audio_selects.output_device.show(
+        self.settings_window.selects.output_device.show(
             "System Default Output",
-            self.hardware.outputs.iter().map(device),
+            self.settings_window.hardware.outputs.iter().map(device),
             &audio.output_device_name,
             window,
             cx,
         );
-        self.audio_selects.input_device.show(
+        self.settings_window.selects.input_device.show(
             "System Default Input",
-            self.hardware.inputs.iter().map(device),
+            self.settings_window.hardware.inputs.iter().map(device),
             &audio.input_device_name,
             window,
             cx,
         );
 
         let active_rate = self.transport.sample_rate.max(1);
-        let output = self.hardware.outputs.iter().find(|d| match &audio.output_device_name {
+        let output = self.settings_window.hardware.outputs.iter().find(|d| match &audio.output_device_name {
             Some(name) => d.name == *name,
             None => d.is_default,
         });
@@ -264,14 +304,14 @@ impl<H: DawHost> DawApp<H> {
             .map(|d| d.supported_sample_rates.as_slice())
             .filter(|rates| !rates.is_empty())
             .unwrap_or(STANDARD_SAMPLE_RATES);
-        self.audio_selects.sample_rate.show(
+        self.settings_window.selects.sample_rate.show(
             format!("Device Default ({active_rate} Hz)"),
             rates.iter().map(|&rate| (rate, format!("{rate} Hz"))),
             &audio.sample_rate,
             window,
             cx,
         );
-        self.audio_selects.buffer_size.show(
+        self.settings_window.selects.buffer_size.show(
             "Device Default",
             STANDARD_BUFFER_SIZES.iter().map(|&frames| {
                 let ms = latency_ms(frames, active_rate);
@@ -284,7 +324,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn refresh_midi_ports(&mut self, cx: &mut Context<Self>) {
-        self.hardware.refresh_midi();
+        self.settings_window.hardware.refresh_midi();
         if let Some(ref mut eng) = self.engine {
             eng.reconfigure_midi(&self.settings.midi, &self.project);
         }
@@ -418,7 +458,7 @@ impl<H: DawHost> DawApp<H> {
                 app.profile_mark_frame_demand();
                 if had_unloaded {
                     app.notify_all(cx);
-                } else if app.settings_open && app.settings_tab == SettingsTab::Plugins {
+                } else if app.settings_window.open && app.settings_window.tab == SettingsTab::Plugins {
                     cx.notify();
                 } else {
                     app.notify_devices(cx);

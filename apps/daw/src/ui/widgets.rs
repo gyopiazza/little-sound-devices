@@ -34,7 +34,7 @@ pub fn volume_h_slider<H: DawHost>(
         }))
         .on_drag_start(cx.processor(move |this, drag, _window, _cx| {
             this.begin_drag_undo("Change Volume", daw_core::FocusTarget::Track { track_id });
-            this.drag_state = Some(DragState::Volume { track_id, drag });
+            this.drag.state = Some(DragState::Volume { track_id, drag });
         }))
 }
 
@@ -53,7 +53,7 @@ pub fn volume_v_fader<H: DawHost>(
         }))
         .on_drag_start(cx.processor(move |this, drag, _window, _cx| {
             this.begin_drag_undo("Change Volume", daw_core::FocusTarget::Track { track_id });
-            this.drag_state = Some(DragState::Volume { track_id, drag });
+            this.drag.state = Some(DragState::Volume { track_id, drag });
         }))
 }
 
@@ -78,7 +78,7 @@ pub fn send_h_slider<H: DawHost>(
         }))
         .on_drag_start(cx.processor(move |this, drag, _window, _cx| {
             this.begin_drag_undo("Change Send", daw_core::FocusTarget::Track { track_id });
-            this.drag_state = Some(DragState::Send {
+            this.drag.state = Some(DragState::Send {
                 track_id,
                 return_id,
                 drag,
@@ -103,7 +103,7 @@ pub fn pan_h_slider<H: DawHost>(
         }))
         .on_drag_start(cx.processor(move |this, drag, _window, _cx| {
             this.begin_drag_undo("Change Pan", daw_core::FocusTarget::Track { track_id });
-            this.drag_state = Some(DragState::Pan { track_id, drag });
+            this.drag.state = Some(DragState::Pan { track_id, drag });
         }))
 }
 

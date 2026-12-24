@@ -150,7 +150,7 @@ fn volume_slider<H: DawHost>(
         })
         .on_drag_start(move |drag, _w, cx| {
             dragged.update(cx, |app, _| {
-                app.drag_state = Some(DragState::MetronomeVolume(drag));
+                app.drag.state = Some(DragState::MetronomeVolume(drag));
             });
         })
 }

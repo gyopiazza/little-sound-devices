@@ -150,7 +150,7 @@ pub fn render_transport_bar<H: DawHost>(
                         .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                             cx.stop_propagation();
                             this.begin_drag_undo("Change BPM", daw_core::FocusTarget::Global);
-                            this.drag_state = Some(DragState::Bpm {
+                            this.drag.state = Some(DragState::Bpm {
                                 start_bpm: bpm,
                                 start_y: ev.position.y,
                             });

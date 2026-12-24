@@ -6,7 +6,7 @@ use daw_core::{APP_NAME, DawHost, LoadedProject, PROJECT_FILE_EXTENSION, Project
 use daw_engine::load_audio_file;
 use gpui_kit::*;
 
-use super::{DawApp, SettingsTab};
+use super::{DawApp, Hover, Selection, SettingsTab};
 
 /// Action deferred while waiting for the user to respond to the Unsaved Changes dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl<H: DawHost> DawApp<H> {
             cx.quit();
             true
         } else {
-            if self.command_palette_open {
+            if self.palette.open {
                 self.close_command_palette_with_window(window, cx);
             }
             self.pending_unsaved_action = Some(PendingUnsavedAction::Quit);
@@ -109,9 +109,9 @@ impl<H: DawHost> DawApp<H> {
                 self.begin_rename_track(track_id, location, window, cx);
             }
 
-            if self.settings_open
-                && self.settings_tab == SettingsTab::Audio
-                && self.audio_selects_dirty
+            if self.settings_window.open
+                && self.settings_window.tab == SettingsTab::Audio
+                && self.settings_window.selects_dirty
             {
                 self.sync_audio_selects(window, cx);
             }
@@ -296,20 +296,17 @@ impl<H: DawHost> DawApp<H> {
     ) {
         self.stop_and_rewind(cx);
         self.discard_all_plugins();
+        self.selection = Selection::default();
         let mut project = loaded.project;
         // A file remembers the rate of the device it was saved with.
         project.sample_rate = self.engine_sample_rate();
         self.replace_project(project, &loaded.device_states, cx);
         self.project_path = path;
         self.history.clear();
-        self.arrangement_view.scroll_x = 0.0;
-        self.arrangement_scroll_y_managed = 0.0;
-        self.detail_view.scroll_x = 0.0;
-        self.piano_roll_scroll_y = 0.0;
-        self.mixer_scroll_x = 0.0;
-        self.hovered_arrangement_clip = None;
-        self.hovered_piano_note = None;
-        self.hovered_midi_lane_note = None;
+        self.arrangement.scroll_to_start();
+        self.detail.scroll_to_start();
+        self.mixer.scroll_x = 0.0;
+        self.hover = Hover::default();
         self.notify_all(cx);
     }
 

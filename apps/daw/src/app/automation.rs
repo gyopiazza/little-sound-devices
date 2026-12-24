@@ -140,7 +140,7 @@ impl<H: DawHost> DawApp<H> {
         if expanded {
             track.collapsed = false;
         }
-        let had_menu = self.open_automation_menu.take().is_some();
+        let had_menu = self.menus.automation.take().is_some();
         if expanded {
             self.ensure_arrangement_track_visible(track_id, true);
         }
@@ -235,14 +235,14 @@ impl<H: DawHost> DawApp<H> {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(open) = self.open_automation_menu {
+        if let Some(open) = self.menus.automation {
             if open.track_id == track_id && open.kind == kind {
-                self.open_automation_menu = None;
+                self.menus.automation = None;
                 cx.notify();
                 return;
             }
         }
-        self.open_routing_menu = None;
+        self.menus.routing = None;
         if kind == AutomationMenuKind::Parameter {
             if let Some(track) = self.project.track(track_id) {
                 if let AutomationDevice::Device(device_id) = self.automation_pick(track).device {
@@ -250,7 +250,7 @@ impl<H: DawHost> DawApp<H> {
                 }
             }
         }
-        self.open_automation_menu = Some(AutomationMenuState {
+        self.menus.automation = Some(AutomationMenuState {
             track_id,
             kind,
             anchor,
@@ -259,7 +259,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn close_automation_chooser(&mut self, cx: &mut Context<Self>) {
-        if self.open_automation_menu.take().is_some() {
+        if self.menus.automation.take().is_some() {
             cx.notify();
         }
     }
@@ -283,7 +283,7 @@ impl<H: DawHost> DawApp<H> {
             .map(|o| o.target);
         self.automation_picks
             .insert(track_id, AutomationPick { device, target });
-        self.open_automation_menu = None;
+        self.menus.automation = None;
         cx.notify();
     }
 
@@ -304,7 +304,7 @@ impl<H: DawHost> DawApp<H> {
                 target: Some(target),
             },
         );
-        self.open_automation_menu = None;
+        self.menus.automation = None;
         cx.notify();
     }
 
@@ -418,8 +418,8 @@ impl<H: DawHost> DawApp<H> {
         let h = f32::from(bounds.size.height);
         let origin_x = f32::from(bounds.origin.x);
         let (x, y) = (f32::from(pos.x), f32::from(pos.y));
-        let ppb = self.arrangement_view.px_per_beat.max(1.0);
-        let scroll_x = self.arrangement_view.scroll_x;
+        let ppb = self.arrangement.view.px_per_beat.max(1.0);
+        let scroll_x = self.arrangement.view.scroll_x;
         let raw_beat = (((x - origin_x) + scroll_x) / ppb).max(0.0) as f64;
         if let Some(idx) = hit_test_automation_point(lane, x, y, origin_x, top, h, ppb, scroll_x) {
             return Some(LaneHit {
@@ -463,14 +463,14 @@ impl<H: DawHost> DawApp<H> {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.drag_state.is_some() {
+        if self.drag.state.is_some() {
             return;
         }
         let hover = self
             .lane_hit(track_id, target, ev.position, ev.modifiers.alt, bounds)
             .map(|h| (track_id, target, h.hover));
-        if hover != self.automation_hover {
-            self.automation_hover = hover;
+        if hover != self.hover.automation {
+            self.hover.automation = hover;
             self.notify_arrangement(cx);
         }
     }
@@ -489,8 +489,8 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.update_snap_bypass(&ev.modifiers);
-        self.open_automation_menu = None;
-        self.track_selection_active = false;
+        self.menus.automation = None;
+        self.selection.track_active = false;
         self.project.selected_track = track_id;
         if std::mem::take(&mut self.automation_point_just_deleted) && ev.click_count >= 2 {
             return;
@@ -500,8 +500,8 @@ impl<H: DawHost> DawApp<H> {
         let origin_x = f32::from(lane_bounds.origin.x);
         let mouse_x = f32::from(ev.position.x);
         let mouse_y = f32::from(ev.position.y);
-        let ppb = self.arrangement_view.px_per_beat.max(1.0);
-        let scroll_x = self.arrangement_view.scroll_x;
+        let ppb = self.arrangement.view.px_per_beat.max(1.0);
+        let scroll_x = self.arrangement.view.scroll_x;
 
         let Some(hit) = self.lane_hit(track_id, target, ev.position, ev.modifiers.alt, lane_bounds)
         else {
@@ -518,10 +518,10 @@ impl<H: DawHost> DawApp<H> {
 
         match (hit.hover, hit.index) {
             (LaneHover::Point, Some(point_idx)) => {
-                self.time_selection = None;
+                self.selection.time = None;
                 let point_x = origin_x + (lane.points[point_idx].beat as f32) * ppb - scroll_x;
                 self.begin_drag_undo("Move Automation Point", focus);
-                self.drag_state = Some(DragState::AutomationPoint {
+                self.drag.state = Some(DragState::AutomationPoint {
                     track_id,
                     target,
                     point_idx,
@@ -534,10 +534,10 @@ impl<H: DawHost> DawApp<H> {
                 self.notify_arrangement(cx);
             }
             (LaneHover::Curve, Some(seg_idx)) => {
-                self.time_selection = None;
+                self.selection.time = None;
                 let (p0, p1) = (lane.points[seg_idx], lane.points[seg_idx + 1]);
                 self.begin_drag_undo("Curve Automation", focus);
-                self.drag_state = Some(DragState::AutomationCurve {
+                self.drag.state = Some(DragState::AutomationCurve {
                     track_id,
                     target,
                     seg_idx,
@@ -551,7 +551,7 @@ impl<H: DawHost> DawApp<H> {
             }
             (LaneHover::Line, _) if ev.click_count >= 2 => {}
             (hover, _) if hover == LaneHover::Line || ev.click_count >= 2 => {
-                self.time_selection = None;
+                self.selection.time = None;
                 let beat = Self::snap_beat(hit.raw_beat, self.arrangement_snap_beats());
                 // On the line the new point sits on the line; a double-click off the line
                 // drops it where the pointer is.
@@ -571,7 +571,7 @@ impl<H: DawHost> DawApp<H> {
                 let point_idx = l.insert_point(beat, value);
                 self.sync_track_automation(track_id);
                 let point_x = origin_x + (beat as f32) * ppb - scroll_x;
-                self.drag_state = Some(DragState::AutomationPoint {
+                self.drag.state = Some(DragState::AutomationPoint {
                     track_id,
                     target,
                     point_idx,
@@ -597,9 +597,9 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         let beat = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
-        self.selected_clips.clear();
-        self.track_selection_active = false;
-        self.time_selection = Some(TimeSelection {
+        self.selection.clips.clear();
+        self.selection.track_active = false;
+        self.selection.time = Some(TimeSelection {
             track_id,
             end_track_id: track_id,
             anchor_beat: beat,
@@ -608,7 +608,7 @@ impl<H: DawHost> DawApp<H> {
             head_lane: Some(target),
         });
         self.set_insert_marker_beat(beat, cx);
-        self.drag_state = Some(DragState::SelectTimeRange {
+        self.drag.state = Some(DragState::SelectTimeRange {
             panel: ActivePanel::Arrangement,
             track_id,
             clip_start_beat: 0.0,
@@ -667,7 +667,7 @@ impl<H: DawHost> DawApp<H> {
     /// Lane of `track_id` under window `y` (clamped to its first / last lane), used to
     /// extend a lane time selection vertically (works for User, Return, and Master tracks).
     pub(super) fn lane_at_window_y(&self, track_id: TrackId, y: Pixels) -> Option<AutomationTarget> {
-        let tracks_b = self.arrangement_tracks_bounds.get();
+        let tracks_b = self.arrangement.bounds.get();
         let view_h = f32::from(tracks_b.size.height);
         let content_y = f32::from(y - tracks_b.origin.y) + self.arrangement_scroll_y();
         let track = self.project.track(track_id)?;
@@ -727,7 +727,7 @@ impl<H: DawHost> DawApp<H> {
         sections: Vec<AutomationLane>,
         cx: &mut Context<Self>,
     ) {
-        let (track_id, at, anchor) = match self.time_selection {
+        let (track_id, at, anchor) = match self.selection.time {
             Some(sel) => (
                 sel.track_id,
                 sel.start(),
@@ -780,7 +780,7 @@ impl<H: DawHost> DawApp<H> {
         {
             let lo = pasted.iter().min().map(|&i| dest[i]);
             let hi = pasted.iter().max().map(|&i| dest[i]);
-            self.time_selection = Some(TimeSelection {
+            self.selection.time = Some(TimeSelection {
                 track_id,
                 end_track_id: track_id,
                 anchor_beat: at,
@@ -824,7 +824,7 @@ impl<H: DawHost> DawApp<H> {
             }
         }
         if changed {
-            self.time_selection = Some(TimeSelection {
+            self.selection.time = Some(TimeSelection {
                 anchor_beat: e,
                 head_beat: e + (e - s),
                 ..sel
@@ -874,9 +874,9 @@ impl<H: DawHost> DawApp<H> {
                 {
                     return true;
                 }
-                let ppb = self.arrangement_view.px_per_beat.max(1.0);
-                let lx = self.arrangement_view.local_x(pos.x) - grab_dx;
-                let raw_beat = ((lx + self.arrangement_view.scroll_x) / ppb).max(0.0) as f64;
+                let ppb = self.arrangement.view.px_per_beat.max(1.0);
+                let lx = self.arrangement.view.local_x(pos.x) - grab_dx;
+                let raw_beat = ((lx + self.arrangement.view.scroll_x) / ppb).max(0.0) as f64;
                 let beat = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
                 let value = automation_y_to_value(f32::from(pos.y), f32::from(lane_top), lane_h);
                 let moved = self
@@ -885,7 +885,7 @@ impl<H: DawHost> DawApp<H> {
                     .and_then(|t| t.automation_lane_mut(target))
                     .is_some_and(|l| l.move_point(point_idx, beat, value));
                 if let Some(DragState::AutomationPoint { has_dragged, .. }) =
-                    self.drag_state.as_mut()
+                    self.drag.state.as_mut()
                 {
                     *has_dragged = true;
                 }

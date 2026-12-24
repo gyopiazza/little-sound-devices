@@ -248,7 +248,7 @@ pub fn render_automation_lane<H: DawHost>(
         track,
         track_id,
         None,
-        &app.selected_clips,
+        &app.selection.clips,
         None,
         px_per_beat,
         scroll_x,
@@ -263,13 +263,13 @@ pub fn render_automation_lane<H: DawHost>(
     // Cursor tells what a click does: add a point on the line, move a point, bend a
     // segment (Alt), or select time off the line.
     let dragging_point = matches!(
-        app.drag_state,
+        app.drag.state,
         Some(DragState::AutomationPoint { track_id: t, target: g, .. }) if t == track_id && g == target
     );
     let cursor = if dragging_point {
         CursorStyle::ClosedHand
     } else {
-        match app.automation_hover {
+        match app.hover.automation {
             Some((t, g, hover)) if t == track_id && g == target => match hover {
                 LaneHover::Point => CursorStyle::OpenHand,
                 LaneHover::Line => CursorStyle::Crosshair,
@@ -282,7 +282,7 @@ pub fn render_automation_lane<H: DawHost>(
 
     // Time selection made inside this lane.
     let lane_sel = app
-        .time_selection
+        .selection.time
         .filter(|s| s.track_id == track_id && app.selected_lane_targets(s).contains(&target));
     let sel_el = lane_sel.map(|sel| {
         if sel.is_range() {

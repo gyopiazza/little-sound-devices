@@ -1,5 +1,8 @@
 //! Editing the notes of a MIDI clip and their velocity and probability.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use daw_core::{
     ClipId, ClipKind, DawHost, Edit, EngineCommand, FocusTarget, MidiEventKind, MidiNote, TrackId,
     nudge_beat_snapped,
@@ -55,6 +58,32 @@ pub(super) fn shift_midi_note_start(
     (new_start, new_dur)
 }
 
+/// The velocity and probability lanes below the piano roll.
+pub struct MidiLanes {
+    pub show_velocity: bool,
+    pub show_probability: bool,
+    pub velocity_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub probability_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// How far randomizing may move a value.
+    pub velocity_amount: u8,
+    pub probability_amount: f32,
+    pub(super) seed: u64,
+}
+
+impl Default for MidiLanes {
+    fn default() -> Self {
+        Self {
+            show_velocity: true,
+            show_probability: false,
+            velocity_bounds: Rc::default(),
+            probability_bounds: Rc::default(),
+            velocity_amount: 20,
+            probability_amount: 0.25,
+            seed: 0x5A17_C0DE_1234_5678,
+        }
+    }
+}
+
 impl<H: DawHost> DawApp<H> {
     pub fn toggle_piano_roll_draw_mode(&mut self, cx: &mut Context<Self>) {
         self.piano_roll_draw_mode = !self.piano_roll_draw_mode;
@@ -62,21 +91,21 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn toggle_velocity_lane(&mut self, cx: &mut Context<Self>) {
-        self.show_velocity_lane = !self.show_velocity_lane;
-        self.hovered_midi_lane_note = None;
+        self.midi_lanes.show_velocity = !self.midi_lanes.show_velocity;
+        self.hover.lane_note = None;
         self.notify_clip_detail(cx);
     }
 
     pub fn toggle_probability_lane(&mut self, cx: &mut Context<Self>) {
-        self.show_probability_lane = !self.show_probability_lane;
-        self.hovered_midi_lane_note = None;
+        self.midi_lanes.show_probability = !self.midi_lanes.show_probability;
+        self.hover.lane_note = None;
         self.notify_clip_detail(cx);
     }
 
     pub fn midi_lane_bounds(&self, lane: MidiLaneKind) -> Bounds<Pixels> {
         match lane {
-            MidiLaneKind::Velocity => self.velocity_lane_bounds.get(),
-            MidiLaneKind::Probability => self.probability_lane_bounds.get(),
+            MidiLaneKind::Velocity => self.midi_lanes.velocity_bounds.get(),
+            MidiLaneKind::Probability => self.midi_lanes.probability_bounds.get(),
         }
     }
 
@@ -93,10 +122,10 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn snapshot_all_notes_for_drag(&mut self, track_id: TrackId, clip_id: ClipId) {
-        self.drag_orig_notes.clear();
+        self.drag.notes.clear();
         if let Some(clip) = self.project.clip(track_id, clip_id) {
             if let ClipKind::Midi(midi) = &clip.kind {
-                self.drag_orig_notes
+                self.drag.notes
                     .extend(midi.notes.iter().enumerate().map(|(i, &n)| (i, n)));
             }
         }
@@ -121,14 +150,14 @@ impl<H: DawHost> DawApp<H> {
             return;
         };
 
-        if !self.selected_note_indices.contains(&note_idx) {
-            self.selected_note_indices.clear();
-            self.selected_note_indices.insert(note_idx);
+        if !self.selection.notes.contains(&note_idx) {
+            self.selection.notes.clear();
+            self.selection.notes.insert(note_idx);
         }
         self.drop_time_selection(cx);
         self.snapshot_selected_notes_for_drag(track_id, clip_id);
 
-        let sel_indices: Vec<usize> = self.selected_note_indices.iter().copied().collect();
+        let sel_indices: Vec<usize> = self.selection.notes.iter().copied().collect();
         let label = match lane {
             MidiLaneKind::Velocity => {
                 if sel_indices.len() > 1 {
@@ -162,7 +191,7 @@ impl<H: DawHost> DawApp<H> {
             MidiLaneKind::Velocity => (orig_note.velocity.clamp(1, 127) as f32) / 127.0,
             MidiLaneKind::Probability => orig_note.probability.clamp(0.0, 1.0),
         };
-        self.drag_state = Some(DragState::EditMidiLaneMarker {
+        self.drag.state = Some(DragState::EditMidiLaneMarker {
             track_id,
             clip_id,
             lane,
@@ -200,7 +229,7 @@ impl<H: DawHost> DawApp<H> {
                 start_beat: 0.0,
             },
         );
-        self.drag_state = Some(DragState::DrawMidiLane {
+        self.drag.state = Some(DragState::DrawMidiLane {
             track_id,
             clip_id,
             lane,
@@ -223,12 +252,12 @@ impl<H: DawHost> DawApp<H> {
         lane: MidiLaneKind,
         position: Point<Pixels>,
     ) {
-        self.drag_state = Some(DragState::AdjustMidiLaneRandomAmount {
+        self.drag.state = Some(DragState::AdjustMidiLaneRandomAmount {
             lane,
             start_x: position.x,
             start_y: position.y,
-            orig_vel_amount: self.velocity_randomize_amount,
-            orig_prob_amount: self.probability_randomize_amount,
+            orig_vel_amount: self.midi_lanes.velocity_amount,
+            orig_prob_amount: self.midi_lanes.probability_amount,
         });
     }
 
@@ -247,15 +276,15 @@ impl<H: DawHost> DawApp<H> {
         let ox = f32::from(b.origin.x);
         let lo_x = f32::from(x_a).min(f32::from(x_b)) - ox - 6.0;
         let hi_x = f32::from(x_a).max(f32::from(x_b)) - ox + 6.0;
-        let px_per_beat = self.detail_view.px_per_beat.max(1.0);
-        let scroll_x = self.detail_view.scroll_x;
-        let has_sel = !self.selected_note_indices.is_empty();
+        let px_per_beat = self.detail.view.px_per_beat.max(1.0);
+        let scroll_x = self.detail.view.scroll_x;
+        let has_sel = !self.selection.notes.is_empty();
 
         let targets: Vec<usize> = self
-            .drag_orig_notes
+            .drag.notes
             .iter()
             .filter_map(|&(idx, note)| {
-                if has_sel && !self.selected_note_indices.contains(&idx) {
+                if has_sel && !self.selection.notes.contains(&idx) {
                     return None;
                 }
                 let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
@@ -300,13 +329,13 @@ impl<H: DawHost> DawApp<H> {
         let lo_x = x0.min(x1) - 4.0;
         let hi_x = x0.max(x1) + 4.0;
         let span = x1 - x0;
-        let px_per_beat = self.detail_view.px_per_beat.max(1.0);
-        let scroll_x = self.detail_view.scroll_x;
-        let has_sel = !self.selected_note_indices.is_empty();
+        let px_per_beat = self.detail.view.px_per_beat.max(1.0);
+        let scroll_x = self.detail.view.scroll_x;
+        let has_sel = !self.selection.notes.is_empty();
 
         let mut changed = false;
-        for &(idx, orig_note) in &self.drag_orig_notes {
-            if has_sel && !self.selected_note_indices.contains(&idx) {
+        for &(idx, orig_note) in &self.drag.notes {
+            if has_sel && !self.selection.notes.contains(&idx) {
                 continue;
             }
             let nx = (orig_note.start_beat as f32) * px_per_beat - scroll_x;
@@ -368,8 +397,8 @@ impl<H: DawHost> DawApp<H> {
         if note_count == 0 {
             return;
         }
-        let targets: Vec<usize> = if !self.selected_note_indices.is_empty() {
-            self.selected_note_indices
+        let targets: Vec<usize> = if !self.selection.notes.is_empty() {
+            self.selection.notes
                 .iter()
                 .copied()
                 .filter(|&i| i < note_count)
@@ -382,14 +411,14 @@ impl<H: DawHost> DawApp<H> {
         }
 
         let before = self.project.clone();
-        let vel_amt = self.velocity_randomize_amount as i32;
-        let prob_amt = self.probability_randomize_amount;
+        let vel_amt = self.midi_lanes.velocity_amount as i32;
+        let prob_amt = self.midi_lanes.probability_amount;
         let mut changed = false;
 
         for &idx in &targets {
             // SplitMix64 step -> [-1.0, 1.0]
-            self.midi_randomize_seed = self.midi_randomize_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.midi_randomize_seed;
+            self.midi_lanes.seed = self.midi_lanes.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.midi_lanes.seed;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^= z >> 31;
@@ -494,7 +523,7 @@ impl<H: DawHost> DawApp<H> {
         let Some((track_id, clip_id)) = self.project.selected_clip else {
             return;
         };
-        if self.selected_note_indices.is_empty() {
+        if self.selection.notes.is_empty() {
             return;
         }
         let origs: Vec<(usize, MidiNote)> = {
@@ -504,7 +533,7 @@ impl<H: DawHost> DawApp<H> {
             let ClipKind::Midi(midi) = &clip.kind else {
                 return;
             };
-            self.selected_note_indices
+            self.selection.notes
                 .iter()
                 .filter_map(|&idx| midi.notes.get(idx).copied().map(|n| (idx, n)))
                 .collect()
@@ -644,9 +673,9 @@ impl<H: DawHost> DawApp<H> {
                 probability: 1.0,
             },
         ) {
-            self.selected_note_indices.clear();
-            self.selected_note_indices.insert(idx);
-            self.drag_state = Some(DragState::DrawMidiNote {
+            self.selection.notes.clear();
+            self.selection.notes.insert(idx);
+            self.drag.state = Some(DragState::DrawMidiNote {
                 track_id,
                 clip_id,
                 note_idx: idx,
@@ -656,7 +685,7 @@ impl<H: DawHost> DawApp<H> {
             });
             self.notify_clip_detail(cx);
         } else {
-            self.pending_drag_undo = None;
+            self.drag.undo = None;
         }
     }
 
@@ -671,12 +700,12 @@ impl<H: DawHost> DawApp<H> {
     ) {
         self.active_panel = ActivePanel::ClipDetail;
         if additive {
-            self.drag_marquee_orig_notes = self.selected_note_indices.clone();
+            self.drag.marquee_notes = self.selection.notes.clone();
         } else {
-            self.drag_marquee_orig_notes.clear();
-            self.selected_note_indices.clear();
+            self.drag.marquee_notes.clear();
+            self.selection.notes.clear();
         }
-        self.drag_state = Some(DragState::MarqueeSelectNotes {
+        self.drag.state = Some(DragState::MarqueeSelectNotes {
             track_id,
             clip_id,
             start_x: pos.x,
@@ -707,7 +736,7 @@ impl<H: DawHost> DawApp<H> {
                 velocity: 100,
             },
         );
-        self.drag_state = Some(DragState::AuditionPianoKey {
+        self.drag.state = Some(DragState::AuditionPianoKey {
             track_id,
             active_pitch: pitch,
         });
@@ -717,7 +746,7 @@ impl<H: DawHost> DawApp<H> {
     /// Pitch currently being auditioned on the piano roll keyboard, if any.
     #[inline]
     pub fn active_audition_pitch(&self) -> Option<u8> {
-        match self.drag_state {
+        match self.drag.state {
             Some(DragState::AuditionPianoKey { active_pitch, .. }) => Some(active_pitch),
             _ => None,
         }
@@ -733,8 +762,8 @@ impl<H: DawHost> DawApp<H> {
     ) {
         let before = self.project.clone();
         if let Some(idx) = self.project.add_midi_note(track_id, clip_id, note) {
-            self.selected_note_indices.clear();
-            self.selected_note_indices.insert(idx);
+            self.selection.notes.clear();
+            self.selection.notes.insert(idx);
             let focus_before = FocusTarget::MidiNote {
                 track_id,
                 clip_id,
@@ -798,7 +827,7 @@ impl<H: DawHost> DawApp<H> {
             }
         }
         if removed_any {
-            self.selected_note_indices.clear();
+            self.selection.notes.clear();
             let (focus_before, focus_after) = match anchor_note {
                 Some(n) => (
                     FocusTarget::MidiNote {
@@ -844,8 +873,8 @@ impl<H: DawHost> DawApp<H> {
 
     pub fn delete_selected_midi_note(&mut self, cx: &mut Context<Self>) {
         if let Some((track_id, clip_id)) = self.project.selected_clip {
-            if !self.selected_note_indices.is_empty() {
-                let indices: Vec<usize> = self.selected_note_indices.iter().copied().collect();
+            if !self.selection.notes.is_empty() {
+                let indices: Vec<usize> = self.selection.notes.iter().copied().collect();
                 self.delete_midi_notes(track_id, clip_id, &indices, cx);
             }
         }
@@ -854,12 +883,12 @@ impl<H: DawHost> DawApp<H> {
     /// Snapshot all currently selected notes in `(track_id, clip_id)` at drag start
     /// so multi-note moves and resizes preserve relative offsets and durations.
     pub fn snapshot_selected_notes_for_drag(&mut self, track_id: TrackId, clip_id: ClipId) {
-        self.drag_orig_notes.clear();
+        self.drag.notes.clear();
         if let Some(clip) = self.project.clip(track_id, clip_id) {
             if let ClipKind::Midi(midi) = &clip.kind {
-                for &idx in &self.selected_note_indices {
+                for &idx in &self.selection.notes {
                     if let Some(&note) = midi.notes.get(idx) {
-                        self.drag_orig_notes.push((idx, note));
+                        self.drag.notes.push((idx, note));
                     }
                 }
             }

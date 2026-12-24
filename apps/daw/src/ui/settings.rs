@@ -27,7 +27,7 @@ pub fn render_settings_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let active_tab = app.settings_tab;
+    let active_tab = app.settings_window.tab;
     let app_dismiss = cx.entity().downgrade();
     let p = PALETTE;
 
@@ -46,7 +46,7 @@ pub fn render_settings_panel<H: DawHost>(
             .width(74.0)
             .height(24.0)
             .on_click(cx.listener(|this, _, _w, cx| {
-                this.settings_tab = SettingsTab::General;
+                this.settings_window.tab = SettingsTab::General;
                 cx.notify();
             })),
         )
@@ -61,7 +61,7 @@ pub fn render_settings_panel<H: DawHost>(
             .width(68.0)
             .height(24.0)
             .on_click(cx.listener(|this, _, _w, cx| {
-                this.settings_tab = SettingsTab::Audio;
+                this.settings_window.tab = SettingsTab::Audio;
                 this.refresh_audio_devices(cx);
             })),
         )
@@ -76,7 +76,7 @@ pub fn render_settings_panel<H: DawHost>(
             .width(64.0)
             .height(24.0)
             .on_click(cx.listener(|this, _, _w, cx| {
-                this.settings_tab = SettingsTab::Midi;
+                this.settings_window.tab = SettingsTab::Midi;
                 this.refresh_midi_ports(cx);
             })),
         )
@@ -91,7 +91,7 @@ pub fn render_settings_panel<H: DawHost>(
             .width(74.0)
             .height(24.0)
             .on_click(cx.listener(|this, _, _w, cx| {
-                this.settings_tab = SettingsTab::Plugins;
+                this.settings_window.tab = SettingsTab::Plugins;
                 cx.notify();
             })),
         );
@@ -371,7 +371,7 @@ fn render_audio_settings_tab<H: DawHost>(
                     SettingRow::new("Audio Output Interface")
                         .description("Primary playback interface for the Master track.")
                         .control(
-                            Select::new(&app.audio_selects.output_device.state)
+                            Select::new(&app.settings_window.selects.output_device.state)
                                 .small()
                                 .w(px(280.0)),
                         ),
@@ -380,7 +380,7 @@ fn render_audio_settings_tab<H: DawHost>(
                     SettingRow::new("Audio Input Interface")
                         .description("Default hardware capture interface for audio tracks.")
                         .control(
-                            Select::new(&app.audio_selects.input_device.state)
+                            Select::new(&app.settings_window.selects.input_device.state)
                                 .small()
                                 .w(px(280.0)),
                         ),
@@ -389,7 +389,7 @@ fn render_audio_settings_tab<H: DawHost>(
                     SettingRow::new("Sample Rate")
                         .description("Audio engine sample rate in Hz.")
                         .control(
-                            Select::new(&app.audio_selects.sample_rate.state)
+                            Select::new(&app.settings_window.selects.sample_rate.state)
                                 .small()
                                 .w(px(280.0)),
                         ),
@@ -398,7 +398,7 @@ fn render_audio_settings_tab<H: DawHost>(
                     SettingRow::new("Buffer Size & Output Latency")
                         .description("Smaller buffers reduce latency at higher CPU cost.")
                         .control(
-                            Select::new(&app.audio_selects.buffer_size.state)
+                            Select::new(&app.settings_window.selects.buffer_size.state)
                                 .small()
                                 .w(px(280.0)),
                         ),
@@ -412,12 +412,12 @@ fn render_midi_settings_tab<H: DawHost>(
 ) -> impl IntoElement {
     let p = PALETTE;
     let enabled_in = app
-        .hardware.midi_inputs
+        .settings_window.hardware.midi_inputs
         .iter()
         .filter(|name| app.settings.midi.is_input_enabled(name))
         .count();
     let enabled_out = app
-        .hardware.midi_outputs
+        .settings_window.hardware.midi_outputs
         .iter()
         .filter(|name| app.settings.midi.is_output_enabled(name))
         .count();
@@ -434,8 +434,8 @@ fn render_midi_settings_tab<H: DawHost>(
                 "MIDI PORTS",
                 format!(
                     "{enabled_in}/{} inputs active · {enabled_out}/{} outputs active",
-                    app.hardware.midi_inputs.len(),
-                    app.hardware.midi_outputs.len()
+                    app.settings_window.hardware.midi_inputs.len(),
+                    app.settings_window.hardware.midi_outputs.len()
                 ),
             )
             .trailing(
@@ -456,12 +456,12 @@ fn render_midi_settings_tab<H: DawHost>(
                 .flex_col()
                 .gap(px(6.0))
                 .child(SectionHeader::new("MIDI Inputs (Track)"))
-                .when(app.hardware.midi_inputs.is_empty(), |el| {
+                .when(app.settings_window.hardware.midi_inputs.is_empty(), |el| {
                     el.child(EmptyStateCard::new(
                         "No MIDI input ports detected. Connect a MIDI controller and click Refresh.",
                     ))
                 })
-                .children(app.hardware.midi_inputs.iter().enumerate().map(|(idx, port_name)| {
+                .children(app.settings_window.hardware.midi_inputs.iter().enumerate().map(|(idx, port_name)| {
                     let enabled = app.settings.midi.is_input_enabled(port_name);
                     let name_clone = port_name.clone();
                     SettingRow::new(port_name.clone())
@@ -491,10 +491,10 @@ fn render_midi_settings_tab<H: DawHost>(
                 .flex_col()
                 .gap(px(6.0))
                 .child(SectionHeader::new("MIDI Outputs (Track)"))
-                .when(app.hardware.midi_outputs.is_empty(), |el| {
+                .when(app.settings_window.hardware.midi_outputs.is_empty(), |el| {
                     el.child(EmptyStateCard::new("No MIDI output ports detected."))
                 })
-                .children(app.hardware.midi_outputs.iter().enumerate().map(|(idx, port_name)| {
+                .children(app.settings_window.hardware.midi_outputs.iter().enumerate().map(|(idx, port_name)| {
                     let enabled = app.settings.midi.is_output_enabled(port_name);
                     let name_clone = port_name.clone();
                     SettingRow::new(port_name.clone())

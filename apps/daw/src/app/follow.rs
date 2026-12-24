@@ -94,16 +94,16 @@ impl<H: DawHost> DawApp<H> {
             self.notify_transport(cx);
             return;
         }
-        if self.drag_state.is_some_and(holds_timeline) {
+        if self.drag.state.is_some_and(holds_timeline) {
             return;
         }
         let beat = self.current_playhead_beat();
-        let x = beat as f32 * self.arrangement_view.px_per_beat;
-        if self.arrangement_view.follow_x(x, f32::INFINITY) {
+        let x = beat as f32 * self.arrangement.view.px_per_beat;
+        if self.arrangement.view.follow_x(x, f32::INFINITY) {
             self.notify_arrangement(cx);
         }
         if let Some((x, content_w)) = self.detail_playhead_x(beat)
-            && self.detail_view.follow_x(x, content_w)
+            && self.detail.view.follow_x(x, content_w)
         {
             self.notify_clip_detail(cx);
         }
@@ -120,7 +120,7 @@ impl<H: DawHost> DawApp<H> {
             ClipKind::Audio(audio) => audio.timeline_end_beat(bpm),
             ClipKind::Midi(_) => clip.length_beats,
         });
-        let px_per_beat = self.detail_view.px_per_beat;
+        let px_per_beat = self.detail.view.px_per_beat;
         Some((
             content_beat as f32 * px_per_beat,
             content_end as f32 * px_per_beat,
@@ -165,7 +165,7 @@ mod tests {
             let notes = ClipKind::Midi(MidiClip::new(SharedNotes::default()));
             let clip = a.project.add_clip(track, "Long", 0.0, 64.0, notes).unwrap();
             a.project.selected_clip = Some((track, clip));
-            for view in [&mut a.arrangement_view, &mut a.detail_view] {
+            for view in [&mut a.arrangement.view, &mut a.detail.view] {
                 view.px_per_beat = 80.0;
                 view.scroll_x = 0.0;
                 let area = size(px(800.0), px(400.0));
@@ -180,7 +180,7 @@ mod tests {
         a.playhead_samples = beats_to_samples(beat, 48_000.0, a.project.bpm) as f64;
         a.follow_playhead(cx);
         let first_beat = |view: &daw_ui::TimelineViewport| view.scroll_x / view.px_per_beat;
-        (first_beat(&a.arrangement_view), first_beat(&a.detail_view))
+        (first_beat(&a.arrangement.view), first_beat(&a.detail.view))
     }
 
     fn scroll(a: &mut App, panel: ActivePanel, dx: f32, dy: f32, cx: &mut Context<App>) {
@@ -225,9 +225,9 @@ mod tests {
                 assert!(!a.follow_is_paused(), "vertical scrolling keeps following");
                 scroll(a, panel, -40.0, 0.0, cx);
                 assert!(a.follow_is_paused());
-                let before = (a.arrangement_view.scroll_x, a.detail_view.scroll_x);
+                let before = (a.arrangement.view.scroll_x, a.detail.view.scroll_x);
                 play_to(a, 50.0, cx);
-                assert_eq!(before, (a.arrangement_view.scroll_x, a.detail_view.scroll_x));
+                assert_eq!(before, (a.arrangement.view.scroll_x, a.detail.view.scroll_x));
                 assert!(!a.follow_needs_tick(), "nothing to do while paused");
 
                 // Pressing the switch resumes instead of turning it off.
@@ -278,7 +278,7 @@ mod tests {
             pauses("redo", &mut |a, cx| a.redo(cx));
             pauses("trim", &mut |a, cx| {
                 a.active_panel = ActivePanel::Arrangement;
-                a.time_selection = Some(TimeSelection::range(track, track, 48.0, 64.0));
+                a.selection.time = Some(TimeSelection::range(track, track, 48.0, 64.0));
                 a.delete_selection(cx);
                 assert_eq!(a.project.clip(track, clip).unwrap().length_beats, 48.0);
             });
@@ -314,7 +314,7 @@ mod tests {
         play_long_clip(&app, cx);
         app.update(cx, |a, cx| {
             a.start_marquee_select_clips(None, point(px(400.0), px(200.0)), false, cx);
-            let past_edge = a.arrangement_view.bounds.get().right() + px(100.0);
+            let past_edge = a.arrangement.view.bounds.get().right() + px(100.0);
             let to = MouseMoveEvent { position: point(past_edge, px(200.0)), ..Default::default() };
             a.handle_mouse_move(&to, cx);
             assert!(!a.follow_is_paused());
@@ -322,10 +322,10 @@ mod tests {
                 a.tick_arrangement_drag_autoscroll(cx);
             }
             a.handle_mouse_up(cx);
-            let scrolled = a.arrangement_view.scroll_x;
+            let scrolled = a.arrangement.view.scroll_x;
             assert!(scrolled > 0.0 && a.follow_is_paused());
             play_to(a, 0.0, cx);
-            assert_eq!(a.arrangement_view.scroll_x, scrolled);
+            assert_eq!(a.arrangement.view.scroll_x, scrolled);
         });
     }
 

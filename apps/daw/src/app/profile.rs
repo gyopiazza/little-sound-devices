@@ -385,11 +385,11 @@ impl<H: DawHost> DawApp<H> {
         match mode {
             InteractionBenchMode::ScrollArr => {
                 let delta_y = if step % 60 < 30 { 22.0 } else { -22.0 };
-                let next_y = (self.arrangement_scroll_y_managed + delta_y)
+                let next_y = (self.arrangement.scroll_y + delta_y)
                     .clamp(0.0, self.max_arrangement_scroll_y());
-                self.arrangement_scroll_y_managed = next_y;
+                self.arrangement.scroll_y = next_y;
                 let dx = if step % 40 < 20 { 30.0 } else { -30.0 };
-                self.arrangement_view.scroll_x = (self.arrangement_view.scroll_x + dx).max(0.0);
+                self.arrangement.view.scroll_x = (self.arrangement.view.scroll_x + dx).max(0.0);
                 self.notify_arrangement(cx);
             }
             InteractionBenchMode::ZoomArr => {
@@ -419,8 +419,8 @@ impl<H: DawHost> DawApp<H> {
             }
             InteractionBenchMode::ScrollMixer => {
                 let dx = if step % 60 < 30 { 36.0 } else { -36.0 };
-                let next_x = (self.mixer_scroll_x + dx).clamp(0.0, self.max_mixer_scroll_x());
-                self.mixer_scroll_x = next_x;
+                let next_x = (self.mixer.scroll_x + dx).clamp(0.0, self.max_mixer_scroll_x());
+                self.mixer.scroll_x = next_x;
                 self.notify_mixer(cx);
             }
             InteractionBenchMode::PianoRoll => {
@@ -441,11 +441,11 @@ impl<H: DawHost> DawApp<H> {
                     }
                 }
                 let dx = if step % 40 < 20 { 16.0 } else { -16.0 };
-                self.detail_view.scroll_x = (self.detail_view.scroll_x + dx).max(0.0);
+                self.detail.view.scroll_x = (self.detail.view.scroll_x + dx).max(0.0);
                 let dy = if step % 30 < 15 { 12.0 } else { -12.0 };
-                let next_y = (self.piano_roll_scroll_y + dy)
+                let next_y = (self.detail.scroll_y + dy)
                     .clamp(0.0, self.max_piano_roll_scroll_y());
-                self.piano_roll_scroll_y = next_y;
+                self.detail.scroll_y = next_y;
                 self.notify_clip_detail(cx);
             }
         }

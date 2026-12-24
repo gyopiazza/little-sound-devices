@@ -253,8 +253,8 @@ impl<H: DawHost> DawApp<H> {
         if !audio.set_warp_enabled(new_enabled, bpm) {
             return;
         }
-        self.open_warp_mode_menu = None;
-        self.selected_warp_marker = None;
+        self.menus.warp_mode = None;
+        self.selection.warp_marker = None;
 
         self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
         self.record_undo(Edit::new(
@@ -278,15 +278,15 @@ impl<H: DawHost> DawApp<H> {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(open) = self.open_warp_mode_menu
+        if let Some(open) = self.menus.warp_mode
             && open.track_id == track_id
             && open.clip_id == clip_id
         {
-            self.open_warp_mode_menu = None;
+            self.menus.warp_mode = None;
         } else {
-            self.open_routing_menu = None;
-            self.open_automation_menu = None;
-            self.open_warp_mode_menu = Some(WarpModeMenuState {
+            self.menus.routing = None;
+            self.menus.automation = None;
+            self.menus.warp_mode = Some(WarpModeMenuState {
                 track_id,
                 clip_id,
                 anchor,
@@ -303,7 +303,7 @@ impl<H: DawHost> DawApp<H> {
         mode: WarpMode,
         cx: &mut Context<Self>,
     ) {
-        self.open_warp_mode_menu = None;
+        self.menus.warp_mode = None;
         let before = self.project.clone();
         let Some(clip) = self.project.clip_mut(track_id, clip_id) else {
             cx.notify();
@@ -488,7 +488,7 @@ impl<H: DawHost> DawApp<H> {
         let after_map = audio.warp_map();
         let map_changed = (after_map.start_beat() - before_map.start_beat()).abs() > 1e-6
             || (after_map.end_beat() - before_map.end_beat()).abs() > 1e-6;
-        self.selected_warp_marker = Some((track_id, clip_id, idx));
+        self.selection.warp_marker = Some((track_id, clip_id, idx));
         if map_changed {
             self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
             self.notify_arrangement(cx);
@@ -528,8 +528,8 @@ impl<H: DawHost> DawApp<H> {
         {
             return;
         }
-        self.selected_warp_marker = None;
-        self.hovered_warp_marker = None;
+        self.selection.warp_marker = None;
+        self.hover.warp_marker = None;
         self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
         self.record_undo(Edit::new(
             "Delete Warp Marker",
@@ -565,9 +565,9 @@ impl<H: DawHost> DawApp<H> {
         };
         let orig_warp = audio.warp.clone();
         let orig_map = audio.warp_map();
-        self.selected_warp_marker = Some((track_id, clip_id, marker_idx));
-        self.drag_orig_warp = Some(orig_warp);
-        self.drag_orig_warp_map = Some(orig_map);
+        self.selection.warp_marker = Some((track_id, clip_id, marker_idx));
+        self.drag.warp = Some(orig_warp);
+        self.drag.warp_map = Some(orig_map);
         self.begin_drag_undo(
             "Move Warp Marker",
             FocusTarget::Clip {
@@ -576,7 +576,7 @@ impl<H: DawHost> DawApp<H> {
                 start_beat: clip.start_beat,
             },
         );
-        self.drag_state = Some(DragState::DragWarpMarker {
+        self.drag.state = Some(DragState::DragWarpMarker {
             track_id,
             clip_id,
             marker_idx,
@@ -601,12 +601,12 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         let dx_px = f32::from(cur_x - start_x) as f64;
-        let px_per_beat = self.detail_view.px_per_beat.max(1.0) as f64;
+        let px_per_beat = self.detail.view.px_per_beat.max(1.0) as f64;
         let delta_beats = dx_px / px_per_beat;
         // Respect active Grid Snap with Cmd (macOS) / Ctrl (Win/Linux) inversion (XOR).
         let snap = self.detail_snap_beats();
 
-        let Some(orig_warp) = self.drag_orig_warp.as_ref() else {
+        let Some(orig_warp) = self.drag.warp.as_ref() else {
             return;
         };
         let mut next_warp = orig_warp.clone();
@@ -618,7 +618,7 @@ impl<H: DawHost> DawApp<H> {
             if shift_slide {
                 // Shift+Drag slides the waveform 1:1 underneath the fixed marker beat:
                 // dragging right pulls earlier audio rightward under the marker.
-                let new_src = if let Some(orig_map) = self.drag_orig_warp_map.as_ref() {
+                let new_src = if let Some(orig_map) = self.drag.warp_map.as_ref() {
                     orig_map.beat_to_source_sec(orig_beat - delta_beats)
                 } else {
                     let secs_per_beat = 60.0 / orig_warp.seg_bpm.max(20.0);
@@ -665,7 +665,7 @@ impl<H: DawHost> DawApp<H> {
         };
 
         if changed {
-            if let Some(DragState::DragWarpMarker { has_changed, .. }) = &mut self.drag_state {
+            if let Some(DragState::DragWarpMarker { has_changed, .. }) = &mut self.drag.state {
                 *has_changed = true;
             }
             self.schedule_audio_clip_render(track_id, clip_id, WARP_DRAG_DEBOUNCE);
@@ -689,7 +689,7 @@ impl<H: DawHost> DawApp<H> {
             return;
         };
         let sel_marker = self
-            .selected_warp_marker
+            .selection.warp_marker
             .filter(|&(tid, cid, _)| tid == track_id && cid == clip_id)
             .map(|(_, _, idx)| idx);
         let orig_value: f64 = match kind {
@@ -726,7 +726,7 @@ impl<H: DawHost> DawApp<H> {
         };
 
         if kind == ClipParamDragKind::SegBpm {
-            self.drag_orig_warp = Some(audio.warp.clone());
+            self.drag.warp = Some(audio.warp.clone());
         }
         self.begin_drag_undo(
             kind.undo_label(),
@@ -736,7 +736,7 @@ impl<H: DawHost> DawApp<H> {
                 start_beat: clip.start_beat,
             },
         );
-        self.drag_state = Some(DragState::DragClipParam {
+        self.drag.state = Some(DragState::DragClipParam {
             track_id,
             clip_id,
             kind,
@@ -770,11 +770,11 @@ impl<H: DawHost> DawApp<H> {
                     let target = (orig_value + dy * 0.5 * sens).clamp(MIN_SEG_BPM, MAX_SEG_BPM);
                     let rounded = (target * 10.0).round() / 10.0;
                     let sel_marker = self
-                        .selected_warp_marker
+                        .selection.warp_marker
                         .filter(|&(tid, cid, _)| tid == track_id && cid == clip_id)
                         .map(|(_, _, idx)| idx);
                     let mut next_warp = self
-                        .drag_orig_warp
+                        .drag.warp
                         .clone()
                         .unwrap_or_else(|| audio.warp.clone());
                     next_warp.set_segment_bpm_for_marker(sel_marker, rounded);
@@ -920,7 +920,7 @@ impl<H: DawHost> DawApp<H> {
             return;
         };
         let sel_marker = self
-            .selected_warp_marker
+            .selection.warp_marker
             .filter(|&(tid, cid, _)| tid == track_id && cid == clip_id)
             .map(|(_, _, idx)| idx);
         let changed = match kind {

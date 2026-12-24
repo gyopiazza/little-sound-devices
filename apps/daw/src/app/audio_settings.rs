@@ -106,18 +106,18 @@ mod tests {
             a.add_midi_clip(track, 0.0, cx);
             let clip = a.project.track(track).unwrap().clips[0].id;
             a.select_clip(track, clip, cx);
-            let selected = a.selected_clips.clone();
+            let selected = a.selection.clips.clone();
             assert!(!selected.is_empty());
             let marker = a.insert_marker_beat;
-            let range = a.time_selection;
+            let range = a.selection.time;
             a.overlay_attach_attempted = true;
 
             a.set_audio_device(Some("no such device".into()), cx);
 
             assert!(a.engine.is_none());
-            assert_eq!(a.selected_clips, selected);
+            assert_eq!(a.selection.clips, selected);
             assert_eq!(a.insert_marker_beat, marker);
-            assert!(range.is_some() && a.time_selection == range);
+            assert!(range.is_some() && a.selection.time == range);
             assert!(!a.overlay_attach_attempted, "the next engine gets an overlay");
             assert!(a.status_message.as_ref().unwrap().contains("not found"));
         });

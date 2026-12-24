@@ -41,8 +41,8 @@ pub fn render_mixer_panel<H: DawHost>(
 ) -> impl IntoElement {
     let p = PALETTE;
     let selected_id = app.project.selected_track;
-    let show_io = app.show_mixer_io;
-    let show_devices = app.show_mixer_devices;
+    let show_io = app.mixer.show_io;
+    let show_devices = app.mixer.show_devices;
     let max_devices = if show_devices {
         app.max_track_devices()
     } else {
@@ -70,14 +70,14 @@ pub fn render_mixer_panel<H: DawHost>(
     let step_w = app.mixer_strip_step_w();
     let total_tracks = app.project.tracks.len();
     let total_w = (total_tracks as f32) * step_w;
-    let raw_view_w = app.mixer_viewport_w.get();
+    let raw_view_w = app.mixer.viewport_w.get();
     let eff_view_w = if raw_view_w > 1.0 { raw_view_w } else { 1400.0 };
     let max_scroll_x = if raw_view_w > 1.0 {
         (total_w - raw_view_w).max(0.0)
     } else {
         total_w
     };
-    let scroll_x = app.mixer_scroll_x.clamp(0.0, max_scroll_x);
+    let scroll_x = app.mixer.scroll_x.clamp(0.0, max_scroll_x);
 
     let first_idx = ((scroll_x / step_w).floor() as usize)
         .saturating_sub(1)
@@ -153,7 +153,7 @@ pub fn render_mixer_panel<H: DawHost>(
         cx,
     );
 
-    let viewport_w_cell = Rc::clone(&app.mixer_viewport_w);
+    let viewport_w_cell = Rc::clone(&app.mixer.viewport_w);
     let layout_reset_prepaint = Rc::clone(&overlay_layout);
     let layout_reset_paint = Rc::clone(&overlay_layout);
     let layout_scroll_clip = Rc::clone(&overlay_layout);
@@ -260,9 +260,9 @@ pub fn render_mixer_panel<H: DawHost>(
                                         - thumb_x.clamp(0.0, rail_w))
                                     .abs();
                                     let _ = thumb_rel;
-                                    this.drag_state = Some(DragState::ScrollMixerX {
+                                    this.drag.state = Some(DragState::ScrollMixerX {
                                         start_x: ev.position.x,
-                                        start_scroll_x: this.mixer_scroll_x,
+                                        start_scroll_x: this.mixer.scroll_x,
                                         travel_px: travel.max(1.0),
                                         max_scroll_x,
                                     });
@@ -283,9 +283,9 @@ pub fn render_mixer_panel<H: DawHost>(
                                         MouseButton::Left,
                                         cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                                             cx.stop_propagation();
-                                            this.drag_state = Some(DragState::ScrollMixerX {
+                                            this.drag.state = Some(DragState::ScrollMixerX {
                                                 start_x: ev.position.x,
-                                                start_scroll_x: this.mixer_scroll_x,
+                                                start_scroll_x: this.mixer.scroll_x,
                                                 travel_px: travel.max(1.0),
                                                 max_scroll_x,
                                             });
@@ -1528,9 +1528,9 @@ pub fn render_routing_dropdown_overlay<H: DawHost>(
                 }),
             );
             // Individual system audio input devices (allows recording different devices per track!)
-            if !app.hardware.inputs.is_empty() {
+            if !app.settings_window.hardware.inputs.is_empty() {
                 push_sep(&mut items);
-                for dev in &app.hardware.inputs {
+                for dev in &app.settings_window.hardware.inputs {
                     let dev_name = dev.name.clone();
                     let dev_label = format!("{} ({} ch)", dev.name, dev.channels);
                     let is_sel = routing.audio_in == AudioInputSource::Device(dev_name.clone());
@@ -1581,7 +1581,7 @@ pub fn render_routing_dropdown_overlay<H: DawHost>(
                 "Audio Input Settings...".to_string(),
                 false,
                 Box::new(move |app, cx| {
-                    app.settings_tab = crate::app::SettingsTab::Audio;
+                    app.settings_window.tab = crate::app::SettingsTab::Audio;
                     app.open_settings(cx);
                 }),
             );
@@ -1779,7 +1779,7 @@ pub fn render_routing_dropdown_overlay<H: DawHost>(
                 }),
             );
             let active_ports: Vec<String> = app
-                .hardware.midi_inputs
+                .settings_window.hardware.midi_inputs
                 .iter()
                 .filter(|name| app.settings.midi.is_input_enabled(name))
                 .cloned()
@@ -1878,7 +1878,7 @@ pub fn render_routing_dropdown_overlay<H: DawHost>(
                 }),
             );
             let active_ports: Vec<String> = app
-                .hardware.midi_outputs
+                .settings_window.hardware.midi_outputs
                 .iter()
                 .filter(|name| app.settings.midi.is_output_enabled(name))
                 .cloned()

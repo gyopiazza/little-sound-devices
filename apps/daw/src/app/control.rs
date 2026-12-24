@@ -192,7 +192,7 @@ impl<H: DawHost> DawApp<H> {
         for _ in 0..GESTURE_POLLS {
             let (recording, dragging) = this
                 .update(cx, |app, _| {
-                    let dragging = app.drag_state.is_some() || app.pending_drag_undo.is_some();
+                    let dragging = app.drag.state.is_some() || app.drag.undo.is_some();
                     (app.recording.is_some(), dragging)
                 })
                 .map_err(|e| e.to_string())?;
@@ -401,8 +401,8 @@ impl<H: DawHost> DawApp<H> {
             }
         };
         if notes(before) != notes(project) {
-            let selected = std::mem::take(&mut self.selected_note_indices);
-            self.selected_note_indices = match edited_notes {
+            let selected = std::mem::take(&mut self.selection.notes);
+            self.selection.notes = match edited_notes {
                 Some((_, removed)) => selected
                     .into_iter()
                     .filter(|index| !removed.contains(index))
@@ -420,31 +420,27 @@ impl<H: DawHost> DawApp<H> {
                 }
             };
         }
-        self.selected_clips = std::mem::take(&mut self.selected_clips)
+        self.selection.clips = std::mem::take(&mut self.selection.clips)
             .into_iter()
             .filter_map(|(_, clip)| Some((track_of(clip)?, clip)))
             .collect();
-        self.time_selection = self
-            .time_selection
+        self.selection.time = self
+            .selection.time
             .filter(|s| has_track(s.track_id) && has_track(s.end_track_id));
-        self.last_midi_timespan = self
-            .last_midi_timespan
+        self.selection.last_midi_timespan = self
+            .selection.last_midi_timespan
             .and_then(|(_, clip, from, to)| Some((track_of(clip)?, clip, from, to)));
-        self.selected_warp_marker = self
-            .selected_warp_marker
+        self.selection.warp_marker = self
+            .selection.warp_marker
             .and_then(|(_, clip, marker)| Some((track_of(clip)?, clip, marker)));
-        self.hovered_warp_marker = None;
-        self.hovered_arrangement_clip = None;
-        self.hovered_piano_note = None;
-        self.hovered_midi_lane_note = None;
-        self.automation_hover = None;
-        self.open_warp_mode_menu = None;
-        self.open_automation_menu = self
-            .open_automation_menu
+        self.hover = super::Hover::default();
+        self.menus.warp_mode = None;
+        self.menus.automation = self
+            .menus.automation
             .take()
             .filter(|m| has_track(m.track_id));
-        self.open_routing_menu = self
-            .open_routing_menu
+        self.menus.routing = self
+            .menus.routing
             .take()
             .filter(|m| has_track(m.track_id));
         self.automation_picks.retain(|&track, _| has_track(track));

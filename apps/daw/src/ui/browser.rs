@@ -642,7 +642,7 @@ fn render_preview<H: DawHost>(
                                     this.reset_preview_volume(cx);
                                 }))
                                 .on_drag_start(cx.processor(|this, drag, _w, _cx| {
-                                    this.drag_state = Some(DragState::PreviewVolume(drag));
+                                    this.drag.state = Some(DragState::PreviewVolume(drag));
                                 })),
                         )
                 ),

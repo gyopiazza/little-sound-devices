@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use daw_core::{
     AutomationTarget, ClipId, ClipKind, DawHost, Edit, FocusTarget, MIN_LENGTH_BEATS, MidiEventKind,
-    Project, TrackId,
+    MidiNote, Project, TrackId, WarpMap, WarpSettings,
 };
 use daw_ui::{
     PanSession, SliderDrag, edge_autoscroll_velocity, min_length, snap_to_grid, snap_to_grid_ceil,
@@ -285,6 +285,43 @@ pub enum DragState {
     },
 }
 
+/// The drag in progress and what it started from.
+pub struct Drag {
+    pub state: Option<DragState>,
+    /// Becomes an undo step if the drag changes something.
+    pub(super) undo: Option<Edit>,
+    /// Dragged clips at their place before the drag.
+    pub clips: Vec<(TrackId, ClipId, f64)>,
+    /// Dragged notes as they were before the drag.
+    pub notes: Vec<(usize, MidiNote)>,
+    /// Selected before the marquee, which adds to it.
+    pub marquee_clips: BTreeSet<(TrackId, ClipId)>,
+    pub marquee_notes: BTreeSet<usize>,
+    pub(super) warp: Option<WarpSettings>,
+    pub(super) warp_map: Option<WarpMap>,
+    pub(super) scrub_scroll_scheduled: bool,
+    pub(super) scroll_scheduled: bool,
+    pub last_scroll: Instant,
+}
+
+impl Default for Drag {
+    fn default() -> Self {
+        Self {
+            state: None,
+            undo: None,
+            clips: Vec::new(),
+            notes: Vec::new(),
+            marquee_clips: BTreeSet::new(),
+            marquee_notes: BTreeSet::new(),
+            warp: None,
+            warp_map: None,
+            scrub_scroll_scheduled: false,
+            scroll_scheduled: false,
+            last_scroll: Instant::now(),
+        }
+    }
+}
+
 impl<H: DawHost> DawApp<H> {
     /// Auto-scroll the Arrangement viewport while dragging clips or making a marquee selection
     /// near/past the edges of the tracks viewport, accelerating as the cursor crosses further past.
@@ -293,10 +330,10 @@ impl<H: DawHost> DawApp<H> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.drag_autoscroll_scheduled {
+        if self.drag.scroll_scheduled {
             return;
         }
-        let (cur_x, cur_y, allow_vertical) = match self.drag_state {
+        let (cur_x, cur_y, allow_vertical) = match self.drag.state {
             Some(DragState::MoveClip {
                 current_x,
                 has_dragged: true,
@@ -311,12 +348,12 @@ impl<H: DawHost> DawApp<H> {
             _ => return,
         };
 
-        let view_w = self.arrangement_view.width();
-        let lx = self.arrangement_view.local_x(cur_x);
+        let view_w = self.arrangement.view.width();
+        let lx = self.arrangement.view.local_x(cur_x);
         let vx = edge_autoscroll_velocity(lx, 0.0, view_w, 32.0);
-        let needs_x = (vx < 0.0 && self.arrangement_view.scroll_x > 0.0) || vx > 0.0;
+        let needs_x = (vx < 0.0 && self.arrangement.view.scroll_x > 0.0) || vx > 0.0;
 
-        let tracks_b = self.arrangement_tracks_bounds.get();
+        let tracks_b = self.arrangement.bounds.get();
         let view_h = f32::from(tracks_b.size.height);
         let content_h = arrangement_natural_content_height(&self.project);
         let max_scroll_y = (content_h - view_h).max(0.0);
@@ -330,15 +367,15 @@ impl<H: DawHost> DawApp<H> {
         let needs_y = (vy < 0.0 && cur_scroll_y > 0.0) || (vy > 0.0 && cur_scroll_y < max_scroll_y);
 
         if !(needs_x || needs_y) {
-            self.last_drag_autoscroll = Instant::now();
+            self.drag.last_scroll = Instant::now();
             return;
         }
 
-        self.drag_autoscroll_scheduled = true;
+        self.drag.scroll_scheduled = true;
         let entity = cx.entity().downgrade();
         window.on_next_frame(move |_window, cx| {
             let _ = entity.update(cx, |this, cx| {
-                this.drag_autoscroll_scheduled = false;
+                this.drag.scroll_scheduled = false;
                 this.tick_arrangement_drag_autoscroll(cx);
             });
         });
@@ -347,12 +384,12 @@ impl<H: DawHost> DawApp<H> {
     pub(super) fn tick_arrangement_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         let dt = now
-            .saturating_duration_since(self.last_drag_autoscroll)
+            .saturating_duration_since(self.drag.last_scroll)
             .as_secs_f32()
             .clamp(1.0 / 240.0, 0.05);
-        self.last_drag_autoscroll = now;
+        self.drag.last_scroll = now;
 
-        let Some(drag) = self.drag_state else {
+        let Some(drag) = self.drag.state else {
             return;
         };
 
@@ -366,13 +403,13 @@ impl<H: DawHost> DawApp<H> {
                 current_x,
                 has_dragged: true,
             } => {
-                let view_w = self.arrangement_view.width();
-                let lx = self.arrangement_view.local_x(current_x);
+                let view_w = self.arrangement.view.width();
+                let lx = self.arrangement.view.local_x(current_x);
                 let vx = edge_autoscroll_velocity(lx, 0.0, view_w, 32.0);
-                let old_sx = self.arrangement_view.scroll_x;
+                let old_sx = self.arrangement.view.scroll_x;
                 let new_sx = (old_sx + vx * dt).max(0.0);
                 if (new_sx - old_sx).abs() > 1e-3 {
-                    self.arrangement_view.scroll_x = new_sx;
+                    self.arrangement.view.scroll_x = new_sx;
                     self.pause_follow();
                     self.apply_move_clip(
                         track_id,
@@ -394,13 +431,13 @@ impl<H: DawHost> DawApp<H> {
                 has_dragged: true,
                 ..
             } => {
-                let view_w = self.arrangement_view.width();
-                let lx = self.arrangement_view.local_x(current_window_x);
+                let view_w = self.arrangement.view.width();
+                let lx = self.arrangement.view.local_x(current_window_x);
                 let vx = edge_autoscroll_velocity(lx, 0.0, view_w, 32.0);
-                let old_sx = self.arrangement_view.scroll_x;
+                let old_sx = self.arrangement.view.scroll_x;
                 let new_sx = (old_sx + vx * dt).max(0.0);
 
-                let tracks_b = self.arrangement_tracks_bounds.get();
+                let tracks_b = self.arrangement.bounds.get();
                 let view_h = f32::from(tracks_b.size.height);
                 let content_h = arrangement_natural_content_height(&self.project);
                 let max_scroll_y = (content_h - view_h).max(0.0);
@@ -416,12 +453,12 @@ impl<H: DawHost> DawApp<H> {
                 let sx_changed = (new_sx - old_sx).abs() > 1e-3;
                 let sy_changed = (new_sy - old_sy).abs() > 1e-3;
                 if sx_changed || sy_changed {
-                    self.arrangement_view.scroll_x = new_sx;
+                    self.arrangement.view.scroll_x = new_sx;
                     if sx_changed {
                         self.pause_follow();
                     }
                     if sy_changed {
-                        self.arrangement_scroll_y_managed = new_sy;
+                        self.arrangement.scroll_y = new_sy;
                     }
                     self.apply_marquee_select_clips(
                         start_content_x,
@@ -439,7 +476,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag_state else {
+        let Some(drag) = self.drag.state else {
             return;
         };
         self.update_snap_bypass(&ev.modifiers);
@@ -486,7 +523,7 @@ impl<H: DawHost> DawApp<H> {
                         return;
                     }
                 }
-                self.drag_state = Some(DragState::MoveClip {
+                self.drag.state = Some(DragState::MoveClip {
                     track_id,
                     clip_id,
                     start_beat,
@@ -503,9 +540,9 @@ impl<H: DawHost> DawApp<H> {
                     start_scroll_x,
                     ev.position.x,
                 );
-                let lx = self.arrangement_view.local_x(ev.position.x);
+                let lx = self.arrangement.view.local_x(ev.position.x);
                 let near_edge =
-                    edge_autoscroll_velocity(lx, 0.0, self.arrangement_view.width(), 32.0).abs()
+                    edge_autoscroll_velocity(lx, 0.0, self.arrangement.view.width(), 32.0).abs()
                         > 0.0;
                 if updated || near_edge {
                     self.notify_arrangement(cx);
@@ -525,7 +562,7 @@ impl<H: DawHost> DawApp<H> {
                 let dx = f32::from(ev.position.x - start_window_x).abs();
                 let dy = f32::from(ev.position.y - start_window_y).abs();
                 let dragged = has_dragged || dx >= DRAG_THRESHOLD_PX || dy >= DRAG_THRESHOLD_PX;
-                self.drag_state = Some(DragState::MarqueeSelectClips {
+                self.drag.state = Some(DragState::MarqueeSelectClips {
                     start_content_x,
                     start_content_y,
                     start_window_x,
@@ -557,7 +594,7 @@ impl<H: DawHost> DawApp<H> {
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
                 let snap = self.arrangement_snap_beats();
-                let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
+                let delta_beats = (dx / self.arrangement.view.px_per_beat.max(1.0)) as f64;
                 let snapped_len =
                     snap_to_grid(orig_length_beats + delta_beats, snap).max(min_length(snap));
                 if self
@@ -581,7 +618,7 @@ impl<H: DawHost> DawApp<H> {
                 let dx: f32 = (ev.position.x - start_x).into();
                 let snap = self.arrangement_snap_beats();
                 let min_len = min_length(snap);
-                let delta_beats = (dx / self.arrangement_view.px_per_beat.max(1.0)) as f64;
+                let delta_beats = (dx / self.arrangement.view.px_per_beat.max(1.0)) as f64;
                 let orig_end = orig_start_beat + orig_length_beats;
                 let max_start = (orig_end - min_len).max(0.0);
                 let mut new_start =
@@ -668,7 +705,7 @@ impl<H: DawHost> DawApp<H> {
                     if dx.abs() < DRAG_THRESHOLD_PX && dy.abs() < DRAG_THRESHOLD_PX {
                         return;
                     }
-                    self.drag_state = Some(DragState::MoveMidiNote {
+                    self.drag.state = Some(DragState::MoveMidiNote {
                         track_id,
                         clip_id,
                         note_idx,
@@ -681,13 +718,13 @@ impl<H: DawHost> DawApp<H> {
                     });
                 }
                 let snap = self.detail_snap_beats();
-                let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
+                let delta_beats = (dx / self.detail.view.px_per_beat.max(1.0)) as f64;
                 let snapped_anchor = snap_to_grid(orig_start_beat + delta_beats, snap).max(0.0);
                 let beat_shift = snapped_anchor - orig_start_beat;
                 let delta_rows = (dy / PIANO_ROW_H).round() as i32;
 
                 let mut updated = false;
-                if self.drag_orig_notes.is_empty() {
+                if self.drag.notes.is_empty() {
                     let new_pitch = (orig_pitch as i32 - delta_rows)
                         .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
                         as u8;
@@ -700,7 +737,7 @@ impl<H: DawHost> DawApp<H> {
                         orig_duration_beats,
                     );
                 } else {
-                    for &(idx, orig) in &self.drag_orig_notes {
+                    for &(idx, orig) in &self.drag.notes {
                         let new_pitch = (orig.pitch as i32 - delta_rows)
                             .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
                             as u8;
@@ -738,7 +775,7 @@ impl<H: DawHost> DawApp<H> {
                     if dx.abs() < DRAG_THRESHOLD_PX {
                         return;
                     }
-                    self.drag_state = Some(DragState::ResizeMidiNote {
+                    self.drag.state = Some(DragState::ResizeMidiNote {
                         track_id,
                         clip_id,
                         note_idx,
@@ -752,7 +789,7 @@ impl<H: DawHost> DawApp<H> {
                 }
                 let snap = self.detail_snap_beats();
                 let min_len = min_length(snap);
-                let delta_beats = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
+                let delta_beats = (dx / self.detail.view.px_per_beat.max(1.0)) as f64;
 
                 let mut updated = false;
                 match edge {
@@ -760,7 +797,7 @@ impl<H: DawHost> DawApp<H> {
                         let new_anchor_dur =
                             snap_to_grid(orig_duration_beats + delta_beats, snap).max(min_len);
                         let dur_shift = new_anchor_dur - orig_duration_beats;
-                        if self.drag_orig_notes.is_empty() {
+                        if self.drag.notes.is_empty() {
                             updated = self.project.update_midi_note(
                                 track_id,
                                 clip_id,
@@ -770,7 +807,7 @@ impl<H: DawHost> DawApp<H> {
                                 new_anchor_dur,
                             );
                         } else {
-                            for &(idx, orig) in &self.drag_orig_notes {
+                            for &(idx, orig) in &self.drag.notes {
                                 let new_dur = (orig.duration_beats + dur_shift).max(min_len);
                                 if self.project.update_midi_note(
                                     track_id,
@@ -794,7 +831,7 @@ impl<H: DawHost> DawApp<H> {
                             min_len,
                         );
                         let start_shift = new_anchor_start - orig_start_beat;
-                        if self.drag_orig_notes.is_empty() {
+                        if self.drag.notes.is_empty() {
                             updated = self.project.update_midi_note(
                                 track_id,
                                 clip_id,
@@ -804,7 +841,7 @@ impl<H: DawHost> DawApp<H> {
                                 new_anchor_dur,
                             );
                         } else {
-                            for &(idx, orig) in &self.drag_orig_notes {
+                            for &(idx, orig) in &self.drag.notes {
                                 let (new_start, new_dur) = shift_midi_note_start(
                                     orig.start_beat,
                                     orig.duration_beats,
@@ -859,7 +896,7 @@ impl<H: DawHost> DawApp<H> {
                 launch_playback,
                 ..
             } => {
-                self.drag_state = Some(DragState::ScrubPlayhead {
+                self.drag.state = Some(DragState::ScrubPlayhead {
                     panel,
                     clip_start_beat,
                     last_window_x: ev.position.x,
@@ -877,14 +914,14 @@ impl<H: DawHost> DawApp<H> {
             } => {
                 let head_beat = match panel {
                     ActivePanel::Arrangement => {
-                        let lx = self.arrangement_view.local_x(ev.position.x);
-                        let raw = self.arrangement_view.beat_at_local_x(lx);
+                        let lx = self.arrangement.view.local_x(ev.position.x);
+                        let raw = self.arrangement.view.beat_at_local_x(lx);
                         Self::snap_beat(raw, self.arrangement_snap_beats())
                     }
                     ActivePanel::ClipDetail => {
-                        let lx = self.detail_view.local_x(ev.position.x);
+                        let lx = self.detail.view.local_x(ev.position.x);
                         let rel = Self::snap_beat(
-                            self.detail_view.beat_at_local_x(lx),
+                            self.detail.view.beat_at_local_x(lx),
                             self.detail_snap_beats(),
                         );
                         (clip_start_beat + rel).max(0.0)
@@ -903,7 +940,7 @@ impl<H: DawHost> DawApp<H> {
                     lane,
                     head_lane,
                 };
-                self.time_selection = Some(sel);
+                self.selection.time = Some(sel);
                 self.set_insert_marker_beat(sel.start(), cx);
                 match panel {
                     ActivePanel::Arrangement => {
@@ -926,7 +963,7 @@ impl<H: DawHost> DawApp<H> {
                 let new_dur = if dx <= 3.0 {
                     self.detail_default_note_len()
                 } else {
-                    let raw_dur = (dx / self.detail_view.px_per_beat.max(1.0)) as f64;
+                    let raw_dur = (dx / self.detail.view.px_per_beat.max(1.0)) as f64;
                     snap_to_grid_ceil(raw_dur, snap).max(min_length(snap))
                 };
                 if self
@@ -951,7 +988,7 @@ impl<H: DawHost> DawApp<H> {
                 let sens = if ev.modifiers.shift { 0.25 } else { 1.0 };
                 let delta_norm = (dy / lane_height.max(1.0)) * sens;
                 let next_norm = (orig_norm + delta_norm).clamp(0.0, 1.0);
-                self.drag_state = Some(DragState::EditMidiLaneMarker {
+                self.drag.state = Some(DragState::EditMidiLaneMarker {
                     track_id,
                     clip_id,
                     lane,
@@ -963,7 +1000,7 @@ impl<H: DawHost> DawApp<H> {
                 });
 
                 let mut changed = false;
-                for &(idx, orig_note) in &self.drag_orig_notes {
+                for &(idx, orig_note) in &self.drag.notes {
                     match lane {
                         MidiLaneKind::Velocity => {
                             let delta_vel = (delta_norm * 126.0).round() as i32;
@@ -1000,7 +1037,7 @@ impl<H: DawHost> DawApp<H> {
                 } else {
                     ev.position.y
                 };
-                self.drag_state = Some(DragState::DrawMidiLane {
+                self.drag.state = Some(DragState::DrawMidiLane {
                     track_id,
                     clip_id,
                     lane,
@@ -1050,8 +1087,8 @@ impl<H: DawHost> DawApp<H> {
                     MidiLaneKind::Velocity => {
                         let next = (orig_vel_amount as f32 + delta * 0.5).round().clamp(1.0, 127.0)
                             as u8;
-                        if next != self.velocity_randomize_amount {
-                            self.velocity_randomize_amount = next;
+                        if next != self.midi_lanes.velocity_amount {
+                            self.midi_lanes.velocity_amount = next;
                             self.notify_clip_detail(cx);
                         }
                     }
@@ -1059,8 +1096,8 @@ impl<H: DawHost> DawApp<H> {
                         let next = ((orig_prob_amount + delta * 0.005).clamp(0.05, 1.0) * 20.0)
                             .round()
                             / 20.0;
-                        if (next - self.probability_randomize_amount).abs() > 1e-4 {
-                            self.probability_randomize_amount = next;
+                        if (next - self.midi_lanes.probability_amount).abs() > 1e-4 {
+                            self.midi_lanes.probability_amount = next;
                             self.notify_clip_detail(cx);
                         }
                     }
@@ -1079,7 +1116,7 @@ impl<H: DawHost> DawApp<H> {
                 let dx = f32::from(ev.position.x - start_x).abs();
                 let dy = f32::from(ev.position.y - start_y).abs();
                 let dragged = has_dragged || dx >= DRAG_THRESHOLD_PX || dy >= DRAG_THRESHOLD_PX;
-                self.drag_state = Some(DragState::MarqueeSelectNotes {
+                self.drag.state = Some(DragState::MarqueeSelectNotes {
                     track_id,
                     clip_id,
                     start_x,
@@ -1090,10 +1127,10 @@ impl<H: DawHost> DawApp<H> {
                     has_dragged: dragged,
                 });
                 if dragged {
-                    let b = self.detail_grid_bounds.get();
-                    let ppb = self.detail_view.px_per_beat.max(1.0);
-                    let scroll_x = self.detail_view.scroll_x;
-                    let scroll_y = self.piano_roll_scroll_y;
+                    let b = self.detail.bounds.get();
+                    let ppb = self.detail.view.px_per_beat.max(1.0);
+                    let scroll_x = self.detail.view.scroll_x;
+                    let scroll_y = self.detail.scroll_y;
                     let lx0 = f32::from(start_x - b.origin.x) + scroll_x;
                     let lx1 = f32::from(ev.position.x - b.origin.x) + scroll_x;
                     let ly0 = f32::from(start_y - b.origin.y) + scroll_y;
@@ -1122,8 +1159,8 @@ impl<H: DawHost> DawApp<H> {
                         .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
                         as u8;
 
-                    self.selected_note_indices = if additive {
-                        self.drag_marquee_orig_notes.clone()
+                    self.selection.notes = if additive {
+                        self.drag.marquee_notes.clone()
                     } else {
                         BTreeSet::new()
                     };
@@ -1136,7 +1173,7 @@ impl<H: DawHost> DawApp<H> {
                                 let time_hit = n_end > beat_min && note.start_beat < beat_max;
                                 let pitch_hit = note.pitch >= pitch_lo && note.pitch <= pitch_hi;
                                 if time_hit && pitch_hit {
-                                    self.selected_note_indices.insert(idx);
+                                    self.selection.notes.insert(idx);
                                 }
                             }
                         }
@@ -1144,17 +1181,17 @@ impl<H: DawHost> DawApp<H> {
                     if has_time_frame {
                         let abs_start = (origin + snapped_start).max(0.0);
                         let abs_cur = (origin + snapped_cur).max(0.0);
-                        self.time_selection =
+                        self.selection.time =
                             Some(TimeSelection::range(track_id, track_id, abs_start, abs_cur));
                         self.insert_marker_beat = abs_start.min(abs_cur);
-                        self.last_midi_timespan = Some((
+                        self.selection.last_midi_timespan = Some((
                             track_id,
                             clip_id,
                             abs_start.min(abs_cur),
                             abs_start.max(abs_cur),
                         ));
                     } else {
-                        self.time_selection = None;
+                        self.selection.time = None;
                     }
                     self.notify_arrangement(cx);
                     self.notify_clip_detail(cx);
@@ -1185,7 +1222,7 @@ impl<H: DawHost> DawApp<H> {
                             velocity: 100,
                         },
                     );
-                    self.drag_state = Some(DragState::AuditionPianoKey {
+                    self.drag.state = Some(DragState::AuditionPianoKey {
                         track_id,
                         active_pitch: new_pitch,
                     });
@@ -1201,7 +1238,7 @@ impl<H: DawHost> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let ppb = self.detail_view.px_per_beat.max(1.0);
+                let ppb = self.detail.view.px_per_beat.max(1.0);
                 let is_audio = self
                     .project
                     .clip(track_id, clip_id)
@@ -1253,7 +1290,7 @@ impl<H: DawHost> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let ppb = self.detail_view.px_per_beat.max(1.0);
+                let ppb = self.detail.view.px_per_beat.max(1.0);
                 let is_audio = self
                     .project
                     .clip(track_id, clip_id)
@@ -1306,7 +1343,7 @@ impl<H: DawHost> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let ppb = self.detail_view.px_per_beat.max(1.0);
+                let ppb = self.detail.view.px_per_beat.max(1.0);
                 let bpm = self.project.bpm.max(1.0);
                 let audio_buf_dur = self
                     .project
@@ -1365,7 +1402,7 @@ impl<H: DawHost> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let ppb = self.arrangement_view.px_per_beat.max(1.0);
+                let ppb = self.arrangement.view.px_per_beat.max(1.0);
                 let snap = self.arrangement_snap_beats();
                 let min_len = if snap > 0.0 {
                     snap.max(MIN_LENGTH_BEATS)
@@ -1389,7 +1426,7 @@ impl<H: DawHost> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let ppb = self.arrangement_view.px_per_beat.max(1.0);
+                let ppb = self.arrangement.view.px_per_beat.max(1.0);
                 let snap = self.arrangement_snap_beats();
                 let min_len = if snap > 0.0 {
                     snap.max(MIN_LENGTH_BEATS)
@@ -1412,7 +1449,7 @@ impl<H: DawHost> DawApp<H> {
                 start_x,
             } => {
                 let dx: f32 = (ev.position.x - start_x).into();
-                let ppb = self.arrangement_view.px_per_beat.max(1.0);
+                let ppb = self.arrangement.view.px_per_beat.max(1.0);
                 let snap = self.arrangement_snap_beats();
                 let mut new_start = (orig_start_beat + (dx as f64) / (ppb as f64)).max(0.0);
                 if snap > 0.0 {
@@ -1522,8 +1559,8 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn handle_mouse_up(&mut self, cx: &mut Context<Self>) {
-        let mut pending_undo = self.pending_drag_undo.take();
-        if let Some(drag) = self.drag_state.take() {
+        let mut pending_undo = self.drag.undo.take();
+        if let Some(drag) = self.drag.state.take() {
             // A plain click on an automation breakpoint (no drag) deletes it.
             if let DragState::AutomationPoint {
                 track_id,
@@ -1565,10 +1602,10 @@ impl<H: DawHost> DawApp<H> {
                 ..
             } = drag
             {
-                let b = self.detail_grid_bounds.get();
-                let lx = f32::from(start_x - b.origin.x).max(0.0) + self.detail_view.scroll_x;
+                let b = self.detail.bounds.get();
+                let lx = f32::from(start_x - b.origin.x).max(0.0) + self.detail.view.scroll_x;
                 let rel_beat = Self::snap_beat(
-                    (lx / self.detail_view.px_per_beat.max(1.0)) as f64,
+                    (lx / self.detail.view.px_per_beat.max(1.0)) as f64,
                     self.detail_snap_beats(),
                 );
                 let clip_origin = self
@@ -1577,7 +1614,7 @@ impl<H: DawHost> DawApp<H> {
                     .map(|c| c.timeline(self.project.bpm).origin())
                     .unwrap_or(0.0);
                 let arr_beat = (clip_origin + rel_beat).max(0.0);
-                self.time_selection = Some(TimeSelection::point(track_id, arr_beat));
+                self.selection.time = Some(TimeSelection::point(track_id, arr_beat));
                 self.set_insert_marker_beat(arr_beat, cx);
             }
 
@@ -1592,14 +1629,14 @@ impl<H: DawHost> DawApp<H> {
             } = drag
             {
                 if !additive {
-                    self.track_selection_active = false;
-                    self.selected_clips.clear();
+                    self.selection.track_active = false;
+                    self.selection.clips.clear();
                     self.project.selected_clip = None;
-                    self.selected_note_indices.clear();
+                    self.selection.notes.clear();
                     if let Some(tid) = anchor_track_id {
                         self.project.selected_track = tid;
-                        let lx = self.arrangement_view.local_x(start_window_x);
-                        let raw_beat = self.arrangement_view.beat_at_local_x(lx);
+                        let lx = self.arrangement.view.local_x(start_window_x);
+                        let raw_beat = self.arrangement.view.beat_at_local_x(lx);
                         let snapped = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
                         // If the click landed inside a clip body, keep Clip Detail synced to it.
                         if let Some(cid) = self.project.track(tid).and_then(|t| {
@@ -1617,10 +1654,10 @@ impl<H: DawHost> DawApp<H> {
                                 self.focus_detail_on_selected_clip(tid, cid);
                             }
                         }
-                        self.time_selection = Some(TimeSelection::point(tid, snapped));
+                        self.selection.time = Some(TimeSelection::point(tid, snapped));
                         self.set_insert_marker_beat(snapped, cx);
                     } else {
-                        self.time_selection = None;
+                        self.selection.time = None;
                     }
                 }
             }
@@ -1631,13 +1668,13 @@ impl<H: DawHost> DawApp<H> {
                     self.record_undo(edit.then_focus(focus_after));
                 }
             }
-            let move_tracks: Vec<TrackId> = self.drag_orig_clips.iter().map(|&(tid, _, _)| tid).collect();
-            self.drag_orig_notes.clear();
-            self.drag_orig_clips.clear();
-            self.drag_marquee_orig_notes.clear();
-            self.drag_marquee_orig_clips.clear();
-            self.drag_orig_warp = None;
-            self.drag_orig_warp_map = None;
+            let move_tracks: Vec<TrackId> = self.drag.clips.iter().map(|&(tid, _, _)| tid).collect();
+            self.drag.notes.clear();
+            self.drag.clips.clear();
+            self.drag.marquee_notes.clear();
+            self.drag.marquee_clips.clear();
+            self.drag.warp = None;
+            self.drag.warp_map = None;
 
             match drag {
                 DragState::ResizeClipRight { track_id, .. }
@@ -1774,12 +1811,12 @@ impl<H: DawHost> DawApp<H> {
                 _ => {}
             }
         } else {
-            self.drag_orig_notes.clear();
-            self.drag_orig_clips.clear();
-            self.drag_marquee_orig_notes.clear();
-            self.drag_marquee_orig_clips.clear();
-            self.drag_orig_warp = None;
-            self.drag_orig_warp_map = None;
+            self.drag.notes.clear();
+            self.drag.clips.clear();
+            self.drag.marquee_notes.clear();
+            self.drag.marquee_clips.clear();
+            self.drag.warp = None;
+            self.drag.warp_map = None;
         }
     }
 
@@ -1927,10 +1964,10 @@ impl<H: DawHost> DawApp<H> {
                 if !has_dragged {
                     return (false, FocusTarget::Global);
                 }
-                let affected_indices: Vec<usize> = if self.drag_orig_notes.is_empty() {
+                let affected_indices: Vec<usize> = if self.drag.notes.is_empty() {
                     vec![note_idx]
                 } else {
-                    self.drag_orig_notes.iter().map(|&(i, _)| i).collect()
+                    self.drag.notes.iter().map(|&(i, _)| i).collect()
                 };
                 let get_note = |p: &Project, i: usize| {
                     p.clip(track_id, clip_id).and_then(|c| {
@@ -2013,10 +2050,10 @@ impl<H: DawHost> DawApp<H> {
                         }
                     })
                 };
-                let affected_indices: Vec<usize> = if self.drag_orig_notes.is_empty() {
+                let affected_indices: Vec<usize> = if self.drag.notes.is_empty() {
                     vec![note_idx]
                 } else {
-                    self.drag_orig_notes.iter().map(|&(i, _)| i).collect()
+                    self.drag.notes.iter().map(|&(i, _)| i).collect()
                 };
                 let changed = affected_indices.iter().any(|&i| {
                     match (get_note(before, i), get_note(&self.project, i)) {
