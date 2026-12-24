@@ -2266,7 +2266,8 @@ fn render_user_track_row<H: DawHost>(
                             PopupMenuItem::new("Add Audio Clip (Load File...)").on_click(
                                 move |_, _w, cx| {
                                     let _ = a_clip.update(cx, |this, cx| {
-                                        this.add_audio_clip_dialog(track_id, 0.0, cx);
+                                        let beat = this.effective_insert_marker_beat();
+                                        this.import_files_dialog(track_id, beat, cx);
                                     });
                                 },
                             ),
@@ -2275,14 +2276,16 @@ fn render_user_track_row<H: DawHost>(
                             .item(PopupMenuItem::new("Add MIDI Clip").on_click(
                                 move |_, _w, cx| {
                                     let _ = a_clip.update(cx, |this, cx| {
-                                        this.add_midi_clip(track_id, 0.0, cx);
+                                        let beat = this.effective_insert_marker_beat();
+                                        this.add_midi_clip(track_id, beat, cx);
                                     });
                                 },
                             ))
                             .item(PopupMenuItem::new("Import MIDI File...").on_click(
                                 move |_, _w, cx| {
                                     let _ = a_midi_file.update(cx, |this, cx| {
-                                        this.add_midi_clip_dialog(track_id, 0.0, cx);
+                                        let beat = this.effective_insert_marker_beat();
+                                        this.import_files_dialog(track_id, beat, cx);
                                     });
                                 },
                             )),

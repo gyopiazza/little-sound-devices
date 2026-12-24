@@ -13,9 +13,9 @@ use std::time::Instant;
 use daw_core::{
     AudioDeviceInfo, AutomationTarget, ClipId, DEFAULT_SAMPLE_RATE, DawHost, DawSettings, DeviceId,
     DeviceStates, Edit, EngineCommand, MeterSnapshot, MidiNote, PluginDescriptor, PluginParamInfo,
-    Project, ProjectFile, TrackId, TransportSnapshot, UndoHistory,
+    Project, TrackId, TransportSnapshot, UndoHistory,
 };
-use daw_engine::{AudioEngine, AudioRenderService, load_audio_file};
+use daw_engine::{AudioEngine, AudioRenderService};
 use daw_host::{LiveOverlay, OverlayLayout, PluginWindowMonitor};
 use daw_ui::{
     GridSettings, PANEL_GUTTER, PlayheadClock, StudioPalette, TimelineViewport, is_primary_mod,
@@ -594,37 +594,12 @@ impl<H: DawHost> DawApp<H> {
             app.scan_all_browser_folders(cx);
             app.apply_control_setting(cx);
 
-            if let Some(open_path) = profile::env_open_path() {
-                if let Ok(pf) = ProjectFile::load_from_path(&open_path) {
-                    let loaded_proj = pf.into_project(load_audio_file);
-                    app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states, cx);
-                    app.project_path = Some(open_path);
-                    app.history.clear();
-                    app.arrangement_view.scroll_x = 0.0;
-                    app.detail_view.scroll_x = 0.0;
-                }
-            } else if app.settings.general.load_last_project {
-                if let Some(last_path) = app.settings.general.last_project_path.clone() {
-                    if last_path.exists() {
-                        if let Ok(pf) = ProjectFile::load_from_path(&last_path) {
-                            let loaded_proj = pf.into_project(load_audio_file);
-                            app.apply_restored_project(
-                                loaded_proj.project,
-                                &loaded_proj.device_states,
-                                cx,
-                            );
-                            app.project_path = Some(last_path);
-                            app.history.clear();
-                            app.arrangement_view.scroll_x = 0.0;
-                            app.arrangement_scroll_y_managed = 0.0;
-                            app.detail_view.scroll_x = 0.0;
-                            app.piano_roll_scroll_y = 0.0;
-                            app.mixer_scroll_x = 0.0;
-                            app.hovered_arrangement_clip = None;
-                            app.hovered_piano_note = None;
-                        }
-                    }
-                }
+            let last_project = || {
+                let general = &app.settings.general;
+                general.last_project_path.clone().filter(|p| general.load_last_project && p.exists())
+            };
+            if let Some(path) = profile::env_open_path().or_else(last_project) {
+                app.open_project_at_launch(path, cx);
             }
         }
 

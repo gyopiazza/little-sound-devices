@@ -271,26 +271,21 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn add_plugin_path_dialog(&mut self, format: PluginFormat, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let folder = cx
-                .background_executor()
-                .spawn(async move { rfd::FileDialog::new().pick_folder() })
-                .await;
-            if let Some(dir) = folder {
-                let _ = this.update(cx, |app, cx| {
-                    let Some(list) = app.settings.plugins.folders_mut(format) else {
-                        return;
-                    };
-                    if !list.contains(&dir) {
-                        list.push(dir);
-                        app.save_settings();
-                        app.rescan_plugins(cx);
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.choose_files(
+            |dialog| dialog.pick_folder(),
+            move |app, dir, cx| {
+                let Some(list) = app.settings.plugins.folders_mut(format) else {
+                    return;
+                };
+                if !list.contains(&dir) {
+                    list.push(dir);
+                    app.save_settings();
+                    app.rescan_plugins(cx);
+                }
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     pub fn remove_plugin_path(&mut self, format: PluginFormat, idx: usize, cx: &mut Context<Self>) {
@@ -322,37 +317,27 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn add_individual_plugin_dialog(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let extensions: Vec<_> = PluginFormat::INSTALLABLE
-                        .iter()
-                        .filter_map(|format| format.bundle_extension())
-                        .collect();
-                    rfd::FileDialog::new()
-                        .add_filter("Audio Plugins", &extensions)
-                        .pick_files()
-                })
-                .await;
-
-            if let Some(paths) = picked {
-                let _ = this.update(cx, |app, cx| {
-                    let mut added = false;
-                    for p in paths {
-                        if app.settings.add_individual_plugin(p) {
-                            added = true;
-                        }
-                    }
-                    if added {
-                        app.save_settings();
-                        app.rescan_plugins(cx);
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.choose_files(
+            |dialog| {
+                let extensions: Vec<_> = PluginFormat::INSTALLABLE
+                    .iter()
+                    .filter_map(|format| format.bundle_extension())
+                    .collect();
+                dialog.add_filter("Audio Plugins", &extensions).pick_files()
+            },
+            |app, paths, cx| {
+                let mut added = false;
+                for path in paths {
+                    added |= app.settings.add_individual_plugin(path);
+                }
+                if added {
+                    app.save_settings();
+                    app.rescan_plugins(cx);
+                }
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     pub fn remove_individual_plugin(&mut self, idx: usize, cx: &mut Context<Self>) {

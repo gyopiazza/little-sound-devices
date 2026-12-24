@@ -50,7 +50,9 @@ impl<H: DawHost> DawApp<H> {
         if follow::edits_timeline(&self.project, &restore.project, focus, focus) {
             self.pause_follow();
         }
-        let removed = self.apply_restored_project(restore.project, &restore.device_states, cx);
+        let mut project = restore.project;
+        self.keep_view_state(&mut project);
+        let removed = self.replace_project(project, &restore.device_states, cx);
         self.apply_param_changes(&restore.param_changes, cx);
         self.reveal_focus_target(&restore.focus);
         self.show_plugin_issues(Some(format!("{verb}: {}", restore.label)));
@@ -58,32 +60,33 @@ impl<H: DawHost> DawApp<H> {
         removed
     }
 
-    /// Replace `self.project`, reconcile live hosted plugin instances with the new
-    /// device chains, and sync the audio engine. Returns the final settings of stopped devices.
-    pub(super) fn apply_restored_project(
+    /// Row heights, collapsed tracks and unfolded automation are how the user looks at the
+    /// project, which undo leaves alone.
+    fn keep_view_state(&self, next: &mut Project) {
+        for track in &mut next.tracks {
+            if let Some(now) = self.project.tracks.iter().find(|t| t.id == track.id) {
+                track.automation_expanded = now.automation_expanded;
+                track.height = now.height;
+                track.collapsed = now.collapsed;
+            }
+        }
+        for ret in &mut next.returns {
+            if let Some(now) = self.project.returns.iter().find(|r| r.id == ret.id) {
+                ret.automation_expanded = now.automation_expanded;
+            }
+        }
+        next.master.automation_expanded = self.project.master.automation_expanded;
+    }
+
+    /// Replace `self.project`, stop the plugins it lacks and start those it adds, and sync the
+    /// audio engine. Returns the final settings of stopped devices.
+    pub(super) fn replace_project(
         &mut self,
-        new_project: Project,
+        mut new_project: Project,
         device_states: &DeviceStates,
         cx: &mut Context<Self>,
     ) -> DeviceStates {
         let removed = self.stop_devices_missing_from(&new_project);
-
-        // Folded/unfolded automation, row height, and collapse are view state: keep them
-        // across undo/redo snapshots.
-        let mut new_project = new_project;
-        for track in new_project.tracks.iter_mut() {
-            if let Some(cur) = self.project.tracks.iter().find(|t| t.id == track.id) {
-                track.automation_expanded = cur.automation_expanded;
-                track.height = cur.height;
-                track.collapsed = cur.collapsed;
-            }
-        }
-        for ret in new_project.returns.iter_mut() {
-            if let Some(cur) = self.project.returns.iter().find(|r| r.id == ret.id) {
-                ret.automation_expanded = cur.automation_expanded;
-            }
-        }
-        new_project.master.automation_expanded = self.project.master.automation_expanded;
         self.reuse_audio_renders(&mut new_project);
         self.project = new_project;
         self.open_automation_menu = None;

@@ -2,9 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use daw_core::{
-    APP_NAME, DEFAULT_SAMPLE_RATE, DawHost, PROJECT_FILE_EXTENSION, Project, ProjectFile,
-};
+use daw_core::{APP_NAME, DawHost, LoadedProject, PROJECT_FILE_EXTENSION, Project, ProjectFile};
 use daw_engine::load_audio_file;
 use gpui_kit::*;
 
@@ -18,7 +16,40 @@ pub enum PendingUnsavedAction {
     OpenProject,
 }
 
+fn project_dialog(dialog: rfd::FileDialog) -> rfd::FileDialog {
+    dialog.add_filter(format!("{APP_NAME} Project"), &[PROJECT_FILE_EXTENSION])
+}
+
+fn load_project(path: &Path) -> Result<LoadedProject, String> {
+    Ok(ProjectFile::load_from_path(path)?.into_project(load_audio_file))
+}
+
+fn describe_warnings(warnings: &[String]) -> Option<String> {
+    let first = warnings.first()?;
+    Some(format!("{} warning(s): {first}", warnings.len()))
+}
+
 impl<H: DawHost> DawApp<H> {
+    /// Let the user choose files with `choose`, which may also read them, without blocking the
+    /// app. Continues with `then` unless they cancel.
+    pub(super) fn choose_files<T: Send + 'static>(
+        &self,
+        choose: impl FnOnce(rfd::FileDialog) -> Option<T> + Send + 'static,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let chosen = cx
+                .background_executor()
+                .spawn(async move { choose(rfd::FileDialog::new()) })
+                .await;
+            if let Some(chosen) = chosen {
+                let _ = this.update(cx, |app, cx| then(app, chosen, cx));
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn compute_window_title(&self) -> String {
         let dirty = if self.has_unsaved_changes() { " •" } else { "" };
         format!("{APP_NAME} — {}{dirty}", self.project.name)
@@ -98,11 +129,7 @@ impl<H: DawHost> DawApp<H> {
         let Some(action) = self.pending_unsaved_action.take() else {
             return;
         };
-        match action {
-            PendingUnsavedAction::Quit => self.shutdown_and_quit(cx),
-            PendingUnsavedAction::NewProject => self.reset_to_new_project_state(cx),
-            PendingUnsavedAction::OpenProject => self.open_project_dialog(cx),
-        }
+        self.proceed(action, cx);
     }
 
     pub fn confirm_save_and_proceed(&mut self, cx: &mut Context<Self>) {
@@ -111,14 +138,14 @@ impl<H: DawHost> DawApp<H> {
         };
         if let Some(path) = self.project_path.clone() {
             if self.write_project_to_path(path, cx) {
-                self.proceed_after_save(action, cx);
+                self.proceed(action, cx);
             }
         } else {
             self.save_project_as_then(Some(action), cx);
         }
     }
 
-    pub(super) fn proceed_after_save(&mut self, action: PendingUnsavedAction, cx: &mut Context<Self>) {
+    pub(super) fn proceed(&mut self, action: PendingUnsavedAction, cx: &mut Context<Self>) {
         match action {
             PendingUnsavedAction::Quit => self.shutdown_and_quit(cx),
             PendingUnsavedAction::NewProject => self.reset_to_new_project_state(cx),
@@ -161,38 +188,27 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         let suggested = format!("{}.{}", self.project.name, PROJECT_FILE_EXTENSION);
-        cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    rfd::FileDialog::new()
-                        .add_filter(format!("{APP_NAME} Project"), &[PROJECT_FILE_EXTENSION])
-                        .set_file_name(&suggested)
-                        .save_file()
-                })
-                .await;
-
-            if let Some(mut path) = picked {
+        self.choose_files(
+            move |dialog| project_dialog(dialog).set_file_name(&suggested).save_file(),
+            move |app, mut path, cx| {
                 if path.extension().is_none() {
                     path.set_extension(PROJECT_FILE_EXTENSION);
                 }
-                let _ = this.update(cx, |app, cx| {
-                    let previous_name = app.project.name.clone();
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        app.project.name = stem.to_string();
-                    }
-                    let complete = app.write_project_to_path(path.clone(), cx);
-                    if app.project_path.as_ref() != Some(&path) {
-                        app.project.name = previous_name;
-                    }
-                    if complete && let Some(action) = follow_up {
-                        app.proceed_after_save(action, cx);
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+                let previous_name = app.project.name.clone();
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    app.project.name = stem.to_string();
+                }
+                let complete = app.write_project_to_path(path.clone(), cx);
+                if app.project_path.as_ref() != Some(&path) {
+                    app.project.name = previous_name;
+                }
+                if complete && let Some(action) = follow_up {
+                    app.proceed(action, cx);
+                }
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     /// Returns `false` unless the project and every plugin's settings were written.
@@ -224,24 +240,68 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn reset_to_new_project_state(&mut self, cx: &mut Context<Self>) {
+        let project = Project::new_default(self.engine_sample_rate());
+        self.show_project(LoadedProject::from(project), None, cx);
+        self.status_message = Some("Created new project".to_string());
+    }
+
+    pub(super) fn open_project_dialog(&mut self, cx: &mut Context<Self>) {
+        self.choose_files(
+            |dialog| {
+                let path = project_dialog(dialog).pick_file()?;
+                let loaded = load_project(&path);
+                Some((path, loaded))
+            },
+            |app, (path, loaded), cx| {
+                match loaded {
+                    Ok(loaded) => {
+                        let problems = describe_warnings(&loaded.warnings);
+                        app.record_last_project_path(&path);
+                        app.show_project(loaded, Some(path), cx);
+                        // Plugins add their problems once they have loaded.
+                        let name = &app.project.name;
+                        app.status_message = Some(match problems {
+                            None => format!("Opened {name}"),
+                            Some(problems) => format!("Opened {name} ({problems})"),
+                        });
+                    }
+                    Err(err) => app.status_message = Some(format!("Open failed: {err}")),
+                }
+                cx.notify();
+            },
+            cx,
+        );
+    }
+
+    /// Open the project that the app starts with. Only problems are worth a message, unless there
+    /// is one already.
+    pub(super) fn open_project_at_launch(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let problem = match load_project(&path) {
+            Ok(loaded) => {
+                let problems = describe_warnings(&loaded.warnings);
+                self.show_project(loaded, Some(path), cx);
+                problems
+            }
+            Err(err) => Some(format!("Open failed: {err}")),
+        };
+        self.status_message = self.status_message.take().or(problem);
+    }
+
+    /// Show `loaded` in place of the present project, of which only the clipboard stays.
+    pub(super) fn show_project(
+        &mut self,
+        loaded: LoadedProject,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         self.stop_and_rewind(cx);
         self.discard_all_plugins();
-        let sr = self
-            .engine
-            .as_ref()
-            .map(|e| e.sample_rate())
-            .unwrap_or(DEFAULT_SAMPLE_RATE);
-        self.project = Project::new_default(sr);
-        self.project_path = None;
+        let mut project = loaded.project;
+        // A file remembers the rate of the device it was saved with.
+        project.sample_rate = self.engine_sample_rate();
+        self.replace_project(project, &loaded.device_states, cx);
+        self.project_path = path;
         self.history.clear();
-        self.selected_note_indices.clear();
-        self.selected_clips.clear();
-        self.time_selection = None;
-        self.insert_marker_beat = 0.0;
-        self.last_stop_sample = None;
-        self.play_selection_stop_sample = None;
-        self.renaming_track = None;
-        self.pending_rename = None;
         self.arrangement_view.scroll_x = 0.0;
         self.arrangement_scroll_y_managed = 0.0;
         self.detail_view.scroll_x = 0.0;
@@ -250,66 +310,7 @@ impl<H: DawHost> DawApp<H> {
         self.hovered_arrangement_clip = None;
         self.hovered_piano_note = None;
         self.hovered_midi_lane_note = None;
-        self.transport.bpm = self.project.bpm;
-        self.sync_engine();
-        self.status_message = Some("Created new project".to_string());
         self.notify_all(cx);
-    }
-
-    pub(super) fn open_project_dialog(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move {
-                    let path = rfd::FileDialog::new()
-                        .add_filter(format!("{APP_NAME} Project"), &[PROJECT_FILE_EXTENSION])
-                        .pick_file()?;
-                    let res = ProjectFile::load_from_path(&path)
-                        .map(|pf| pf.into_project(load_audio_file));
-                    Some((path, res))
-                })
-                .await;
-
-            if let Some((path, res)) = loaded {
-                let _ = this.update(cx, |app, cx| match res {
-                    Ok(loaded_proj) => {
-                        app.stop_and_rewind(cx);
-                        app.discard_all_plugins();
-                        app.status_message = None;
-                        app.apply_restored_project(loaded_proj.project, &loaded_proj.device_states, cx);
-                        app.record_last_project_path(&path);
-                        app.project_path = Some(path);
-                        app.history.clear();
-                        app.arrangement_view.scroll_x = 0.0;
-                        app.arrangement_scroll_y_managed = 0.0;
-                        app.detail_view.scroll_x = 0.0;
-                        app.piano_roll_scroll_y = 0.0;
-                        app.mixer_scroll_x = 0.0;
-                        app.hovered_arrangement_clip = None;
-                        app.hovered_piano_note = None;
-                        app.hovered_midi_lane_note = None;
-                        // Plugins add their problems once they have loaded.
-                        let status = if loaded_proj.warnings.is_empty() {
-                            format!("Opened {}", app.project.name)
-                        } else {
-                            format!(
-                                "Opened {} ({} warning(s): {})",
-                                app.project.name,
-                                loaded_proj.warnings.len(),
-                                loaded_proj.warnings[0]
-                            )
-                        };
-                        app.status_message = Some(status);
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        app.status_message = Some(format!("Open failed: {err}"));
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     pub(super) fn record_last_project_path(&mut self, path: &Path) {

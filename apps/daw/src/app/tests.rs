@@ -1588,3 +1588,34 @@ fn warp_markers_snap_drag_isolation_and_shift_slide(cx: &mut gpui_kit::TestAppCo
         });
     });
 }
+
+/// Track ids repeat between projects, so what is kept by id must not leak into the next one.
+#[gpui_kit::test]
+fn an_opened_project_looks_as_it_was_saved(cx: &mut TestAppContext) {
+    let (_, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        let mut saved = Project::new_default(44_100);
+        saved.tracks[0].height = Some(90.0);
+        saved.master.automation_expanded = true;
+        let id = saved.tracks[0].id;
+        assert_eq!(a.project.tracks[0].id, id);
+        a.project.tracks[0].height = Some(150.0);
+        a.project.tracks[1].collapsed = true;
+        a.selected_note_indices.insert(3);
+        let rate = a.engine_sample_rate();
+
+        a.show_project(daw_core::LoadedProject::from(saved), None, cx);
+
+        assert_eq!(a.project.tracks[0].height, Some(90.0));
+        assert!(!a.project.tracks[1].collapsed);
+        assert!(a.project.master.automation_expanded);
+        assert_eq!(a.project.sample_rate, rate);
+        assert!(a.selected_note_indices.is_empty());
+
+        // Undo keeps the rows as the user has them now.
+        a.add_track(TrackKind::Midi, cx);
+        a.project.tracks[0].height = Some(120.0);
+        a.undo(cx);
+        assert_eq!(a.project.tracks[0].height, Some(120.0));
+    });
+}

@@ -538,16 +538,11 @@ impl<H: DawHost> DawApp<H> {
     // -------------------------------------------------------------------------
 
     pub fn add_browser_folder_dialog(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let folders = cx
-                .background_executor()
-                .spawn(async move { rfd::FileDialog::new().pick_folders() })
-                .await;
-            if let Some(folders) = folders {
-                let _ = this.update(cx, |app, cx| app.add_browser_folders(folders, cx));
-            }
-        })
-        .detach();
+        self.choose_files(
+            |dialog| dialog.pick_folders(),
+            |app, folders, cx| app.add_browser_folders(folders, cx),
+            cx,
+        );
     }
 
     /// Add every folder among `paths` and show the last one.

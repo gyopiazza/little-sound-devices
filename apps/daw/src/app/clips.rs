@@ -472,71 +472,23 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    /// Open native file dialog and decode an audio file on a background thread.
-    pub fn add_audio_clip_dialog(
+    /// Choose files that fit the track and place them at `start_beat`.
+    pub fn import_files_dialog(
         &mut self,
         track_id: TrackId,
         start_beat: f64,
         cx: &mut Context<Self>,
     ) {
-        let bpm = self.project.bpm;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let path = rfd::FileDialog::new()
-                        .add_filter("Audio", AUDIO_EXTENSIONS)
-                        .pick_file()?;
-                    let file_name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Audio Clip".to_string());
-                    let loaded = load_audio_file(&path);
-                    Some((path, file_name, loaded))
-                })
-                .await;
-
-            if let Some((path, file_name, load_res)) = result {
-                let _ = this.update(cx, |app, cx| match load_res {
-                    Ok(buffer) => {
-                        let buffer = app
-                            .project
-                            .find_cached_audio_buffer(&path)
-                            .unwrap_or_else(|| Arc::new(buffer));
-                        let before = app.project.clone();
-                        let length_beats = (buffer.duration_secs() * bpm / 60.0).max(MIN_LENGTH_BEATS);
-                        if let Some(cid) = app.project.add_clip(
-                            track_id,
-                            file_name.clone(),
-                            start_beat,
-                            length_beats,
-                            ClipKind::Audio(AudioClip::new(buffer, file_name, Some(path))),
-                        ) {
-                            app.schedule_audio_clip_render(track_id, cid, Duration::ZERO);
-                            app.sync_detail_zoom_limits();
-                            app.record_undo(Edit::new(
-                                "Add Audio Clip",
-                                before,
-                                FocusTarget::Track { track_id },
-                            )
-                            .then_focus(FocusTarget::Clip {
-                                    track_id,
-                                    clip_id: cid,
-                                    start_beat,
-                                }));
-                        }
-                        app.status_message = None;
-                        app.sync_engine();
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        app.status_message = Some(format!("Load failed: {err}"));
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
+        let (name, extensions) = match self.project.track(track_id).map(|t| t.kind) {
+            Some(TrackKind::Audio) => ("Audio", AUDIO_EXTENSIONS),
+            Some(TrackKind::Midi) => ("MIDI", MIDI_EXTENSIONS),
+            _ => return,
+        };
+        self.choose_files(
+            move |dialog| dialog.add_filter(name, extensions).pick_files(),
+            move |app, paths, cx| app.import_files(Some(track_id), paths, start_beat, cx),
+            cx,
+        );
     }
 
     /// Add an empty MIDI clip of four bars and select it.
@@ -586,66 +538,6 @@ impl<H: DawHost> DawApp<H> {
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
         }
-    }
-
-    /// Open native file dialog and import a `.mid`/`.midi` file on a background thread.
-    pub fn add_midi_clip_dialog(
-        &mut self,
-        track_id: TrackId,
-        start_beat: f64,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let path = rfd::FileDialog::new()
-                        .add_filter("MIDI", MIDI_EXTENSIONS)
-                        .pick_file()?;
-                    let file_name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "MIDI Clip".to_string());
-                    Some((file_name, load_midi_file(&path)))
-                })
-                .await;
-
-            if let Some((file_name, load_res)) = result {
-                let _ = this.update(cx, |app, cx| match load_res {
-                    Ok(loaded) => {
-                        let before = app.project.clone();
-                        if let Some(cid) = app.project.add_clip(
-                            track_id,
-                            file_name,
-                            start_beat,
-                            loaded.length_beats,
-                            ClipKind::Midi(loaded.clip),
-                        ) {
-                            app.center_piano_roll_on_clip(track_id, cid);
-                            app.record_undo(Edit::new(
-                                "Import MIDI Clip",
-                                before,
-                                FocusTarget::Track { track_id },
-                            )
-                            .then_focus(FocusTarget::Clip {
-                                    track_id,
-                                    clip_id: cid,
-                                    start_beat,
-                                }));
-                        }
-                        app.selected_note_indices.clear();
-                        app.status_message = None;
-                        app.sync_engine();
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        app.status_message = Some(format!("MIDI load failed: {err}"));
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     /// Place audio or MIDI files at `drop_beat`, replacing what is there, on `target` or on a

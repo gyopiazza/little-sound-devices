@@ -131,6 +131,16 @@ pub struct LoadedProject {
     pub warnings: Vec<String>,
 }
 
+impl From<Project> for LoadedProject {
+    fn from(project: Project) -> Self {
+        Self {
+            project,
+            device_states: HashMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
 impl ProjectFile {
     /// Snapshot a [`Project`] + optional live plugin state blobs into a serializable [`ProjectFile`].
     pub fn from_project(project: &Project, device_states: &HashMap<DeviceId, Vec<u8>>) -> Self {

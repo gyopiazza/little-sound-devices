@@ -1092,11 +1092,11 @@ pub fn execute_palette_command<H: DawHost>(
         }
         PaletteCommand::ImportMidiClip(tid) => {
             let beat = app.effective_insert_marker_beat();
-            app.add_midi_clip_dialog(tid, beat, cx);
+            app.import_files_dialog(tid, beat, cx);
         }
         PaletteCommand::ImportAudioClip(tid) => {
             let beat = app.effective_insert_marker_beat();
-            app.add_audio_clip_dialog(tid, beat, cx);
+            app.import_files_dialog(tid, beat, cx);
         }
         PaletteCommand::OpenDeviceEditor(tid, did) => app.open_device_editor(tid, did, cx),
         PaletteCommand::ToggleDeviceBypass(tid, did) => app.toggle_device_bypass(tid, did, cx),
