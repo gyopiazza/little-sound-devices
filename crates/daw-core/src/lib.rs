@@ -38,7 +38,7 @@ pub use engine::{
     SetTrackRoutingPayload, SyncTracksPayload, TrackRuntimeState, TransportSnapshot,
 };
 pub use history::{DeviceParamChange, FocusTarget, HistoryEntry, HistoryRestore, UndoHistory};
-pub use identity::{APP_ID, APP_NAME, app_config_dir};
+pub use identity::{APP_ID, APP_NAME, APP_VENDOR, APP_VERSION, app_config_dir};
 pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
@@ -54,7 +54,7 @@ pub use project_file::{
     LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile,
 };
 pub use settings::{
-    BrowserConfig, ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES, default_au_paths,
+    BrowserConfig, ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES,
     default_clap_paths, default_plugin_scan_config, default_vst3_paths, is_plugin_path,
     latency_ms,
 };

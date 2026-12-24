@@ -1,33 +1,28 @@
-//! Cross-format plugin host:
-//! - VST3 via `vst3-host`
-//! - CLAP via `clack-host`
-//! - AudioUnit (macOS) via `truce-rack-au`
+//! Hosts plugins of every format behind `daw_core::PluginHost`, and draws the native overlay.
 
+#[cfg(target_os = "macos")]
+mod au_backend;
 #[cfg(target_os = "macos")]
 mod audio_unit;
 mod block_lock;
 mod clap_backend;
 mod editor;
+mod format;
 mod host;
-mod instance;
 pub mod overlay;
 pub mod platform;
+mod scan;
+mod vst3_backend;
 
+pub use host::{HostError, RackPluginHost};
 pub use overlay::{
     LiveOverlay, MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect, PreviewPlayhead,
 };
-#[cfg(target_os = "macos")]
-mod processor;
-mod vst3_backend;
-
-pub use host::{HostError, RackPluginHost, run_scanner_cli};
-pub use instance::RackPluginInstance;
 pub use platform::{
     DisplayDriver, PluginWindowEvent, PluginWindowMonitor, install_ctrl_c_handler,
     request_window_display,
 };
-#[cfg(target_os = "macos")]
-pub use processor::AuAudioProcessor;
+pub use scan::{SCAN_FLAG, run_scanner_cli};
 
 #[cfg(test)]
 mod tests {

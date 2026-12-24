@@ -32,6 +32,45 @@ impl PluginFormat {
     }
 }
 
+impl PluginFormat {
+    /// Formats of plugins that come as files, on this operating system.
+    pub const INSTALLABLE: &[Self] = if cfg!(target_os = "macos") {
+        &[Self::Vst3, Self::Clap, Self::AudioUnit]
+    } else {
+        &[Self::Vst3, Self::Clap]
+    };
+
+    /// Start of the ids of its plugins. Saved in projects, so these never change.
+    pub const fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Vst3 => "vst3",
+            Self::Clap => "clap",
+            Self::AudioUnit => "au",
+            Self::Native => "native",
+        }
+    }
+
+    /// File name extension of its bundles.
+    pub const fn bundle_extension(self) -> Option<&'static str> {
+        match self {
+            Self::Vst3 => Some("vst3"),
+            Self::Clap => Some("clap"),
+            Self::AudioUnit => Some("component"),
+            Self::Native => None,
+        }
+    }
+
+    /// Format of the plugin bundle at `path`, going by its name.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?;
+        Self::INSTALLABLE.iter().copied().find(|format| {
+            format
+                .bundle_extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+        })
+    }
+}
+
 /// Whether a plugin is an instrument (synth/sampler), audio effect, or MIDI effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PluginKind {
@@ -102,9 +141,28 @@ pub fn looks_bipolar(name: &str, default_normalized: f64) -> bool {
 pub struct PluginScanConfig {
     pub vst3_paths: Vec<PathBuf>,
     pub clap_paths: Vec<PathBuf>,
-    pub au_paths: Vec<PathBuf>,
     pub scan_au_registry: bool,
     pub individual_plugins: Vec<PathBuf>,
+}
+
+impl PluginScanConfig {
+    /// Folders searched for plugins of `format`. macOS itself keeps track of Audio Units.
+    pub fn folders(&self, format: PluginFormat) -> &[PathBuf] {
+        match format {
+            PluginFormat::Vst3 => &self.vst3_paths,
+            PluginFormat::Clap => &self.clap_paths,
+            PluginFormat::AudioUnit | PluginFormat::Native => &[],
+        }
+    }
+
+    /// [`Self::folders`] to change, for formats that have any.
+    pub fn folders_mut(&mut self, format: PluginFormat) -> Option<&mut Vec<PathBuf>> {
+        match format {
+            PluginFormat::Vst3 => Some(&mut self.vst3_paths),
+            PluginFormat::Clap => Some(&mut self.clap_paths),
+            PluginFormat::AudioUnit | PluginFormat::Native => None,
+        }
+    }
 }
 
 /// Identifies the native window of an open plugin editor.
@@ -159,6 +217,52 @@ pub trait PluginInstance: Send {
     /// The plugin's own display text for a normalized value (e.g. `"440 Hz"`, `"Sine"`).
     fn parameter_text(&self, _id: u32, _normalized: f64) -> Option<String> {
         None
+    }
+}
+
+impl<T: PluginInstance + ?Sized> PluginInstance for Box<T> {
+    fn descriptor(&self) -> &PluginDescriptor {
+        (**self).descriptor()
+    }
+
+    fn open_editor(&mut self) -> Result<(), String> {
+        (**self).open_editor()
+    }
+
+    fn close_editor(&mut self) {
+        (**self).close_editor();
+    }
+
+    fn is_editor_open(&self) -> bool {
+        (**self).is_editor_open()
+    }
+
+    fn editor_window(&self) -> Option<EditorWindowId> {
+        (**self).editor_window()
+    }
+
+    fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
+        (**self).take_processor()
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, String> {
+        (**self).save_state()
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        (**self).load_state(bytes)
+    }
+
+    fn parameters(&self) -> Vec<PluginParamInfo> {
+        (**self).parameters()
+    }
+
+    fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
+        (**self).set_parameters(values)
+    }
+
+    fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
+        (**self).parameter_text(id, normalized)
     }
 }
 

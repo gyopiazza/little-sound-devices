@@ -15,7 +15,7 @@ use daw_core::{
     APP_NAME, AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
     ClipKind, DawSettings, DeviceId, EngineCommand, FocusTarget, HistoryRestore, MeterLevel, MeterSnapshot,
     MidiClip, MidiEventKind, MidiNote, MonitorMode, PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION,
-    AutomationLane, AutomationTarget, PluginDescriptor, PluginHost, PluginParamInfo, Project, ProjectFile, STANDARD_BUFFER_SIZES,
+    AutomationLane, AutomationTarget, PluginDescriptor, PluginFormat, PluginHost, PluginParamInfo, Project, ProjectFile, STANDARD_BUFFER_SIZES,
     STANDARD_SAMPLE_RATES, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
     beats_to_samples, default_plugin_scan_config, format_bars_beats, format_mm_ss_mmm,
     is_plugin_path, latency_ms, nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm,
@@ -384,14 +384,6 @@ pub struct RoutingMenuState {
     pub track_id: TrackId,
     pub kind: RoutingMenuKind,
     pub anchor: Point<Pixels>,
-}
-
-/// Plugin format folder list identifier for Settings mutations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginPathKind {
-    Vst3 = 1,
-    Clap = 2,
-    Au = 3,
 }
 
 /// Snapped vertical highlight line (`anchor_beat == head_beat`) or dragged time-range
@@ -2436,7 +2428,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         cx.notify();
     }
 
-    pub fn add_plugin_path_dialog(&mut self, kind: PluginPathKind, cx: &mut Context<Self>) {
+    pub fn add_plugin_path_dialog(&mut self, format: PluginFormat, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let folder = cx
                 .background_executor()
@@ -2444,10 +2436,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .await;
             if let Some(dir) = folder {
                 let _ = this.update(cx, |app, cx| {
-                    let list = match kind {
-                        PluginPathKind::Vst3 => &mut app.settings.plugins.vst3_paths,
-                        PluginPathKind::Clap => &mut app.settings.plugins.clap_paths,
-                        PluginPathKind::Au => &mut app.settings.plugins.au_paths,
+                    let Some(list) = app.settings.plugins.folders_mut(format) else {
+                        return;
                     };
                     if !list.contains(&dir) {
                         list.push(dir);
@@ -2461,11 +2451,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         .detach();
     }
 
-    pub fn remove_plugin_path(&mut self, kind: PluginPathKind, idx: usize, cx: &mut Context<Self>) {
-        let list = match kind {
-            PluginPathKind::Vst3 => &mut self.settings.plugins.vst3_paths,
-            PluginPathKind::Clap => &mut self.settings.plugins.clap_paths,
-            PluginPathKind::Au => &mut self.settings.plugins.au_paths,
+    pub fn remove_plugin_path(&mut self, format: PluginFormat, idx: usize, cx: &mut Context<Self>) {
+        let Some(list) = self.settings.plugins.folders_mut(format) else {
+            return;
         };
         if idx < list.len() {
             list.remove(idx);
@@ -2496,12 +2484,12 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             let picked = cx
                 .background_executor()
                 .spawn(async move {
-                    #[cfg(target_os = "macos")]
-                    let exts = &["vst3", "clap", "component"][..];
-                    #[cfg(not(target_os = "macos"))]
-                    let exts = &["vst3", "clap"][..];
+                    let extensions: Vec<_> = PluginFormat::INSTALLABLE
+                        .iter()
+                        .filter_map(|format| format.bundle_extension())
+                        .collect();
                     rfd::FileDialog::new()
-                        .add_filter("Audio Plugins", exts)
+                        .add_filter("Audio Plugins", &extensions)
                         .pick_files()
                 })
                 .await;

@@ -1,24 +1,296 @@
-//! Real-time audio processor wrapper around a `truce-rack` plugin.
+//! Audio Units (macOS), hosted with `truce-rack-au`.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
-use daw_core::plugin::PluginParamInfo;
-use truce_rack::core::info::ParameterFlags;
+use daw_core::plugin::{
+    EditorWindowId, PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamInfo,
+    PluginScanConfig,
+};
+use truce_rack::au::AuScanner;
 use truce_rack::core::buffer::{AudioBuffer, BusRange};
-use truce_rack::core::bus::BusLayout;
+use truce_rack::core::bus::{BusLayout, ChannelConfig};
+use truce_rack::core::editor::WindowHandle;
 use truce_rack::core::events::{Event, EventBody, EventList, MidiData};
+use truce_rack::core::info::{ParameterFlags, PluginCategory, PluginInfo};
 use truce_rack::core::plugin::{Plugin, ProcessContext, ProcessStatus};
+use truce_rack::core::scanner::PluginScanner as _;
 use truce_rack::core::transport::TransportInfo;
 
+use crate::audio_unit::{self, AudioUnitRef};
 use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
+use crate::editor::NativeEditorWindow;
+use crate::format::{FormatBackend, ScanTarget, ScannedPlugin};
+
+/// Stands for all Audio Units that macOS knows of. It keeps that list itself; reading it does not
+/// load any plugin.
+const INSTALLED: &str = "Audio Units";
+
+pub(crate) struct AudioUnits;
+
+impl FormatBackend for AudioUnits {
+    fn format(&self) -> PluginFormat {
+        PluginFormat::AudioUnit
+    }
+
+    fn targets(&self, config: &PluginScanConfig) -> Vec<ScanTarget> {
+        let installed = config.scan_au_registry.then(|| ScanTarget {
+            format: self.format(),
+            path: INSTALLED.into(),
+        });
+        installed.into_iter().collect()
+    }
+
+    fn scan(&self, path: &Path) -> Result<Vec<ScannedPlugin>, String> {
+        let installed = scan_installed()?;
+        if path == Path::new(INSTALLED) {
+            return Ok(installed);
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let bundle = canonical(path);
+        let matched: Vec<_> = installed
+            .into_iter()
+            .filter(|p| {
+                (!p.path.as_os_str().is_empty() && canonical(&p.path) == bundle)
+                    || (!stem.is_empty() && p.name.to_ascii_lowercase().contains(&stem))
+            })
+            .collect();
+        if matched.is_empty() {
+            return Err(format!(
+                "{} is not registered with macOS as an Audio Unit",
+                path.display()
+            ));
+        }
+        Ok(matched)
+    }
+
+    fn instantiate(
+        &self,
+        descriptor: &PluginDescriptor,
+        plugin: &ScannedPlugin,
+        sample_rate: f64,
+        max_block_size: usize,
+    ) -> Result<Box<dyn PluginInstance>, String> {
+        // The scanner finds the plugin by its id alone.
+        let info = PluginInfo {
+            name: plugin.name.clone(),
+            vendor: plugin.vendor.clone(),
+            version: 0,
+            category: match plugin.kind {
+                PluginKind::Instrument => PluginCategory::Instrument,
+                PluginKind::NoteEffect => PluginCategory::NoteEffect,
+                PluginKind::Effect => PluginCategory::Effect,
+            },
+            path: plugin.path.clone(),
+            unique_id: plugin.unique_id.clone(),
+            format: "au",
+            has_editor: false,
+            accepts_midi: plugin.kind != PluginKind::Effect,
+        };
+        let unit = AuScanner::new().load(&info).map_err(|e| e.to_string())?;
+        let unit_ref = AudioUnitRef::of(&unit);
+        let mut unit: Box<dyn Plugin<f32>> = Box::new(unit);
+        let layout = select_layout(unit.as_ref(), descriptor.kind);
+        unit.activate(layout.clone(), sample_rate, max_block_size)
+            .map_err(|e| e.to_string())?;
+
+        let shared = Arc::new(BlockLock::new(unit));
+        let processor =
+            AuAudioProcessor::new(Arc::clone(&shared), layout, sample_rate, max_block_size);
+        Ok(Box::new(AuHostedInstance {
+            descriptor: descriptor.clone(),
+            plugin: shared,
+            unit: unit_ref,
+            processor: Some(Box::new(processor)),
+            editor_window: None,
+        }))
+    }
+}
+
+fn scan_installed() -> Result<Vec<ScannedPlugin>, String> {
+    let found = AuScanner::new().scan().map_err(|e| e.to_string())?;
+    let foreign = audio_unit::foreign_components();
+    Ok(found
+        .into_iter()
+        .map(|info| ScannedPlugin {
+            format: PluginFormat::AudioUnit,
+            kind: match info.category {
+                PluginCategory::Instrument => PluginKind::Instrument,
+                PluginCategory::NoteEffect => PluginKind::NoteEffect,
+                PluginCategory::Effect | PluginCategory::Analyzer | PluginCategory::Tool => {
+                    PluginKind::Effect
+                }
+            },
+            out_of_process: foreign.contains(&info.unique_id),
+            name: info.name,
+            vendor: info.vendor,
+            path: info.path,
+            unique_id: info.unique_id,
+        })
+        .collect())
+}
+
+fn select_layout(plugin: &dyn Plugin<f32>, kind: PluginKind) -> BusLayout {
+    let supported = plugin.supported_layouts();
+    let fits = |l: &BusLayout| {
+        l.total_input_channels() as usize <= MAX_CHANNELS
+            && l.total_output_channels() as usize <= MAX_CHANNELS
+    };
+    let preferred = supported.iter().find(|l| {
+        if !fits(l) {
+            return false;
+        }
+        let stereo_out = l
+            .outputs
+            .first()
+            .is_some_and(|b| b.channels == ChannelConfig::Stereo);
+        if !stereo_out {
+            return false;
+        }
+        match kind {
+            PluginKind::Instrument => l.inputs.is_empty(),
+            PluginKind::Effect | PluginKind::NoteEffect => l
+                .inputs
+                .first()
+                .is_some_and(|b| b.channels == ChannelConfig::Stereo),
+        }
+    });
+    if let Some(layout) = preferred {
+        return layout.clone();
+    }
+    supported
+        .iter()
+        .find(|l| {
+            fits(l)
+                && l.outputs
+                    .first()
+                    .is_some_and(|b| b.channels == ChannelConfig::Stereo)
+        })
+        .or_else(|| supported.iter().find(|l| fits(l)))
+        .or_else(|| supported.first())
+        .cloned()
+        .unwrap_or_else(BusLayout::stereo)
+}
+
+struct AuHostedInstance {
+    descriptor: PluginDescriptor,
+    plugin: SharedPlugin,
+    /// The unit inside `plugin`, valid for as long as that lives.
+    unit: AudioUnitRef,
+    processor: Option<Box<dyn AudioProcessor>>,
+    editor_window: Option<NativeEditorWindow>,
+}
+
+impl PluginInstance for AuHostedInstance {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn open_editor(&mut self) -> Result<(), String> {
+        // Also after the user closed it: a plugin in another process shows its interface in the
+        // first view it is asked for, and leaves any later one empty.
+        if let Some(window) = &self.editor_window {
+            window.focus();
+            return Ok(());
+        }
+
+        let name = &self.descriptor.name;
+        let own_view = match self.plugin.lock().editor() {
+            Some(editor) => NativeEditorWindow::open_with_view(name, None, |raw_view, scale| {
+                editor
+                    .open(WindowHandle::NSView(raw_view), scale)
+                    .map_err(|err| format!("{name} could not open its window: {err}"))?;
+                editor.show();
+                // `editor.size()` counts parts that are clipped, so let the view speak for itself.
+                Ok(None)
+            }),
+            None => Err(format!("{name} has no window of its own")),
+        };
+        let window = own_view.or_else(|err| {
+            let view = audio_unit::parameter_view(self.unit).ok_or(err)?;
+            NativeEditorWindow::open_scrolling(name, view)
+        })?;
+        self.editor_window = Some(window);
+        Ok(())
+    }
+
+    fn close_editor(&mut self) {
+        if self.editor_window.is_none() {
+            return;
+        }
+        if let Some(window) = &self.editor_window {
+            window.release_view();
+        }
+        {
+            let mut plugin = self.plugin.lock();
+            if let Some(editor) = plugin.editor()
+                && editor.is_open()
+            {
+                editor.close();
+            }
+        }
+        if let Some(window) = self.editor_window.take() {
+            window.close();
+        }
+    }
+
+    fn is_editor_open(&self) -> bool {
+        self.editor_window
+            .as_ref()
+            .is_some_and(NativeEditorWindow::is_visible)
+    }
+
+    fn editor_window(&self) -> Option<EditorWindowId> {
+        self.editor_window.as_ref().map(NativeEditorWindow::id)
+    }
+
+    fn take_processor(&mut self) -> Option<Box<dyn AudioProcessor>> {
+        self.processor.take()
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, String> {
+        let plugin = self.plugin.lock_between_blocks();
+        plugin.save_state().map_err(|e| e.to_string())
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut plugin = self.plugin.lock();
+        plugin.load_state(bytes).map_err(|e| e.to_string())
+    }
+
+    fn parameters(&self) -> Vec<PluginParamInfo> {
+        let plugin = self.plugin.lock_between_blocks();
+        au_parameters(plugin.as_ref())
+    }
+
+    fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
+        let mut plugin = self.plugin.lock_between_blocks();
+        au_set_parameters(plugin.as_mut(), values)
+    }
+
+    fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
+        au_parameter_text(self.plugin.lock().as_ref(), id, normalized)
+    }
+}
+
+impl Drop for AuHostedInstance {
+    fn drop(&mut self) {
+        self.close_editor();
+    }
+}
 
 /// Maximum total input or output channels supported without heap allocation
 /// on the audio thread.
-pub(crate) const MAX_CHANNELS: usize = 16;
+const MAX_CHANNELS: usize = 16;
 
 /// Shared handle to a live `truce-rack` plugin instance.
-pub(crate) type SharedPlugin = Arc<BlockLock<Box<dyn Plugin<f32>>>>;
+type SharedPlugin = Arc<BlockLock<Box<dyn Plugin<f32>>>>;
 
 /// Zero-allocation, non-blocking `daw_core::AudioProcessor` backed by a
 /// `truce-rack` plugin.
@@ -26,7 +298,7 @@ pub(crate) type SharedPlugin = Arc<BlockLock<Box<dyn Plugin<f32>>>>;
 /// Uses `try_lock()` on the shared plugin mutex so the audio thread never
 /// blocks if the UI thread is momentarily opening or closing the plugin editor.
 /// During contention, stereo audio passes through unmodified and MIDI is kept for the next block.
-pub struct AuAudioProcessor {
+struct AuAudioProcessor {
     plugin: SharedPlugin,
     layout: BusLayout,
     sample_rate: f64,
@@ -97,7 +369,7 @@ fn au_param_ranges(plugin: &dyn Plugin<f32>) -> Vec<AuParamRange> {
 }
 
 /// User-facing automatable parameters of a `truce-rack` plugin (main thread).
-pub(crate) fn au_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
+fn au_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
     (0..plugin.parameter_count())
         .filter_map(|index| {
             let info = plugin.parameter_info(index).ok()?;
@@ -135,7 +407,7 @@ pub(crate) fn au_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
 }
 
 /// Set parameters from the main thread (AudioUnit parameters are thread-safe to set).
-pub(crate) fn au_set_parameters(
+fn au_set_parameters(
     plugin: &mut dyn Plugin<f32>,
     values: &[(u32, f64)],
 ) -> Result<(), String> {
@@ -152,7 +424,7 @@ pub(crate) fn au_set_parameters(
     Ok(())
 }
 
-pub(crate) fn au_parameter_text(
+fn au_parameter_text(
     plugin: &dyn Plugin<f32>,
     id: u32,
     normalized: f64,
@@ -170,7 +442,7 @@ pub(crate) fn au_parameter_text(
 }
 
 impl AuAudioProcessor {
-    pub(crate) fn new(
+    fn new(
         plugin: SharedPlugin,
         layout: BusLayout,
         sample_rate: f64,

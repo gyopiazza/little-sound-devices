@@ -25,8 +25,10 @@ use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
 use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
 use daw_core::plugin::{
-    EditorWindowId, PluginDescriptor, PluginInstance as DawPluginInstance, PluginParamInfo,
+    EditorWindowId, PluginDescriptor, PluginFormat, PluginInstance as DawPluginInstance, PluginKind,
+    PluginParamInfo,
 };
+use daw_core::{APP_NAME, APP_VENDOR, APP_VERSION};
 #[cfg(target_os = "macos")]
 use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject as _, DispatchQueue, DispatchRetained,
@@ -35,7 +37,7 @@ use dispatch2::{
 use parking_lot::Mutex;
 
 use crate::editor::{NativeEditorWindow, ResizeHandler};
-use crate::host::ScannedPluginRecord;
+use crate::format::{FormatBackend, ScannedPlugin};
 
 /// Longest parameter display text requested from a plugin, in bytes.
 const PARAM_TEXT_CAPACITY: usize = 256;
@@ -167,165 +169,130 @@ impl HostHandlers for DawClapHost {
     }
 }
 
-/// Scan a directory for `.clap` bundles/files and return serializable plugin records.
-pub(crate) fn scan_dir(dir: &Path) -> Vec<ScannedPluginRecord> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_clap = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"));
-        if is_clap {
-            out.extend(scan_bundle(&path));
-        }
+pub(crate) struct Clap;
+
+impl FormatBackend for Clap {
+    fn format(&self) -> PluginFormat {
+        PluginFormat::Clap
     }
-    out
-}
 
-/// Scan a single `.clap` bundle/file and return all exported plugin descriptors.
-pub(crate) fn scan_bundle(path: &Path) -> Vec<ScannedPluginRecord> {
-    let Ok(entry) = (unsafe { PluginEntry::load(path) }) else {
-        return Vec::new();
-    };
-    let Some(factory) = entry.get_plugin_factory() else {
-        return Vec::new();
-    };
+    fn scan(&self, path: &Path) -> Result<Vec<ScannedPlugin>, String> {
+        // SAFETY: runs the plugin's initializers, like every host does.
+        let entry = unsafe { PluginEntry::load(path) }.map_err(|e| e.to_string())?;
+        let factory = entry
+            .get_plugin_factory()
+            .ok_or("the bundle contains no plugins")?;
+        let text = |c: Option<&CStr>| c.and_then(|c| c.to_str().ok()).map(str::to_string);
+        Ok(factory
+            .plugin_descriptors()
+            .filter_map(|desc| {
+                let unique_id = text(desc.id())?;
+                let has = |feature: &CStr| desc.features().any(|f| f == feature);
+                Some(ScannedPlugin {
+                    format: self.format(),
+                    name: text(desc.name()).unwrap_or_else(|| unique_id.clone()),
+                    vendor: text(desc.vendor()).unwrap_or_default(),
+                    kind: if has(c"instrument") {
+                        PluginKind::Instrument
+                    } else if has(c"note-effect") {
+                        PluginKind::NoteEffect
+                    } else {
+                        PluginKind::Effect
+                    },
+                    path: path.to_path_buf(),
+                    unique_id,
+                    out_of_process: false,
+                })
+            })
+            .collect())
+    }
 
-    let mut out = Vec::new();
-    for desc in factory.plugin_descriptors() {
-        let Some(id) = desc.id().and_then(|c| c.to_str().ok()) else {
-            continue;
+    /// Splits the plugin into a main-thread instance and a real-time `AudioProcessor`.
+    fn instantiate(
+        &self,
+        descriptor: &PluginDescriptor,
+        plugin: &ScannedPlugin,
+        sample_rate: f64,
+        max_block_size: usize,
+    ) -> Result<Box<dyn DawPluginInstance>, String> {
+        let entry = unsafe { PluginEntry::load(&plugin.path) }
+            .map_err(|e| format!("failed to load CLAP entry '{}': {e}", plugin.path.display()))?;
+
+        let host_info = HostInfo::new(APP_NAME, APP_VENDOR, "", APP_VERSION)
+            .map_err(|e| format!("failed to construct CLAP HostInfo: {e}"))?;
+
+        let id_cstr = CString::new(plugin.unique_id.as_str())
+            .map_err(|e| format!("invalid CLAP plugin id '{}': {e}", plugin.unique_id))?;
+
+        let callback = Arc::new(MainThreadCallback::new());
+        let shared = DawClapShared(Arc::clone(&callback));
+        let mut instance = PluginInstance::<DawClapHost>::new(
+            |_| shared,
+            |_| DawClapMainThread,
+            &entry,
+            &id_cstr,
+            &host_info,
+        )
+        .map_err(|e| format!("failed to instantiate CLAP '{}': {e}", descriptor.name))?;
+
+        // Query audio port channel counts so multi-bus plugins (like Sonomori's 0-in / 5-out)
+        // and pure note-effect plugins (0-in / 0-out) receive exact port/channel layouts.
+        let (in_port_channels, out_port_channels) = query_audio_ports(&mut instance);
+        let has_note_output = query_has_note_output(&mut instance);
+        // Plain ranges for converting normalized automation values on the audio thread.
+        let param_ranges: Vec<ClapParamRange> = {
+            let mut ranges: Vec<ClapParamRange> = query_params(&mut instance)
+                .into_iter()
+                .map(|p| p.range)
+                .collect();
+            ranges.sort_by_key(|r| r.id);
+            ranges
         };
-        let name = desc
-            .name()
-            .and_then(|c| c.to_str().ok())
-            .unwrap_or(id)
-            .to_string();
-        let vendor = desc
-            .vendor()
-            .and_then(|c| c.to_str().ok())
-            .unwrap_or("")
-            .to_string();
 
-        let is_instrument = desc
-            .features()
-            .any(|f| f.to_str().is_ok_and(|s| s == "instrument"));
-        let is_note_effect = desc
-            .features()
-            .any(|f| f.to_str().is_ok_and(|s| s == "note-effect"));
+        let max_block = max_block_size.max(64);
+        let config = PluginAudioConfiguration {
+            sample_rate,
+            min_frames_count: 1,
+            max_frames_count: max_block as u32,
+        };
 
-        out.push(ScannedPluginRecord {
-            name,
-            vendor,
-            version: 0,
-            category: if is_instrument {
-                "instrument".to_string()
-            } else if is_note_effect {
-                "note_effect".to_string()
-            } else {
-                "effect".to_string()
-            },
-            path: path.to_path_buf(),
-            unique_id: id.to_string(),
-            format: "clap".to_string(),
-            has_editor: true,
-            accepts_midi: is_instrument || is_note_effect,
-            out_of_process: false,
-        });
+        let stopped = instance
+            .activate(|_, _| DawClapAudioProcessor, config)
+            .map_err(|e| format!("failed to activate CLAP '{}': {e}", descriptor.name))?;
+
+        let started = stopped
+            .start_processing()
+            .map_err(|e| format!("failed to start CLAP processing '{}': {e}", descriptor.name))?;
+
+        let audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>> =
+            Arc::new(Mutex::new(Some(PluginAudioProcessor::from(started))));
+
+        let processor = ClapAudioProcessor::new(
+            Arc::clone(&audio_proc),
+            in_port_channels,
+            out_port_channels,
+            has_note_output,
+            param_ranges.clone(),
+            sample_rate,
+            max_block,
+        );
+
+        let instance: SharedInstance = Arc::new(Mutex::new(instance));
+        let _ = callback
+            .instance
+            .set(WeakInstance(Arc::downgrade(&instance)));
+
+        Ok(Box::new(ClapHostedInstance {
+            descriptor: descriptor.clone(),
+            _entry: entry,
+            instance,
+            audio_proc,
+            processor: Some(Box::new(processor)),
+            param_ranges,
+            editor_window: None,
+            gui_created: false,
+        }))
     }
-    out
-}
-
-/// Instantiate a CLAP plugin via `clack-host`, activate it for `(sample_rate, max_block_size)`,
-/// and split into a main-thread instance + real-time `AudioProcessor`.
-pub(crate) fn instantiate(
-    descriptor: &PluginDescriptor,
-    path: &Path,
-    plugin_id: &str,
-    sample_rate: f64,
-    max_block_size: usize,
-) -> Result<ClapHostedInstance, String> {
-    let entry = unsafe { PluginEntry::load(path) }
-        .map_err(|e| format!("failed to load CLAP entry '{}': {e}", path.display()))?;
-
-    let host_info = HostInfo::new(daw_core::APP_NAME, "Little Sound Devices", "", "0.1.0")
-        .map_err(|e| format!("failed to construct CLAP HostInfo: {e}"))?;
-
-    let id_cstr = CString::new(plugin_id)
-        .map_err(|e| format!("invalid CLAP plugin id '{plugin_id}': {e}"))?;
-
-    let callback = Arc::new(MainThreadCallback::new());
-    let shared = DawClapShared(Arc::clone(&callback));
-    let mut instance = PluginInstance::<DawClapHost>::new(
-        |_| shared,
-        |_| DawClapMainThread,
-        &entry,
-        &id_cstr,
-        &host_info,
-    )
-    .map_err(|e| format!("failed to instantiate CLAP '{}': {e}", descriptor.name))?;
-
-    // Query audio port channel counts so multi-bus plugins (like Sonomori's 0-in / 5-out)
-    // and pure note-effect plugins (0-in / 0-out) receive exact port/channel layouts.
-    let (in_port_channels, out_port_channels) = query_audio_ports(&mut instance);
-    let has_note_output = query_has_note_output(&mut instance);
-    // Plain ranges for converting normalized automation values on the audio thread.
-    let param_ranges: Vec<ClapParamRange> = {
-        let mut ranges: Vec<ClapParamRange> = query_params(&mut instance)
-            .into_iter()
-            .map(|p| p.range)
-            .collect();
-        ranges.sort_by_key(|r| r.id);
-        ranges
-    };
-
-    let max_block = max_block_size.max(64);
-    let config = PluginAudioConfiguration {
-        sample_rate,
-        min_frames_count: 1,
-        max_frames_count: max_block as u32,
-    };
-
-    let stopped = instance
-        .activate(|_, _| DawClapAudioProcessor, config)
-        .map_err(|e| format!("failed to activate CLAP '{}': {e}", descriptor.name))?;
-
-    let started = stopped
-        .start_processing()
-        .map_err(|e| format!("failed to start CLAP processing '{}': {e}", descriptor.name))?;
-
-    let audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>> =
-        Arc::new(Mutex::new(Some(PluginAudioProcessor::from(started))));
-
-    let processor = ClapAudioProcessor::new(
-        Arc::clone(&audio_proc),
-        in_port_channels,
-        out_port_channels,
-        has_note_output,
-        param_ranges.clone(),
-        sample_rate,
-        max_block,
-    );
-
-    let instance: SharedInstance = Arc::new(Mutex::new(instance));
-    let _ = callback
-        .instance
-        .set(WeakInstance(Arc::downgrade(&instance)));
-
-    Ok(ClapHostedInstance {
-        descriptor: descriptor.clone(),
-        _entry: entry,
-        instance,
-        audio_proc,
-        processor: Some(Box::new(processor)),
-        param_ranges,
-        editor_window: None,
-        gui_created: false,
-    })
 }
 
 /// Plain value range of a CLAP parameter (sorted by `id` for RT binary search).
@@ -448,7 +415,7 @@ fn query_has_note_output(instance: &mut PluginInstance<DawClapHost>) -> bool {
         .is_some_and(|ext| ext.count(&mut handle, false) > 0)
 }
 
-pub(crate) struct ClapHostedInstance {
+struct ClapHostedInstance {
     descriptor: PluginDescriptor,
     /// Shared with the plugin window, and used on the main thread only.
     instance: SharedInstance,
@@ -1055,6 +1022,3 @@ impl AudioProcessor for ClapAudioProcessor {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _keep_cstr_import(_: &CStr) {}

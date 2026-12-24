@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::{AudioConfig, MidiConfig};
 use crate::identity::app_config_dir;
 use crate::metronome::MetronomeConfig;
-use crate::plugin::PluginScanConfig;
+use crate::plugin::{PluginFormat, PluginScanConfig};
 
 /// Standard buffer sizes offered in the Audio Settings UI (in frames).
 pub const STANDARD_BUFFER_SIZES: &[u32] = &[64, 128, 256, 512, 1024, 2048];
@@ -187,7 +187,6 @@ pub fn default_plugin_scan_config() -> PluginScanConfig {
     PluginScanConfig {
         vst3_paths: default_vst3_paths(),
         clap_paths: default_clap_paths(),
-        au_paths: default_au_paths(),
         scan_au_registry: cfg!(target_os = "macos"),
         individual_plugins: Vec::new(),
     }
@@ -253,33 +252,9 @@ pub fn default_clap_paths() -> Vec<PathBuf> {
     out
 }
 
-/// Standard AudioUnit (`.component`) directories (macOS only; empty on other OSs).
-pub fn default_au_paths() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = dirs::home_dir() {
-            out.push(home.join("Library/Audio/Plug-Ins/Components"));
-        }
-        out.push(PathBuf::from("/Library/Audio/Plug-Ins/Components"));
-    }
-    out
-}
-
 /// Returns `true` if `path` looks like a supported plugin bundle or binary (`.vst3`, `.clap`, `.component`).
 pub fn is_plugin_path(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let lower = ext.to_ascii_lowercase();
-    #[cfg(target_os = "macos")]
-    {
-        matches!(lower.as_str(), "vst3" | "clap" | "component")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        matches!(lower.as_str(), "vst3" | "clap")
-    }
+    PluginFormat::from_path(path).is_some()
 }
 
 /// Compute single-buffer audio latency in milliseconds.

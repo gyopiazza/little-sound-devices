@@ -20,7 +20,7 @@ mod mac {
     use std::time::{Duration, Instant};
 
     use daw_core::{PluginDescriptor, PluginHost, PluginInstance};
-    use daw_host::{RackPluginHost, RackPluginInstance};
+    use daw_host::RackPluginHost;
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, Message};
     use objc2_app_kit::{NSApplication, NSScrollView, NSView, NSWindow, NSWindowDelegate};
@@ -60,7 +60,7 @@ mod mac {
             };
             // The user closes the window and opens it again.
             for _ in 0..2 {
-                check_window(desc, &mut plugin);
+                check_window(desc, plugin.as_mut());
             }
             plugin.close_editor();
             assert!(plugin.editor_window().is_none());
@@ -71,7 +71,7 @@ mod mac {
     fn start(
         host: &Arc<RackPluginHost>,
         desc: &PluginDescriptor,
-    ) -> Result<RackPluginInstance, String> {
+    ) -> Result<Box<dyn PluginInstance>, String> {
         if !host.starts_in_background(desc) {
             return host
                 .instantiate(desc, 48_000.0, 512)
@@ -89,7 +89,7 @@ mod mac {
         started.join().unwrap()
     }
 
-    fn check_window(desc: &PluginDescriptor, plugin: &mut RackPluginInstance) {
+    fn check_window(desc: &PluginDescriptor, plugin: &mut dyn PluginInstance) {
         let name = &desc.name;
         if let Err(err) = plugin.open_editor() {
             println!("{name:<28} {:?} {err}", desc.format);

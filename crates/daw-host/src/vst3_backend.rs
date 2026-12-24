@@ -1,7 +1,7 @@
 //! VST3 hosting backend backed by `vst3-host` (safe Rust VST3 host with full
 //! multi-bus audio buffers, MIDI, state save/load, and native GUI embedding).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
@@ -17,99 +17,147 @@ use vst3_host::{Vst3Host, discovery};
 
 use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
 use crate::editor::{NativeEditorWindow, ResizeHandler};
-use crate::host::ScannedPluginRecord;
+use crate::format::{FormatBackend, ScannedPlugin};
 
-/// Scan a directory for `.vst3` bundles and return serializable plugin records.
-pub(crate) fn scan_dir(dir: &Path) -> Vec<ScannedPluginRecord> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_vst3 = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("vst3"));
-        if is_vst3 {
-            out.extend(scan_bundle(&path));
-        }
-    }
-    out
-}
+/// Starts the `unique_id` of a plugin whose class is only known once it is loaded.
+const UNKNOWN_CLASS: &str = "path:";
 
 fn is_instrument(category: &str) -> bool {
     category.to_ascii_lowercase().contains("instrument")
 }
 
-/// Scan a single `.vst3` bundle without `dlopen`-ing or instantiating the binary:
-/// reads `Contents/Resources/moduleinfo.json` when present, otherwise validates the
-/// bundle binary layout and records the bundle stem name (loaded lazily on insert).
-pub(crate) fn scan_bundle(bundle: &Path) -> Vec<ScannedPluginRecord> {
-    if let Ok(Some(mod_info)) = discovery::read_module_info(bundle) {
-        let classes: Vec<_> = mod_info
-            .classes
-            .iter()
-            .filter(|c| c.category == "Audio Module Class")
-            .collect();
-        if !classes.is_empty() {
-            return classes
-                .into_iter()
-                .map(|cls| {
-                    let is_instrument = cls.sub_categories.iter().any(|s| is_instrument(s));
-                    let vendor = if !cls.vendor.is_empty() {
-                        cls.vendor.clone()
-                    } else {
-                        mod_info.factory.vendor.clone()
+pub(crate) struct Vst3;
+
+impl FormatBackend for Vst3 {
+    fn format(&self) -> PluginFormat {
+        PluginFormat::Vst3
+    }
+
+    /// Does not load the plugin: reads `moduleinfo.json` if the bundle has one, and otherwise only
+    /// checks for a binary and goes by the bundle's name.
+    fn scan(&self, bundle: &Path) -> Result<Vec<ScannedPlugin>, String> {
+        if let Ok(Some(module)) = discovery::read_module_info(bundle) {
+            let plugins: Vec<_> = module
+                .classes
+                .iter()
+                .filter(|c| c.category == "Audio Module Class")
+                .map(|class| {
+                    let or = |text: &String, fallback: &String| {
+                        if text.is_empty() { fallback } else { text }.clone()
                     };
-                    ScannedPluginRecord {
-                        name: if cls.name.is_empty() {
-                            mod_info.name.clone()
+                    ScannedPlugin {
+                        format: self.format(),
+                        unique_id: class.class_id.clone(),
+                        name: or(&class.name, &module.name),
+                        vendor: or(&class.vendor, &module.factory.vendor),
+                        kind: if class.sub_categories.iter().any(|s| is_instrument(s)) {
+                            PluginKind::Instrument
                         } else {
-                            cls.name.clone()
-                        },
-                        vendor,
-                        version: 0,
-                        category: if is_instrument {
-                            "instrument".to_string()
-                        } else {
-                            "effect".to_string()
+                            PluginKind::Effect
                         },
                         path: bundle.to_path_buf(),
-                        unique_id: cls.class_id.clone(),
-                        format: "vst3".to_string(),
-                        has_editor: true,
-                        accepts_midi: is_instrument,
                         out_of_process: false,
                     }
                 })
                 .collect();
+            if !plugins.is_empty() {
+                return Ok(plugins);
+            }
         }
+
+        discovery::get_vst3_binary_path(bundle).map_err(|e| e.to_string())?;
+        let canonical = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
+        Ok(vec![ScannedPlugin {
+            format: self.format(),
+            unique_id: format!("{UNKNOWN_CLASS}{}", canonical.to_string_lossy()),
+            name: bundle
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("VST3 Plugin")
+                .to_string(),
+            vendor: String::new(),
+            kind: PluginKind::Effect,
+            path: bundle.to_path_buf(),
+            out_of_process: false,
+        }])
     }
 
-    // Fallback for VST3 bundles without `moduleinfo.json`: verify the bundle contains
-    // a valid platform binary without loading/instantiating it yet.
-    if discovery::get_vst3_binary_path(bundle).is_err() {
-        return Vec::new();
+    fn instantiate(
+        &self,
+        descriptor: &PluginDescriptor,
+        plugin: &ScannedPlugin,
+        sample_rate: f64,
+        max_block_size: usize,
+    ) -> Result<Box<dyn PluginInstance>, String> {
+        let (path, class_id) = (&plugin.path, plugin.unique_id.as_str());
+        let mut host = Vst3Host::builder()
+            .sample_rate(sample_rate)
+            .block_size(max_block_size.max(64))
+            .build()
+            .map_err(|e| format!("failed to build VST3 host: {e}"))?;
+
+        let mut vst3 = if class_id.is_empty() || class_id.starts_with(UNKNOWN_CLASS) {
+            host.load_plugin(path)
+        } else {
+            host.load_plugin_class(path, class_id)
+                .or_else(|_| host.load_plugin(path))
+        }
+        .map_err(|e| format!("failed to load VST3 '{}': {e}", path.display()))?;
+        keep_module_loaded(path);
+
+        let layout = vst3
+            .audio_bus_layout()
+            .map_err(|e| format!("failed to query VST3 bus layout: {e}"))?;
+
+        // Re-activate default-active audio buses after `load_plugin` (`setBusArrangements`),
+        // since iPlug2-based VST3 plugins recreate their bus list in `setBusArrangements`
+        // and reset `bus->isActive()` to false.
+        for (idx, bus) in layout.inputs.iter().enumerate() {
+            if bus.active {
+                let _ = vst3.set_bus_active(MediaType::Audio, BusDirection::Input, idx as i32, true);
+            }
+        }
+        for (idx, bus) in layout.outputs.iter().enumerate() {
+            if bus.active {
+                let _ = vst3.set_bus_active(MediaType::Audio, BusDirection::Output, idx as i32, true);
+            }
+        }
+
+        vst3
+            .start_processing()
+            .map_err(|e| format!("failed to start VST3 processing: {e}"))?;
+
+        let has_midi_output = vst3.info().has_midi_output;
+        let mut descriptor = descriptor.clone();
+        if class_id.starts_with(UNKNOWN_CLASS) && is_instrument(&vst3.info().category) {
+            // Unknown to the scan, which does not load plugins.
+            descriptor.kind = PluginKind::Instrument;
+        }
+        let output_events = vst3.output_event_handle();
+        let bus_buffers = BusAudioBuffers::new(&layout, max_block_size.max(64), sample_rate);
+        let shared = Arc::new(BlockLock::new(vst3));
+        let processor = Vst3AudioProcessor {
+            plugin: Arc::clone(&shared),
+            layout,
+            bus_buffers,
+            has_midi_output,
+            output_events,
+            sample_rate,
+            max_block_size: max_block_size.max(64),
+            last_bpm: f64::NAN,
+            last_playing: None,
+            param_queue: ParamChangeQueue::new(),
+            missed_midi: MidiBuffer::with_capacity(MISSED_MIDI),
+        };
+
+        Ok(Box::new(Vst3HostedInstance {
+            descriptor,
+            plugin: shared,
+            processor: Some(Box::new(processor)),
+            editor_window: None,
+            sample_rate,
+        }))
     }
-    let name = bundle
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("VST3 Plugin")
-        .to_string();
-    let canonical = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
-    vec![ScannedPluginRecord {
-        name,
-        vendor: String::new(),
-        version: 0,
-        category: "effect".to_string(),
-        path: bundle.to_path_buf(),
-        unique_id: format!("path:{}", canonical.to_string_lossy()),
-        format: "vst3".to_string(),
-        has_editor: true,
-        accepts_midi: true,
-        out_of_process: false,
-    }]
 }
 
 /// Keep a loaded plugin's code in memory until the app quits. Some plugins do not count their
@@ -137,84 +185,7 @@ fn keep_module_loaded(bundle: &Path) {
 #[cfg(not(target_os = "macos"))]
 fn keep_module_loaded(_bundle: &Path) {}
 
-/// Instantiate a VST3 plugin via `vst3-host` prepared for `(sample_rate, max_block_size)`.
-pub(crate) fn instantiate(
-    descriptor: &PluginDescriptor,
-    path: &Path,
-    class_id: &str,
-    sample_rate: f64,
-    max_block_size: usize,
-) -> Result<Vst3HostedInstance, String> {
-    let mut host = Vst3Host::builder()
-        .sample_rate(sample_rate)
-        .block_size(max_block_size.max(64))
-        .build()
-        .map_err(|e| format!("failed to build VST3 host: {e}"))?;
-
-    let mut plugin = if class_id.is_empty() || class_id.starts_with("path:") {
-        host.load_plugin(path)
-    } else {
-        host.load_plugin_class(path, class_id)
-            .or_else(|_| host.load_plugin(path))
-    }
-    .map_err(|e| format!("failed to load VST3 '{}': {e}", path.display()))?;
-    keep_module_loaded(path);
-
-    let layout = plugin
-        .audio_bus_layout()
-        .map_err(|e| format!("failed to query VST3 bus layout: {e}"))?;
-
-    // Re-activate default-active audio buses after `load_plugin` (`setBusArrangements`),
-    // since iPlug2-based VST3 plugins recreate their bus list in `setBusArrangements`
-    // and reset `bus->isActive()` to false.
-    for (idx, bus) in layout.inputs.iter().enumerate() {
-        if bus.active {
-            let _ = plugin.set_bus_active(MediaType::Audio, BusDirection::Input, idx as i32, true);
-        }
-    }
-    for (idx, bus) in layout.outputs.iter().enumerate() {
-        if bus.active {
-            let _ = plugin.set_bus_active(MediaType::Audio, BusDirection::Output, idx as i32, true);
-        }
-    }
-
-    plugin
-        .start_processing()
-        .map_err(|e| format!("failed to start VST3 processing: {e}"))?;
-
-    let has_midi_output = plugin.info().has_midi_output;
-    let mut descriptor = descriptor.clone();
-    if class_id.starts_with("path:") && is_instrument(&plugin.info().category) {
-        // Unknown to the scan, which does not load plugins.
-        descriptor.kind = PluginKind::Instrument;
-    }
-    let output_events = plugin.output_event_handle();
-    let bus_buffers = BusAudioBuffers::new(&layout, max_block_size.max(64), sample_rate);
-    let shared = Arc::new(BlockLock::new(plugin));
-    let processor = Vst3AudioProcessor {
-        plugin: Arc::clone(&shared),
-        layout,
-        bus_buffers,
-        has_midi_output,
-        output_events,
-        sample_rate,
-        max_block_size: max_block_size.max(64),
-        last_bpm: f64::NAN,
-        last_playing: None,
-        param_queue: ParamChangeQueue::new(),
-        missed_midi: MidiBuffer::with_capacity(MISSED_MIDI),
-    };
-
-    Ok(Vst3HostedInstance {
-        descriptor,
-        plugin: shared,
-        processor: Some(Box::new(processor)),
-        editor_window: None,
-        sample_rate,
-    })
-}
-
-pub(crate) struct Vst3HostedInstance {
+struct Vst3HostedInstance {
     descriptor: PluginDescriptor,
     plugin: Arc<BlockLock<Vst3Plugin>>,
     processor: Option<Box<dyn AudioProcessor>>,
@@ -662,9 +633,6 @@ fn to_vst3_channel(ch: u8) -> MidiChannel {
         _ => MidiChannel::Ch16,
     }
 }
-
-#[allow(dead_code)]
-fn _ensure_types(_: PluginFormat, _: PluginKind, _: PathBuf) {}
 
 #[cfg(test)]
 mod tests {

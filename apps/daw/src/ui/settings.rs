@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use daw_core::{PluginHost, latency_ms};
+use daw_core::{PluginFormat, PluginHost, latency_ms};
 use daw_ui::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, TogglePill};
 use gpui_kit::{
     component::{
@@ -20,7 +20,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::{DawApp, PluginPathKind, SettingsTab};
+use crate::app::{DawApp, SettingsTab};
 use crate::ui::widgets::PALETTE;
 
 pub fn render_settings_panel<H: PluginHost + Send + Sync + 'static>(
@@ -568,7 +568,7 @@ fn render_plugins_settings_tab<H: PluginHost + Send + Sync + 'static>(
             "VST3 Search Folders",
             "vst3",
             &cfg.vst3_paths,
-            PluginPathKind::Vst3,
+            PluginFormat::Vst3,
             cx,
         ))
         // CLAP paths
@@ -576,7 +576,7 @@ fn render_plugins_settings_tab<H: PluginHost + Send + Sync + 'static>(
             "CLAP Search Folders",
             "clap",
             &cfg.clap_paths,
-            PluginPathKind::Clap,
+            PluginFormat::Clap,
             cx,
         ))
         // AudioUnit (AU) section
@@ -611,15 +611,6 @@ fn render_plugins_settings_tab<H: PluginHost + Send + Sync + 'static>(
                         },
                     ),
                 )
-                .when(cfg!(target_os = "macos"), |el| {
-                    el.child(render_path_list_section(
-                        "AU Component Folders (macOS AudioComponent Registry)",
-                        "au",
-                        &cfg.au_paths,
-                        PluginPathKind::Au,
-                        cx,
-                    ))
-                })
                 .when(!cfg!(target_os = "macos"), |el| {
                     el.child(EmptyStateCard::new(
                         "AudioUnit (.component) plugins are supported on macOS only.",
@@ -665,7 +656,7 @@ fn render_path_list_section<H: PluginHost + Send + Sync + 'static>(
     title: &'static str,
     id_prefix: &'static str,
     paths: &[PathBuf],
-    kind: PluginPathKind,
+    format: PluginFormat,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
     let p = PALETTE;
@@ -677,11 +668,11 @@ fn render_path_list_section<H: PluginHost + Send + Sync + 'static>(
         .gap(px(6.0))
         .child(
             SectionHeader::new(title).trailing(
-                TogglePill::new(("btn-add-path", kind as usize), "+ Add Folder...", false)
+                TogglePill::new(("btn-add-path", format as usize), "+ Add Folder...", false)
                     .inactive_bg(p.bg_surface)
                     .height(20.0)
                     .on_click(cx.listener(move |this, _, _w, cx| {
-                        this.add_plugin_path_dialog(kind, cx);
+                        this.add_plugin_path_dialog(format, cx);
                     })),
             ),
         )
@@ -693,7 +684,7 @@ fn render_path_list_section<H: PluginHost + Send + Sync + 'static>(
                 (id_prefix, idx),
                 path,
                 cx.listener(move |this, _, _w, cx| {
-                    this.remove_plugin_path(kind, idx, cx);
+                    this.remove_plugin_path(format, idx, cx);
                 }),
             )
         }))

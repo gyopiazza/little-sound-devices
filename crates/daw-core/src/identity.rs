@@ -6,6 +6,11 @@ use std::path::PathBuf;
 /// Name shown to people and agents.
 pub const APP_NAME: &str = "DAW";
 
+/// Who makes the app, as plugins are told.
+pub const APP_VENDOR: &str = "Little Sound Devices";
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Machine-readable identifier used for folders and server ids.
 pub const APP_ID: &str = "daw";
 

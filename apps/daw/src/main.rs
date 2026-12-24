@@ -17,7 +17,7 @@ use actions::{
 use app::{DawApp, DawShell};
 use daw_control::bridge;
 use daw_core::APP_NAME;
-use daw_host::{RackPluginHost, install_ctrl_c_handler, run_scanner_cli};
+use daw_host::{RackPluginHost, SCAN_FLAG, install_ctrl_c_handler, run_scanner_cli};
 use gpui_kit::{
     component::{Theme, ThemeMode},
     *,
@@ -31,11 +31,8 @@ fn main() {
     // Out-of-process plugin scanner mode: runs in a short-lived child process so
     // unused third-party plugin binaries never dlopen into the main DAW process.
     let args: Vec<String> = std::env::args().collect();
-    if args
-        .get(1)
-        .is_some_and(|a| a == "--scan-plugins" || a == "--scan-single")
-    {
-        std::process::exit(run_scanner_cli(&args[1..]));
+    if args.get(1).is_some_and(|a| a == SCAN_FLAG) {
+        std::process::exit(run_scanner_cli());
     }
     if args.get(1).is_some_and(|a| a == "--bench-audio") {
         std::process::exit(run_bench_audio_cli(&args[2..]));

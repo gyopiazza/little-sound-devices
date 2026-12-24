@@ -23,7 +23,7 @@ Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A cha
 - **Zero-present steady playback**: no unconditional polling timers; page-turn auto-follow only.
 - **Cached panel isolation**: emit targeted `notify_*` invalidations (e.g. `notify_mixer`, `notify_arrangement`) rather than root refreshes so `DawShell` stays on `splice_cached`.
 - **Zero-alloc paint/drag & 4K scaling**: reuse scratch buffers, never emit 1 GPUI `Quad` per pixel column across large viewports (use atlas-backed `RenderImage` tiles and call `window.drop_image` on eviction), anchor timeline previews to clip-local coordinates.
-- **Out-of-process plugin scan**: keep `--scan-plugins` / `--scan-single` out-of-process; re-assert `install_ctrl_c_handler` after plugin ops.
+- **Out-of-process plugin scan**: keep `--scan-plugins` out-of-process, and never scan in the app when that fails; re-assert `install_ctrl_c_handler` after plugin ops.
 - **Starting plugins**: go through `app/device_loads.rs`, so the device shows at once. Only plugins that macOS runs in another process may start off the main thread (`starts_in_background`): VST3 and JUCE plugins crash there.
 - **Plugin windows** take their size from the plugin's view. After changing them, run `DAW_TEST_PLUGINS=all cargo test -p daw-host --test editor_windows`.
 
