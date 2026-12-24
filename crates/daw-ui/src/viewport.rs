@@ -390,14 +390,14 @@ impl PlayheadClock {
             self.anchor_time = now;
             self.last_engine_samples = transport.sample_position;
             self.last_output_samples = corrected;
-            corrected
+            transport.position_after(corrected - transport.sample_position as f64)
         } else {
             // Between audio buffer callbacks: extrapolate smoothly, bounded so a
             // stalled audio thread cannot cause the playhead to run away.
             let max_extrap = self.last_engine_samples as f64 + sr * 0.12;
             let pos = extrapolated.min(max_extrap).max(self.last_output_samples);
             self.last_output_samples = pos;
-            pos
+            transport.position_after(pos - transport.sample_position as f64)
         }
     }
 }
@@ -515,6 +515,7 @@ mod tests {
             sample_position: 0,
             sample_rate: 48_000,
             bpm: 120.0,
+            loop_samples: None,
         };
 
         // Frame 0 at t=0ms
@@ -556,6 +557,28 @@ mod tests {
         snap.sample_position = 48_000;
         let p4 = clock.sync(&snap, t0 + Duration::from_millis(100));
         assert_eq!(p4, 48_000.0);
+    }
+
+    #[test]
+    fn playhead_clock_stays_in_the_loop() {
+        use std::time::Duration;
+
+        let mut clock = PlayheadClock::new();
+        let t0 = Instant::now();
+        let mut snap = TransportSnapshot {
+            is_playing: true,
+            sample_position: 95_900,
+            sample_rate: 48_000,
+            bpm: 120.0,
+            loop_samples: Some((48_000, 96_000)),
+            ..Default::default()
+        };
+        assert_eq!(clock.sync(&snap, t0), 95_900.0);
+        // 480 samples on, before the audio thread has reported going round.
+        let wrapped = clock.sync(&snap, t0 + Duration::from_millis(10));
+        assert!((wrapped - 48_380.0).abs() < 1.0, "{wrapped}");
+        snap.sample_position = 48_412;
+        assert_eq!(clock.sync(&snap, t0 + Duration::from_millis(11)), 48_412.0);
     }
 
     #[test]

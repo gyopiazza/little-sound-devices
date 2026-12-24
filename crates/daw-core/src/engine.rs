@@ -362,6 +362,22 @@ pub struct TransportSnapshot {
     pub sample_position: u64,
     pub sample_rate: u32,
     pub bpm: f64,
+    /// First sample of the loop playback goes round in, and the one after its last.
+    pub loop_samples: Option<(u64, u64)>,
+}
+
+impl TransportSnapshot {
+    /// Where playback gets to in `samples` more samples, going round the loop.
+    pub fn position_after(&self, samples: f64) -> f64 {
+        let position = self.sample_position as f64 + samples;
+        match self.loop_samples {
+            // Playback that starts past the loop never enters it.
+            Some((start, end)) if self.sample_position <= end && position >= end as f64 => {
+                start as f64 + (position - end as f64) % (end - start) as f64
+            }
+            _ => position,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -380,6 +396,20 @@ mod tests {
         assert_copy::<RecordedAudioChunk>();
         assert_copy::<RecordedMidiEvent>();
         assert_copy::<TransportSnapshot>();
+    }
+
+    #[test]
+    fn position_goes_round_the_loop() {
+        let at = |sample_position| TransportSnapshot {
+            sample_position,
+            loop_samples: Some((100, 200)),
+            ..Default::default()
+        };
+        assert_eq!(at(50).position_after(100.0), 150.0);
+        assert_eq!(at(190).position_after(9.0), 199.0);
+        assert_eq!(at(190).position_after(10.0), 100.0);
+        assert_eq!(at(190).position_after(230.0), 120.0);
+        assert_eq!(at(201).position_after(10.0), 211.0);
     }
 
     #[test]

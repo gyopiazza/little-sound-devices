@@ -1192,6 +1192,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             sample_position: 0,
             sample_rate,
             bpm: project.bpm,
+            loop_samples: None,
         };
 
         let plugin_window_monitor = if enable_hardware {

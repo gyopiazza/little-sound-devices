@@ -71,6 +71,9 @@ pub struct SharedTransport {
     sample_position: AtomicU64,
     sample_rate: AtomicU32,
     bpm: AtomicF64,
+    /// Both 0 without a loop.
+    loop_start: AtomicU64,
+    loop_end: AtomicU64,
 }
 
 impl SharedTransport {
@@ -81,24 +84,21 @@ impl SharedTransport {
             sample_position: AtomicU64::new(0),
             sample_rate: AtomicU32::new(sample_rate),
             bpm: AtomicF64::new(bpm),
+            loop_start: AtomicU64::new(0),
+            loop_end: AtomicU64::new(0),
         }
     }
 
     #[inline]
-    pub fn store(
-        &self,
-        is_playing: bool,
-        counting_in: bool,
-        is_recording: bool,
-        sample_position: u64,
-        sample_rate: u32,
-        bpm: f64,
-    ) {
-        self.sample_position.store(sample_position, Ordering::Relaxed);
-        self.sample_rate.store(sample_rate, Ordering::Relaxed);
-        self.bpm.store(bpm, Ordering::Relaxed);
-        self.is_recording.store(is_recording, Ordering::Relaxed);
-        let phase = match (is_playing, counting_in) {
+    pub fn store(&self, snap: TransportSnapshot) {
+        let (loop_start, loop_end) = snap.loop_samples.unwrap_or_default();
+        self.sample_position.store(snap.sample_position, Ordering::Relaxed);
+        self.sample_rate.store(snap.sample_rate, Ordering::Relaxed);
+        self.bpm.store(snap.bpm, Ordering::Relaxed);
+        self.loop_start.store(loop_start, Ordering::Relaxed);
+        self.loop_end.store(loop_end, Ordering::Relaxed);
+        self.is_recording.store(snap.is_recording, Ordering::Relaxed);
+        let phase = match (snap.is_playing, snap.counting_in) {
             (true, _) => PLAYING,
             (false, true) => COUNTING_IN,
             (false, false) => STOPPED,
@@ -109,6 +109,8 @@ impl SharedTransport {
     #[inline]
     pub fn snapshot(&self) -> TransportSnapshot {
         let phase = self.phase.load(Ordering::Acquire);
+        let loop_start = self.loop_start.load(Ordering::Relaxed);
+        let loop_end = self.loop_end.load(Ordering::Relaxed);
         TransportSnapshot {
             is_playing: phase == PLAYING,
             counting_in: phase == COUNTING_IN,
@@ -116,6 +118,7 @@ impl SharedTransport {
             sample_position: self.sample_position.load(Ordering::Relaxed),
             sample_rate: self.sample_rate.load(Ordering::Relaxed),
             bpm: self.bpm.load(Ordering::Relaxed),
+            loop_samples: (loop_end > loop_start).then_some((loop_start, loop_end)),
         }
     }
 }
@@ -1117,14 +1120,26 @@ impl AudioGraph {
 
     #[inline]
     fn publish_transport(&self) {
-        self.transport.store(
-            self.is_playing,
-            self.count_in_left > 0,
-            self.is_recording,
-            self.sample_position,
-            self.sample_rate,
-            self.bpm,
-        );
+        self.transport.store(TransportSnapshot {
+            is_playing: self.is_playing,
+            counting_in: self.count_in_left > 0,
+            is_recording: self.is_recording,
+            sample_position: self.sample_position,
+            sample_rate: self.sample_rate,
+            bpm: self.bpm,
+            loop_samples: self.loop_samples(),
+        });
+    }
+
+    /// The loop playback goes round in. Playing up to a stop position ignores the loop.
+    fn loop_samples(&self) -> Option<(u64, u64)> {
+        if !self.loop_enabled || self.stop_at_sample.is_some() {
+            return None;
+        }
+        let sr = self.sample_rate as f64;
+        let start = beats_to_samples(self.loop_start_beat, sr, self.bpm);
+        let end = beats_to_samples(self.loop_end_beat, sr, self.bpm);
+        (end > start).then_some((start, end))
     }
 
     fn start_playing(&mut self) {
@@ -1655,18 +1670,7 @@ impl AudioGraph {
         let total_frames = out_interleaved.len() / channels;
         let mut frame_offset = 0;
 
-        let loop_bounds = if (self.is_playing || self.count_in_left > 0)
-            && self.stop_at_sample.is_none()
-            && self.loop_enabled
-            && self.loop_end_beat > self.loop_start_beat
-        {
-            let sr = self.sample_rate as f64;
-            let start = beats_to_samples(self.loop_start_beat, sr, self.bpm);
-            let end = beats_to_samples(self.loop_end_beat, sr, self.bpm);
-            (end > start).then_some((start, end))
-        } else {
-            None
-        };
+        let loop_bounds = self.loop_samples();
 
         while frame_offset < total_frames {
             let mut frames = (total_frames - frame_offset).min(self.max_block_size);
@@ -5089,6 +5093,7 @@ mod tests {
         graph.process_block(&mut out, 2);
 
         assert_eq!(transport.snapshot().sample_position, 316);
+        assert_eq!(transport.snapshot().loop_samples, Some((240, 480)));
         // Frame 179 should be sample 479 (0.479), frame 180 should wrap to sample 240 (0.240).
         assert!(
             (out[179 * 2] - 0.479).abs() < 1e-3,
