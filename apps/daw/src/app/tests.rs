@@ -1,7 +1,7 @@
 //! The app as a whole, in a window without audio hardware.
 
 use super::test_support::TestPluginHost;
-use super::{ActivePanel, DawApp, DawShell, TimeSelection};
+use super::{ActivePanel, DawApp, DawShell, RoutingMenuKind, TimeSelection};
 use crate::actions::{run_commands_on, setup_menus_and_keybindings};
 use daw_core::{ClipKind, MidiChannelFilter, MidiClip, Project, SharedNotes, TrackKind};
 use gpui_kit::{
@@ -11,7 +11,6 @@ use gpui_kit::{
     test::TestWindowExt as _,
 };
 use std::sync::Arc;
-use crate::app::RoutingMenuKind;
 
 pub(super) fn open_test_daw(
     cx: &mut TestAppContext,
@@ -1360,6 +1359,8 @@ fn warp_markers_snap_drag_isolation_and_shift_slide(cx: &mut gpui_kit::TestAppCo
     use daw_ui::{FixedGrid, GridMode, GridSettings};
     use gpui_kit::Modifiers;
 
+    // Warped clips are rendered on a thread of their own, which wakes the app.
+    cx.executor().allow_parking();
     let (handle, app) = open_test_daw(cx);
     let mut visual_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
 
