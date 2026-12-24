@@ -5,6 +5,7 @@
 
 pub mod automation;
 pub mod badge;
+pub mod choice_menu;
 pub mod controls;
 pub mod divider;
 pub mod grid;
@@ -13,6 +14,7 @@ pub mod menu;
 pub mod meter;
 pub mod midi_preview;
 pub mod region;
+pub mod ruler;
 pub mod scrollbar;
 pub mod slider;
 pub mod theme;
@@ -24,7 +26,11 @@ pub use automation::{
     automation_y_to_value, hit_test_automation_point, paint_automation_lane,
 };
 pub use badge::{FormatBadge, KindLabel, TogglePill, WrenchIcon};
-pub use controls::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner};
+pub use choice_menu::{Choice, ChoiceMenu};
+pub use controls::{
+    EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, dialog_card,
+};
+pub use ruler::{RulerTick, TimeRuler, bar_ticks, fine_ticks};
 pub use divider::{PANEL_GUTTER, panel_divider_appearance};
 pub use grid::{
     FixedGrid, GridDensity, GridLineKind, GridMode, GridSelect, GridSettings, MIN_GRID_BEATS,

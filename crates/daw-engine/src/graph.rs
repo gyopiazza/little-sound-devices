@@ -30,6 +30,8 @@ use clips::*;
 use devices::*;
 use track::*;
 
+pub use track::MAX_HW_CHANNELS;
+
 /// Maximum number of Audio/MIDI tracks supported without RT allocation.
 pub const MAX_TRACKS: usize = 128;
 /// Maximum number of Return tracks pre-allocated in the audio graph.

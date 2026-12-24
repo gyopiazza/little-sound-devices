@@ -45,7 +45,7 @@ pub use identity::{APP_ID, APP_NAME, APP_VENDOR, APP_VERSION, app_config_dir};
 pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
-    DeviceSlot, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiNoteStats,
+    DeviceSlot, MIDI_CHANNELS, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiNoteStats,
     MidiOutputDest, MonitorMode, Project, SendLevel, SharedNotes, Track, TrackColor, TrackId,
     TrackKind, TrackRouting, TrackTapPoint, return_track_letter,
 };

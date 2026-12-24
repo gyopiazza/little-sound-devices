@@ -12,15 +12,15 @@ use std::rc::Rc;
 
 use daw_core::{
     AudioBuffer, AudioClip, Clip, ClipId, ClipKind, DawHost, MIN_LENGTH_BEATS, MidiClip, TrackColor,
-    TrackId, WarpMap, WarpMarker, WarpMode, format_clip_gain_db, format_mm_ss_mmm,
-    format_transpose_semitones,
+    TrackId, WarpMap, WarpMarker, WarpMode, format_clip_gain_db, format_transpose_semitones,
 };
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
-    GridSelect, GridSettings, KindLabel, OverlayScrollbar, RegionHandle, RegionHandles, RegionPress,
-    TogglePill, WaveformTiles, is_pan_mod, paint_region_marker_triangle, paint_scrub_area_canvas,
-    paint_text_cached, paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment,
-    snap_to_grid, snap_to_grid_floor, tint, track_rgb,
+    Choice, ChoiceMenu, GridSelect, GridSettings, KindLabel, OverlayScrollbar, RegionHandle,
+    RegionHandles, RegionPress, TimeRuler, TogglePill, WaveformTiles, fine_ticks, is_pan_mod,
+    paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
+    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, snap_to_grid,
+    snap_to_grid_floor, tint, track_rgb,
 };
 use gpui_kit::{*, prelude::FluentBuilder};
 
@@ -649,7 +649,7 @@ fn render_detail_header<H: DawHost>(
         )
 }
 
-/// Shared Clip Detail Time Ruler (bars/beats/subdivisions/timestamps; click & drag to scrub).
+/// Click or drag to move the playhead.
 #[allow(clippy::too_many_arguments)]
 fn render_detail_time_ruler<H: DawHost>(
     id: &'static str,
@@ -663,109 +663,20 @@ fn render_detail_time_ruler<H: DawHost>(
     playhead_x: Option<f32>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
-    let eff_view_w = if view_w > 1.0 { view_w } else { 1600.0 };
-    let ruler_ticks: Vec<(f32, bool, SharedString)> =
-        build_detail_ruler_ticks(px_per_beat, px_per_sec, beats_per_bar, scroll_x, eff_view_w)
-            .into_iter()
-            .map(|(x, is_major, label)| (x, is_major, label.into()))
-            .collect();
-
+    let view_w = if view_w > 1.0 { view_w } else { 1600.0 };
+    let ticks = fine_ticks(px_per_beat, px_per_sec, beats_per_bar, scroll_x, view_w);
     div()
-        .id(id)
         .flex_none()
-        .relative()
         .h(px(RULER_H))
         .w_full()
-        .overflow_hidden()
-        .cursor_pointer()
-        .bg(rgb(p.bg_dark))
+        .bg(rgb(PALETTE.bg_dark))
         .border_b_1()
-        .border_color(rgb(p.border))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                this.active_panel = ActivePanel::ClipDetail;
-                if is_pan_mod(&ev.modifiers) {
-                    cx.stop_propagation();
-                    this.start_pan(ActivePanel::ClipDetail, ev.position, is_midi, cx);
-                    return;
-                }
-                cx.stop_propagation();
-                this.clear_time_selection(cx);
-                this.start_scrub(
-                    ActivePanel::ClipDetail,
-                    clip_origin_beat,
-                    ev.position.x,
-                    &ev.modifiers,
-                    cx,
-                );
-            }),
-        )
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, cx| {
-                    let ox = f32::from(bounds.origin.x);
-                    let oy = f32::from(bounds.origin.y);
-                    let bw = f32::from(bounds.size.width);
-                    let bh = f32::from(bounds.size.height);
-                    if bw <= 1.0 || bh <= 1.0 {
-                        return;
-                    }
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        let major_line = rgb(p.border_strong);
-                        let minor_line = rgb(PALETTE.border_faint);
-                        let pri_hsla: Hsla = rgb(p.text_primary).into();
-                        let mut_hsla: Hsla = rgb(p.text_muted).into();
-                        for (x, is_major, label) in &ruler_ticks {
-                            if *x > bw + 90.0 {
-                                break;
-                            }
-                            if *x < -40.0 {
-                                continue;
-                            }
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(px(ox + *x), px(oy)),
-                                    size(px(1.0), px(bh)),
-                                ),
-                                if *is_major { major_line } else { minor_line },
-                            ));
-                            let (hex, hsla) = if *is_major {
-                                (p.text_primary, pri_hsla)
-                            } else {
-                                (p.text_muted, mut_hsla)
-                            };
-                            paint_text_cached(
-                                window,
-                                cx,
-                                label,
-                                9.0,
-                                hex,
-                                hsla,
-                                point(px(ox + *x + 3.0), px(oy + (bh - 11.0) * 0.5)),
-                                11.0,
-                                TextAlign::Left,
-                                None,
-                            );
-                        }
-                        if let Some(px_pos) = playhead_x {
-                            if px_pos >= -4.0 && px_pos <= bw + 4.0 {
-                                window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(px(ox + px_pos), px(oy)),
-                                        size(px(2.0), px(bh)),
-                                    ),
-                                    rgb(p.accent),
-                                ));
-                            }
-                        }
-                    });
-                },
-            )
-            .size_full(),
-        )
+        .border_color(rgb(PALETTE.border))
+        .child(TimeRuler::new(id, ticks).playhead(playhead_x).on_press(cx.listener(
+            move |this, ev: &MouseDownEvent, _w, cx| {
+                this.press_time_ruler(ActivePanel::ClipDetail, clip_origin_beat, is_midi, ev, cx);
+            },
+        )))
 }
 
 /// Shared Clip Region marker lane (start/end region markers + draggable slide brace) for both
@@ -1290,93 +1201,6 @@ fn render_audio_waveform_detail<H: DawHost>(
                         .child(render_detail_clip_region_lines(region_x0, region_x1)),
                 ),
         )
-}
-
-/// Build adaptive visible ruler ticks for the Clip Detail panel (shared by Audio & MIDI):
-/// - Normal zoom: bars & beats (`1.1`, `1.2`, `2.1`)
-/// - Medium-high zoom: 16th-note subdivisions (`1.1.2`, `1.1.3`)
-/// - Deep zoom (`px_per_beat >= 600`): millisecond timestamps (`0:02.900`)
-fn build_detail_ruler_ticks(
-    px_per_beat: f32,
-    px_per_sec: f64,
-    beats_per_bar: u32,
-    scroll_x: f32,
-    view_w: f32,
-) -> Vec<(f32, bool, String)> {
-    let mut ticks = Vec::new();
-    let bpb = beats_per_bar.max(1) as usize;
-    let max_x = view_w + 120.0;
-
-    if px_per_beat >= 600.0 && px_per_sec > 1.0 {
-        const TIME_STEPS: [f64; 13] = [
-            0.5, 0.25, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001, 0.0005, 0.0002, 0.0001, 0.00005,
-        ];
-        let mut step_sec = TIME_STEPS[0];
-        for &cand in &TIME_STEPS {
-            if cand * px_per_sec >= 72.0 {
-                step_sec = cand;
-            } else {
-                break;
-            }
-        }
-        let start_sec = (scroll_x as f64 / px_per_sec).max(0.0);
-        let end_sec = ((scroll_x + max_x) as f64 / px_per_sec).max(start_sec);
-        let first_idx = (start_sec / step_sec).floor() as u64;
-        let last_idx = ((end_sec / step_sec).ceil() as u64).min(first_idx + 128);
-        for idx in first_idx..=last_idx {
-            let t = (idx as f64) * step_sec;
-            let x = (t * px_per_sec) as f32 - scroll_x;
-            let is_major = idx % 5 == 0;
-            let label = if step_sec < 0.001 {
-                format!("{:.2}ms", t * 1000.0)
-            } else {
-                format_mm_ss_mmm(t)
-            };
-            ticks.push((x, is_major, label));
-        }
-        return ticks;
-    }
-
-    if px_per_beat >= 160.0 {
-        let step_beats = 0.25f64;
-        let first_idx = ((scroll_x as f64 / px_per_beat as f64) / step_beats)
-            .floor()
-            .max(0.0) as usize;
-        let last_idx =
-            ((((scroll_x + max_x) as f64) / px_per_beat as f64) / step_beats).ceil() as usize;
-        for idx in first_idx..=last_idx.min(first_idx + 128) {
-            let beat = (idx as f64) * step_beats;
-            let x = (beat as f32) * px_per_beat - scroll_x;
-            let whole_beat = idx / 4;
-            let sub = idx % 4;
-            let bar = whole_beat / bpb + 1;
-            let beat_in_bar = whole_beat % bpb + 1;
-            let label = if sub == 0 {
-                format!("{bar}.{beat_in_bar}")
-            } else {
-                format!("{bar}.{beat_in_bar}.{}", sub + 1)
-            };
-            ticks.push((x, sub == 0 && beat_in_bar == 1, label));
-        }
-        return ticks;
-    }
-
-    let mut beat_step = 1usize;
-    while (beat_step as f32) * px_per_beat < 36.0 {
-        beat_step *= 2;
-    }
-    let first_beat = ((scroll_x / px_per_beat).floor().max(0.0) as usize / beat_step) * beat_step;
-    let visible_beats = ((max_x) / px_per_beat).ceil() as usize + beat_step;
-    let end_beat = first_beat + visible_beats;
-    let mut b = first_beat;
-    while b <= end_beat {
-        let x = (b as f32) * px_per_beat - scroll_x;
-        let bar = b / bpb + 1;
-        let beat_in_bar = b % bpb + 1;
-        ticks.push((x, beat_in_bar == 1, format!("{bar}.{beat_in_bar}")));
-        b += beat_step;
-    }
-    ticks
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3960,116 +3784,29 @@ fn render_audio_warp_marker_lane<H: DawHost>(
         )
 }
 
-/// Root-anchored floating dropdown overlay for selecting any of the 6 Ableton Warp Modes.
-pub fn render_warp_mode_dropdown_overlay<H: DawHost>(
+/// The menu of the Warp Modes.
+pub fn render_warp_mode_menu<H: DawHost>(
     app: &DawApp<H>,
     menu: WarpModeMenuState,
-    viewport: Size<Pixels>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
-    let current_kind = app
-        .project
-        .clip(menu.track_id, menu.clip_id)
-        .and_then(|c| match &c.kind {
-            ClipKind::Audio(a) => Some(a.warp.mode.kind_index()),
-            _ => None,
-        });
-
-    let menu_w = 136.0f32;
-    let menu_h = (WarpMode::KIND_LABELS.len() as f32) * 24.0 + 8.0;
-    let vw = f32::from(viewport.width).max(320.0);
-    let vh = f32::from(viewport.height).max(240.0);
-    let left = f32::from(menu.anchor.x).clamp(6.0, (vw - menu_w - 6.0).max(6.0));
-    let raw_top = f32::from(menu.anchor.y);
-    let top = if raw_top + menu_h > vh - 6.0 {
-        (raw_top - menu_h - 24.0).max(6.0)
-    } else {
-        raw_top.max(6.0)
-    };
-
-    div()
-        .id("warp-mode-dropdown-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
-                cx.stop_propagation();
-                this.menus.warp_mode = None;
-                cx.notify();
-            }),
-        )
-        .child(
-            div()
-                .id("warp-mode-dropdown-card")
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(menu_w))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .bg(rgb(p.bg_panel))
-                .border_1()
-                .border_color(rgb(p.border))
-                .shadow_md()
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .children(WarpMode::KIND_LABELS.iter().enumerate().map(|(idx, &label)| {
-                    let is_active = current_kind == Some(idx);
-                    div()
-                        .id(("warp-mode-opt", idx))
-                        .h(px(24.0))
-                        .px(px(10.0))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .bg(if is_active {
-                            tint(PALETTE.accent, 0.16)
-                        } else {
-                            tint(PALETTE.accent, 0.0)
-                        })
-                        .hover(|s| s.bg(rgb(p.bg_elevated)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                                cx.stop_propagation();
-                                this.set_audio_clip_warp_mode(
-                                    menu.track_id,
-                                    menu.clip_id,
-                                    WarpMode::default_for_kind(idx),
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_weight(if is_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active {
-                                    rgb(PALETTE.warp)
-                                } else {
-                                    rgb(p.text_primary)
-                                })
-                                .child(label),
-                        )
-                        .when(is_active, |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(PALETTE.warp))
-                                    .child("✓"),
-                            )
-                        })
-                })),
-        )
+    let WarpModeMenuState { track_id, clip_id, anchor } = menu;
+    let current = app.project.clip(track_id, clip_id).and_then(|c| match &c.kind {
+        ClipKind::Audio(a) => Some(a.warp.mode.kind_index()),
+        _ => None,
+    });
+    let choices = WarpMode::KIND_LABELS.iter().enumerate().map(|(kind, &label)| {
+        Choice::new(label, WarpMode::default_for_kind(kind)).selected(current == Some(kind))
+    });
+    ChoiceMenu::new("warp-mode-menu", anchor, 136.0)
+        .group(choices)
+        .on_pick(cx.listener(move |this, mode: &WarpMode, _w, cx| {
+            this.set_audio_clip_warp_mode(track_id, clip_id, *mode, cx);
+        }))
+        .on_dismiss(cx.listener(|this, _: &(), _w, cx| {
+            this.menus.warp_mode = None;
+            cx.notify();
+        }))
 }
 
 #[cfg(test)]

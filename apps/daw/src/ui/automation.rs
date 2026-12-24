@@ -5,11 +5,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use daw_core::{
-    AutomationLane, AutomationTarget, AutomationValueKind, DawHost, MixerParam, Track, TrackId,
+    AutomationLane, AutomationTarget, AutomationValueKind, DawHost, DeviceId, MixerParam, Track,
+    TrackId,
 };
 use daw_ui::{
-    AutomationLaneStyle, TogglePill, format_db, format_pan, is_pan_mod, paint_automation_lane,
-    paint_timeline_grid, tint, track_rgb,
+    AutomationLaneStyle, Choice, ChoiceMenu, TogglePill, format_db, format_pan, is_pan_mod,
+    paint_automation_lane, paint_timeline_grid, tint, track_rgb,
 };
 use gpui_kit::{
     component::menu::{ContextMenuExt as _, PopupMenuItem},
@@ -18,15 +19,14 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    ActivePanel, AutomationDevice, AutomationMenuKind, AutomationMenuState, DawApp, DragState,
-    LaneHover, automation_fallback_value, automation_lane_labels,
+    ActivePanel, AutomationDevice, AutomationMenuKind, AutomationMenuState, AutomationParamOption,
+    DawApp, DragState, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 use crate::ui::arrangement::{
     AUTOMATION_LANE_H, collect_visible_paint_clips, paint_track_clips_in_canvas,
 };
 use crate::ui::widgets::{HEADER_WIDTH, PALETTE};
 
-const MENU_WIDTH: f32 = 210.0;
 
 fn automation_lane_style() -> AutomationLaneStyle {
     let line: Hsla = rgb(PALETTE.automation).into();
@@ -97,12 +97,10 @@ fn automation_chooser<H: DawHost>(
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                 cx.stop_propagation();
                 this.active_panel = ActivePanel::Arrangement;
-                let max_x = window.viewport_size().width - px(MENU_WIDTH + 6.0);
-                let anchor = point(ev.position.x.min(max_x).max(px(0.0)), ev.position.y);
-                this.open_automation_chooser(track_id, kind, anchor, cx);
+                this.open_automation_chooser(track_id, kind, ev.position, cx);
             }),
         )
         .when(automated, |el| {
@@ -527,193 +525,56 @@ fn lane_hash(target: AutomationTarget) -> u64 {
     }
 }
 
-/// Root-level dropdown for the track header automation device / parameter choosers.
-pub fn render_automation_menu_overlay<H: DawHost>(
+/// The menu of the device or parameter chooser in the header of a track.
+pub fn render_automation_menu<H: DawHost>(
     app: &DawApp<H>,
     menu: AutomationMenuState,
-    viewport_size: Size<Pixels>,
     cx: &mut Context<DawApp<H>>,
-) -> impl IntoElement {
-    let p = PALETTE;
-    let Some(track) = app.project.track(menu.track_id) else {
-        return div().id("automation-menu-empty").into_any_element();
-    };
-    let track_id = track.id;
-    let pick = app.automation_pick(track);
-
-    // (label, selected, automated, action)
-    type Pick<H> = Box<dyn Fn(&mut DawApp<H>, &mut Context<DawApp<H>>) + 'static>;
-    let mut entries: Vec<(String, bool, bool, Option<Pick<H>>)> = Vec::new();
-    match menu.kind {
-        AutomationMenuKind::Device => {
-            let mixer_automated = track
-                .automation
-                .iter()
-                .any(|l| matches!(l.target, AutomationTarget::Mixer(_)));
-            entries.push((
-                "Mixer".to_string(),
-                pick.device == AutomationDevice::Mixer,
-                mixer_automated,
-                Some(Box::new(move |app, cx| {
-                    app.set_automation_pick_device(track_id, AutomationDevice::Mixer, cx);
-                })),
-            ));
-            for dev in &track.devices {
-                let device_id = dev.id;
-                entries.push((
-                    dev.name.clone(),
-                    pick.device == AutomationDevice::Device(device_id),
-                    track
-                        .automation
-                        .iter()
-                        .any(|l| l.target.device_id() == Some(device_id)),
-                    Some(Box::new(move |app, cx| {
-                        app.set_automation_pick_device(
-                            track_id,
-                            AutomationDevice::Device(device_id),
-                            cx,
-                        );
-                    })),
-                ));
-            }
-        }
-        AutomationMenuKind::Parameter => {
-            let options = app.automation_param_options(track, pick.device);
-            if options.is_empty() {
-                entries.push(("No automatable parameters".to_string(), false, false, None));
-            }
-            for opt in options {
-                let target = opt.target;
-                entries.push((
-                    opt.name,
-                    pick.target == Some(target),
-                    track.automation_lane(target).is_some(),
-                    Some(Box::new(move |app, cx| {
-                        app.set_automation_pick_param(track_id, target, cx);
-                    })),
-                ));
-            }
-        }
+) -> Option<impl IntoElement> {
+    enum Pick {
+        Device(AutomationDevice),
+        Param(AutomationTarget),
     }
 
-    let items_count = entries.len().max(1);
-    let est_h = (16.0 + items_count as f32 * 25.0).min(320.0);
-    let vp_w = f32::from(viewport_size.width).max(MENU_WIDTH + 16.0);
-    let vp_h = f32::from(viewport_size.height).max(80.0);
-    let ax = f32::from(menu.anchor.x);
-    let ay = f32::from(menu.anchor.y);
-    let menu_left = ax.clamp(8.0, (vp_w - MENU_WIDTH - 8.0).max(8.0));
-    let menu_top = if ay + 10.0 + est_h > vp_h - 8.0 {
-        (ay - est_h - 6.0).max(8.0)
-    } else {
-        (ay + 10.0).max(8.0)
+    let AutomationMenuState { track_id, kind, anchor } = menu;
+    let track = app.project.track(track_id)?;
+    let pick = app.automation_pick(track);
+    // The mixer is what no device has.
+    let is_automated =
+        |device: Option<DeviceId>| track.automation.iter().any(|l| l.target.device_id() == device);
+    let choices = match kind {
+        AutomationMenuKind::Device => {
+            let device = |name: &str, device, id| {
+                Choice::new(name.to_string(), Pick::Device(device))
+                    .selected(pick.device == device)
+                    .marked(is_automated(id))
+            };
+            std::iter::once(device("Mixer", AutomationDevice::Mixer, None))
+                .chain(track.devices.iter().map(|slot| {
+                    device(&slot.name, AutomationDevice::Device(slot.id), Some(slot.id))
+                }))
+                .collect()
+        }
+        AutomationMenuKind::Parameter => {
+            let params = app.automation_param_options(track, pick.device);
+            if params.is_empty() {
+                vec![Choice::note("No automatable parameters")]
+            } else {
+                let param = |param: AutomationParamOption| {
+                    Choice::new(param.name, Pick::Param(param.target))
+                        .selected(pick.target == Some(param.target))
+                        .marked(track.automation_lane(param.target).is_some())
+                };
+                params.into_iter().map(param).collect::<Vec<_>>()
+            }
+        }
     };
-
-    let items: Vec<AnyElement> = entries
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (label, selected, automated, action))| {
-            let enabled = action.is_some();
-            div()
-                .id(("automation-menu-item", idx))
-                .w_full()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(3.0))
-                .bg(if selected {
-                    rgb(p.bg_selected)
-                } else {
-                    rgb(p.bg_elevated)
-                })
-                .when(enabled, |el| el.hover(|s| s.bg(rgb(p.bg_selected))).cursor_pointer())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .when_some(action, |el, action| {
-                    el.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _w, cx| {
-                            cx.stop_propagation();
-                            action(this, cx);
-                        }),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .when(automated, |el| el.bg(rgb(PALETTE.automation))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(10.5))
-                        .text_color(if !enabled {
-                            rgb(p.text_muted)
-                        } else if selected {
-                            rgb(p.accent)
-                        } else {
-                            rgb(p.text_primary)
-                        })
-                        .child(label),
-                )
-                .when(selected, |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.0))
-                            .text_color(rgb(p.accent))
-                            .child("✓"),
-                    )
-                })
-                .into_any_element()
-        })
-        .collect();
-
-    div()
-        .id("automation-dropdown-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _w, cx| {
-                cx.stop_propagation();
-                this.close_automation_chooser(cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, _, _w, cx| {
-                cx.stop_propagation();
-                this.close_automation_chooser(cx);
-            }),
-        )
-        .child(
-            div()
-                .id("automation-dropdown-card")
-                .absolute()
-                .left(px(menu_left))
-                .top(px(menu_top))
-                .w(px(MENU_WIDTH))
-                .max_h(px(320.0))
-                .overflow_y_scroll()
-                .p(px(4.0))
-                .rounded(px(5.0))
-                .bg(rgb(p.bg_elevated))
-                .border_1()
-                .border_color(rgb(p.border_strong))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .children(items),
-        )
-        .into_any_element()
+    let menu = ChoiceMenu::new("automation-menu", anchor, 210.0)
+        .group(choices)
+        .on_pick(cx.listener(move |this, pick: &Pick, _w, cx| match *pick {
+            Pick::Device(device) => this.set_automation_pick_device(track_id, device, cx),
+            Pick::Param(target) => this.set_automation_pick_param(track_id, target, cx),
+        }))
+        .on_dismiss(cx.listener(|this, _: &(), _w, cx| this.close_automation_chooser(cx)));
+    Some(menu)
 }

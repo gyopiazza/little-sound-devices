@@ -3,7 +3,7 @@
 use super::test_support::TestPluginHost;
 use super::{ActivePanel, DawApp, DawShell, TimeSelection};
 use crate::actions::{run_commands_on, setup_menus_and_keybindings};
-use daw_core::{ClipKind, MidiClip, Project, SharedNotes, TrackKind};
+use daw_core::{ClipKind, MidiChannelFilter, MidiClip, Project, SharedNotes, TrackKind};
 use gpui_kit::{
     AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions,
     component::{Theme, ThemeMode},
@@ -11,6 +11,7 @@ use gpui_kit::{
     test::TestWindowExt as _,
 };
 use std::sync::Arc;
+use crate::app::RoutingMenuKind;
 
 pub(super) fn open_test_daw(
     cx: &mut TestAppContext,
@@ -1611,4 +1612,35 @@ fn an_opened_project_looks_as_it_was_saved(cx: &mut TestAppContext) {
         a.undo(cx);
         assert_eq!(a.project.tracks[0].height, Some(120.0));
     });
+}
+
+#[gpui_kit::test]
+fn a_routing_is_picked_from_a_menu_that_stays_in_the_window(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let corner = gpui_kit::point(px(1350.0), px(830.0));
+    let track_id = app.update(cx, |a, cx| {
+        let track = a.project.tracks.iter().find(|t| t.kind == TrackKind::Midi).unwrap().id;
+        a.open_routing_dropdown(track, RoutingMenuKind::MidiInChannel, corner, cx);
+        track
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let menu = window.find("choices").bounds();
+        assert!(menu.right() < px(1360.0) && menu.bottom() < px(840.0), "{menu:?}");
+        // "All Ch.", a line, then the channels.
+        window.within("choices").click(4usize, cx);
+    })
+    .unwrap();
+    app.update(cx, |a, cx| {
+        let routing = &a.project.track(track_id).unwrap().routing;
+        assert_eq!(routing.midi_in_channel, MidiChannelFilter::Channel(3));
+        assert!(a.menus.routing.is_none());
+        assert_eq!(a.history.undo_label().as_deref(), Some("Set MIDI Input Channel"));
+        a.open_routing_dropdown(track_id, RoutingMenuKind::AudioOutType, corner, cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.click_at("routing-menu", gpui_kit::point(px(5.0), px(400.0)), cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| assert!(a.menus.routing.is_none(), "a click beside it closes it"));
 }

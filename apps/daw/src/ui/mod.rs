@@ -7,6 +7,7 @@ pub mod devices;
 pub mod dialogs;
 pub mod metronome;
 pub mod mixer;
+pub mod routing_menu;
 pub mod settings;
 pub mod transport;
 pub mod widgets;

@@ -545,6 +545,9 @@ pub enum MonitorMode {
     Off,
 }
 
+/// Channels of a MIDI port, counted from 1.
+pub const MIDI_CHANNELS: u8 = 16;
+
 /// Hardware audio channel selection (1-based channel indices).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioChannel {

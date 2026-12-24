@@ -1,7 +1,7 @@
 //! Modal dialogs (Unsaved Changes confirmation on Quit / New Project / Open Project).
 
 use daw_core::DawHost;
-use daw_ui::ModalBackdrop;
+use daw_ui::{ModalBackdrop, dialog_card};
 use gpui_kit::{
     component::{
         Sizable as _,
@@ -30,14 +30,8 @@ pub fn render_unsaved_changes_dialog<H: DawHost>(
         PendingUnsavedAction::NewProject | PendingUnsavedAction::OpenProject => "Don't Save",
     };
 
-    let card = div()
-        .id("unsaved-modal-card")
+    let card = dialog_card("unsaved-modal-card")
         .w(px(420.0))
-        .rounded(px(8.0))
-        .bg(rgb(p.bg_elevated))
-        .border_1()
-        .border_color(rgb(p.border_strong))
-        .shadow_lg()
         .p(px(20.0))
         .flex()
         .flex_col()

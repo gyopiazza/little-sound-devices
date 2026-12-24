@@ -7,7 +7,7 @@ pub(super) const MAX_LIVE_MIDI_EVENTS: usize = 32;
 /// Maximum number of external MIDI events drained per audio block.
 pub(super) const MAX_EXT_MIDI_PER_BLOCK: usize = 256;
 /// Maximum hardware channels supported for direct `Ext. Out` / `Ext. In`.
-pub(super) const MAX_HW_CHANNELS: usize = 16;
+pub const MAX_HW_CHANNELS: usize = 16;
 /// Click-free mute/solo linear gain ramp duration in seconds (5 ms).
 pub(super) const MUTE_RAMP_SECS: f32 = 0.005;
 

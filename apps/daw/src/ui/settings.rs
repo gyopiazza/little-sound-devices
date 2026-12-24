@@ -8,7 +8,9 @@
 use std::path::PathBuf;
 
 use daw_core::{DawHost, PluginFormat, latency_ms};
-use daw_ui::{EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, TogglePill};
+use daw_ui::{
+    EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, TogglePill, dialog_card,
+};
 use gpui_kit::{
     component::{
         Sizable as _,
@@ -130,21 +132,11 @@ fn render_settings_modal_shell(
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let p = PALETTE;
-    let card = div()
-        .id("settings-modal-card")
+    let card = dialog_card("settings-modal-card")
         .w(px(680.0))
         .h(px(540.0))
-        .rounded(px(8.0))
-        .bg(rgb(p.bg_elevated))
-        .border_1()
-        .border_color(rgb(p.border_strong))
-        .shadow_lg()
         .flex()
         .flex_col()
-        .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
         // Header bar with tabs + close button
         .child(
             div()

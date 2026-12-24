@@ -11,7 +11,7 @@ use daw_core::{
     ClipId, ClipKind, DawHost, DeviceId, MonitorMode, PluginDescriptor, PluginKind, TrackColor,
     TrackId, TrackKind,
 };
-use daw_ui::{ModalBackdrop, track_rgb};
+use daw_ui::{ModalBackdrop, dialog_card, track_rgb};
 use gpui_kit::{
     component::{
         Disableable as _,
@@ -1053,23 +1053,13 @@ pub fn render_command_palette<H: DawHost>(
         palette = palette.group(group);
     }
 
-    let card = div()
-        .id("command-palette-card")
+    let card = dialog_card("command-palette-card")
         .w(px(580.0))
         .max_w(px(640.0))
-        .rounded(px(8.0))
-        .bg(rgb(p.bg_elevated))
-        .border_1()
-        .border_color(rgb(p.border_strong))
-        .shadow_lg()
-        .overflow_hidden()
         .on_action(|_: &CommandCancel, _, _| {
             // Consume propagated Cancel from Command::on_cancel so Escape does
             // not fall through to DawApp::on_key_down and clear active
             // time/loop selections.
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
         })
         .child(palette);
 

@@ -25,6 +25,7 @@ use gpui_kit::{
 use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
 
+use crate::ruler::bars_between_labels;
 use crate::theme::{StudioPalette, tint};
 
 /// Zoom threshold (frames per pixel) below which we render a vector sample curve.
@@ -789,10 +790,7 @@ pub fn paint_scrub_area_canvas(
     }
     let bpb = beats_per_bar.max(1) as f32;
     let px_per_bar = (px_per_beat * bpb).max(1.0);
-    let mut bar_step = 1usize;
-    while (bar_step as f32) * px_per_bar < 40.0 {
-        bar_step *= 2;
-    }
+    let bar_step = bars_between_labels(px_per_bar, 40.0);
     let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
     let visible_bars = ((bw + 160.0) / px_per_bar).ceil() as usize + bar_step;
     let end_bar = first_bar + visible_bars;

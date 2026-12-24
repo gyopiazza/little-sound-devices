@@ -11,7 +11,8 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::{ActivePanel, DawApp, DragState};
-use daw_ui::{RegionDrag, RegionHandle};
+use daw_ui::{RegionDrag, RegionHandle, is_pan_mod};
+use gpui_kit::MouseDownEvent;
 
 /// Which transport bar readout is currently being edited inline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,6 +519,26 @@ impl<H: DawHost> DawApp<H> {
         if self.editing_transport.take().is_some() {
             window.focus(&self.focus_handle, cx);
             cx.notify();
+        }
+    }
+
+    /// A press on the ruler of `panel`, whose beats count from `start_beat`: moves the playhead, or
+    /// the view with the pan modifier, up and down too if `pans_vertically`.
+    pub fn press_time_ruler(
+        &mut self,
+        panel: ActivePanel,
+        start_beat: f64,
+        pans_vertically: bool,
+        ev: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.active_panel = panel;
+        if is_pan_mod(&ev.modifiers) {
+            self.start_pan(panel, ev.position, pans_vertically, cx);
+        } else {
+            self.clear_time_selection(cx);
+            self.start_scrub(panel, start_beat, ev.position.x, &ev.modifiers, cx);
         }
     }
 

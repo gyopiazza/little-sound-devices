@@ -79,8 +79,8 @@ pub use view::{ActivePanel, Hover, MixerPanel, TimelinePanel};
 pub use warp::{ClipParamDragKind, WarpModeMenuState};
 
 pub use automation::{
-    AutomationDevice, AutomationMenuKind, AutomationMenuState, AutomationPick, LaneHover,
-    automation_fallback_value, automation_lane_labels,
+    AutomationDevice, AutomationMenuKind, AutomationMenuState, AutomationParamOption,
+    AutomationPick, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 pub use browser::{BrowserItem, BrowserRow, BrowserState, BrowserView, EntryKind};
 use audio_files::WrittenAudio;
@@ -90,9 +90,9 @@ use plugins::PluginEdits;
 use profile::ProfileState;
 
 use crate::ui::{
-    automation::render_automation_menu_overlay, command_palette::render_command_palette,
-    dialogs::render_unsaved_changes_dialog, mixer::render_routing_dropdown_overlay,
-    settings::render_settings_panel,
+    automation::render_automation_menu, clip_detail::render_warp_mode_menu,
+    command_palette::render_command_palette, dialogs::render_unsaved_changes_dialog,
+    routing_menu::render_routing_menu, settings::render_settings_panel,
 };
 
 /// Height of the transport bar.
@@ -742,28 +742,10 @@ impl<H: DawHost> Render for DawApp<H> {
                         .child(stacked_panel(120.0, 96.0, &self.panels.devices)),
                 ),
             )
-            // Routing Dropdown Overlay (anchored at root so it never clips)
-            .when_some(self.menus.routing, |el, menu| {
-                el.child(render_routing_dropdown_overlay(self, menu, cx))
-            })
-            // Automation device/parameter chooser overlay
-            .when_some(self.menus.automation, |el, menu| {
-                el.child(render_automation_menu_overlay(
-                    self,
-                    menu,
-                    window.viewport_size(),
-                    cx,
-                ))
-            })
-            // Warp Mode dropdown overlay (anchored at root so it never clips)
-            .when_some(self.menus.warp_mode, |el, menu| {
-                el.child(crate::ui::clip_detail::render_warp_mode_dropdown_overlay(
-                    self,
-                    menu,
-                    window.viewport_size(),
-                    cx,
-                ))
-            })
+            // Menus are drawn above the panels, which would cut them off.
+            .children(self.menus.routing.and_then(|menu| render_routing_menu(self, menu, cx)))
+            .children(self.menus.automation.and_then(|menu| render_automation_menu(self, menu, cx)))
+            .children(self.menus.warp_mode.map(|menu| render_warp_mode_menu(self, menu, cx)))
             // Command Palette Modal Overlay
             .when(command_palette_open, |el| {
                 el.child(render_command_palette(self, cx))

@@ -297,6 +297,20 @@ impl RenderOnce for EmptyStateCard {
     }
 }
 
+/// The look of a dialog, to go in a [`ModalBackdrop`].
+pub fn dialog_card(id: impl Into<ElementId>) -> Stateful<Div> {
+    let p = StudioPalette::DARK;
+    div()
+        .id(id)
+        .rounded(px(8.0))
+        .bg(rgb(p.bg_elevated))
+        .border_1()
+        .border_color(rgb(p.border_strong))
+        .shadow_lg()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 /// Full-screen translucent modal backdrop (`RenderOnce`) with scroll blocking and
 /// optional click-outside dismissal.
 #[derive(IntoElement)]

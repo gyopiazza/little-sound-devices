@@ -12,14 +12,14 @@ use std::sync::Arc;
 
 use daw_core::{
     AudioBuffer, ClipId, ClipKind, DawHost, PEAK_BLOCK_SIZE, PluginDescriptor, Project, SharedNotes,
-    Track, TrackColor, TrackId, TrackKind, format_mm_ss_mmm, return_track_letter,
+    Track, TrackColor, TrackId, TrackKind, return_track_letter,
 };
 use daw_host::OverlayRect;
 use daw_ui::{
     GridSelect, GridSettings, KindLabel, OverlayScrollbar, PeakColumns, RegionHandle, RegionHandles,
-    RegionPress, TogglePill, WaveformTiles, is_pan_mod, is_primary_mod, paint_midi_clip_preview,
-    paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
-    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, shape_line_cached,
+    RegionPress, TimeRuler, TogglePill, WaveformTiles, bar_ticks, is_pan_mod, is_primary_mod,
+    paint_midi_clip_preview, paint_region_marker_triangle, paint_scrub_area_canvas,
+    paint_text_cached, paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment,
     tint, track_rgb,
 };
 use gpui_kit::{
@@ -1576,32 +1576,7 @@ fn render_time_ruler<H: DawHost>(
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
-    let bpb = beats_per_bar as f32;
-    let px_per_bar = px_per_beat * bpb;
-    // Choose bar step so MM:SS.mmm labels never collide (~95px minimum spacing)
-    let mut bar_step = 1usize;
-    while (bar_step as f32) * px_per_bar < 95.0 {
-        bar_step *= 2;
-    }
-
-    let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
-    let visible_bars = ((view_w + 160.0) / px_per_bar).ceil() as usize + bar_step;
-    let end_bar = first_bar + visible_bars;
-
-    let mut ticks: Vec<(SharedString, SharedString, f32)> = Vec::new();
-    let mut bar = first_bar;
-    while bar <= end_bar {
-        let beat = (bar * beats_per_bar as usize) as f64;
-        let x = (beat as f32) * px_per_beat - scroll_x;
-        let secs = beat * 60.0 / bpm;
-        ticks.push((
-            format!("{}", bar + 1).into(),
-            format_mm_ss_mmm(secs).into(),
-            x,
-        ));
-        bar += bar_step;
-    }
-
+    let ticks = bar_ticks(bpm, beats_per_bar, px_per_beat, scroll_x, view_w);
     div()
         .flex_none()
         .h(px(RULER_H))
@@ -1613,92 +1588,19 @@ fn render_time_ruler<H: DawHost>(
         .flex_row()
         // Left Time Ruler area (click & drag to scrub playhead)
         .child(
-            div()
-                .id("arrangement-time-ruler")
-                .relative()
-                .flex_1()
-                .h_full()
-                .overflow_hidden()
-                .cursor_pointer()
-                .when(is_scrubbing, |el| el.cursor_ew_resize())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                        this.active_panel = ActivePanel::Arrangement;
-                        if is_pan_mod(&ev.modifiers) {
-                            cx.stop_propagation();
-                            this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
-                            return;
-                        }
-                        cx.stop_propagation();
-                        this.clear_time_selection(cx);
-                        this.start_scrub(
-                            ActivePanel::Arrangement,
-                            0.0,
-                            ev.position.x,
-                            &ev.modifiers,
-                            cx,
-                        );
-                    }),
-                )
-                .child(
-                    canvas(
-                        move |bounds, _w, _cx| {
-                            lane_bounds_cell.set(bounds);
-                        },
-                        move |bounds, _, window, cx| {
-                            let ox = f32::from(bounds.origin.x);
-                            let oy = f32::from(bounds.origin.y);
-                            let bw = f32::from(bounds.size.width);
-                            let bh = f32::from(bounds.size.height);
-                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                                let tick_color = rgb(p.border_strong);
-                                let pri_color: Hsla = rgb(p.text_primary).into();
-                                let mut_color: Hsla = rgb(p.text_muted).into();
-                                for (bar_str, time_str, x) in &ticks {
-                                    if *x > bw + 120.0 {
-                                        break;
-                                    }
-                                    window.paint_quad(fill(
-                                        Bounds::new(point(px(ox + *x), px(oy)), size(px(1.0), px(bh))),
-                                        tick_color,
-                                    ));
-                                    let bar_line = shape_line_cached(
-                                        window,
-                                        bar_str,
-                                        10.0,
-                                        p.text_primary,
-                                        pri_color,
-                                    );
-                                    let bar_w = f32::from(bar_line.width);
-                                    let text_y = oy + (bh - 12.0) * 0.5;
-                                    let _ = bar_line.paint(
-                                        point(px(ox + *x + 4.0), px(text_y)),
-                                        px(12.0),
-                                        TextAlign::Left,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                    paint_text_cached(
-                                        window,
-                                        cx,
-                                        time_str,
-                                        9.5,
-                                        p.text_muted,
-                                        mut_color,
-                                        point(px(ox + *x + 4.0 + bar_w + 5.0), px(text_y + 0.5)),
-                                        12.0,
-                                        TextAlign::Left,
-                                        None,
-                                    );
-                                }
-                            });
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
-                ),
+            div().flex_1().h_full().overflow_hidden().child(
+                TimeRuler::new("arrangement-time-ruler", ticks)
+                    .label_size(10.0)
+                    .cursor(if is_scrubbing {
+                        CursorStyle::ResizeLeftRight
+                    } else {
+                        CursorStyle::PointingHand
+                    })
+                    .track_bounds(lane_bounds_cell)
+                    .on_press(cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                        this.press_time_ruler(ActivePanel::Arrangement, 0.0, true, ev, cx);
+                    })),
+            ),
         )
         // Right 220px header column cap
         .child(
