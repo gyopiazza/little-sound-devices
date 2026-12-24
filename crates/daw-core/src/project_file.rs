@@ -3,6 +3,7 @@
 //! base64-encoded third-party plugin state blobs.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -159,11 +160,12 @@ impl ProjectFile {
         }
     }
 
-    /// Serialize and write this project file to disk as pretty-printed JSON.
+    /// Serialize and write this project file to disk as pretty-printed JSON. If that fails, a
+    /// project already at `path` stays as it was.
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize project: {e}"))?;
-        std::fs::write(path, json)
+        crate::write_atomic(path, |w| w.write_all(json.as_bytes()))
             .map_err(|e| format!("failed to write '{}': {e}", path.display()))
     }
 
@@ -434,7 +436,9 @@ impl SavedClip {
                         }
                     }
                     None => {
-                        warnings.push(format!("Audio clip '{file_name}' has no file path"));
+                        warnings.push(format!(
+                            "The audio of clip '{file_name}' was never saved with the project"
+                        ));
                         Arc::new(AudioBuffer::from_stereo(
                             sample_rate.max(fallback_sr),
                             Vec::new(),

@@ -4,6 +4,7 @@
 //! (`daw-host`, `daw-engine`, `apps/daw`) communicates through the types and
 //! traits defined here so backends can be swapped without touching callers.
 
+pub mod atomic_file;
 pub mod audio;
 pub mod automation;
 pub mod device_history;
@@ -18,6 +19,7 @@ pub mod settings;
 pub mod time;
 pub mod warp;
 
+pub use atomic_file::write_atomic;
 pub use audio::{
     AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES,
     MidiBuffer, MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue,

@@ -9,6 +9,10 @@ Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A cha
 - Always pass `DAW_NO_ACTIVATE=1 DAW_SILENT_OUTPUT=1` when launching or profiling `daw` (`scripts/profile-daw.py` sets both). Never steal OS focus or mute/bypass tracks to silence audio (invalidates CPU measurements).
 - Verify rendering/caching/audio changes on `--release` via `scripts/profile-daw.py` at both default (`1360x840`) and 4K (`--window-size 3360x1890`) windows: `present_hz = 0`, `overlay_hz ≈ 8`, flat `full_renders`.
 
+## Saving
+- A project refers to audio only by path. Edits may create audio in memory with `source_path: None`; `app/audio_files.rs` gives it a file when the project is saved, so never write files from an edit.
+- Write user files with `daw_core::write_atomic`, never `fs::write`, so a crash cannot leave half a file.
+
 ## Real-Time Audio Thread (`crates/daw-engine`)
 - Strictly lock-free, allocation-free, and proportional to active audio work.
 - Never drop heap allocations on the audio thread — send replaced heap objects back over `drop_tx` (`RetiredResource`) for UI-thread cleanup.

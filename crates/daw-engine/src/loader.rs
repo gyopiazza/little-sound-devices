@@ -367,19 +367,16 @@ fn read_vlq(bytes: &[u8], cur: &mut usize) -> Option<u64> {
 
 /// Write a stereo 32-bit IEEE float WAV file from planar `left` and `right` buffers.
 ///
-/// Creates parent directories automatically if they do not exist.
+/// Creates parent directories automatically if they do not exist. The file only appears under
+/// `path` once it is complete.
 pub fn write_wav_f32(
     path: &Path,
     sample_rate: u32,
     left: &[f32],
     right: &[f32],
 ) -> Result<(), String> {
-    use std::io::{BufWriter, Write as _};
+    use std::io::Write as _;
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
-    }
     let frames = left.len().min(right.len());
     let channels: u16 = 2;
     let bits_per_sample: u16 = 32;
@@ -390,35 +387,29 @@ pub fn write_wav_f32(
         .saturating_mul(block_align as u64)
         .min(u32::MAX as u64 - 36) as u32;
     let riff_size: u32 = 36u32.saturating_add(data_bytes);
-
-    let file = File::create(path)
-        .map_err(|e| format!("failed to create '{}': {e}", path.display()))?;
-    let mut w = BufWriter::new(file);
-
-    w.write_all(b"RIFF")
-        .and_then(|_| w.write_all(&riff_size.to_le_bytes()))
-        .and_then(|_| w.write_all(b"WAVE"))
-        .and_then(|_| w.write_all(b"fmt "))
-        .and_then(|_| w.write_all(&16u32.to_le_bytes()))
-        .and_then(|_| w.write_all(&3u16.to_le_bytes())) // IEEE float
-        .and_then(|_| w.write_all(&channels.to_le_bytes()))
-        .and_then(|_| w.write_all(&sr.to_le_bytes()))
-        .and_then(|_| w.write_all(&byte_rate.to_le_bytes()))
-        .and_then(|_| w.write_all(&block_align.to_le_bytes()))
-        .and_then(|_| w.write_all(&bits_per_sample.to_le_bytes()))
-        .and_then(|_| w.write_all(b"data"))
-        .and_then(|_| w.write_all(&data_bytes.to_le_bytes()))
-        .map_err(|e| format!("failed to write WAV header to '{}': {e}", path.display()))?;
-
     let writable_frames = (data_bytes / block_align as u32) as usize;
-    for i in 0..writable_frames {
-        w.write_all(&left[i].to_le_bytes())
-            .and_then(|_| w.write_all(&right[i].to_le_bytes()))
-            .map_err(|e| format!("failed to write WAV samples to '{}': {e}", path.display()))?;
-    }
-    w.flush()
-        .map_err(|e| format!("failed to flush '{}': {e}", path.display()))?;
-    Ok(())
+
+    daw_core::write_atomic(path, |w| {
+        w.write_all(b"RIFF")?;
+        w.write_all(&riff_size.to_le_bytes())?;
+        w.write_all(b"WAVE")?;
+        w.write_all(b"fmt ")?;
+        w.write_all(&16u32.to_le_bytes())?;
+        w.write_all(&3u16.to_le_bytes())?; // IEEE float
+        w.write_all(&channels.to_le_bytes())?;
+        w.write_all(&sr.to_le_bytes())?;
+        w.write_all(&byte_rate.to_le_bytes())?;
+        w.write_all(&block_align.to_le_bytes())?;
+        w.write_all(&bits_per_sample.to_le_bytes())?;
+        w.write_all(b"data")?;
+        w.write_all(&data_bytes.to_le_bytes())?;
+        for (l, r) in left.iter().zip(right).take(writable_frames) {
+            w.write_all(&l.to_le_bytes())?;
+            w.write_all(&r.to_le_bytes())?;
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
 #[cfg(test)]

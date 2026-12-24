@@ -42,6 +42,7 @@ use gpui_kit::{
     *,
 };
 
+mod audio_files;
 mod automation;
 mod browser;
 mod control;
@@ -61,6 +62,7 @@ pub use automation::{
     AutomationPick, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 pub use browser::{BrowserItem, BrowserRow, BrowserState, BrowserView, EntryKind};
+use audio_files::WrittenAudio;
 use device_loads::DeviceLoads;
 pub use device_loads::DeviceStatus;
 use plugins::{DeviceStates, PluginEdits};
@@ -1012,6 +1014,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub open_warp_mode_menu: Option<WarpModeMenuState>,
     pub(crate) audio_render: AudioRenderService,
     pub(crate) audio_render_gen: HashMap<(TrackId, ClipId), u64>,
+    written_audio: WrittenAudio,
     pub selected_warp_marker: Option<(TrackId, ClipId, usize)>,
     pub hovered_warp_marker: Option<(TrackId, ClipId, usize)>,
     pub(crate) drag_orig_warp: Option<daw_core::WarpSettings>,
@@ -1365,6 +1368,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             open_warp_mode_menu: None,
             audio_render,
             audio_render_gen: HashMap::new(),
+            written_audio: WrittenAudio::default(),
             selected_warp_marker: None,
             hovered_warp_marker: None,
             drag_orig_warp: None,
@@ -2091,6 +2095,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
     /// Returns `false` unless the project and every plugin's settings were written.
     fn write_project_to_path(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        if let Err(err) = self.write_unsaved_audio(&path) {
+            self.status_message = Some(format!("Save failed: {err}"));
+            cx.notify();
+            return false;
+        }
         let states = self.capture_all_device_states();
         let pf = ProjectFile::from_project(&self.project, &states);
         match pf.save_to_path(&path) {
@@ -2638,26 +2647,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .and_then(|p| p.parent().map(|d| d.join("Recordings")))
             })
             .unwrap_or_else(|| std::env::temp_dir().join("daw").join("Recordings"));
-        let safe_name: String = track_name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let safe_name = if safe_name.is_empty() {
-            "Audio".to_string()
-        } else {
-            safe_name
-        };
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        base_dir.join(format!("{safe_name}_{stamp}_{take_index}.wav"))
+        audio_files::new_wav_path(&base_dir, track_name, take_index)
     }
 
     fn start_track_take(
