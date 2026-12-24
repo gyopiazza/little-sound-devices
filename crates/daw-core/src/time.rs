@@ -1,5 +1,11 @@
 //! Time conversion and Ableton-style time formatting utilities.
 
+/// Tempo of a new project, and of the engine until it knows the project's.
+pub const DEFAULT_BPM: f64 = 120.0;
+
+/// Sample rate to assume when no audio device says otherwise.
+pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+
 /// Convert sample frames to musical beats at a given tempo and sample rate.
 #[inline]
 pub fn samples_to_beats(samples: u64, sample_rate: f64, bpm: f64) -> f64 {

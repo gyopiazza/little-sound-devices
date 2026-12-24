@@ -3,16 +3,16 @@
 use std::sync::Arc;
 
 use daw_core::{
-    AudioBackend, AudioConfig, AudioDeviceInfo, AudioInputSource, AudioProcessor, AutomationLane, Clip, ClipKind,
+    AudioConfig, AudioDeviceInfo, AudioInputSource, AudioProcessor, AutomationLane, Clip, ClipKind,
     DeviceId,
     EngineCommand, MeterSnapshot, MidiConfig, MidiInputSource, MidiOutputDest, MonitorMode,
     Project, RecordedAudioChunk, RecordedMidiEvent, RtTrackRouting, SyncTracksPayload, Track,
     TrackId, TrackKind, TrackRuntimeState, TransportSnapshot,
-    beats_to_samples,
+    beats_to_samples, DEFAULT_BPM, DEFAULT_SAMPLE_RATE,
 };
 use parking_lot::Mutex;
 
-use crate::backend::{CpalBackend, DEFAULT_MAX_BLOCK_SIZE};
+use crate::backend::CpalBackend;
 use crate::graph::{
     create_meter_triple_buffer, AudioGraph, RetiredResource, SharedTransport, MAX_AUDIO_IN_SLOTS,
 };
@@ -109,13 +109,8 @@ impl AudioEngine {
         };
         match Self::start_with_configs(&cfg, &MidiConfig::default()) {
             Ok(engine) => Ok(engine),
-            Err(_) => Ok(Self::start_offline(sample_rate_hint.unwrap_or(48_000).max(1), 512)),
+            Err(_) => Ok(Self::start_offline(sample_rate_hint.unwrap_or(DEFAULT_SAMPLE_RATE).max(1), 512)),
         }
-    }
-
-    /// Start the audio engine with explicit audio settings (default MIDI config).
-    pub fn start_with_config(audio_cfg: &AudioConfig) -> Result<Self, String> {
-        Self::start_with_configs(audio_cfg, &MidiConfig::default())
     }
 
     /// Start the audio engine with explicit audio & MIDI settings.
@@ -124,26 +119,20 @@ impl AudioEngine {
         midi_cfg: &MidiConfig,
     ) -> Result<Self, String> {
         let backend = CpalBackend::new();
-        let initial_sr = audio_cfg
-            .sample_rate
-            .or_else(|| backend.probe_default_output().map(|(_, sr)| sr))
-            .unwrap_or(48_000)
-            .max(1);
-        let initial_max_block = audio_cfg
-            .buffer_size
-            .map(|b| (b as usize).max(DEFAULT_MAX_BLOCK_SIZE))
-            .unwrap_or(DEFAULT_MAX_BLOCK_SIZE);
+        let output = backend.open_output(audio_cfg)?;
+        let sample_rate = output.sample_rate;
+        let max_block_size = output.max_block_size();
 
         let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(CMD_QUEUE_CAPACITY);
         let (drop_tx, drop_rx) = rtrb::RingBuffer::new(DROP_QUEUE_CAPACITY);
         let (rec_audio_tx, rec_audio_rx) = rtrb::RingBuffer::new(REC_AUDIO_QUEUE_CAPACITY);
         let (rec_midi_tx, rec_midi_rx) = rtrb::RingBuffer::new(REC_MIDI_QUEUE_CAPACITY);
         let (meter_tx, meter_rx) = create_meter_triple_buffer();
-        let transport = Arc::new(SharedTransport::new(initial_sr, 120.0));
+        let transport = Arc::new(SharedTransport::new(sample_rate, DEFAULT_BPM));
 
         let mut graph = AudioGraph::new(
-            initial_sr,
-            initial_max_block,
+            sample_rate,
+            max_block_size,
             cmd_rx,
             drop_tx,
             meter_tx,
@@ -170,20 +159,7 @@ impl AudioEngine {
                 ),
             };
 
-        let output_channels = backend
-            .list_output_devices()
-            .into_iter()
-            .find(|d| match &audio_cfg.output_device_name {
-                Some(name) => &d.name == name,
-                None => d.is_default,
-            })
-            .map(|d| d.channels as usize)
-            .unwrap_or(2);
-
-        let (stream, actual_sr, max_block_size, resolved_name, applied_buf) =
-            backend.start_output_stream_with_config(audio_cfg, move |data, channels| {
-                graph.process_block(data, channels);
-            })?;
+        let stream = output.start(move |data, channels| graph.process_block(data, channels))?;
 
         let input_slots: Vec<Option<ActiveAudioInput>> =
             (0..MAX_AUDIO_IN_SLOTS).map(|_| None).collect();
@@ -202,15 +178,15 @@ impl AudioEngine {
             meter_cache: MeterSnapshot::default(),
             transport,
             desired_audio_config: audio_cfg.clone(),
-            sample_rate: actual_sr,
+            sample_rate,
             max_block_size,
-            buffer_size: applied_buf,
-            output_device_name: resolved_name,
+            buffer_size: output.buffer_size,
+            output_device_name: output.name,
             input_device_name,
             input_channels,
             input_sample_rate,
             input_error,
-            output_channels,
+            output_channels: output.channels as usize,
         })
     }
 
@@ -223,7 +199,7 @@ impl AudioEngine {
         let (rec_audio_tx, rec_audio_rx) = rtrb::RingBuffer::new(REC_AUDIO_QUEUE_CAPACITY);
         let (rec_midi_tx, rec_midi_rx) = rtrb::RingBuffer::new(REC_MIDI_QUEUE_CAPACITY);
         let (meter_tx, meter_rx) = create_meter_triple_buffer();
-        let transport = Arc::new(SharedTransport::new(sr, 120.0));
+        let transport = Arc::new(SharedTransport::new(sr, DEFAULT_BPM));
         let mut graph = AudioGraph::new(sr, block, cmd_rx, drop_tx, meter_tx, transport.clone());
         graph.set_recording_outputs(rec_audio_tx, rec_midi_tx);
 

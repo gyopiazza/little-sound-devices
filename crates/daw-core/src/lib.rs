@@ -21,7 +21,7 @@ pub mod warp;
 
 pub use atomic_file::write_atomic;
 pub use audio::{
-    AudioBackend, AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES,
+    AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES,
     MidiBuffer, MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue,
     WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
 };
@@ -59,7 +59,7 @@ pub use settings::{
     latency_ms,
 };
 pub use time::{
-    beats_to_samples, format_bars_beats, format_mm_ss_mmm, nudge_beat_snapped, parse_bars_beats,
+    DEFAULT_BPM, DEFAULT_SAMPLE_RATE, beats_to_samples, format_bars_beats, format_mm_ss_mmm, nudge_beat_snapped, parse_bars_beats,
     parse_mm_ss_mmm, samples_to_beats,
 };
 pub use warp::{

@@ -500,22 +500,6 @@ impl ParamChangeQueue {
     }
 }
 
-/// Swappable audio I/O backend abstraction (e.g., `CpalBackend` with CoreAudio/WASAPI/ASIO/ALSA).
-pub trait AudioBackend {
-    type Stream;
-    type Error: std::fmt::Display;
-
-    fn list_output_devices(&self) -> Vec<AudioDeviceInfo>;
-
-    fn start_output_stream<F>(
-        &self,
-        device_name: Option<&str>,
-        render_callback: F,
-    ) -> Result<(Self::Stream, u32, usize), Self::Error>
-    where
-        F: FnMut(&mut [f32], usize) + Send + 'static;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
