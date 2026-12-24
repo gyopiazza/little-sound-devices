@@ -33,7 +33,7 @@ pub use input::{EditableReadout, InlineTextInput};
 pub use menu::append_plugin_submenus;
 pub use meter::PeakMeter;
 pub use midi_preview::paint_midi_clip_preview;
-pub use slider::{HorizontalSlider, VerticalFader};
+pub use slider::{HorizontalSlider, SliderDrag, VerticalFader};
 pub use theme::{
     StudioPalette, format_db, format_pan, paint_text_cached, shape_line_cached, track_rgb,
 };

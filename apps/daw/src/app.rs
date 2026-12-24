@@ -27,6 +27,7 @@ use daw_engine::{
 };
 use daw_host::{LiveOverlay, OverlayLayout, OverlayRect, PluginWindowMonitor};
 use daw_ui::{
+    SliderDrag,
     GridSettings, PANEL_GUTTER, PanSession, PlayheadClock, ScrollResult, StudioPalette,
     TimelineViewport, WaveformTiles, edge_autoscroll_velocity, is_primary_mod, min_length,
     panel_divider_appearance, snap_to_grid, snap_to_grid_ceil,
@@ -727,37 +728,23 @@ fn shift_midi_note_start(
 pub enum DragState {
     Volume {
         track_id: TrackId,
-        start_val: f32,
-        start_x: Pixels,
-        start_y: Pixels,
-        vertical: bool,
-        length: f32,
+        drag: SliderDrag,
     },
     Pan {
         track_id: TrackId,
-        start_val: f32,
-        start_x: Pixels,
+        drag: SliderDrag,
     },
     Send {
         track_id: TrackId,
         return_id: TrackId,
-        start_val: f32,
-        start_x: Pixels,
+        drag: SliderDrag,
     },
     Bpm {
         start_bpm: f64,
         start_y: Pixels,
     },
-    MetronomeVolume {
-        start_val: f32,
-        start_x: Pixels,
-        length: f32,
-    },
-    PreviewVolume {
-        start_val: f32,
-        start_x: Pixels,
-        length: f32,
-    },
+    MetronomeVolume(SliderDrag),
+    PreviewVolume(SliderDrag),
     MoveClip {
         track_id: TrackId,
         clip_id: ClipId,
@@ -8251,57 +8238,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             return;
         }
         match drag {
-            DragState::Volume {
-                track_id,
-                start_val,
-                start_x,
-                start_y,
-                vertical,
-                length,
-            } => {
-                let delta: f32 = if vertical {
-                    f32::from(start_y - ev.position.y)
-                } else {
-                    f32::from(ev.position.x - start_x)
-                };
-                let new_val =
-                    (start_val + (delta / length.max(1.0)) * MAX_VOLUME).clamp(0.0, MAX_VOLUME);
-                self.set_track_volume(track_id, new_val, cx);
+            DragState::Volume { track_id, drag } => {
+                self.set_track_volume(track_id, drag.value_at(ev.position), cx);
             }
-            DragState::Pan {
-                track_id,
-                start_val,
-                start_x,
-            } => {
-                let dx: f32 = (ev.position.x - start_x).into();
-                let new_pan = (start_val + dx / 50.0).clamp(-1.0, 1.0);
-                self.set_track_pan(track_id, new_pan, cx);
+            DragState::Pan { track_id, drag } => {
+                self.set_track_pan(track_id, drag.value_at(ev.position), cx);
             }
             DragState::Send {
                 track_id,
                 return_id,
-                start_val,
-                start_x,
+                drag,
             } => {
-                let dx: f32 = (ev.position.x - start_x).into();
-                let new_amt = (start_val + dx / 68.0).clamp(0.0, 1.0);
-                self.set_send(track_id, return_id, new_amt, cx);
+                self.set_send(track_id, return_id, drag.value_at(ev.position), cx);
             }
-            DragState::MetronomeVolume {
-                start_val,
-                start_x,
-                length,
-            } => {
-                let dx = f32::from(ev.position.x - start_x);
-                self.drag_metronome_volume(start_val + dx / length, cx);
+            DragState::MetronomeVolume(drag) => {
+                self.drag_metronome_volume(drag.value_at(ev.position), cx);
             }
-            DragState::PreviewVolume {
-                start_val,
-                start_x,
-                length,
-            } => {
-                let dx = f32::from(ev.position.x - start_x);
-                self.drag_preview_volume(start_val + dx / length, cx);
+            DragState::PreviewVolume(drag) => {
+                self.drag_preview_volume(drag.value_at(ev.position), cx);
             }
             DragState::Bpm { start_bpm, start_y } => {
                 let dy: f32 = (start_y - ev.position.y).into();

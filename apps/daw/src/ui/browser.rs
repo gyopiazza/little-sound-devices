@@ -497,7 +497,6 @@ fn render_preview<H: PluginHost + Send + Sync + 'static>(
     let volume = config.preview_volume;
     let waveform_bounds = Rc::clone(&app.browser.preview_bounds);
     let clicked_bounds = Rc::clone(&waveform_bounds);
-    let volume_bounds = Rc::clone(&app.browser.volume_bounds);
     let buffer = app.browser.preview.as_ref().map(|s| Arc::clone(&s.buffer));
     let waveform_tiles = app.waveforms.browser.clone();
     let has_sample = buffer.is_some();
@@ -642,26 +641,10 @@ fn render_preview<H: PluginHost + Send + Sync + 'static>(
                                 .on_double_click(cx.listener(|this, _, _w, cx| {
                                     this.reset_preview_volume(cx);
                                 }))
-                                .on_mouse_down({
-                                    let bounds = Rc::clone(&volume_bounds);
-                                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                        cx.stop_propagation();
-                                        this.drag_state = Some(DragState::PreviewVolume {
-                                            start_val: volume,
-                                            start_x: ev.position.x,
-                                            length: f32::from(bounds.get().size.width).max(1.0),
-                                        });
-                                    })
-                                }),
+                                .on_drag_start(cx.processor(|this, drag, _w, _cx| {
+                                    this.drag_state = Some(DragState::PreviewVolume(drag));
+                                })),
                         )
-                        .child(
-                            canvas(
-                                move |bounds, _w, _cx| volume_bounds.set(bounds),
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        ),
                 ),
         )
 }

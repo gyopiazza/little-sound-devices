@@ -109,7 +109,6 @@ fn metronome_menu<H: PluginHost + Send + Sync + 'static>(
                 .on_click(change(|m, count_in| m.count_in = count_in, count_in)),
         );
     }
-    let slider = Measured::default();
     menu.separator()
         .item(
             PopupMenuItem::new("Enable Only While Recording")
@@ -126,8 +125,7 @@ fn metronome_menu<H: PluginHost + Send + Sync + 'static>(
                 div()
                     .relative()
                     .flex_1()
-                    .children(app.upgrade().map(|app| volume_slider(&app, &slider, cx)))
-                    .child(measure(&slider))
+                    .children(app.upgrade().map(|app| volume_slider(&app, cx)))
                     .child(cut_out_of_overlay(&app, &trigger))
             })
             // Not a command: clicking the slider must not close the menu.
@@ -137,12 +135,10 @@ fn metronome_menu<H: PluginHost + Send + Sync + 'static>(
 
 fn volume_slider<H: PluginHost + Send + Sync + 'static>(
     app: &Entity<DawApp<H>>,
-    measured: &Measured,
     cx: &App,
 ) -> impl IntoElement + use<H> {
     let volume = app.read(cx).settings.metronome.volume;
     let (dragged, reset) = (app.clone(), app.clone());
-    let measured = Rc::clone(measured);
     HorizontalSlider::new("metronome-volume", volume, 0.0, 1.0)
         .fill_width()
         .height(16.0)
@@ -152,14 +148,9 @@ fn volume_slider<H: PluginHost + Send + Sync + 'static>(
                 app.update_metronome(|m| m.volume = MetronomeConfig::DEFAULT_VOLUME, cx);
             });
         })
-        .on_mouse_down(move |ev, _w, cx| {
-            cx.stop_propagation();
+        .on_drag_start(move |drag, _w, cx| {
             dragged.update(cx, |app, _| {
-                app.drag_state = Some(DragState::MetronomeVolume {
-                    start_val: volume,
-                    start_x: ev.position.x,
-                    length: f32::from(measured.get().size.width).max(1.0),
-                });
+                app.drag_state = Some(DragState::MetronomeVolume(drag));
             });
         })
 }

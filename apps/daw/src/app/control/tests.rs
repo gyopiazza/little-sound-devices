@@ -782,13 +782,9 @@ fn calls_wait_until_the_user_lets_go(cx: &mut TestAppContext) {
     app.update(cx, |a, cx| {
         let (server, calls) = ControlServer::start_in(&dir).unwrap();
         a.serve_agents(server, calls, cx);
-        a.drag_state = Some(DragState::Volume {
-            track_id: TrackId(midi),
-            start_val: 1.0,
-            start_x: Default::default(),
+        a.drag_state = Some(DragState::Bpm {
+            start_bpm: 120.0,
             start_y: Default::default(),
-            vertical: true,
-            length: 100.0,
         });
     });
     let agent = std::thread::spawn({

@@ -32,17 +32,9 @@ pub fn volume_h_slider<H: PluginHost + Send + Sync + 'static>(
         .on_double_click(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
             this.reset_track_volume(track_id, cx);
         }))
-        .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-            cx.stop_propagation();
+        .on_drag_start(cx.processor(move |this, drag, _window, _cx| {
             this.begin_drag_undo("Change Volume", daw_core::FocusTarget::Track { track_id });
-            this.drag_state = Some(DragState::Volume {
-                track_id,
-                start_val: volume,
-                start_x: ev.position.x,
-                start_y: ev.position.y,
-                vertical: false,
-                length: width,
-            });
+            this.drag_state = Some(DragState::Volume { track_id, drag });
         }))
 }
 
@@ -53,27 +45,16 @@ pub fn volume_v_fader<H: PluginHost + Send + Sync + 'static>(
     volume: f32,
     cx: &mut Context<DawApp<H>>,
 ) -> VerticalFader {
-    let app_weak = cx.entity().downgrade();
     VerticalFader::new(id, volume, 0.0, MAX_VOLUME)
         .unity(1.0)
         .fill_height()
         .on_double_click(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
             this.reset_track_volume(track_id, cx);
         }))
-        .on_mouse_down_with_travel(move |ev: &MouseDownEvent, travel, _window, cx| {
-            cx.stop_propagation();
-            let _ = app_weak.update(cx, |this, _cx| {
-                this.begin_drag_undo("Change Volume", daw_core::FocusTarget::Track { track_id });
-                this.drag_state = Some(DragState::Volume {
-                    track_id,
-                    start_val: volume,
-                    start_x: ev.position.x,
-                    start_y: ev.position.y,
-                    vertical: true,
-                    length: travel,
-                });
-            });
-        })
+        .on_drag_start(cx.processor(move |this, drag, _window, _cx| {
+            this.begin_drag_undo("Change Volume", daw_core::FocusTarget::Track { track_id });
+            this.drag_state = Some(DragState::Volume { track_id, drag });
+        }))
 }
 
 /// Horizontal send level slider wired to `DawApp::drag_state` (double-click resets to 0%).
@@ -95,14 +76,12 @@ pub fn send_h_slider<H: PluginHost + Send + Sync + 'static>(
         .on_double_click(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
             this.reset_send(track_id, return_id, cx);
         }))
-        .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-            cx.stop_propagation();
+        .on_drag_start(cx.processor(move |this, drag, _window, _cx| {
             this.begin_drag_undo("Change Send", daw_core::FocusTarget::Track { track_id });
             this.drag_state = Some(DragState::Send {
                 track_id,
                 return_id,
-                start_val: amount,
-                start_x: ev.position.x,
+                drag,
             });
         }))
 }
@@ -122,14 +101,9 @@ pub fn pan_h_slider<H: PluginHost + Send + Sync + 'static>(
         .on_double_click(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
             this.reset_track_pan(track_id, cx);
         }))
-        .on_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-            cx.stop_propagation();
+        .on_drag_start(cx.processor(move |this, drag, _window, _cx| {
             this.begin_drag_undo("Change Pan", daw_core::FocusTarget::Track { track_id });
-            this.drag_state = Some(DragState::Pan {
-                track_id,
-                start_val: pan,
-                start_x: ev.position.x,
-            });
+            this.drag_state = Some(DragState::Pan { track_id, drag });
         }))
 }
 

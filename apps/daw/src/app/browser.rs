@@ -128,7 +128,6 @@ pub struct BrowserState {
     /// Clears `playhead` at the end of the sample.
     preview_end: Option<Task<()>>,
     pub preview_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub volume_bounds: Rc<Cell<Bounds<Pixels>>>,
     focus_search_pending: bool,
     _search_changed: Subscription,
 }
@@ -162,7 +161,6 @@ impl BrowserState {
             playhead: None,
             preview_end: None,
             preview_bounds: Rc::default(),
-            volume_bounds: Rc::default(),
             focus_search_pending: false,
             _search_changed: search_changed,
         }
