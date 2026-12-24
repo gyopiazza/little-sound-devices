@@ -1,0 +1,298 @@
+# DAW
+
+The desktop digital audio workstation context covering musical arrangement, real-time audio and MIDI processing, third-party plugin hosting, studio UI, and control by AI agents.
+
+## Language
+
+### Workspace & Views
+
+**Project**:
+The root saved `.daw` document containing tempo, time signature, **Loop Region**, **Tracks**, **Return Tracks**, and the **Master Track**.
+_Avoid_: Song, Set, Session, Arrangement (as a file)
+
+**Arrangement**:
+The horizontal time-based workspace showing **Tracks**, **Clips**, **Automation Lanes**, and the **Loop Region**.
+_Avoid_: Timeline (as the panel name)
+
+**Mixer**:
+The vertical channel-strip workspace controlling **Track** **Volume**, **Pan**, mute, solo, **Record Arm**, **Sends**, **Routing**, and **Device Chain**.
+_Avoid_: Console
+
+**Clip Detail**:
+The bottom editor workspace showing the **Piano Roll** for a selected **MIDI Clip** or the waveform editor for a selected **Audio Clip**.
+
+**Piano Roll**:
+The pitch-by-time editor inside **Clip Detail** for creating and editing **MIDI Notes** in a **MIDI Clip**.
+_Avoid_: MIDI Editor
+
+**Velocity Lane**:
+The strip below the **Piano Roll** for editing the velocity of each **MIDI Note**.
+
+**Probability Lane**:
+The strip below the **Piano Roll** for editing the **Probability** of each **MIDI Note**.
+_Avoid_: Chance Lane
+
+**Draw Mode**:
+The **Piano Roll** editing mode in which dragging creates **MIDI Notes** directly instead of box-selecting them.
+_Avoid_: Write, Write Mode
+
+**Browser**:
+The side panel for finding **Plugins**, **Samples**, and MIDI files and adding them to the **Project**.
+_Avoid_: Library (for the whole panel), File Browser
+
+**Place**:
+A folder the user added to the **Browser** to find the **Samples** and MIDI files in it.
+_Avoid_: Location, Favorite
+
+**Sample**:
+An audio file listed in the **Browser**, which becomes an **Audio Clip** once added to the **Project**.
+_Avoid_: Sound
+
+**Preview**:
+Listening to a **Sample** from the **Browser** alongside the **Project**, without adding it.
+_Avoid_: Audition
+
+**Command Palette**:
+The searchable list of commands and **Plugins**, ordered by what is currently selected.
+
+---
+
+### Tracks & Routing
+
+**Track**:
+A single signal lane in a **Project**, classified as an **Audio Track**, **MIDI Track**, **Return Track**, or **Master Track**.
+_Avoid_: Channel (for the whole track), Bus Track
+
+**Audio Track**:
+A user **Track** that holds **Audio Clips** and processes stereo audio from clips or an input source.
+
+**MIDI Track**:
+A user **Track** that holds **MIDI Clips** and sends **MIDI Notes** to an **Instrument** **Device** or MIDI output.
+
+**Return Track**:
+A shared auxiliary **Track** labeled by letter (`A`, `B`, …) that sums **Sends** from user **Tracks** for shared effects.
+_Avoid_: Return Bus, Aux, Bus
+
+**Master Track**:
+The singleton final summing **Track** of a **Project** that feeds the main **Audio Interface** output and cannot be deleted.
+_Avoid_: Main, Main Out, Master Bus
+
+**Send**:
+A post-fader gain tap from a user **Track** into a specific **Return Track**.
+_Avoid_: Aux Send
+
+**Routing**:
+A **Track**'s audio and MIDI input/output configuration, including source, destination, **Audio Channel**, **MIDI Channel**, **Tap Point**, and **Monitor Mode**.
+
+**Tap Point**:
+The stage in a source **Track**'s signal chain (`Pre FX`, `Post FX`, or `Post Mixer`) where another **Track** taps its audio.
+_Avoid_: Post-fader (when referring to `Post Mixer`)
+
+**Monitor Mode**:
+A **Track**'s input-monitoring setting (`In`, `Auto`, or `Off`) determining when live input is heard relative to **Clip** playback.
+
+**Record Arm**:
+A user **Track**'s state enabling live audio or MIDI capture onto that **Track** while **Transport** recording is active.
+
+**Volume**:
+A **Track**'s linear mixer gain level.
+_Avoid_: Gain, Fader (for the parameter itself)
+
+**Pan**:
+A **Track**'s stereo balance from left to right.
+_Avoid_: Panning
+
+**Peak Meter**:
+A **Track**'s stereo output level readout with smoothed decay.
+
+---
+
+### Clips & Musical Content
+
+**Clip**:
+A bounded **Audio Clip** or **MIDI Clip** placed on a user **Track** in the **Arrangement**, with a start **Beat**, total length, and **Clip Region**.
+_Avoid_: Region (for the clip itself)
+
+**Audio Clip**:
+A **Clip** referencing a stereo audio buffer whose playback is bounded by its **Clip Region** and optional **Clip Loop**, with its own **Clip Gain**, **Clip Pitch**, and **Warping**.
+
+**Clip Gain**:
+The level of a single **Audio Clip**, applied before its **Track**'s **Device Chain** and **Volume**.
+_Avoid_: Clip Volume
+
+**Clip Pitch**:
+The transposition of an **Audio Clip** in semitones.
+_Avoid_: Pitch (unqualified, for clips)
+
+**Clip Region**:
+The active slice of a **Clip**'s underlying audio or MIDI content played on each pass, keeping trimmed content outside it intact.
+_Avoid_: Sample Region, Audio Clip Region
+
+**MIDI Clip**:
+A **Clip** containing **MIDI Notes** positioned relative to the clip start, bounded by its **Clip Region** and optional **Clip Loop**.
+
+**MIDI Note**:
+A single musical event in a **MIDI Clip** defined by **Pitch**, velocity, start **Beat**, duration, and **Probability**.
+
+**Pitch**:
+A MIDI note number (`0`–`127`) representing musical pitch.
+_Avoid_: Note (when referring to the numeric pitch field)
+
+**Probability**:
+The chance that a **MIDI Note** sounds each time playback reaches it.
+_Avoid_: Chance
+
+**Clip Loop**:
+The repeating cycle of a **Clip** when its **Arrangement** length exceeds the length of its **Clip Region**.
+
+---
+
+### Warping
+
+**Warping**:
+Stretching an **Audio Clip** in time so that it keeps to the **Project** tempo.
+_Avoid_: Time-stretching (for the feature), Elastic Audio
+
+**Warp Marker**:
+A pin holding one moment of an **Audio Clip**'s source audio at a **Beat** within the clip.
+_Avoid_: Stretch Marker, Anchor
+
+**Warp Mode**:
+The method used for **Warping** an **Audio Clip**: Beats, Tones, Texture, Re-Pitch, Complex, or Complex Pro.
+_Avoid_: Stretch Algorithm
+
+**Segment BPM**:
+The tempo of an **Audio Clip**'s source audio from one **Warp Marker** to the next, or of the whole clip when none is selected.
+_Avoid_: Clip BPM, Original Tempo
+
+---
+
+### Devices, Plugins & Hardware I/O
+
+**Device**:
+A single processor slot in a **Track**'s **Device Chain**, backed by a hosted **Plugin** or native processor.
+_Avoid_: FX, Insert, Plugin (for the track slot itself)
+
+**Device Chain**:
+The ordered sequence of **Devices** on a **Track** through which its audio and MIDI signal flows.
+_Avoid_: Rack, FX Chain
+
+**Plugin**:
+An installable third-party audio component (VST3, CLAP, or AudioUnit) discovered in the catalog and instantiated into a **Device**.
+_Avoid_: Device (for uninstalled catalog entries), Audio Units (prefer AudioUnit)
+
+**Instrument**:
+A **Plugin** or native **Device** that generates audio from incoming MIDI.
+
+**Effect**:
+A **Plugin** or native **Device** that processes audio in-place.
+_Avoid_: FX
+
+**MIDI Effect**:
+A **Plugin** or native **Device** on a **MIDI Track** that turns incoming **MIDI Notes** into other notes, such as an arpeggiator.
+_Avoid_: Note Effect
+
+**Plugin Editor**:
+A hosted **Plugin**'s native graphical window opened from a **Device**.
+_Avoid_: Plugin GUI
+
+**Plugin History**:
+The undo steps of one **Device** for changes made in its **Plugin Editor**, kept apart from the **Project**'s own undo steps.
+
+**Audio Interface**:
+A hardware or virtual system audio input or output endpoint selected in Settings or **Routing**.
+_Avoid_: Audio Device, Playback Device, Capture Device
+
+**Audio Channel**:
+A mono channel or stereo channel pair on an **Audio Interface**.
+
+**MIDI Port**:
+A hardware or virtual system MIDI input or output endpoint enabled in Settings or **Routing**.
+_Avoid_: MIDI Device
+
+**MIDI Channel**:
+A 1-based MIDI protocol channel (`1`–`16`) or `All` filter in a **MIDI Track**'s **Routing**.
+
+---
+
+### Automation
+
+**Automation Lane**:
+A parameter timeline beneath a **Track** in the **Arrangement** bound to one **Automation Target**.
+_Avoid_: Envelope (for the lane itself)
+
+**Automation Point**:
+A single timed, normalized value and curve node on an **Automation Lane**.
+_Avoid_: Breakpoint
+
+**Automation Target**:
+The specific **Mixer** parameter (**Volume**, **Pan**, mute, or **Send**) or **Device** parameter controlled by an **Automation Lane**.
+
+---
+
+### Transport, Time & Grid
+
+**Transport**:
+The global playback, recording, tempo, time signature, and **Loop Region** state of a **Project**.
+
+**Playhead**:
+The live current playback position along the **Arrangement** timeline.
+_Avoid_: Cursor, Playback Position
+
+**Insert Marker**:
+The **Beat** position in the **Arrangement** where **Transport** playback starts when launched normally (set by clicking a **Track** or making a **Time Selection**; defaults to the start of the **Arrangement**).
+_Avoid_: Start Marker, Edit Cursor
+
+**Time Selection**:
+A range of **Beats** across one or more **Tracks** or **Automation Lanes** in the **Arrangement** that edits and playback can be limited to.
+_Avoid_: Range, Time Range
+
+**Follow**:
+Turning the page of the **Arrangement** and **Clip Detail** to keep the **Playhead** in view during playback. It pauses when the user edits the timeline or scrolls it sideways, until playback restarts, the user places the **Playhead**, or they press the Follow switch.
+_Avoid_: Auto-scroll, Follow Playhead
+
+**Metronome**:
+The click that marks each beat of the bar while **Transport** is playing.
+_Avoid_: Click Track
+
+**Count-In**:
+The bars of **Metronome** clicks heard before the **Playhead** starts moving.
+_Avoid_: Pre-roll
+
+**Time Ruler**:
+The top horizontal bar-and-time strip in the **Arrangement** and **Clip Detail** showing bar numbers and timestamps, where clicking or dragging moves the **Playhead** and **Insert Marker**.
+_Avoid_: Timeline Ruler, Beat-Time Ruler
+
+**Scrub Area**:
+The horizontal strip in the **Arrangement** and **Clip Detail** where clicking immediately starts or jumps playback to that **Beat**. In the **Arrangement**, it also shows the **Insert Marker** triangle.
+
+**Loop Region**:
+The start-and-length **Beat** range in the **Arrangement** that the **Playhead** wraps around when **Transport** looping is enabled.
+_Avoid_: Cycle, Loop Bounds
+
+**Beat**:
+The primary musical time unit for **Clip** placement, **MIDI Notes**, **Automation Points**, and the **Loop Region**.
+_Avoid_: Quarter Note
+
+**Frame**:
+A single time step across all channels of an audio stream (one left/right sample pair in stereo).
+_Avoid_: Sample (when counting time positions or buffer lengths)
+
+**Grid**:
+The musical **Beat** subdivision shown in the **Arrangement** and **Clip Detail** (Adaptive or Fixed).
+
+**Snap**:
+Aligning edits such as dragging, resizing, and nudging to active **Grid** lines.
+_Avoid_: Quantize
+
+---
+
+### Agent Control
+
+**Agent**:
+An AI program outside the DAW that reads and edits the open **Project**.
+_Avoid_: Assistant, Bot
+
+**Agent Control**:
+The setting that allows **Agents** to work on the open **Project**, off by default.
+_Avoid_: Remote Control
