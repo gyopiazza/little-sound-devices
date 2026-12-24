@@ -1,5 +1,5 @@
 //! Fixed 38px top transport bar (Play/Stop, Rewind, BPM, Time Sig, Metronome,
-//! MM:SS.mmm + Bar.Beat.16th readouts, horizontal zoom, audio device readout).
+//! Follow, MM:SS.mmm + Bar.Beat.16th readouts, horizontal zoom, audio device readout).
 
 use std::rc::Rc;
 
@@ -182,7 +182,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                 )
                 .child(render_metronome_button(app, cx)),
         )
-        // Center cluster: Dual time display (MM:SS.mmm & Bar.Beat.16th)
+        // Center cluster: Follow switch + dual time display (MM:SS.mmm & Bar.Beat.16th)
         .child(
             div()
                 .flex()
@@ -195,6 +195,7 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                 .bg(rgb(0x141619))
                 .border_1()
                 .border_color(rgb(p.border))
+                .child(render_follow_button(app, cx))
                 .child(
                     div()
                         .relative()
@@ -343,4 +344,27 @@ pub fn render_transport_bar<H: PluginHost + Send + Sync + 'static>(
                         .child(app.output_device_name.clone()),
                 ),
         )
+}
+
+/// Follow switch, next to the position like in Live. Only its arrow is coloured while an
+/// edit or a scroll holds it back.
+fn render_follow_button<H: PluginHost + Send + Sync + 'static>(
+    app: &DawApp<H>,
+    cx: &mut Context<DawApp<H>>,
+) -> impl IntoElement {
+    let p = PALETTE;
+    let (bg, fg) = if app.follow_is_paused() {
+        (p.bg_surface, p.accent)
+    } else {
+        (p.accent, p.bg_dark)
+    };
+    TogglePill::new("btn-follow", "→┄", app.settings.follow_playback)
+        .active_bg(bg)
+        .active_fg(fg)
+        .inactive_bg(p.bg_surface)
+        .width(30.0)
+        .height(18.0)
+        .on_click(cx.listener(|this, _, _w, cx| {
+            this.toggle_follow(cx);
+        }))
 }

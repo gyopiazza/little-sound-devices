@@ -25,7 +25,7 @@ use crate::actions::{
     ContinuePlay, CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
     NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
     PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, SaveProject,
-    SaveProjectAs, SplitClip, StopAndRewind, ToggleCollapseAllTracks, ToggleLoop, TogglePlay,
+    SaveProjectAs, SplitClip, StopAndRewind, ToggleCollapseAllTracks, ToggleFollow, ToggleLoop, TogglePlay,
     ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
 };
 use crate::app::{ActivePanel, DawApp, MidiLaneKind, SettingsTab, TransportEditField};
@@ -825,6 +825,14 @@ pub fn build_palette_model<H: PluginHost + Send + Sync + 'static>(app: &DawApp<H
                 })
                 .keywords(["transport", "loop", "cycle"])
                 .action(Box::new(ToggleLoop)),
+            PaletteCommand::ActionDispatched,
+        );
+        tr.push(
+            CommandItem::new()
+                .label("Follow Playback")
+                .keywords(["transport", "follow", "scroll", "playhead"])
+                .checked(app.settings.follow_playback)
+                .action(Box::new(ToggleFollow)),
             PaletteCommand::ActionDispatched,
         );
         tr.push(

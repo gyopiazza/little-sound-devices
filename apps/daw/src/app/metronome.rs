@@ -12,6 +12,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .settings
             .metronome
             .count_in_bars(self.recording.is_some());
+        self.resume_follow();
         self.transport.is_playing = true;
         self.transport.counting_in = bars > 0;
         if let Some(ref mut eng) = self.engine {

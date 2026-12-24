@@ -372,7 +372,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .undo_label()
                     .ok_or("There is nothing to undo.")?;
                 let label = label.to_string();
-                self.undo(cx);
+                self.keep_follow(|app| app.undo(cx));
                 Ok(json!({ "undone": label }))
             }
             HistoryAction::Redo => {
@@ -381,7 +381,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     .redo_label()
                     .ok_or("There is nothing to redo.")?;
                 let label = label.to_string();
-                self.redo(cx);
+                self.keep_follow(|app| app.redo(cx));
                 Ok(json!({ "redone": label }))
             }
         }

@@ -337,7 +337,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         self.update_ui_targets(&before, edited_notes);
 
         let added_states = self.capture_device_states(&added);
-        self.record_undo(
+        self.record_background_undo(
             label.clone(),
             before,
             focus.clone(),

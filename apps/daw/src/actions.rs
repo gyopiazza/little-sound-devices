@@ -31,6 +31,7 @@ actions!(
         StopTransport,
         ToggleRecord,
         ToggleLoop,
+        ToggleFollow,
         StopAndRewind,
         ToggleSnapToGrid,
         NarrowGrid,
@@ -70,6 +71,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("home", StopAndRewind, Some("!Input")),
         KeyBinding::new("f9", ToggleRecord, Some("!Input")),
         KeyBinding::new("cmd-l", ToggleLoop, Some("!Input")),
+        KeyBinding::new("alt-shift-f", ToggleFollow, Some("!Input")),
         KeyBinding::new("h", OptimizeTrackHeights, Some("!Input")),
         KeyBinding::new("alt-u", ToggleCollapseAllTracks, Some("!Input")),
     ];
@@ -103,6 +105,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("home", StopAndRewind, Some("!Input")),
         KeyBinding::new("f9", ToggleRecord, Some("!Input")),
         KeyBinding::new("ctrl-l", ToggleLoop, Some("!Input")),
+        KeyBinding::new("ctrl-shift-f", ToggleFollow, Some("!Input")),
         KeyBinding::new("h", OptimizeTrackHeights, Some("!Input")),
         KeyBinding::new("alt-u", ToggleCollapseAllTracks, Some("!Input")),
     ];
@@ -174,6 +177,8 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
             name: "Options".into(),
             disabled: false,
             items: vec![
+                MenuItem::action("Follow Playback", ToggleFollow),
+                MenuItem::separator(),
                 MenuItem::action("Snap to Grid", ToggleSnapToGrid),
                 MenuItem::separator(),
                 MenuItem::action("Narrow Grid", NarrowGrid),

@@ -112,6 +112,21 @@ fn a_call_is_one_undo_step_and_keeps_the_users_selection(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn agent_edits_and_history_steps_keep_following_the_playhead(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let track = track_id(&app, 0, cx);
+    app.update(cx, |a, cx| a.play_from_insert_marker(cx));
+    add_clip(&app, track, 0.0, 4.0, cx);
+    for (action, clips) in [("undo", 0), ("redo", 1)] {
+        ok(&app, "history", json!({ "action": action }), cx);
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.project.tracks[0].clips.len(), clips);
+            assert!(a.transport.is_playing && !a.follow_is_paused(), "{action}");
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn a_failing_edit_changes_nothing(cx: &mut TestAppContext) {
     let app = open(cx);
     let midi = track_id(&app, 0, cx);

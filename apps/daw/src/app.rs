@@ -46,6 +46,7 @@ mod automation;
 mod browser;
 mod control;
 mod device_loads;
+mod follow;
 mod metronome;
 mod plugins;
 mod profile;
@@ -1080,6 +1081,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     pub last_stop_sample: Option<u64>,
     /// Active sample-accurate stop target when `PlaySelection` (`Option/Ctrl+Space`) is running.
     play_selection_stop_sample: Option<u64>,
+    follow_pause: follow::FollowPause,
     /// True when the Arrangement loop brace is focused/selected for keyboard editing.
     pub loop_region_selected: bool,
     pub clipboard: Option<DawClipboard>,
@@ -1416,6 +1418,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             insert_marker_beat: 0.0,
             last_stop_sample: None,
             play_selection_stop_sample: None,
+            follow_pause: Default::default(),
             loop_region_selected: false,
             clipboard: None,
             selected_note_indices: BTreeSet::new(),
@@ -1512,6 +1515,30 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         dev_before: HashMap<DeviceId, Vec<u8>>,
         dev_after: HashMap<DeviceId, Vec<u8>>,
     ) {
+        if follow::edits_timeline(&before, &self.project, &focus_before, &focus_after) {
+            self.pause_follow();
+        }
+        self.record_background_undo(
+            label,
+            before,
+            focus_before,
+            focus_after,
+            dev_before,
+            dev_after,
+        );
+    }
+
+    /// [`Self::record_undo`] for changes the user does not make by hand (recorded takes, agent
+    /// edits), which leave the views following the playhead.
+    fn record_background_undo(
+        &mut self,
+        label: impl Into<String>,
+        before: Project,
+        focus_before: FocusTarget,
+        focus_after: FocusTarget,
+        dev_before: HashMap<DeviceId, Vec<u8>>,
+        dev_after: HashMap<DeviceId, Vec<u8>>,
+    ) {
         self.history.push(
             label,
             before,
@@ -1544,6 +1571,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         restore: HistoryRestore,
         cx: &mut Context<Self>,
     ) -> DeviceStates {
+        let focus = &restore.focus;
+        if follow::edits_timeline(&self.project, &restore.project, focus, focus) {
+            self.pause_follow();
+        }
         let removed = self.apply_restored_project(restore.project, &restore.device_states, cx);
         self.apply_param_changes(&restore.param_changes, cx);
         self.reveal_focus_target(&restore.focus);
@@ -2862,7 +2893,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     clip_id: cid,
                     start_beat,
                 };
-                self.record_undo(
+                self.record_background_undo(
                     "Record",
                     session.before_project,
                     FocusTarget::Track { track_id: tid },
@@ -2871,7 +2902,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                     HashMap::new(),
                 );
             } else {
-                self.record_undo(
+                self.record_background_undo(
                     "Record",
                     session.before_project,
                     FocusTarget::Global,
@@ -3398,11 +3429,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             TransportEditField::TimePosition => {
                 if let Some(secs) = parse_mm_ss_mmm(trimmed) {
+                    self.resume_follow();
                     self.seek_to_seconds(secs, cx);
                 }
             }
             TransportEditField::BarsPosition => {
                 if let Some(beats) = parse_bars_beats(trimmed, self.project.beats_per_bar) {
+                    self.resume_follow();
                     self.seek_to_beat(beats, cx);
                 }
             }
@@ -3439,6 +3472,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     ) {
         self.active_panel = panel;
         self.update_snap_bypass(modifiers);
+        self.resume_follow();
         self.drag_state = Some(DragState::ScrubPlayhead {
             panel,
             clip_start_beat,
@@ -3957,6 +3991,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let new_sx = (old_sx + vx * dt).max(0.0);
                 if (new_sx - old_sx).abs() > 1e-3 {
                     self.arrangement_view.scroll_x = new_sx;
+                    self.pause_follow();
                     self.apply_move_clip(
                         track_id,
                         clip_id,
@@ -4000,6 +4035,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 let sy_changed = (new_sy - old_sy).abs() > 1e-3;
                 if sx_changed || sy_changed {
                     self.arrangement_view.scroll_x = new_sx;
+                    if sx_changed {
+                        self.pause_follow();
+                    }
                     if sy_changed {
                         self.arrangement_scroll_y_managed = new_sy;
                     }
@@ -4016,107 +4054,6 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             _ => {}
         }
-    }
-
-    /// Auto-scroll the Clip Detail panel horizontally to follow the playhead
-    /// during playback whenever the selected clip is wider than the viewport.
-    fn follow_clip_detail_playhead(&mut self) -> bool {
-        if !self.transport.is_playing {
-            return false;
-        }
-        if matches!(
-            self.drag_state,
-            Some(DragState::PanViewport {
-                panel: ActivePanel::ClipDetail,
-                ..
-            })
-        ) {
-            return false;
-        }
-        let Some((tid, cid)) = self.project.selected_clip else {
-            return false;
-        };
-        let Some(clip) = self.project.clip(tid, cid) else {
-            return false;
-        };
-        let current_beat = self.current_playhead_beat();
-        if current_beat >= clip.start_beat && current_beat <= clip.start_beat + clip.length_beats {
-            let rel_beat = current_beat - clip.start_beat;
-            let px_per_beat = self.detail_view.px_per_beat;
-            let loop_beats = clip.loop_length_beats.max(1e-4);
-            let in_loop = if clip.length_beats > loop_beats + 1e-4 {
-                rel_beat % loop_beats
-            } else {
-                rel_beat
-            };
-            let (content_x, total_content_w) = match &clip.kind {
-                ClipKind::Audio(audio) => {
-                    let bpm = self.project.bpm.max(1.0);
-                    let region_start = audio.region_start_beat(bpm);
-                    let buf_dur_beats = audio
-                        .timeline_end_beat(bpm)
-                        .max(region_start + loop_beats);
-                    let buf_beat = (region_start + in_loop).clamp(0.0, buf_dur_beats);
-                    (
-                        (buf_beat as f32) * px_per_beat,
-                        (buf_dur_beats as f32) * px_per_beat,
-                    )
-                }
-                ClipKind::Midi(midi) => {
-                    let region_start = midi.offset_beats.max(0.0);
-                    let content_beat = region_start + in_loop;
-                    let total_beats = (region_start + loop_beats).max(clip.length_beats);
-                    (
-                        (content_beat as f32) * px_per_beat,
-                        (total_beats as f32) * px_per_beat,
-                    )
-                }
-            };
-            self.detail_view.follow_x(content_x, total_content_w)
-        } else {
-            false
-        }
-    }
-
-    fn detail_needs_follow_playhead(&self) -> bool {
-        if !self.transport.is_playing {
-            return false;
-        }
-        if matches!(
-            self.drag_state,
-            Some(DragState::PanViewport {
-                panel: ActivePanel::ClipDetail,
-                ..
-            })
-        ) {
-            return false;
-        }
-        let Some((tid, cid)) = self.project.selected_clip else {
-            return false;
-        };
-        let Some(clip) = self.project.clip(tid, cid) else {
-            return false;
-        };
-        let view_w = self.detail_view.width();
-        if view_w <= 1.0 {
-            return false;
-        }
-        let ppb = self.detail_view.px_per_beat;
-        let total_w = match &clip.kind {
-            ClipKind::Audio(audio) => {
-                let bpm = self.project.bpm.max(1.0);
-                let total_beats = audio
-                    .timeline_end_beat(bpm)
-                    .max(audio.region_start_beat(bpm) + clip.loop_length_beats);
-                (total_beats as f32) * ppb
-            }
-            ClipKind::Midi(midi) => {
-                let total_beats =
-                    (midi.offset_beats.max(0.0) + clip.loop_length_beats).max(clip.length_beats);
-                (total_beats as f32) * ppb
-            }
-        };
-        total_w > view_w + 1.0
     }
 
     pub fn set_bpm(&mut self, bpm: f64, cx: &mut Context<Self>) {
@@ -4387,6 +4324,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
             ScrollResult::Scrolled => {
                 cx.stop_propagation();
+                self.pause_follow();
                 match panel {
                     ActivePanel::Arrangement => self.notify_arrangement(cx),
                     ActivePanel::ClipDetail => self.notify_clip_detail(cx),
@@ -8237,7 +8175,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     #[inline]
     fn needs_ui_tick(&self) -> bool {
         self.recording.is_some()
-            || self.detail_needs_follow_playhead()
+            || self.follow_needs_tick()
             || (self.transport.is_playing
                 && self
                     .engine
@@ -8370,26 +8308,18 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.handle_engine_auto_stop(stop_sample, cx);
             return;
         }
-        let mut notify_arr = false;
-        let mut notify_det = false;
         if self.recording.is_some() {
             self.drain_recording_buffers();
-            notify_arr = true;
-            notify_det = self.project.selected_clip.is_some();
+            self.notify_arrangement(cx);
+            if self.project.selected_clip.is_some() {
+                self.notify_clip_detail(cx);
+            }
         }
         self.playhead_samples = self.playhead_clock.sync(&self.transport, Instant::now());
         if let Some(stop_sample) = self.play_selection_stop_sample {
             self.playhead_samples = self.playhead_samples.min(stop_sample as f64);
         }
-        if self.follow_clip_detail_playhead() {
-            notify_det = true;
-        }
-        if notify_arr {
-            self.notify_arrangement(cx);
-        }
-        if notify_det {
-            self.notify_clip_detail(cx);
-        }
+        self.follow_playhead(cx);
     }
 
     pub fn panel_sync_canvas(
@@ -8848,9 +8778,9 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             DragState::PanViewport { panel, pan } => {
                 let dx: f32 = (ev.position.x - pan.start_x).into();
                 let dy: f32 = (ev.position.y - pan.start_y).into();
-                {
-                    let vp = self.viewport_mut(panel);
-                    vp.scroll_x = (pan.orig_scroll_x - dx).max(0.0);
+                let scroll_x = (pan.orig_scroll_x - dx).max(0.0);
+                if std::mem::replace(&mut self.viewport_mut(panel).scroll_x, scroll_x) != scroll_x {
+                    self.pause_follow();
                 }
                 if pan.vertical {
                     let target_y = pan.orig_scroll_y - dy;
@@ -10216,7 +10146,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for DawApp<H> {
                     if let Some(stop_sample) = self.play_selection_stop_sample {
                         self.playhead_samples = self.playhead_samples.min(stop_sample as f64);
                     }
-                    self.follow_clip_detail_playhead();
+                    self.follow_playhead(cx);
                     self.schedule_next_playback_frame(window, cx);
                 }
             }

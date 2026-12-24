@@ -98,6 +98,13 @@ pub struct DawSettings {
     pub metronome: MetronomeConfig,
     #[serde(default)]
     pub browser: BrowserConfig,
+    /// Scroll the Arrangement and Clip Detail along with the playhead.
+    #[serde(default = "default_follow_playback")]
+    pub follow_playback: bool,
+}
+
+fn default_follow_playback() -> bool {
+    true
 }
 
 impl Default for DawSettings {
@@ -110,6 +117,7 @@ impl Default for DawSettings {
             control: ControlConfig::default(),
             metronome: MetronomeConfig::default(),
             browser: BrowserConfig::default(),
+            follow_playback: default_follow_playback(),
         }
     }
 }
@@ -323,6 +331,7 @@ mod tests {
         assert!(!parsed.control.enabled, "agent control must be opt-in");
         assert_eq!(parsed.metronome, MetronomeConfig::default());
         assert_eq!(parsed.browser, BrowserConfig::default());
+        assert!(parsed.follow_playback);
 
         // Legacy field names (`load_last_arrangement`, `last_arrangement_path`, `device_name`)
         // remain readable via serde aliases.
