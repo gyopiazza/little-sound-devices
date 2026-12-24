@@ -8,6 +8,11 @@ Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A cha
 ## Code Layout
 `app.rs` holds the state of `DawApp`, its constructor and the root view. Its methods live by topic in `app/*.rs` (`transport`, `clips`, `notes`, `recording`, `gestures`, …): add a method to the topic it belongs to, not to `app.rs`.
 
+- **Commands**: `actions.rs` declares each command once, with its shortcuts (`secondary` is Cmd or Ctrl) and what it does. Menu bar and command palette refer to it.
+- **Dragging**: `app/gestures.rs` passes the mouse on to one method per gesture in `app/gestures/*.rs`.
+- **Engine**: `graph.rs` mixes a block; its tracks, devices, buses, clips and commands are in `graph/*.rs`.
+- **Overlay**: what it draws is in `overlay/macos/*.rs`, a type each for playheads, readouts and meters. Change layers only through `Layer` and `Commit`, so that an update that changes nothing costs nothing.
+
 ## Launching & Profiling (Mandatory)
 - Always pass `DAW_NO_ACTIVATE=1 DAW_SILENT_OUTPUT=1` when launching or profiling `daw` (`scripts/profile-daw.py` sets both). Never steal OS focus or mute/bypass tracks to silence audio (invalidates CPU measurements).
 - Verify rendering/caching/audio changes on `--release` via `scripts/profile-daw.py` at both default (`1360x840`) and 4K (`--window-size 3360x1890`) windows: `present_hz = 0`, `overlay_hz ≈ 8`, flat `full_renders`.
@@ -31,9 +36,9 @@ Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A cha
 - **Plugin windows** take their size from the plugin's view. After changing them, run `DAW_TEST_PLUGINS=all cargo test -p daw-host --test editor_windows`.
 
 ## UI Components (`crates/daw-ui`)
-- **Reuse before building**: check `crates/daw-ui` (`TogglePill`, `HorizontalSlider`, `EditableReadout`, `SettingRow`, `ModalBackdrop`, …), `apps/daw/src/ui/widgets.rs`, then `gpui-kit` before writing a new control, so the same control looks and behaves the same everywhere.
+- **Reuse before building**: check `crates/daw-ui` (`TogglePill`, `HorizontalSlider`, `EditableReadout`, `SettingRow`, `ChoiceMenu`, `TimeRuler`, `OverlayScrollbar`, `RegionHandles`, `ModalBackdrop` with `dialog_card`, …), `apps/daw/src/ui/widgets.rs`, then `gpui-kit` before writing a new control, so the same control looks and behaves the same everywhere.
 - **Extend, don't fork**: if a component almost fits, add a builder option to it instead of a local copy. Move a control to `crates/daw-ui` once a second view needs it, keeping it free of app state.
-- **Shared styling**: take colours from `StudioPalette` and value text from `format_db` / `format_pan`, not one-off hex values or formatters.
+- **Shared styling**: take colours from `StudioPalette` (`tint` for translucent ones), named by what they are for, and value text from `format_db` / `format_pan`, not one-off hex values or formatters.
 
 ## Agent Control (`crates/daw-control`, `apps/daw/src/app/control`)
 AI agents control the open project over MCP (`daw --mcp`). Read [docs/mcp.md](docs/mcp.md) before changing tools, agent edits, or plugin undo, and update it when behaviour changes.
