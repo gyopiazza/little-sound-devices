@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
+use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue, ProcessContext};
 use daw_core::plugin::{
     EditorWindowId, PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamInfo,
     PluginScanConfig,
@@ -13,8 +13,8 @@ use truce_rack::core::buffer::{AudioBuffer, BusRange};
 use truce_rack::core::bus::{BusLayout, ChannelConfig};
 use truce_rack::core::editor::WindowHandle;
 use truce_rack::core::events::{Event, EventBody, EventList, MidiData};
-use truce_rack::core::info::{ParameterFlags, PluginCategory, PluginInfo};
-use truce_rack::core::plugin::{Plugin, ProcessContext, ProcessStatus};
+use truce_rack::core::info::{ParameterFlags, ParameterInfo, PluginCategory, PluginInfo};
+use truce_rack::core::plugin::{Plugin, ProcessContext as AuProcessContext, ProcessStatus};
 use truce_rack::core::scanner::PluginScanner as _;
 use truce_rack::core::transport::TransportInfo;
 
@@ -22,6 +22,7 @@ use crate::audio_unit::{self, AudioUnitRef};
 use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
 use crate::editor::NativeEditorWindow;
 use crate::format::{FormatBackend, ScanTarget, ScannedPlugin};
+use crate::plugin_io::{MAX_BLOCK_EVENTS, ParamRange, ParamTable};
 
 /// Stands for all Audio Units that macOS knows of. It keeps that list itself; reading it does not
 /// load any plugin.
@@ -311,61 +312,31 @@ struct AuAudioProcessor {
     in_buf: Vec<f32>,
     /// Flat planar output scratch buffer: `total_out_channels * max_block_size`.
     out_buf: Vec<f32>,
-    /// Pre-allocated input event list (32 inline events, no heap alloc).
+    /// With space for `MAX_BLOCK_EVENTS`.
     in_events: EventList,
     /// Pre-allocated output event sink passed in `ProcessContext`.
     out_events: EventList,
-    /// Parameter id -> (index, native range), sorted by id for RT binary search.
-    param_ranges: Vec<AuParamRange>,
+    params: ParamTable,
     /// Automation values queued by `set_parameter`, applied at the next block start.
     param_queue: ParamChangeQueue,
     /// MIDI of blocks skipped during contention, delivered first in the next one.
     missed_midi: MidiBuffer,
 }
 
-/// Native value range of a `truce-rack` parameter.
-#[derive(Debug, Clone, Copy)]
-struct AuParamRange {
-    id: u32,
-    index: usize,
-    min: f64,
-    max: f64,
-    stepped: bool,
+fn param_table(plugin: &dyn Plugin<f32>) -> ParamTable {
+    (0..plugin.parameter_count())
+        .filter_map(|index| Some(param_range(index, &plugin.parameter_info(index).ok()?)))
+        .collect()
 }
 
-impl AuParamRange {
-    #[inline]
-    fn to_plain(self, normalized: f64) -> f64 {
-        let v = self.min + normalized.clamp(0.0, 1.0) * (self.max - self.min);
-        if self.stepped { v.round() } else { v }
+fn param_range(index: usize, info: &ParameterInfo) -> ParamRange {
+    ParamRange {
+        id: info.id,
+        index,
+        min: info.min,
+        max: info.max,
+        stepped: info.step_count > 1,
     }
-
-    #[inline]
-    fn to_normalized(self, plain: f64) -> f64 {
-        let span = self.max - self.min;
-        if span.abs() < f64::EPSILON {
-            0.0
-        } else {
-            ((plain - self.min) / span).clamp(0.0, 1.0)
-        }
-    }
-}
-
-fn au_param_ranges(plugin: &dyn Plugin<f32>) -> Vec<AuParamRange> {
-    let mut out: Vec<AuParamRange> = (0..plugin.parameter_count())
-        .filter_map(|index| {
-            let info = plugin.parameter_info(index).ok()?;
-            Some(AuParamRange {
-                id: info.id,
-                index,
-                min: info.min,
-                max: info.max,
-                stepped: info.step_count > 1,
-            })
-        })
-        .collect();
-    out.sort_by_key(|r| r.id);
-    out
 }
 
 /// User-facing automatable parameters of a `truce-rack` plugin (main thread).
@@ -379,15 +350,8 @@ fn au_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
             {
                 return None;
             }
-            let range = AuParamRange {
-                id: info.id,
-                index,
-                min: info.min,
-                max: info.max,
-                stepped: info.step_count > 1,
-            };
+            let range = param_range(index, &info);
             let value = plugin.parameter_value(index).unwrap_or(info.default);
-            let span = (info.max - info.min).abs();
             Some(PluginParamInfo {
                 id: info.id,
                 name: info.name,
@@ -395,10 +359,7 @@ fn au_parameters(plugin: &dyn Plugin<f32>) -> Vec<PluginParamInfo> {
                 unit: info.unit,
                 // truce-rack counts distinct values; automation counts gaps between them.
                 step_count: info.step_count.saturating_sub(1),
-                bipolar: info.step_count <= 1
-                    && info.min < 0.0
-                    && info.max > 0.0
-                    && (info.min + info.max).abs() <= span * 0.01,
+                bipolar: range.is_bipolar(),
                 default_normalized: range.to_normalized(info.default),
                 value_normalized: range.to_normalized(value),
             })
@@ -411,12 +372,9 @@ fn au_set_parameters(
     plugin: &mut dyn Plugin<f32>,
     values: &[(u32, f64)],
 ) -> Result<(), String> {
-    let ranges = au_param_ranges(plugin);
+    let params = param_table(plugin);
     for &(id, value) in values {
-        let range = ranges
-            .binary_search_by_key(&id, |r| r.id)
-            .map(|pos| ranges[pos])
-            .map_err(|_| format!("unknown parameter {id}"))?;
+        let range = params.get(id).ok_or_else(|| format!("unknown parameter {id}"))?;
         plugin
             .set_parameter(range.index, range.to_plain(value))
             .map_err(|e| e.to_string())?;
@@ -429,7 +387,7 @@ fn au_parameter_text(
     id: u32,
     normalized: f64,
 ) -> Option<String> {
-    let range = au_param_ranges(plugin).into_iter().find(|r| r.id == id)?;
+    let range = param_table(plugin).get(id)?;
     let plain = range.to_plain(normalized);
     // Most AudioUnits leave formatting to the host.
     plugin
@@ -448,7 +406,7 @@ impl AuAudioProcessor {
         sample_rate: f64,
         max_block_size: usize,
     ) -> Self {
-        let param_ranges = au_param_ranges(plugin.lock().as_ref());
+        let params = param_table(plugin.lock().as_ref());
         let (in_bus_ranges, total_in_channels) = build_bus_ranges(&layout.inputs);
         let (out_bus_ranges, total_out_channels) = build_bus_ranges(&layout.outputs);
         let max_block = max_block_size.max(1);
@@ -464,13 +422,28 @@ impl AuAudioProcessor {
             total_out_channels,
             in_buf: vec![0.0; total_in_channels * max_block],
             out_buf: vec![0.0; total_out_channels * max_block],
-            in_events: EventList::new(),
-            out_events: EventList::new(),
-            param_ranges,
+            in_events: reserved_events(),
+            out_events: reserved_events(),
+            params,
             param_queue: ParamChangeQueue::new(),
             missed_midi: MidiBuffer::with_capacity(MISSED_MIDI),
         }
     }
+}
+
+/// An empty list that takes `MAX_BLOCK_EVENTS` without allocating.
+fn reserved_events() -> EventList {
+    let any = Event {
+        sample_offset: 0,
+        body: EventBody::Midi(MidiData::NoteOff {
+            channel: 0,
+            note: 0,
+            velocity: 0,
+        }),
+    };
+    let mut events = EventList::from_slice(&[any; MAX_BLOCK_EVENTS]);
+    events.clear();
+    events
 }
 
 fn build_bus_ranges(buses: &[truce_rack::core::bus::Bus]) -> (Vec<BusRange>, usize) {
@@ -515,9 +488,7 @@ impl AudioProcessor for AuAudioProcessor {
         right: &mut [f32],
         midi: &[MidiEvent],
         midi_out: &mut MidiBuffer,
-        bpm: f64,
-        is_playing: bool,
-        sample_position: u64,
+        context: &ProcessContext,
     ) {
         let frames = left.len().min(right.len()).min(self.max_block_size);
         if frames == 0 {
@@ -538,8 +509,7 @@ impl AudioProcessor for AuAudioProcessor {
 
         // Host automation at the block start (AU parameters are thread-safe to set here).
         for &(id, value) in self.param_queue.as_slice() {
-            if let Ok(pos) = self.param_ranges.binary_search_by_key(&id, |r| r.id) {
-                let range = self.param_ranges[pos];
+            if let Some(range) = self.params.get(id) {
                 let _ = plugin.set_parameter(range.index, range.to_plain(value));
             }
         }
@@ -613,8 +583,7 @@ impl AudioProcessor for AuAudioProcessor {
                     value: value & 0x7F,
                 },
             };
-            // Cap at inline SmallVec capacity (32) so the RT audio thread never spills to the heap.
-            if self.in_events.len() >= 32 {
+            if self.in_events.len() >= MAX_BLOCK_EVENTS {
                 break;
             }
             self.in_events.push(Event {
@@ -625,22 +594,15 @@ impl AudioProcessor for AuAudioProcessor {
 
         self.missed_midi.clear();
 
-        let song_position_beats = if self.sample_rate > 0.0 && bpm > 0.0 {
-            Some((sample_position as f64 / self.sample_rate) * (bpm / 60.0))
-        } else {
-            None
-        };
-        let bar_start_beats = song_position_beats.map(|beats| (beats / 4.0).floor() * 4.0);
-
         let transport = TransportInfo {
-            tempo_bpm: Some(bpm),
-            time_signature: Some((4, 4)),
-            song_position_beats,
-            song_position_samples: Some(sample_position as i64),
-            bar_start_beats,
-            playing: is_playing,
+            tempo_bpm: Some(context.bpm),
+            time_signature: Some((context.beats_per_bar, 4)),
+            song_position_beats: Some(context.position_beats()),
+            song_position_samples: Some(context.sample_position as i64),
+            bar_start_beats: Some(context.bar().1),
+            playing: context.is_playing,
             recording: false,
-            loop_active: false,
+            loop_active: context.loop_beats.is_some(),
         };
 
         let mut buffer = AudioBuffer::new(
@@ -651,14 +613,14 @@ impl AudioProcessor for AuAudioProcessor {
             &self.out_bus_ranges,
         );
 
-        let mut context = ProcessContext {
+        let mut plugin_context = AuProcessContext {
             sample_rate: self.sample_rate,
             max_block_size: self.max_block_size,
             transport: Some(transport),
             output_events: &mut self.out_events,
         };
 
-        let result = plugin.process(&mut buffer, &self.in_events, &mut context);
+        let result = plugin.process(&mut buffer, &self.in_events, &mut plugin_context);
         drop(plugin);
 
         match result {

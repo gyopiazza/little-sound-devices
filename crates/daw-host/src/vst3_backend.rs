@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
+use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue, ProcessContext};
 use daw_core::plugin::{
     EditorWindowId, PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamInfo, looks_bipolar,
 };
@@ -18,6 +18,7 @@ use vst3_host::{Vst3Host, discovery};
 use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
 use crate::editor::{NativeEditorWindow, ResizeHandler};
 use crate::format::{FormatBackend, ScannedPlugin};
+use crate::plugin_io::{read_output, write_input};
 
 /// Starts the `unique_id` of a plugin whose class is only known once it is loaded.
 const UNKNOWN_CLASS: &str = "path:";
@@ -146,6 +147,7 @@ impl FormatBackend for Vst3 {
             max_block_size: max_block_size.max(64),
             last_bpm: f64::NAN,
             last_playing: None,
+            last_beats_per_bar: 0,
             param_queue: ParamChangeQueue::new(),
             missed_midi: MidiBuffer::with_capacity(MISSED_MIDI),
         };
@@ -363,6 +365,8 @@ struct Vst3AudioProcessor {
     max_block_size: usize,
     last_bpm: f64,
     last_playing: Option<bool>,
+    /// 0 before the first block.
+    last_beats_per_bar: u32,
     /// Automation values queued by `set_parameter`, applied at the next block start.
     param_queue: ParamChangeQueue,
     /// MIDI of blocks skipped while the main thread used the plugin, delivered first in the next.
@@ -412,9 +416,7 @@ impl AudioProcessor for Vst3AudioProcessor {
         right: &mut [f32],
         midi: &[MidiEvent],
         midi_out: &mut MidiBuffer,
-        bpm: f64,
-        is_playing: bool,
-        sample_position: u64,
+        context: &ProcessContext,
     ) {
         let frames = left.len().min(right.len()).min(self.max_block_size);
         if frames == 0 {
@@ -438,45 +440,30 @@ impl AudioProcessor for Vst3AudioProcessor {
                 ch[..frames].fill(0.0);
             }
         }
-        for (bus_idx, in_bus) in self.bus_buffers.inputs.iter_mut().enumerate() {
-            if bus_idx == 0 {
-                if in_bus.channels.len() >= 2 {
-                    in_bus.channels[0][..frames].copy_from_slice(&left[..frames]);
-                    in_bus.channels[1][..frames].copy_from_slice(&right[..frames]);
-                    for ch in &mut in_bus.channels[2..] {
-                        ch[..frames].fill(0.0);
-                    }
-                } else if in_bus.channels.len() == 1 {
-                    let mono = &mut in_bus.channels[0][..frames];
-                    for i in 0..frames {
-                        mono[i] = 0.5 * (left[i] + right[i]);
-                    }
-                }
-            } else {
-                for ch in &mut in_bus.channels {
-                    ch[..frames].fill(0.0);
-                }
+        if let Some((main, others)) = self.bus_buffers.inputs.split_first_mut() {
+            write_input(&mut main.channels, &left[..frames], &right[..frames]);
+            for ch in others.iter_mut().flat_map(|bus| &mut bus.channels) {
+                ch[..frames].fill(0.0);
             }
         }
 
         // Transport (only notify plugin host wrapper when values change)
-        let clamped_bpm = bpm.max(1.0);
+        let clamped_bpm = context.bpm.max(1.0);
         if (self.last_bpm - clamped_bpm).abs() > 1e-6 {
             let _ = plugin.set_tempo(clamped_bpm);
             self.last_bpm = clamped_bpm;
         }
-        if self.last_playing != Some(is_playing) {
-            let _ = plugin.set_playing(is_playing);
-            self.last_playing = Some(is_playing);
+        if self.last_playing != Some(context.is_playing) {
+            let _ = plugin.set_playing(context.is_playing);
+            self.last_playing = Some(context.is_playing);
         }
-        let quarter_notes = if self.sample_rate > 0.0 && clamped_bpm > 0.0 {
-            (sample_position as f64 / self.sample_rate) * (clamped_bpm / 60.0)
-        } else {
-            0.0
-        };
+        if self.last_beats_per_bar != context.beats_per_bar {
+            let _ = plugin.set_time_signature(context.beats_per_bar as i32, 4);
+            self.last_beats_per_bar = context.beats_per_bar;
+        }
         let _ = plugin.set_transport_position(TransportPosition {
-            samples: sample_position as i64,
-            quarter_notes,
+            samples: context.sample_position as i64,
+            quarter_notes: context.position_beats(),
         });
 
         // Host automation (sample-accurate at the block start).
@@ -527,13 +514,7 @@ impl AudioProcessor for Vst3AudioProcessor {
         match res {
             Ok(()) => {
                 if let Some(out_bus) = self.bus_buffers.outputs.first() {
-                    if out_bus.channels.len() >= 2 {
-                        left[..frames].copy_from_slice(&out_bus.channels[0][..frames]);
-                        right[..frames].copy_from_slice(&out_bus.channels[1][..frames]);
-                    } else if out_bus.channels.len() == 1 {
-                        left[..frames].copy_from_slice(&out_bus.channels[0][..frames]);
-                        right[..frames].copy_from_slice(&out_bus.channels[0][..frames]);
-                    }
+                    read_output(&out_bus.channels, &mut left[..frames], &mut right[..frames]);
                 }
                 if self.has_midi_output {
                     midi_out.mark_replaced();

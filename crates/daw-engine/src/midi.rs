@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use daw_core::{MidiConfig, MidiEventKind};
+use daw_core::{APP_ID, MidiConfig, MidiEventKind};
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use parking_lot::Mutex;
 
@@ -24,9 +24,14 @@ pub struct OutgoingMidiEvent {
     pub event: MidiEventKind,
 }
 
+/// Name shown for the app's connections in other MIDI software.
+fn client_name(purpose: &str) -> String {
+    format!("{APP_ID}-{purpose}")
+}
+
 /// Enumerate available system MIDI input port names.
 pub fn list_midi_input_ports() -> Vec<String> {
-    let Ok(midi_in) = MidiInput::new("daw-probe-in") else {
+    let Ok(midi_in) = MidiInput::new(&client_name("probe-in")) else {
         return Vec::new();
     };
     midi_in
@@ -38,7 +43,7 @@ pub fn list_midi_input_ports() -> Vec<String> {
 
 /// Enumerate available system MIDI output port names.
 pub fn list_midi_output_ports() -> Vec<String> {
-    let Ok(midi_out) = MidiOutput::new("daw-probe-out") else {
+    let Ok(midi_out) = MidiOutput::new(&client_name("probe-out")) else {
         return Vec::new();
     };
     midi_out
@@ -46,66 +51,6 @@ pub fn list_midi_output_ports() -> Vec<String> {
         .iter()
         .filter_map(|p| midi_out.port_name(p).ok())
         .collect()
-}
-
-/// Parse a raw 3-byte MIDI channel message into a [`MidiEventKind`].
-pub fn parse_raw_midi(bytes: &[u8]) -> Option<MidiEventKind> {
-    if bytes.len() < 3 {
-        return None;
-    }
-    let status = bytes[0] & 0xF0;
-    let channel = bytes[0] & 0x0F;
-    let data1 = bytes[1] & 0x7F;
-    let data2 = bytes[2] & 0x7F;
-    match status {
-        0x90 => {
-            if data2 == 0 {
-                Some(MidiEventKind::NoteOff {
-                    channel,
-                    note: data1,
-                    velocity: 0,
-                })
-            } else {
-                Some(MidiEventKind::NoteOn {
-                    channel,
-                    note: data1,
-                    velocity: data2,
-                })
-            }
-        }
-        0x80 => Some(MidiEventKind::NoteOff {
-            channel,
-            note: data1,
-            velocity: data2,
-        }),
-        0xB0 => Some(MidiEventKind::ControlChange {
-            channel,
-            controller: data1,
-            value: data2,
-        }),
-        _ => None,
-    }
-}
-
-/// Encode a [`MidiEventKind`] into a raw 3-byte MIDI message.
-pub fn encode_raw_midi(event: MidiEventKind) -> [u8; 3] {
-    match event {
-        MidiEventKind::NoteOn {
-            channel,
-            note,
-            velocity,
-        } => [0x90 | (channel & 0x0F), note & 0x7F, velocity & 0x7F],
-        MidiEventKind::NoteOff {
-            channel,
-            note,
-            velocity,
-        } => [0x80 | (channel & 0x0F), note & 0x7F, velocity & 0x7F],
-        MidiEventKind::ControlChange {
-            channel,
-            controller,
-            value,
-        } => [0xB0 | (channel & 0x0F), controller & 0x7F, value & 0x7F],
-    }
 }
 
 /// Active MIDI input/output connections owned by [`crate::AudioEngine`] on the UI thread.
@@ -148,7 +93,7 @@ impl MidiRuntime {
             if !cfg.is_input_enabled(name) {
                 continue;
             }
-            let Ok(mut midi_in) = MidiInput::new("daw-in") else {
+            let Ok(mut midi_in) = MidiInput::new(&client_name("in")) else {
                 break;
             };
             midi_in.ignore(Ignore::SysexAndTime);
@@ -159,9 +104,9 @@ impl MidiRuntime {
             let tx = Arc::clone(&self.midi_in_tx);
             if let Ok(conn) = midi_in.connect(
                 port,
-                &format!("daw-in-{port_idx}"),
+                &client_name(&format!("in-{port_idx}")),
                 move |_stamp, msg, _| {
-                    if let Some(event) = parse_raw_midi(msg) {
+                    if let Some(event) = msg.first_chunk().and_then(|m| MidiEventKind::from_bytes(*m)) {
                         let _ = tx.lock().push(IncomingMidiEvent { port_idx, event });
                     }
                 },
@@ -177,10 +122,10 @@ impl MidiRuntime {
                 self.output_conns.push(None);
                 continue;
             }
-            let conn = MidiOutput::new("daw-out").ok().and_then(|midi_out| {
+            let conn = MidiOutput::new(&client_name("out")).ok().and_then(|midi_out| {
                 let ports = midi_out.ports();
                 let port = ports.get(port_idx)?;
-                midi_out.connect(port, &format!("daw-out-{port_idx}")).ok()
+                midi_out.connect(port, &client_name(&format!("out-{port_idx}"))).ok()
             });
             self.output_conns.push(conn);
         }
@@ -190,18 +135,9 @@ impl MidiRuntime {
     pub fn flush_outgoing(&mut self) {
         while let Ok(out) = self.midi_out_rx.pop() {
             if let Some(Some(conn)) = self.output_conns.get_mut(out.port_idx) {
-                let bytes = encode_raw_midi(out.event);
-                let _ = conn.send(&bytes);
+                let _ = conn.send(&out.event.to_bytes());
             }
         }
-    }
-
-    pub fn input_port_names(&self) -> &[String] {
-        &self.input_names
-    }
-
-    pub fn output_port_names(&self) -> &[String] {
-        &self.output_names
     }
 
     pub fn resolve_input_port(&self, name: &str) -> Option<usize> {
@@ -214,37 +150,5 @@ impl MidiRuntime {
 
     pub fn has_active_outputs(&self) -> bool {
         self.output_conns.iter().any(Option::is_some)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn raw_midi_parse_and_encode_roundtrip() {
-        let note_on = MidiEventKind::NoteOn {
-            channel: 2,
-            note: 60,
-            velocity: 100,
-        };
-        assert_eq!(parse_raw_midi(&encode_raw_midi(note_on)), Some(note_on));
-
-        // NoteOn with velocity 0 is treated as NoteOff
-        assert_eq!(
-            parse_raw_midi(&[0x90, 64, 0]),
-            Some(MidiEventKind::NoteOff {
-                channel: 0,
-                note: 64,
-                velocity: 0
-            })
-        );
-
-        let cc = MidiEventKind::ControlChange {
-            channel: 5,
-            controller: 74,
-            value: 127,
-        };
-        assert_eq!(parse_raw_midi(&encode_raw_midi(cc)), Some(cc));
     }
 }

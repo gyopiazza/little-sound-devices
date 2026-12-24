@@ -63,9 +63,7 @@ fn main() {
             &mut r,
             &[],
             &mut MidiBuffer::with_capacity(64),
-            120.0,
-            false,
-            0,
+            &Default::default(),
         );
         let processed = reload(&inst.save_state().unwrap());
         println!("    reloaded: {unprocessed:.3} before processing, {processed:.3} after");

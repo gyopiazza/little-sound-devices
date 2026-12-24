@@ -22,7 +22,7 @@ pub use loader::{
     AudioLoader, LoadedMidi, AUDIO_EXTENSIONS, MIDI_EXTENSIONS,
 };
 pub use midi::{
-    encode_raw_midi, list_midi_input_ports, list_midi_output_ports, parse_raw_midi,
+    list_midi_input_ports, list_midi_output_ports,
     IncomingMidiEvent, MidiRuntime, OutgoingMidiEvent,
 };
 pub use render::{

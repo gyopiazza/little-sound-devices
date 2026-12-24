@@ -23,6 +23,7 @@ pub use atomic_file::write_atomic;
 pub use audio::{
     AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES,
     MidiBuffer, MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue,
+    ProcessContext,
     WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
 };
 pub use automation::{

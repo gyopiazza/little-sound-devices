@@ -8,7 +8,7 @@ use daw_core::{
     AudioBuffer, AudioChannel, AudioOutputDest, AudioProcessor, AutomationLane, AutomationTarget, Clip,
     ClipKind, DeviceId, EngineCommand, MeterLevel, MeterSnapshot, MidiBuffer, MidiEvent,
     MidiEventKind, MixerParam, MonitorMode, Project, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
-    RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
+    ProcessContext, RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
     SendLevel, SyncTracksPayload, TrackId, TrackKind, TrackRouting, TrackRuntimeState,
     TrackTapPoint, TransportSnapshot, beats_to_samples, samples_to_beats,
 };
@@ -244,9 +244,7 @@ impl DeviceChain {
         right: &mut [f32],
         midi_buf: &mut Vec<MidiEvent>,
         midi_out_buf: &mut MidiBuffer,
-        bpm: f64,
-        is_playing: bool,
-        sample_position: u64,
+        context: &ProcessContext,
         flushing_all_notes_off: bool,
     ) -> bool {
         let mut midi_replaced = false;
@@ -258,9 +256,7 @@ impl DeviceChain {
                     right,
                     midi_buf,
                     midi_out_buf,
-                    bpm,
-                    is_playing,
-                    sample_position,
+                    context,
                 );
                 if midi_out_buf.is_replaced() {
                     midi_replaced = true;
@@ -1748,6 +1744,16 @@ impl AudioGraph {
         let is_playing = self.is_playing;
         let block_start = self.sample_position;
         let block_end = block_start + frames as u64;
+        let context = ProcessContext {
+            sample_rate: sr,
+            sample_position: block_start,
+            bpm,
+            beats_per_bar: self.metronome.beats_per_bar,
+            is_playing,
+            loop_beats: self
+                .loop_enabled
+                .then_some((self.loop_start_beat, self.loop_end_beat)),
+        };
         if self.last_decay_frames != frames {
             self.last_decay_frames = frames;
             self.last_meter_decay =
@@ -2102,7 +2108,7 @@ impl AudioGraph {
                             RtMidiInputSource::AllIns => {
                                 for incoming in &self.midi_in_frame {
                                     if ch_filter
-                                        .matches_zero_based(midi_event_channel(incoming.event))
+                                        .matches_zero_based(incoming.event.channel())
                                     {
                                         push_midi(
                                             &mut self.rec_midi_buf,
@@ -2119,9 +2125,7 @@ impl AudioGraph {
                                 {
                                     for incoming in &self.midi_in_frame {
                                         if incoming.port_idx == target_port
-                                            && ch_filter.matches_zero_based(midi_event_channel(
-                                                incoming.event,
-                                            ))
+                                            && ch_filter.matches_zero_based(incoming.event.channel())
                                         {
                                             push_midi(
                                                 &mut self.rec_midi_buf,
@@ -2140,7 +2144,7 @@ impl AudioGraph {
                                     for i in 0..len {
                                         if let Some(ev) = self.tracks[src_idx].last_midi[i] {
                                             if ch_filter
-                                                .matches_zero_based(midi_event_channel(ev.kind))
+                                                .matches_zero_based(ev.kind.channel())
                                             {
                                                 push_midi(&mut self.rec_midi_buf, ev);
                                             }
@@ -2250,9 +2254,7 @@ impl AudioGraph {
                     t_r,
                     &mut self.midi_buf,
                     &mut self.midi_out_buf,
-                    bpm,
-                    is_playing,
-                    block_start,
+                    &context,
                     flushed_all_notes_off,
                 );
                 if midi_replaced && track_kind == TrackKind::Midi && !flushed_all_notes_off {
@@ -2324,7 +2326,7 @@ impl AudioGraph {
                                 for ev in &self.midi_buf {
                                     let _ = tx.push(OutgoingMidiEvent {
                                         port_idx,
-                                        event: rewrite_midi_channel(ev.kind, out_ch),
+                                        event: ev.kind.with_channel(out_ch),
                                     });
                                 }
                             }
@@ -2335,7 +2337,7 @@ impl AudioGraph {
                             for ev in &self.midi_buf {
                                 self.tracks[dest_idx].push_routed_midi(MidiEvent {
                                     sample_offset: ev.sample_offset,
-                                    kind: rewrite_midi_channel(ev.kind, out_ch),
+                                    kind: ev.kind.with_channel(out_ch),
                                 });
                             }
                         }
@@ -2599,9 +2601,7 @@ impl AudioGraph {
                     r_r,
                     &mut self.midi_buf,
                     &mut self.midi_out_buf,
-                    bpm,
-                    is_playing,
-                    block_start,
+                    &context,
                     false,
                 );
             }
@@ -2685,9 +2685,7 @@ impl AudioGraph {
                 m_r,
                 &mut self.midi_buf,
                 &mut self.midi_out_buf,
-                bpm,
-                is_playing,
-                block_start,
+                &context,
                 false,
             );
         }
@@ -3160,39 +3158,6 @@ fn collect_midi_events(
     }
 }
 
-#[inline]
-fn midi_event_channel(kind: MidiEventKind) -> u8 {
-    match kind {
-        MidiEventKind::NoteOn { channel, .. }
-        | MidiEventKind::NoteOff { channel, .. }
-        | MidiEventKind::ControlChange { channel, .. } => channel & 0x0F,
-    }
-}
-
-#[inline]
-fn rewrite_midi_channel(kind: MidiEventKind, new_channel: u8) -> MidiEventKind {
-    let ch = new_channel & 0x0F;
-    match kind {
-        MidiEventKind::NoteOn { note, velocity, .. } => MidiEventKind::NoteOn {
-            channel: ch,
-            note,
-            velocity,
-        },
-        MidiEventKind::NoteOff { note, velocity, .. } => MidiEventKind::NoteOff {
-            channel: ch,
-            note,
-            velocity,
-        },
-        MidiEventKind::ControlChange {
-            controller, value, ..
-        } => MidiEventKind::ControlChange {
-            channel: ch,
-            controller,
-            value,
-        },
-    }
-}
-
 fn mix_ext_audio_in(
     ext_in: &[f32],
     in_channels: usize,
@@ -3273,7 +3238,7 @@ fn add_to_hw_out(
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use daw_core::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind};
+    use daw_core::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ProcessContext};
 
     /// Minimal monophonic sine-wave synthesizer for unit tests only.
     pub struct TestToneSynth {
@@ -3311,9 +3276,7 @@ pub(crate) mod test_support {
             right: &mut [f32],
             midi: &[MidiEvent],
             _midi_out: &mut MidiBuffer,
-            _bpm: f64,
-            _is_playing: bool,
-            _sample_position: u64,
+            _context: &ProcessContext,
         ) {
             let frames = left.len().min(right.len());
             let mut ev_idx = 0;
@@ -3369,9 +3332,7 @@ pub(crate) mod test_support {
             right: &mut [f32],
             _midi: &[MidiEvent],
             _midi_out: &mut MidiBuffer,
-            _bpm: f64,
-            _is_playing: bool,
-            _sample_position: u64,
+            _context: &ProcessContext,
         ) {
             for (l, r) in left.iter_mut().zip(right.iter_mut()) {
                 *l *= self.gain;
@@ -3524,9 +3485,7 @@ mod tests {
                 _: &mut [f32],
                 _: &[MidiEvent],
                 _: &mut MidiBuffer,
-                _: f64,
-                _: bool,
-                _: u64,
+                _context: &ProcessContext,
             ) {}
             fn set_parameter(&mut self, param_id: u32, normalized: f64) {
                 assert_eq!(param_id, 7);
@@ -3576,6 +3535,57 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1, "constant value is sent once");
         assert_eq!(f32::from_bits(last.load(Ordering::Relaxed)), 0.75);
+    }
+
+    #[test]
+    fn devices_are_told_the_time_signature_and_the_loop() {
+        struct ContextProbe(Arc<parking_lot::Mutex<ProcessContext>>);
+        impl AudioProcessor for ContextProbe {
+            fn prepare(&mut self, _sr: f64, _max_block: usize) {}
+            fn process(
+                &mut self,
+                _: &mut [f32],
+                _: &mut [f32],
+                _: &[MidiEvent],
+                _: &mut MidiBuffer,
+                context: &ProcessContext,
+            ) {
+                *self.0.lock() = *context;
+            }
+        }
+
+        let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(48_000, 128);
+        let seen = Arc::new(parking_lot::Mutex::new(ProcessContext::default()));
+        for command in [
+            EngineCommand::SyncTracks(Box::new(SyncTracksPayload {
+                tracks: vec![simple_track(TrackId(2), TrackKind::Audio)],
+                returns: Vec::new(),
+                master: simple_master(),
+            })),
+            EngineCommand::InsertDevice {
+                track_id: TrackId(2),
+                device_id: DeviceId(40),
+                processor: Box::new(ContextProbe(Arc::clone(&seen))),
+            },
+            EngineCommand::SetBpm(120.0),
+            EngineCommand::SetBeatsPerBar(3),
+            EngineCommand::SetLoop {
+                enabled: true,
+                start_beat: 3.0,
+                end_beat: 9.0,
+            },
+            EngineCommand::SeekSamples(96_000),
+            EngineCommand::Play,
+        ] {
+            assert!(cmd_tx.push(command).is_ok());
+        }
+        graph.process_block(&mut [0.0; 256], 2);
+
+        let context = *seen.lock();
+        assert!(context.is_playing);
+        assert_eq!(context.position_beats(), 4.0);
+        assert_eq!(context.bar(), (1, 3.0));
+        assert_eq!(context.loop_beats, Some((3.0, 9.0)));
     }
 
     #[test]
@@ -4573,9 +4583,7 @@ mod tests {
                 right: &mut [f32],
                 _midi: &[MidiEvent],
                 _midi_out: &mut MidiBuffer,
-                _bpm: f64,
-                _is_playing: bool,
-                _sample_position: u64,
+                _context: &ProcessContext,
             ) {
                 for s in left.iter_mut() {
                     *s *= self.0;
@@ -5529,9 +5537,7 @@ mod tests {
                 _right: &mut [f32],
                 midi_in: &[MidiEvent],
                 midi_out: &mut MidiBuffer,
-                _bpm: f64,
-                _is_playing: bool,
-                _sample_position: u64,
+                _context: &ProcessContext,
             ) {
                 midi_out.mark_replaced();
                 for ev in midi_in {
@@ -5576,9 +5582,7 @@ mod tests {
                 _right: &mut [f32],
                 midi_in: &[MidiEvent],
                 midi_out: &mut MidiBuffer,
-                _bpm: f64,
-                _is_playing: bool,
-                _sample_position: u64,
+                _context: &ProcessContext,
             ) {
                 midi_out.mark_replaced();
                 for ev in midi_in {
@@ -5612,9 +5616,7 @@ mod tests {
                 _right: &mut [f32],
                 _midi_in: &[MidiEvent],
                 midi_out: &mut MidiBuffer,
-                _bpm: f64,
-                _is_playing: bool,
-                _sample_position: u64,
+                _context: &ProcessContext,
             ) {
                 midi_out.mark_replaced();
             }
@@ -5630,9 +5632,7 @@ mod tests {
                 _right: &mut [f32],
                 midi_in: &[MidiEvent],
                 _midi_out: &mut MidiBuffer,
-                _bpm: f64,
-                _is_playing: bool,
-                _sample_position: u64,
+                _context: &ProcessContext,
             ) {
                 self.0.lock().unwrap().extend_from_slice(midi_in);
             }
@@ -5801,9 +5801,7 @@ mod tests {
                 _right: &mut [f32],
                 midi_in: &[MidiEvent],
                 midi_out: &mut MidiBuffer,
-                _bpm: f64,
-                _is_playing: bool,
-                _sample_position: u64,
+                _context: &ProcessContext,
             ) {
                 midi_out.mark_replaced();
                 for ev in midi_in {
@@ -5835,9 +5833,7 @@ mod tests {
                 _right: &mut [f32],
                 midi_in: &[MidiEvent],
                 _midi_out: &mut MidiBuffer,
-                _bpm: f64,
-                _is_playing: bool,
-                _sample_position: u64,
+                _context: &ProcessContext,
             ) {
                 for ev in midi_in {
                     if let MidiEventKind::NoteOn { note, .. } = ev.kind {
@@ -5907,9 +5903,7 @@ mod tests {
                 _right: &mut [f32],
                 midi_in: &[MidiEvent],
                 midi_out: &mut MidiBuffer,
-                _bpm: f64,
-                _is_playing: bool,
-                _sample_position: u64,
+                _context: &ProcessContext,
             ) {
                 midi_out.mark_replaced();
                 if midi_in
@@ -5941,9 +5935,7 @@ mod tests {
                 _right: &mut [f32],
                 midi_in: &[MidiEvent],
                 _midi_out: &mut MidiBuffer,
-                _bpm: f64,
-                _is_playing: bool,
-                _sample_position: u64,
+                _context: &ProcessContext,
             ) {
                 self.0.lock().unwrap().extend_from_slice(midi_in);
             }

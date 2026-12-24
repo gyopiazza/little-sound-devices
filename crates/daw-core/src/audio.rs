@@ -5,6 +5,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::time::{DEFAULT_BPM, DEFAULT_SAMPLE_RATE, samples_to_beats};
+
 static NEXT_AUDIO_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Frames per waveform overview peak bucket (legacy / default level).
@@ -241,6 +243,64 @@ pub enum MidiEventKind {
     ControlChange { channel: u8, controller: u8, value: u8 },
 }
 
+impl MidiEventKind {
+    /// Read a channel message. A note-on without velocity is a note-off. `None` for messages the
+    /// DAW does not use.
+    pub fn from_bytes(bytes: [u8; 3]) -> Option<Self> {
+        let channel = bytes[0] & 0x0F;
+        let (data1, data2) = (bytes[1] & 0x7F, bytes[2] & 0x7F);
+        match bytes[0] & 0xF0 {
+            0x90 if data2 > 0 => Some(Self::NoteOn {
+                channel,
+                note: data1,
+                velocity: data2,
+            }),
+            0x80 | 0x90 => Some(Self::NoteOff {
+                channel,
+                note: data1,
+                velocity: data2,
+            }),
+            0xB0 => Some(Self::ControlChange {
+                channel,
+                controller: data1,
+                value: data2,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; 3] {
+        let (status, data1, data2) = match self {
+            Self::NoteOn { note, velocity, .. } => (0x90, note, velocity),
+            Self::NoteOff { note, velocity, .. } => (0x80, note, velocity),
+            Self::ControlChange {
+                controller, value, ..
+            } => (0xB0, controller, value),
+        };
+        [status | self.channel(), data1 & 0x7F, data2 & 0x7F]
+    }
+
+    /// Channel, counted from 0.
+    #[inline]
+    pub fn channel(self) -> u8 {
+        match self {
+            Self::NoteOn { channel, .. }
+            | Self::NoteOff { channel, .. }
+            | Self::ControlChange { channel, .. } => channel & 0x0F,
+        }
+    }
+
+    #[inline]
+    pub fn with_channel(mut self, new: u8) -> Self {
+        match &mut self {
+            Self::NoteOn { channel, .. }
+            | Self::NoteOff { channel, .. }
+            | Self::ControlChange { channel, .. } => *channel = new & 0x0F,
+        }
+        self
+    }
+}
+
 /// Sample-accurate MIDI event within the current audio block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MidiEvent {
@@ -411,6 +471,53 @@ impl MidiConfig {
     }
 }
 
+/// What the transport does during a block. Beats are quarter notes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProcessContext {
+    pub sample_rate: f64,
+    /// Song position of the block's first sample.
+    pub sample_position: u64,
+    pub bpm: f64,
+    pub beats_per_bar: u32,
+    pub is_playing: bool,
+    /// Start and end of the loop, if it is on.
+    pub loop_beats: Option<(f64, f64)>,
+}
+
+impl Default for ProcessContext {
+    /// A stopped transport at the start of a new project.
+    fn default() -> Self {
+        Self {
+            sample_rate: DEFAULT_SAMPLE_RATE as f64,
+            sample_position: 0,
+            bpm: DEFAULT_BPM,
+            beats_per_bar: 4,
+            is_playing: false,
+            loop_beats: None,
+        }
+    }
+}
+
+impl ProcessContext {
+    #[inline]
+    pub fn position_beats(&self) -> f64 {
+        samples_to_beats(self.sample_position, self.sample_rate, self.bpm)
+    }
+
+    #[inline]
+    pub fn beats_to_secs(&self, beats: f64) -> f64 {
+        beats * 60.0 / self.bpm.max(1.0)
+    }
+
+    /// Number of the present bar, counted from 0, and the beat it starts at.
+    #[inline]
+    pub fn bar(&self) -> (i32, f64) {
+        let beats_per_bar = self.beats_per_bar.max(1) as f64;
+        let bar = (self.position_beats() / beats_per_bar).floor();
+        (bar as i32, bar * beats_per_bar)
+    }
+}
+
 /// Zero-cost real-time audio processor trait implemented by hosted plugins
 /// and built-in DSP devices.
 ///
@@ -427,9 +534,7 @@ pub trait AudioProcessor: Send {
         right: &mut [f32],
         midi_in: &[MidiEvent],
         midi_out: &mut MidiBuffer,
-        bpm: f64,
-        is_playing: bool,
-        sample_position: u64,
+        context: &ProcessContext,
     );
 
     /// Reset internal DSP state (delay lines, tails, active voices).
@@ -503,6 +608,34 @@ impl ParamChangeQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_bytes_roundtrip_and_channels_change() {
+        for event in [
+            MidiEventKind::NoteOn { channel: 2, note: 60, velocity: 100 },
+            MidiEventKind::NoteOff { channel: 0, note: 64, velocity: 0 },
+            MidiEventKind::ControlChange { channel: 5, controller: 74, value: 127 },
+        ] {
+            assert_eq!(MidiEventKind::from_bytes(event.to_bytes()), Some(event));
+            assert_eq!(event.with_channel(9).channel(), 9);
+        }
+        assert_eq!(
+            MidiEventKind::from_bytes([0x90, 64, 0]),
+            Some(MidiEventKind::NoteOff { channel: 0, note: 64, velocity: 0 })
+        );
+        assert_eq!(MidiEventKind::from_bytes([0xE0, 0, 64]), None);
+    }
+
+    #[test]
+    fn bars_follow_the_time_signature() {
+        let context = ProcessContext {
+            sample_position: 48_000 * 4, // Beat 8 at 120 BPM.
+            beats_per_bar: 3,
+            ..Default::default()
+        };
+        assert_eq!(context.position_beats(), 8.0);
+        assert_eq!(context.bar(), (2, 6.0));
+    }
 
     #[test]
     fn waveform_pyramid_selects_coarsest_fitting_level_and_preserves_extrema() {

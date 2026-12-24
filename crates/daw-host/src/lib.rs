@@ -11,6 +11,7 @@ mod format;
 mod host;
 pub mod overlay;
 pub mod platform;
+mod plugin_io;
 mod scan;
 mod vst3_backend;
 
@@ -96,7 +97,7 @@ mod tests {
                 let mut left = vec![0.0f32; 512];
                 let mut right = vec![0.0f32; 512];
                 let mut midi_out = daw_core::MidiBuffer::with_capacity(64);
-                proc.process(&mut left, &mut right, &[], &mut midi_out, 120.0, true, 0);
+                proc.process(&mut left, &mut right, &[], &mut midi_out, &Default::default());
             }
         }
     }

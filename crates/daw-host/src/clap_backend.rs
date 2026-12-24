@@ -23,7 +23,7 @@ use clack_host::events::spaces::CoreEventSpace;
 use clack_host::events::{EventFlags, EventHeader, Match, Pckn};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
-use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue};
+use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue, ProcessContext};
 use daw_core::plugin::{
     EditorWindowId, PluginDescriptor, PluginFormat, PluginInstance as DawPluginInstance, PluginKind,
     PluginParamInfo,
@@ -36,12 +36,17 @@ use dispatch2::{
 };
 use parking_lot::Mutex;
 
+use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
 use crate::editor::{NativeEditorWindow, ResizeHandler};
 use crate::format::{FormatBackend, ScannedPlugin};
+use crate::plugin_io::{
+    MAX_BLOCK_EVENTS, ParamRange, ParamTable, read_output, write_input,
+};
 
 /// Longest parameter display text requested from a plugin, in bytes.
 const PARAM_TEXT_CAPACITY: usize = 256;
 
+type SharedProcessor = Arc<BlockLock<Option<PluginAudioProcessor<DawClapHost>>>>;
 type SharedInstance = Arc<Mutex<PluginInstance<DawClapHost>>>;
 
 struct DawClapHost;
@@ -240,14 +245,10 @@ impl FormatBackend for Clap {
         let (in_port_channels, out_port_channels) = query_audio_ports(&mut instance);
         let has_note_output = query_has_note_output(&mut instance);
         // Plain ranges for converting normalized automation values on the audio thread.
-        let param_ranges: Vec<ClapParamRange> = {
-            let mut ranges: Vec<ClapParamRange> = query_params(&mut instance)
-                .into_iter()
-                .map(|p| p.range)
-                .collect();
-            ranges.sort_by_key(|r| r.id);
-            ranges
-        };
+        let params: ParamTable = query_params(&mut instance)
+            .into_iter()
+            .map(|p| p.range)
+            .collect();
 
         let max_block = max_block_size.max(64);
         let config = PluginAudioConfiguration {
@@ -264,15 +265,15 @@ impl FormatBackend for Clap {
             .start_processing()
             .map_err(|e| format!("failed to start CLAP processing '{}': {e}", descriptor.name))?;
 
-        let audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>> =
-            Arc::new(Mutex::new(Some(PluginAudioProcessor::from(started))));
+        let audio_proc: SharedProcessor =
+            Arc::new(BlockLock::new(Some(PluginAudioProcessor::from(started))));
 
         let processor = ClapAudioProcessor::new(
             Arc::clone(&audio_proc),
             in_port_channels,
             out_port_channels,
             has_note_output,
-            param_ranges.clone(),
+            params.clone(),
             sample_rate,
             max_block,
         );
@@ -288,42 +289,15 @@ impl FormatBackend for Clap {
             instance,
             audio_proc,
             processor: Some(Box::new(processor)),
-            param_ranges,
+            params,
             editor_window: None,
             gui_created: false,
         }))
     }
 }
 
-/// Plain value range of a CLAP parameter (sorted by `id` for RT binary search).
-#[derive(Debug, Clone, Copy)]
-struct ClapParamRange {
-    id: u32,
-    min: f64,
-    max: f64,
-    stepped: bool,
-}
-
-impl ClapParamRange {
-    #[inline]
-    fn to_plain(self, normalized: f64) -> f64 {
-        let v = self.min + normalized.clamp(0.0, 1.0) * (self.max - self.min);
-        if self.stepped { v.round() } else { v }
-    }
-
-    #[inline]
-    fn to_normalized(self, plain: f64) -> f64 {
-        let span = self.max - self.min;
-        if span.abs() < f64::EPSILON {
-            0.0
-        } else {
-            ((plain - self.min) / span).clamp(0.0, 1.0)
-        }
-    }
-}
-
 struct ClapParamQuery {
-    range: ClapParamRange,
+    range: ParamRange,
     info: Option<PluginParamInfo>,
 }
 
@@ -342,8 +316,9 @@ fn query_params(instance: &mut PluginInstance<DawClapHost>) -> Vec<ClapParamQuer
         };
         let id = p.id.get();
         let stepped = p.flags.contains(ParamInfoFlags::IS_STEPPED);
-        let range = ClapParamRange {
+        let range = ParamRange {
             id,
+            index: i as usize,
             min: p.min_value,
             max: p.max_value,
             stepped,
@@ -360,10 +335,7 @@ fn query_params(instance: &mut PluginInstance<DawClapHost>) -> Vec<ClapParamQuer
                 group: String::from_utf8_lossy(p.module).trim_matches('/').to_string(),
                 unit: String::new(),
                 step_count: if stepped { span.round() as u32 } else { 0 },
-                bipolar: !stepped
-                    && p.min_value < 0.0
-                    && p.max_value > 0.0
-                    && (p.min_value + p.max_value).abs() <= span * 0.01,
+                bipolar: range.is_bipolar(),
                 default_normalized: range.to_normalized(default_value),
                 value_normalized: range.to_normalized(default_value),
             }
@@ -419,9 +391,9 @@ struct ClapHostedInstance {
     descriptor: PluginDescriptor,
     /// Shared with the plugin window, and used on the main thread only.
     instance: SharedInstance,
-    audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>>,
+    audio_proc: SharedProcessor,
     processor: Option<Box<dyn AudioProcessor>>,
-    param_ranges: Vec<ClapParamRange>,
+    params: ParamTable,
     editor_window: Option<NativeEditorWindow>,
     gui_created: bool,
     // Keep the loaded dynamic library alive until after `instance` is dropped!
@@ -601,7 +573,7 @@ impl DawPluginInstance for ClapHostedInstance {
 
         // Holding the processor lock makes this thread the plugin's audio thread for the call,
         // as `flush` requires while the plugin is active.
-        let mut guard = self.audio_proc.lock();
+        let mut guard = self.audio_proc.lock_between_blocks();
         let processor = guard.as_mut().ok_or("the plugin is not active")?;
         params.flush_active(
             &mut processor.plugin_handle(),
@@ -624,9 +596,8 @@ impl DawPluginInstance for ClapHostedInstance {
 }
 
 impl ClapHostedInstance {
-    fn param_range(&self, id: u32) -> Option<ClapParamRange> {
-        let pos = self.param_ranges.binary_search_by_key(&id, |r| r.id).ok()?;
-        Some(self.param_ranges[pos])
+    fn param_range(&self, id: u32) -> Option<ParamRange> {
+        self.params.get(id)
     }
 }
 
@@ -657,7 +628,7 @@ fn build_clap_window(_raw_view: *mut c_void) -> Result<ClapWindow<'static, 'stat
 }
 
 struct ClapAudioProcessor {
-    audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>>,
+    audio_proc: SharedProcessor,
     in_buffers: Vec<Vec<Vec<f32>>>,
     out_buffers: Vec<Vec<Vec<f32>>>,
     in_ports: AudioPorts,
@@ -668,17 +639,19 @@ struct ClapAudioProcessor {
     sample_rate: f64,
     max_block_size: usize,
     steady_time: u64,
-    param_ranges: Vec<ClapParamRange>,
+    params: ParamTable,
     param_queue: ParamChangeQueue,
+    /// MIDI of blocks skipped while the main thread used the plugin, delivered first in the next.
+    missed_midi: MidiBuffer,
 }
 
 impl ClapAudioProcessor {
     fn new(
-        audio_proc: Arc<Mutex<Option<PluginAudioProcessor<DawClapHost>>>>,
+        audio_proc: SharedProcessor,
         in_port_channels: Vec<usize>,
         out_port_channels: Vec<usize>,
         has_note_output: bool,
-        param_ranges: Vec<ClapParamRange>,
+        params: ParamTable,
         sample_rate: f64,
         max_block_size: usize,
     ) -> Self {
@@ -702,13 +675,14 @@ impl ClapAudioProcessor {
             in_buffers,
             out_buffers,
             has_note_output,
-            in_events: EventBuffer::with_capacity(256),
-            out_events: EventBuffer::with_capacity(256),
+            in_events: EventBuffer::with_capacity(MAX_BLOCK_EVENTS),
+            out_events: EventBuffer::with_capacity(MAX_BLOCK_EVENTS),
             sample_rate,
             max_block_size: max_block,
             steady_time: 0,
-            param_ranges,
+            params,
             param_queue: ParamChangeQueue::new(),
+            missed_midi: MidiBuffer::with_capacity(MISSED_MIDI),
         }
     }
 }
@@ -732,16 +706,18 @@ impl AudioProcessor for ClapAudioProcessor {
         right: &mut [f32],
         midi: &[MidiEvent],
         midi_out: &mut MidiBuffer,
-        bpm: f64,
-        is_playing: bool,
-        sample_position: u64,
+        context: &ProcessContext,
     ) {
         let frames = left.len().min(right.len()).min(self.max_block_size);
         if frames == 0 {
             return;
         }
 
-        let Some(mut guard) = self.audio_proc.try_lock() else {
+        let Some(mut guard) = self.audio_proc.try_lock_for_block() else {
+            keep_midi(&mut self.missed_midi, midi);
+            if self.has_note_output {
+                midi_out.mark_replaced();
+            }
             return;
         };
         let Some(proc) = guard.as_mut() else {
@@ -753,14 +729,7 @@ impl AudioProcessor for ClapAudioProcessor {
 
         // Populate main input port if present
         if let Some(in_port) = self.in_buffers.first_mut() {
-            if in_port.len() >= 2 {
-                in_port[0][..frames].copy_from_slice(&left[..frames]);
-                in_port[1][..frames].copy_from_slice(&right[..frames]);
-            } else if in_port.len() == 1 {
-                for i in 0..frames {
-                    in_port[0][i] = 0.5 * (left[i] + right[i]);
-                }
-            }
+            write_input(in_port, &left[..frames], &right[..frames]);
         }
 
         // Zero output ports
@@ -774,22 +743,22 @@ impl AudioProcessor for ClapAudioProcessor {
         self.in_events.clear();
         self.out_events.clear();
         for &(id, value) in self.param_queue.as_slice() {
-            let Ok(pos) = self.param_ranges.binary_search_by_key(&id, |r| r.id) else {
+            let Some(range) = self.params.get(id) else {
                 continue;
             };
             let Some(cid) = ClapId::from_raw(id) else {
                 continue;
             };
-            if self.in_events.len() >= 256 {
+            if self.in_events.len() as usize >= MAX_BLOCK_EVENTS {
                 break;
             }
-            let plain = self.param_ranges[pos].to_plain(value);
+            let plain = range.to_plain(value);
             self.in_events
                 .push(&ParamValueEvent::new(0, cid, Pckn::match_all(), plain));
         }
         self.param_queue.clear();
-        for ev in midi {
-            if self.in_events.len() >= 256 {
+        for ev in self.missed_midi.as_slice().iter().chain(midi) {
+            if self.in_events.len() as usize >= MAX_BLOCK_EVENTS {
                 break;
             }
             let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32);
@@ -843,33 +812,36 @@ impl AudioProcessor for ClapAudioProcessor {
             }
         }
 
-        let secs = if self.sample_rate > 0.0 {
-            sample_position as f64 / self.sample_rate
-        } else {
-            0.0
-        };
-        let beats = secs * (bpm.max(1.0) / 60.0);
+        self.missed_midi.clear();
+
         let mut flags = TransportFlags::HAS_TEMPO
             | TransportFlags::HAS_BEATS_TIMELINE
             | TransportFlags::HAS_SECONDS_TIMELINE
             | TransportFlags::HAS_TIME_SIGNATURE;
-        if is_playing {
+        if context.is_playing {
             flags |= TransportFlags::IS_PLAYING;
         }
+        if context.loop_beats.is_some() {
+            flags |= TransportFlags::IS_LOOP_ACTIVE;
+        }
+        let beats = context.position_beats();
+        let (bar_number, bar_start) = context.bar();
+        let (loop_start, loop_end) = context.loop_beats.unwrap_or_default();
+        let secs = |beats| SecondsTime::from_float(context.beats_to_secs(beats));
         let transport = TransportEvent {
             header: EventHeader::new_core(0, EventFlags::empty()),
             flags,
             song_pos_beats: BeatTime::from_float(beats),
-            song_pos_seconds: SecondsTime::from_float(secs),
-            tempo: bpm.max(1.0),
+            song_pos_seconds: secs(beats),
+            tempo: context.bpm.max(1.0),
             tempo_inc: 0.0,
-            loop_start_beats: BeatTime::from_float(0.0),
-            loop_end_beats: BeatTime::from_float(0.0),
-            loop_start_seconds: SecondsTime::from_float(0.0),
-            loop_end_seconds: SecondsTime::from_float(0.0),
-            bar_start: BeatTime::from_float((beats / 4.0).floor() * 4.0),
-            bar_number: (beats / 4.0).floor() as i32,
-            time_signature_numerator: 4,
+            loop_start_beats: BeatTime::from_float(loop_start),
+            loop_end_beats: BeatTime::from_float(loop_end),
+            loop_start_seconds: secs(loop_start),
+            loop_end_seconds: secs(loop_end),
+            bar_start: BeatTime::from_float(bar_start),
+            bar_number,
+            time_signature_numerator: context.beats_per_bar as u16,
             time_signature_denominator: 4,
         };
 
@@ -916,13 +888,7 @@ impl AudioProcessor for ClapAudioProcessor {
         match result {
             Ok(_) => {
                 if let Some(out_port) = self.out_buffers.first() {
-                    if out_port.len() >= 2 {
-                        left[..frames].copy_from_slice(&out_port[0][..frames]);
-                        right[..frames].copy_from_slice(&out_port[1][..frames]);
-                    } else if out_port.len() == 1 {
-                        left[..frames].copy_from_slice(&out_port[0][..frames]);
-                        right[..frames].copy_from_slice(&out_port[0][..frames]);
-                    }
+                    read_output(out_port, &mut left[..frames], &mut right[..frames]);
                 }
                 if self.has_note_output {
                     midi_out.mark_replaced();
@@ -965,29 +931,7 @@ impl AudioProcessor for ClapAudioProcessor {
                             }
                         }
                         Some(CoreEventSpace::Midi(e)) => {
-                            let bytes = e.data();
-                            let status = bytes[0] & 0xF0;
-                            let ch = bytes[0] & 0x0F;
-                            let d1 = bytes[1] & 0x7F;
-                            let d2 = bytes[2] & 0x7F;
-                            let kind = match status {
-                                0x90 if d2 > 0 => Some(MidiEventKind::NoteOn {
-                                    channel: ch,
-                                    note: d1,
-                                    velocity: d2,
-                                }),
-                                0x80 | 0x90 => Some(MidiEventKind::NoteOff {
-                                    channel: ch,
-                                    note: d1,
-                                    velocity: d2,
-                                }),
-                                0xB0 => Some(MidiEventKind::ControlChange {
-                                    channel: ch,
-                                    controller: d1,
-                                    value: d2,
-                                }),
-                                _ => None,
-                            };
+                            let kind = MidiEventKind::from_bytes(e.data());
                             if let Some(kind) = kind {
                                 midi_out.push(MidiEvent {
                                     sample_offset: offset,

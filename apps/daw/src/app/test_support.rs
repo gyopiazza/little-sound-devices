@@ -174,11 +174,9 @@ impl AudioProcessor for TestProcessor {
         right: &mut [f32],
         _midi: &[MidiEvent],
         _midi_out: &mut MidiBuffer,
-        _bpm: f64,
-        is_playing: bool,
-        _sample_position: u64,
+        context: &daw_core::ProcessContext,
     ) {
-        let level = if is_playing {
+        let level = if context.is_playing {
             self.patch.lock().params[LEVEL as usize] as f32
         } else {
             0.0
