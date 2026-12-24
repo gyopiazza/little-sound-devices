@@ -66,7 +66,7 @@ pub fn render_devices_panel<H: DawHost>(
             style
                 .border_2()
                 .border_color(rgb(p.accent))
-                .bg(rgb(0x232833))
+                .bg(rgb(PALETTE.bg_drop))
         })
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
             this.import_dropped_plugins(paths.paths().to_vec(), cx);
@@ -75,7 +75,7 @@ pub fn render_devices_panel<H: DawHost>(
             style
                 .border_2()
                 .border_color(rgb(p.accent))
-                .bg(rgb(0x232833))
+                .bg(rgb(PALETTE.bg_drop))
         })
         .on_drop(cx.listener(move |this, item: &BrowserItem, _w, cx| {
             let beat = this.effective_insert_marker_beat();

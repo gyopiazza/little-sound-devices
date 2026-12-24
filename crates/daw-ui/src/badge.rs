@@ -32,10 +32,10 @@ impl RenderOnce for FormatBadge {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
         let color = match self.format {
-            PluginFormat::Vst3 => 0x6BB5D8,
-            PluginFormat::Clap => 0x7CC576,
-            PluginFormat::AudioUnit => 0xE8A85A,
-            PluginFormat::Native => 0xA78BFA,
+            PluginFormat::Vst3 => p.format_vst3,
+            PluginFormat::Clap => p.format_clap,
+            PluginFormat::AudioUnit => p.format_au,
+            PluginFormat::Native => p.format_native,
         };
         div()
             .px(px(4.0))

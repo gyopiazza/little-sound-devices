@@ -9,7 +9,7 @@ use daw_core::{
 };
 use daw_ui::{
     AutomationLaneStyle, TogglePill, format_db, format_pan, is_pan_mod, paint_automation_lane,
-    paint_timeline_grid, track_rgb,
+    paint_timeline_grid, tint, track_rgb,
 };
 use gpui_kit::{
     component::menu::{ContextMenuExt as _, PopupMenuItem},
@@ -26,19 +26,17 @@ use crate::ui::arrangement::{
 };
 use crate::ui::widgets::{HEADER_WIDTH, PALETTE};
 
-/// Ableton-style automation red.
-const AUTOMATION_RED: u32 = 0xFF5A5A;
 const MENU_WIDTH: f32 = 210.0;
 
 fn automation_lane_style() -> AutomationLaneStyle {
-    let line: Hsla = rgb(AUTOMATION_RED).into();
+    let line: Hsla = rgb(PALETTE.automation).into();
     let mut inactive = line;
     inactive.a = 0.45;
     AutomationLaneStyle {
         line,
         point_center: rgb(PALETTE.bg_lane).into(),
         inactive_line: inactive,
-        guide: rgba(0xFFFFFF22).into(),
+        guide: tint(PALETTE.bright, 0.13).into(),
     }
 }
 
@@ -113,7 +111,7 @@ fn automation_chooser<H: DawHost>(
                     .flex_none()
                     .size(px(6.0))
                     .rounded_full()
-                    .bg(rgb(AUTOMATION_RED)),
+                    .bg(rgb(PALETTE.automation)),
             )
         })
         .child(
@@ -294,10 +292,10 @@ pub fn render_automation_lane<H: DawHost>(
                 .bottom_0()
                 .left(px(x0))
                 .w(px((x1 - x0).max(2.0)))
-                .bg(rgba(0x7CB8FF33))
+                .bg(tint(PALETTE.selection, 0.2))
                 .border_l_1()
                 .border_r_1()
-                .border_color(rgb(0xA8D4FF))
+                .border_color(rgb(PALETTE.selection_edge))
         } else {
             let hx = (sel.start() as f32) * px_per_beat - scroll_x;
             div()
@@ -306,7 +304,7 @@ pub fn render_automation_lane<H: DawHost>(
                 .bottom_0()
                 .left(px(hx))
                 .w(px(1.5))
-                .bg(rgb(0xFFFFFF))
+                .bg(rgb(PALETTE.bright))
         }
     });
     let lane_paint = lane.clone();
@@ -504,7 +502,7 @@ pub fn render_automation_lane<H: DawHost>(
                             div()
                                 .text_size(px(9.5))
                                 .text_color(if lane.is_active() {
-                                    rgb(AUTOMATION_RED)
+                                    rgb(PALETTE.automation)
                                 } else {
                                     rgb(p.text_muted)
                                 })
@@ -646,7 +644,7 @@ pub fn render_automation_menu_overlay<H: DawHost>(
                         .flex_none()
                         .size(px(6.0))
                         .rounded_full()
-                        .when(automated, |el| el.bg(rgb(AUTOMATION_RED))),
+                        .when(automated, |el| el.bg(rgb(PALETTE.automation))),
                 )
                 .child(
                     div()

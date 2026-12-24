@@ -20,7 +20,7 @@ use daw_ui::{
     RegionPress, TogglePill, WaveformTiles, is_pan_mod, is_primary_mod, paint_midi_clip_preview,
     paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
     paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, shape_line_cached,
-    track_rgb,
+    tint, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -305,14 +305,14 @@ pub fn paint_track_clips_in_canvas(
                 (b, bd)
             } else {
                 let b = if clip.is_selected {
-                    rgb(0x363B46).into()
+                    rgb(PALETTE.bg_selected_soft).into()
                 } else {
-                    rgb(0x2D3139).into()
+                    rgb(PALETTE.bg_surface).into()
                 };
                 let bd = if clip.is_selected {
-                    rgb(0xF0F3F8).into()
+                    rgb(PALETTE.region_edge).into()
                 } else if clip.is_hovered {
-                    rgb(0xB4C0D0).into()
+                    rgb(PALETTE.hover_outline).into()
                 } else {
                     track_rgb(clip.color).into()
                 };
@@ -430,7 +430,7 @@ pub fn paint_track_clips_in_canvas(
             }
 
             // Loop repeat divider lines (strictly culled to visible span)
-            let div_color = rgba(if dimmed { 0xFFFFFF44 } else { 0xFFFFFF99 });
+            let div_color = tint(PALETTE.bright, if dimmed { 0.27 } else { 0.6 });
             for k in first_tile.max(1)..last_tile {
                 let rx = (k as f32) * loop_w;
                 if rx >= vis_x0 - 2.0 && rx <= vis_x1 && rx < clip_w - 2.0 {
@@ -1125,9 +1125,9 @@ pub fn render_arrangement_panel<H: DawHost>(
                                     .top(px(my))
                                     .w(px(mw))
                                     .h(px(mh))
-                                    .bg(rgba(0x7CB8FF33))
+                                    .bg(tint(PALETTE.selection, 0.2))
                                     .border_1()
-                                    .border_color(rgb(0x7CB8FF)),
+                                    .border_color(rgb(PALETTE.selection)),
                             )
                         }),
                 )
@@ -1153,9 +1153,9 @@ pub fn render_arrangement_panel<H: DawHost>(
                                             return;
                                         }
                                         let line_color = if loop_enabled {
-                                            rgba(0xE8ECF288)
+                                            tint(PALETTE.region_edge, 0.53)
                                         } else {
-                                            rgba(0x8B949E44)
+                                            tint(PALETTE.text_muted, 0.27)
                                         };
                                         if loop_enabled {
                                             let vis_l = loop_x0.clamp(0.0, bw);
@@ -1167,7 +1167,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                                                         point(px(ox + vis_l), px(oy + SCRUB_AREA_H)),
                                                         size(px(vis_r - vis_l), px(tint_h)),
                                                     ),
-                                                    rgba(0x7CB8FF0C),
+                                                    tint(PALETTE.selection, 0.05),
                                                 ));
                                             }
                                         }
@@ -1337,7 +1337,7 @@ fn render_loop_region_row<H: DawHost>(
                                 return;
                             }
                             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                                let tick_color = rgb(0x252830);
+                                let tick_color = rgb(PALETTE.border_faint);
                                 let mut bar = first_bar;
                                 while bar <= end_bar {
                                     let tx = ((bar * bpb_usize) as f32) * px_per_beat - scroll_x;
@@ -1362,12 +1362,12 @@ fn render_loop_region_row<H: DawHost>(
                                     let bar_bg = if loop_enabled {
                                         rgb(p.bg_selected)
                                     } else {
-                                        rgb(0x262932)
+                                        rgb(PALETTE.bg_lane)
                                     };
                                     let border_col = if loop_selected {
-                                        rgb(0xE8ECF2)
+                                        rgb(PALETTE.region_edge)
                                     } else if loop_enabled {
-                                        rgb(0x9AA4B4)
+                                        rgb(PALETTE.text_muted)
                                     } else {
                                         rgb(p.border_strong)
                                     };
@@ -1384,9 +1384,9 @@ fn render_loop_region_row<H: DawHost>(
                                 }
 
                                 let marker_color: Hsla = if loop_enabled || loop_selected {
-                                    rgb(0xE8ECF2).into()
+                                    rgb(PALETTE.region_edge).into()
                                 } else {
-                                    rgb(0x8B949E).into()
+                                    rgb(PALETTE.text_muted).into()
                                 };
                                 if loop_x0 >= -12.0 && loop_x0 <= bw + 12.0 {
                                     paint_region_marker_triangle(
@@ -1492,7 +1492,7 @@ fn render_scrub_area_row<H: DawHost>(
         .flex_none()
         .h(px(SCRUB_AREA_H))
         .w_full()
-        .bg(rgb(0x191C22))
+        .bg(rgb(PALETTE.bg_ruler))
         .border_b_1()
         .border_color(rgb(p.border))
         .flex()
@@ -1506,7 +1506,7 @@ fn render_scrub_area_row<H: DawHost>(
                 .h_full()
                 .overflow_hidden()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x232833)))
+                .hover(|s| s.bg(rgb(PALETTE.bg_ruler_hover)))
                 .when(is_scrubbing, |el| el.cursor_ew_resize())
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1532,6 +1532,7 @@ fn render_scrub_area_row<H: DawHost>(
                                 scroll_x,
                                 selection_range_x,
                                 Some(insert_marker_x),
+                                &PALETTE,
                                 window,
                             );
                         },
@@ -2013,7 +2014,7 @@ fn render_user_track_row<H: DawHost>(
                     style
                         .border_2()
                         .border_color(rgb(p.accent))
-                        .bg(rgb(0x2D333E))
+                        .bg(rgb(PALETTE.bg_drop))
                 })
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                     let snapped_beat = drop_beat(this, window);
@@ -2023,7 +2024,7 @@ fn render_user_track_row<H: DawHost>(
                     style
                         .border_2()
                         .border_color(rgb(p.accent))
-                        .bg(rgb(0x2D333E))
+                        .bg(rgb(PALETTE.bg_drop))
                 })
                 .on_drop(cx.listener(move |this, item: &BrowserItem, window, cx| {
                     let beat = drop_beat(this, window);
@@ -2274,6 +2275,7 @@ fn render_user_track_row<H: DawHost>(
                                 px_per_beat,
                                 scroll_x,
                                 track_time_sel.map(|sel| (sel.start(), sel.end(), sel.is_range())),
+                                &PALETTE,
                                 window,
                             );
                         },
@@ -2447,7 +2449,7 @@ fn render_user_track_row<H: DawHost>(
                                         .hover(|s| s.bg(rgb(p.bg_elevated)))
                                         .text_size(px(9.0))
                                         .text_color(if has_lanes {
-                                            rgb(0xFF5A5A)
+                                            rgb(PALETTE.automation)
                                         } else {
                                             rgb(p.text_muted)
                                         })
@@ -2676,9 +2678,9 @@ fn render_fixed_track_row<H: DawHost>(
                 .h_full()
                 .overflow_hidden()
                 .bg(if is_master {
-                    rgb(0x16181B)
+                    rgb(PALETTE.bg_inset)
                 } else {
-                    rgb(0x1C1E22)
+                    rgb(PALETTE.bg_dark)
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2742,7 +2744,7 @@ fn render_fixed_track_row<H: DawHost>(
                 .bg(if is_selected {
                     rgb(p.bg_selected)
                 } else if is_master {
-                    rgb(0x25282D)
+                    rgb(PALETTE.bg_panel)
                 } else {
                     rgb(p.bg_surface)
                 })
@@ -2850,7 +2852,7 @@ fn render_fixed_track_row<H: DawHost>(
                                         .hover(|s| s.bg(rgb(p.bg_elevated)))
                                         .text_size(px(9.0))
                                         .text_color(if has_lanes {
-                                            rgb(0xFF5A5A)
+                                            rgb(PALETTE.automation)
                                         } else {
                                             rgb(p.text_muted)
                                         })
@@ -3009,7 +3011,7 @@ fn render_live_recording_clip(
             canvas(
                 |_bounds, _w, _cx| {},
                 move |bounds, _, window, _cx| {
-                    columns.paint(bounds, hsla(0.0, 0.85, 0.88, 0.9), window);
+                    columns.paint(bounds, tint(PALETTE.record_text, 0.9).into(), window);
                 },
             )
             .size_full()
@@ -3039,7 +3041,7 @@ fn render_live_recording_clip(
                 move |bounds, _, window, _cx| {
                     let bh = f32::from(bounds.size.height);
                     let note_h = (bh / (span + 2.0)).clamp(2.0, 5.0);
-                    let color = hsla(0.0, 0.9, 0.9, 0.95);
+                    let color = tint(PALETTE.record_text, 0.95);
                     for n in &notes {
                         let nx = (n.start_beat as f32) * px_per_beat;
                         let nw = ((n.duration_beats as f32) * px_per_beat).max(2.0);
@@ -3069,9 +3071,9 @@ fn render_live_recording_clip(
             .w(px(w))
             .rounded(px(3.0))
             .overflow_hidden()
-            .bg(rgba(0xB82828CC))
+            .bg(tint(PALETTE.record_dim, 0.8))
             .border_1()
-            .border_color(rgb(0xFF5555))
+            .border_color(rgb(PALETTE.record_edge))
             .flex()
             .flex_col()
             .child(
@@ -3079,13 +3081,13 @@ fn render_live_recording_clip(
                     .flex_none()
                     .h(px(14.0))
                     .px(px(5.0))
-                    .bg(rgb(0xD93636))
+                    .bg(rgb(PALETTE.record))
                     .flex()
                     .items_center()
                     .truncate()
                     .text_size(px(9.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(rgb(PALETTE.bright))
                     .child(format!("● {track_name} Rec")),
             )
             .child(div().flex_1().w_full().overflow_hidden().child(body))

@@ -70,7 +70,7 @@ pub fn send_h_slider<H: DawHost>(
     HorizontalSlider::new(id, amount, 0.0, 1.0)
         .fill_width()
         .height(15.0)
-        .fill_color(0x3D6A8A)
+        .fill_color(PALETTE.send_fill)
         .thumb_color(PALETTE.solo_active)
         .label(format!("{label} {pct}%"))
         .on_double_click(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {

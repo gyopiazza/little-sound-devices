@@ -12,6 +12,19 @@ use daw_core::{TrackId, TransportSnapshot, samples_to_beats};
 const OVERLAY_TICK_SECS: f64 = 1.0 / 8.0;
 
 /// A stretch the playhead covers at a steady speed. It jumps between one step and the next.
+/// Colours (`0xRRGGBB`) of what the overlay draws.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayColors {
+    pub playhead: u32,
+    pub preview_playhead: u32,
+    pub time: u32,
+    pub bars: u32,
+    /// Meters below, near and at the point of clipping.
+    pub meter_low: u32,
+    pub meter_mid: u32,
+    pub meter_high: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GlideStep {
     secs: f64,
@@ -339,8 +352,8 @@ mod macos {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::{
-        GlideStep, MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS, OverlayLayout, OverlayRect,
-        PlayheadTarget, PreviewPlayhead, compute_playhead_target, samples_ahead,
+        GlideStep, MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS, OverlayColors, OverlayLayout,
+        OverlayRect, PlayheadTarget, PreviewPlayhead, compute_playhead_target, samples_ahead,
     };
 
     const TIME_SLOTS: usize = 9; // MM:SS.mmm
@@ -370,10 +383,7 @@ mod macos {
 
             let font = NSFont::monospacedDigitSystemFontOfSize_weight(font_size, weight);
             let font_cf: &CFType = unsafe { &*(&*font as *const NSFont as *const CFType) };
-            let r = ((color_hex >> 16) & 0xFF) as f64 / 255.0;
-            let g = ((color_hex >> 8) & 0xFF) as f64 / 255.0;
-            let b = (color_hex & 0xFF) as f64 / 255.0;
-            let cg_color = CGColor::new_srgb(r, g, b, 1.0);
+            let color = cg_color(color_hex);
 
             let snap_up = |v: f64| (v * scale).ceil() / scale;
             let measure_str = |probe: &CATextLayer, text: &str| -> CGSize {
@@ -427,7 +437,7 @@ mod macos {
                     ch,
                     font_cf,
                     font_size,
-                    &cg_color,
+                    &color,
                     scale,
                     render_w[idx] as f64,
                     slot_h as f64,
@@ -506,63 +516,37 @@ mod macos {
         }
     }
 
-    struct PaletteColors {
-        accent: CFRetained<CGColor>,
-        green: CFRetained<CGColor>,
-        amber: CFRetained<CGColor>,
-        red: CFRetained<CGColor>,
-        text: CFRetained<CGColor>,
+    fn cg_color(hex: u32) -> CFRetained<CGColor> {
+        let channel = |shift: u32| ((hex >> shift) & 0xFF) as f64 / 255.0;
+        CGColor::new_srgb(channel(16), channel(8), channel(0), 1.0)
     }
 
-    impl PaletteColors {
-        fn new() -> Self {
+    struct LayerColors {
+        playhead: CFRetained<CGColor>,
+        preview: CFRetained<CGColor>,
+        meter_low: CFRetained<CGColor>,
+        meter_mid: CFRetained<CGColor>,
+        meter_high: CFRetained<CGColor>,
+    }
+
+    impl LayerColors {
+        fn new(colors: &OverlayColors) -> Self {
             Self {
-                // StudioPalette::DARK tokens
-                // accent: 0xE8A85A
-                accent: CGColor::new_srgb(
-                    0xE8 as f64 / 255.0,
-                    0xA8 as f64 / 255.0,
-                    0x5A as f64 / 255.0,
-                    1.0,
-                ),
-                // meter_green: 0x52B788
-                green: CGColor::new_srgb(
-                    0x52 as f64 / 255.0,
-                    0xB7 as f64 / 255.0,
-                    0x88 as f64 / 255.0,
-                    1.0,
-                ),
-                // meter_amber: 0xE8A85A
-                amber: CGColor::new_srgb(
-                    0xE8 as f64 / 255.0,
-                    0xA8 as f64 / 255.0,
-                    0x5A as f64 / 255.0,
-                    1.0,
-                ),
-                // meter_red: 0xE05A5A
-                red: CGColor::new_srgb(
-                    0xE0 as f64 / 255.0,
-                    0x5A as f64 / 255.0,
-                    0x5A as f64 / 255.0,
-                    1.0,
-                ),
-                // text_primary: 0xE2E5EA
-                text: CGColor::new_srgb(
-                    0xE2 as f64 / 255.0,
-                    0xE5 as f64 / 255.0,
-                    0xEA as f64 / 255.0,
-                    1.0,
-                ),
+                playhead: cg_color(colors.playhead),
+                preview: cg_color(colors.preview_playhead),
+                meter_low: cg_color(colors.meter_low),
+                meter_mid: cg_color(colors.meter_mid),
+                meter_high: cg_color(colors.meter_high),
             }
         }
 
         #[inline]
         fn color_for_tag(&self, tag: u8) -> Option<&CGColor> {
             match tag {
-                1 => Some(&self.green),
-                2 => Some(&self.amber),
-                3 => Some(&self.red),
-                4 => Some(&self.accent),
+                1 => Some(&self.meter_low),
+                2 => Some(&self.meter_mid),
+                3 => Some(&self.meter_high),
+                4 => Some(&self.playhead),
                 _ => None,
             }
         }
@@ -616,7 +600,7 @@ mod macos {
         linear: Retained<CAMediaTimingFunction>,
         time_atlas: DigitAtlas,
         bars_atlas: DigitAtlas,
-        colors: PaletteColors,
+        colors: LayerColors,
         tracker: PlayheadTracker,
         was_playing: bool,
         last_arr_geom: (f32, f32, f32),
@@ -666,6 +650,7 @@ mod macos {
             window: &W,
             transport: Arc<SharedTransport>,
             meters: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
+            colors: &OverlayColors,
             ticks: Arc<AtomicU64>,
             commits: Arc<AtomicU64>,
             ui_tick_tx: Option<async_channel::Sender<()>>,
@@ -683,13 +668,13 @@ mod macos {
             let ns_window = ns_view.window()?;
             let scale = ns_window.backingScaleFactor().max(1.0);
 
-            let colors = PaletteColors::new();
             let linear =
                 CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionLinear });
             let time_atlas =
-                DigitAtlas::new(scale, 13.0, unsafe { NSFontWeightSemibold }, 0xE2E5EA);
+                DigitAtlas::new(scale, 13.0, unsafe { NSFontWeightSemibold }, colors.time);
             let bars_atlas =
-                DigitAtlas::new(scale, 12.0, unsafe { NSFontWeightMedium }, 0xE8A85A);
+                DigitAtlas::new(scale, 12.0, unsafe { NSFontWeightMedium }, colors.bars);
+            let colors = LayerColors::new(colors);
             let geom_flipped = !parent_layer.isGeometryFlipped();
 
             let root = CALayer::new();
@@ -705,14 +690,14 @@ mod macos {
             // so coordinates stay top-left Y-down without double-flipping.
             let arr_clip = make_clip_layer(true);
             root.addSublayer(&arr_clip);
-            let arr_line = make_solid_layer(Some(&colors.accent), true);
+            let arr_line = make_solid_layer(Some(&colors.playhead), true);
             arr_clip.addSublayer(&arr_line);
-            let arr_cap = make_solid_layer(Some(&colors.accent), true);
+            let arr_cap = make_solid_layer(Some(&colors.playhead), true);
             arr_clip.addSublayer(&arr_cap);
 
             let detail_clip = make_clip_layer(true);
             root.addSublayer(&detail_clip);
-            let detail_line = make_solid_layer(Some(&colors.accent), true);
+            let detail_line = make_solid_layer(Some(&colors.playhead), true);
             detail_clip.addSublayer(&detail_line);
 
             let time_container = make_clip_layer(false);
@@ -731,7 +716,7 @@ mod macos {
             // White: the waveform under it already has the accent colour.
             let preview_clip = make_clip_layer(true);
             root.addSublayer(&preview_clip);
-            let preview_line = make_solid_layer(Some(&colors.text), false);
+            let preview_line = make_solid_layer(Some(&colors.preview), false);
             preview_clip.addSublayer(&preview_line);
 
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -1222,7 +1207,7 @@ mod macos {
             if self.masked != masked {
                 let (cutout, size) = masked;
                 let mask = (!cutout.is_empty())
-                    .then(|| make_cutout_mask(cutout, size, &self.colors.accent));
+                    .then(|| make_cutout_mask(cutout, size, &self.colors.playhead));
                 begin_tx(&mut tx_open, linear);
                 CATransaction::setDisableActions(true);
                 unsafe { self.root.setMask(mask.as_deref()) };
@@ -1887,7 +1872,7 @@ mod macos {
         layer: &CALayer,
         cache: &mut CachedLayerState,
         tag: u8,
-        colors: &PaletteColors,
+        colors: &LayerColors,
         linear: &CAMediaTimingFunction,
         tx_open: &mut bool,
     ) {
@@ -2023,7 +2008,7 @@ mod macos {
         slots: impl Iterator<Item = &'a MeterSlot>,
         clip_rect: OverlayRect,
         meter_snapshot: &MeterSnapshot,
-        colors: &PaletteColors,
+        colors: &LayerColors,
         scale: f64,
         from_layout: bool,
         linear: &CAMediaTimingFunction,
@@ -2032,8 +2017,8 @@ mod macos {
         let mut idx = 0usize;
         for slot in slots {
             if idx >= pool.len() {
-                let left = make_solid_layer(Some(&colors.green), true);
-                let right = make_solid_layer(Some(&colors.green), true);
+                let left = make_solid_layer(Some(&colors.meter_low), true);
+                let right = make_solid_layer(Some(&colors.meter_low), true);
                 install_glides(&left, &["position", "bounds"], linear);
                 install_glides(&right, &["position", "bounds"], linear);
                 clip_layer.addSublayer(&left);
@@ -2132,7 +2117,7 @@ mod macos {
         w: f32,
         total_h: f32,
         level: f32,
-        colors: &PaletteColors,
+        colors: &LayerColors,
         scale: f64,
         snap: bool,
         linear: &CAMediaTimingFunction,
@@ -2459,7 +2444,7 @@ mod stub {
     use parking_lot::Mutex;
     use raw_window_handle::HasWindowHandle;
 
-    use super::OverlayLayout;
+    use super::{OverlayColors, OverlayLayout};
 
     pub struct LiveOverlay {
         ticks: Arc<AtomicU64>,
@@ -2475,6 +2460,7 @@ mod stub {
             _window: &W,
             _transport: Arc<SharedTransport>,
             _meters: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
+            _colors: &OverlayColors,
             ticks: Arc<AtomicU64>,
             commits: Arc<AtomicU64>,
             _ui_tick_tx: Option<async_channel::Sender<()>>,

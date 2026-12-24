@@ -863,7 +863,7 @@ mod tests {
                                         .min_w_0()
                                         .whitespace_normal()
                                         .text_size(px(10.0))
-                                        .text_color(rgb(0x9BA3B0))
+                                        .text_color(rgb(crate::ui::widgets::PALETTE.text_muted))
                                         .child(probe_styled)
                                         .into_any_element(),
                                     out: Rc::clone(&self.probe_desc_bounds),

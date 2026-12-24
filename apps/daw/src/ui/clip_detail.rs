@@ -20,7 +20,7 @@ use daw_ui::{
     GridSelect, GridSettings, KindLabel, OverlayScrollbar, RegionHandle, RegionHandles, RegionPress,
     TogglePill, WaveformTiles, is_pan_mod, paint_region_marker_triangle, paint_scrub_area_canvas,
     paint_text_cached, paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment,
-    snap_to_grid, snap_to_grid_floor, track_rgb,
+    snap_to_grid, snap_to_grid_floor, tint, track_rgb,
 };
 use gpui_kit::{*, prelude::FluentBuilder};
 
@@ -619,7 +619,7 @@ fn render_detail_header<H: DawHost>(
                     )
                     .child(
                         TogglePill::new("detail-prob-lane", "Prob", show_probability_lane)
-                            .active_bg(0x6BB5D8)
+                            .active_bg(PALETTE.probability)
                             .inactive_bg(p.bg_surface)
                             .height(16.0)
                             .on_click(cx.listener(|this, _, _w, cx| {
@@ -715,7 +715,7 @@ fn render_detail_time_ruler<H: DawHost>(
                     }
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         let major_line = rgb(p.border_strong);
-                        let minor_line = rgb(0x2B2E35);
+                        let minor_line = rgb(PALETTE.border_faint);
                         let pri_hsla: Hsla = rgb(p.text_primary).into();
                         let mut_hsla: Hsla = rgb(p.text_muted).into();
                         for (x, is_major, label) in &ruler_ticks {
@@ -790,9 +790,9 @@ fn render_detail_clip_region_lane<H: DawHost>(
         .h(px(MARKER_LANE_H))
         .w_full()
         .overflow_hidden()
-        .bg(rgb(0x1B1E24))
+        .bg(rgb(PALETTE.bg_ruler))
         .border_b_1()
-        .border_color(rgb(0x2A2E37))
+        .border_color(rgb(PALETTE.border_faint))
         .child(
             canvas(
                 |_, _, _| {},
@@ -809,7 +809,7 @@ fn render_detail_clip_region_lane<H: DawHost>(
                                 point(px(ox + active_left), px(oy)),
                                 size(px(active_right - active_left), px(bh)),
                             ),
-                            rgba(0xFFFFFF18),
+                            tint(PALETTE.bright, 0.09),
                         ));
                         window.paint_quad(fill(
                             Bounds::new(
@@ -819,7 +819,7 @@ fn render_detail_clip_region_lane<H: DawHost>(
                             track_rgb(clip_color),
                         ));
                     }
-                    let marker_color: Hsla = rgb(0xE8ECF2).into();
+                    let marker_color: Hsla = rgb(PALETTE.region_edge).into();
                     if region_x0 >= -12.0 && region_x0 <= w + 12.0 {
                         paint_region_marker_triangle(
                             ox + region_x0,
@@ -883,11 +883,11 @@ fn render_detail_scrub_area<H: DawHost>(
         .h(px(SCRUB_AREA_H))
         .w_full()
         .overflow_hidden()
-        .bg(rgb(0x191C22))
+        .bg(rgb(PALETTE.bg_ruler))
         .border_b_1()
         .border_color(rgb(p.border))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x232833)))
+        .hover(|s| s.bg(rgb(PALETTE.bg_ruler_hover)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -926,6 +926,7 @@ fn render_detail_scrub_area<H: DawHost>(
                         scroll_x,
                         range_x,
                         point_x,
+                        &PALETTE,
                         window,
                     );
                 },
@@ -947,7 +948,7 @@ fn render_detail_clip_region_lines(region_x0: f32, region_x1: f32) -> impl IntoE
             if w <= 0.0 || h <= 0.0 {
                 return;
             }
-            let boundary_color = rgba(0xE8ECF2AA);
+            let boundary_color = tint(PALETTE.region_edge, 0.67);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 if region_x0 >= 0.0 && region_x0 <= w {
                     window.paint_quad(fill(
@@ -1106,15 +1107,15 @@ fn render_audio_waveform_detail<H: DawHost>(
                     .flex_none()
                     .h(px(WARP_LANE_H))
                     .border_b_1()
-                    .border_color(rgb(0x2A2F39))
-                    .bg(rgb(0x181B21))
+                    .border_color(rgb(PALETTE.border_faint))
+                    .bg(rgb(PALETTE.bg_ruler))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(8.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xE8A85A))
+                    .text_color(rgb(PALETTE.accent))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -1134,7 +1135,7 @@ fn render_audio_waveform_detail<H: DawHost>(
         .flex_1()
         .w_full()
         .overflow_hidden()
-        .bg(rgb(0x131519))
+        .bg(rgb(PALETTE.bg_inset))
         .flex()
         .flex_col()
         .child(warp_controls_bar)
@@ -1153,7 +1154,7 @@ fn render_audio_waveform_detail<H: DawHost>(
                         .flex_1()
                         .h_full()
                         .overflow_hidden()
-                        .bg(rgb(0x131519))
+                        .bg(rgb(PALETTE.bg_inset))
                         .flex()
                         .flex_col()
                         .on_mouse_down(
@@ -1423,7 +1424,7 @@ fn paint_audio_waveform_detail(
     // 2. Dim outside the active playback region so the active part matches the arrangement.
     let active_left = region_x0.clamp(0.0, w);
     let active_right = region_x1.clamp(active_left, w);
-    let outside_dim = rgba(0x00000059);
+    let outside_dim = tint(PALETTE.shade, 0.35);
     if active_left > 0.0 {
         window.paint_quad(fill(
             Bounds::new(point(px(ox), px(wave_oy)), size(px(active_left), px(wave_h))),
@@ -1443,7 +1444,7 @@ fn paint_audio_waveform_detail(
     // 4. Center zero line
     window.paint_quad(fill(
         Bounds::new(point(px(ox), px(mid_y)), size(px(w), px(1.0))),
-        rgb(0x2D313A),
+        rgb(PALETTE.border_faint),
     ));
 
     // 5. Full-buffer continuous LOD waveform:
@@ -1451,7 +1452,7 @@ fn paint_audio_waveform_detail(
     //    - Full clip color inside [region_x0, region_x1]
     //    When warped, paint piecewise-linear segments directly from `source` so dragging
     //    Warp Markers stretches the waveform smoothly at display refresh rate.
-    let grey_color: Hsla = rgba(0x7A829058).into();
+    let grey_color: Hsla = tint(PALETTE.wave_outside, 0.35).into();
     let active_color: Hsla = track_rgb(clip_color).into();
 
     if let Some(map) = warp_map {
@@ -1536,9 +1537,9 @@ fn paint_audio_waveform_detail(
             if mx >= -2.0 && mx <= w + 2.0 {
                 let is_sel = selected_warp_marker == Some(idx);
                 let line_color = if is_sel {
-                    rgba(0xF2C94CCC)
+                    tint(PALETTE.warp, 0.8)
                 } else {
-                    rgba(0xF2C94C55)
+                    tint(PALETTE.warp, 0.33)
                 };
                 window.paint_quad(fill(
                     Bounds::new(point(px(ox + mx), px(wave_oy)), size(px(1.0), px(wave_h))),
@@ -1617,6 +1618,7 @@ fn paint_audio_waveform_detail(
         px_per_beat,
         scroll_x,
         clip_time_sel,
+        &PALETTE,
         window,
     );
 
@@ -2009,17 +2011,17 @@ fn render_midi_piano_roll<H: DawHost>(
                         .flex_none()
                         .h(px(MARKER_LANE_H))
                         .w_full()
-                        .bg(rgb(0x1B1E24))
+                        .bg(rgb(PALETTE.bg_ruler))
                         .border_r_1()
                         .border_b_1()
-                        .border_color(rgb(0x2A2E37)),
+                        .border_color(rgb(PALETTE.border_faint)),
                 )
                 .child(
                     div()
                         .flex_none()
                         .h(px(SCRUB_AREA_H))
                         .w_full()
-                        .bg(rgb(0x191C22))
+                        .bg(rgb(PALETTE.bg_ruler))
                         .border_r_1()
                         .border_b_1()
                         .border_color(rgb(p.border)),
@@ -2158,7 +2160,7 @@ fn render_midi_piano_roll<H: DawHost>(
                         .flex_1()
                         .w_full()
                         .overflow_hidden()
-                        .bg(rgb(0x181A1F))
+                        .bg(rgb(PALETTE.bg_ruler))
                         .child(
                             canvas(
                                 move |bounds, _w, _cx| {
@@ -2499,7 +2501,7 @@ fn render_midi_lane_gutter<H: DawHost>(
         MidiLaneKind::Probability => (
             "prob-lane",
             "PROB",
-            0x6BB5D8,
+            PALETTE.probability,
             format!("±{}%", (prob_rand_amount * 100.0).round() as u8),
         ),
     };
@@ -2509,7 +2511,7 @@ fn render_midi_lane_gutter<H: DawHost>(
         .flex_none()
         .h(px(lane_h))
         .w_full()
-        .bg(rgb(0x191C22))
+        .bg(rgb(PALETTE.bg_ruler))
         .border_t_1()
         .border_r_1()
         .border_color(rgb(p.border))
@@ -2537,7 +2539,7 @@ fn render_midi_lane_gutter<H: DawHost>(
                 .h(px(16.0))
                 .rounded(px(2.5))
                 .bg(rgb(p.bg_surface))
-                .hover(|s| s.bg(rgb(0x363B46)))
+                .hover(|s| s.bg(rgb(PALETTE.bg_selected_soft)))
                 .border_1()
                 .border_color(rgb(p.border))
                 .flex()
@@ -2562,9 +2564,9 @@ fn render_midi_lane_gutter<H: DawHost>(
                 .w_full()
                 .h(px(15.0))
                 .rounded(px(2.0))
-                .bg(rgb(0x14171C))
+                .bg(rgb(PALETTE.bg_inset))
                 .border_1()
-                .border_color(rgb(0x2A2E37))
+                .border_color(rgb(PALETTE.border_faint))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2630,7 +2632,7 @@ fn render_midi_lane_canvas<H: DawHost>(
         .h(px(lane_h))
         .w_full()
         .overflow_hidden()
-        .bg(rgb(0x16181D))
+        .bg(rgb(PALETTE.bg_inset))
         .border_t_1()
         .border_color(rgb(p.border))
         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
@@ -2795,11 +2797,11 @@ fn paint_midi_lane_canvas(
         );
         for &ref_norm in &[0.25f32, 0.5, 0.75] {
             let gy = oy + midi_lane_y_for_norm(ref_norm, h);
-            let col = if (ref_norm - 0.5).abs() < 0.01 {
-                rgba(0xFFFFFF18)
+            let col = rgba(if (ref_norm - 0.5).abs() < 0.01 {
+                PALETTE.grid_beat
             } else {
-                rgba(0xFFFFFF0D)
-            };
+                PALETTE.grid_sub
+            });
             window.paint_quad(fill(
                 Bounds::new(point(px(ox), px(gy)), size(px(w), px(1.0))),
                 col,
@@ -2809,7 +2811,7 @@ fn paint_midi_lane_canvas(
         // 2. Dim outside active Clip Region
         let active_left = region_x0.clamp(0.0, w);
         let active_right = region_x1.clamp(active_left, w);
-        let outside_dim = rgba(0x00000059);
+        let outside_dim = tint(PALETTE.shade, 0.35);
         if active_left > 0.0 {
             window.paint_quad(fill(
                 Bounds::new(point(px(ox), px(oy)), size(px(active_left), px(h))),
@@ -2829,12 +2831,12 @@ fn paint_midi_lane_canvas(
         // 3. Lollipop markers (unselected -> selected -> hovered for clean chord stacking)
         let base_color: Hsla = match lane {
             MidiLaneKind::Velocity => track_rgb(clip_color).into(),
-            MidiLaneKind::Probability => rgb(0x6BB5D8).into(),
+            MidiLaneKind::Probability => rgb(PALETTE.probability).into(),
         };
         let mut dim_color = base_color;
         dim_color.a *= 0.35;
-        let sel_ring: Hsla = rgb(0xFFFFFF).into();
-        let hover_ring: Hsla = rgb(0xFFE082).into();
+        let sel_ring: Hsla = rgb(PALETTE.bright).into();
+        let hover_ring: Hsla = rgb(PALETTE.hover).into();
         let y_base = oy + h - MIDI_LANE_BOT_PAD;
 
         let paint_one = |m: &MidiLaneMarker, window: &mut Window| {
@@ -2903,7 +2905,7 @@ fn paint_midi_lane_canvas(
             pb.move_to(p0);
             pb.line_to(p1);
             if let Ok(path) = pb.build() {
-                let ramp_col: Hsla = rgb(0xFFE082).into();
+                let ramp_col: Hsla = rgb(PALETTE.hover).into();
                 window.paint_path(path, ramp_col);
             }
             for pt in [p0, p1] {
@@ -2912,7 +2914,7 @@ fn paint_midi_lane_canvas(
                         point(pt.x - px(3.0), pt.y - px(3.0)),
                         size(px(6.0), px(6.0)),
                     ),
-                    rgb(0xFFE082),
+                    rgb(PALETTE.hover),
                 );
                 dot.corner_radii = Corners::all(px(3.0));
                 window.paint_quad(dot);
@@ -2927,7 +2929,7 @@ fn paint_midi_lane_canvas(
             let py0 = oy + 4.0;
             let mut pill = fill(
                 Bounds::new(point(px(px0), px(py0)), size(px(pill_w), px(pill_h))),
-                rgba(0x0E1014D8),
+                tint(PALETTE.seam, 0.85),
             );
             pill.corner_radii = Corners::all(px(3.0));
             pill.border_widths = Edges::all(px(1.0));
@@ -2990,15 +2992,15 @@ fn paint_piano_keys_canvas(
             let bg = if is_pressed {
                 rgb(p.accent)
             } else if black {
-                rgb(0x181A1F)
+                rgb(PALETTE.key_black)
             } else {
-                rgb(0x2F333C)
+                rgb(PALETTE.key_white)
             };
             window.paint_quad(fill(
                 Bounds::new(point(px(ox), px(ry)), size(px(w), px(PIANO_ROW_H))),
                 bg,
             ));
-            let sep = if is_c { rgb(0x4A505C) } else { rgb(0x22252C) };
+            let sep = if is_c { rgb(PALETTE.key_octave) } else { rgb(PALETTE.key_line) };
             window.paint_quad(fill(
                 Bounds::new(
                     point(px(ox), px(ry + PIANO_ROW_H - 1.0)),
@@ -3032,7 +3034,7 @@ fn paint_piano_keys_canvas(
                 point(px(ox + w - 1.0), px(oy)),
                 size(px(1.0), bounds.size.height),
             ),
-            rgb(0x22252C),
+            rgb(PALETTE.key_line),
         ));
     });
 }
@@ -3069,7 +3071,7 @@ fn paint_piano_roll_canvas(
             let pitch = MAX_PITCH.saturating_sub(row_idx as u8);
             let ry = oy + (row_idx as f32) * PIANO_ROW_H - scroll_y;
             let row_bg = if is_black_key(pitch) {
-                rgb(0x202328)
+                rgb(PALETTE.bg_panel)
             } else {
                 rgb(PALETTE.bg_lane)
             };
@@ -3078,9 +3080,9 @@ fn paint_piano_roll_canvas(
                 row_bg,
             ));
             let sep_color = if pitch % 12 == 0 {
-                rgb(0x363B46)
+                rgb(PALETTE.bg_selected_soft)
             } else {
-                rgb(0x262A32)
+                rgb(PALETTE.border_faint)
             };
             window.paint_quad(fill(
                 Bounds::new(
@@ -3100,7 +3102,7 @@ fn paint_piano_roll_canvas(
         // 3. Dim outside the active Clip Region (matches Audio Clip Detail)
         let active_left = region_x0.clamp(0.0, w);
         let active_right = region_x1.clamp(active_left, w);
-        let outside_dim = rgba(0x00000059);
+        let outside_dim = tint(PALETTE.shade, 0.35);
         if active_left > 0.0 {
             window.paint_quad(fill(
                 Bounds::new(point(px(ox), px(oy)), size(px(active_left), px(h))),
@@ -3122,10 +3124,10 @@ fn paint_piano_roll_canvas(
         let note_bg: Hsla = track_rgb(clip_color).into();
         let mut dim_note_bg = note_bg;
         dim_note_bg.a *= 0.38;
-        let note_border: Hsla = rgb(0x141619).into();
+        let note_border: Hsla = rgb(PALETTE.bg_inset).into();
         let mut dim_note_border = note_border;
         dim_note_border.a *= 0.55;
-        let dog_ear_col: Hsla = rgb(0x141619).into();
+        let dog_ear_col: Hsla = rgb(PALETTE.bg_inset).into();
         let text_hsla: Hsla = rgb(PALETTE.bg_dark).into();
         for note in primary_notes {
             let vel_norm = (note.velocity.clamp(1, 127) as f32) / 127.0;
@@ -3191,14 +3193,14 @@ fn paint_piano_roll_canvas(
         }
 
         // 5. Selected note borders drawn cleanly on top in O(|selected|)
-        let sel_border: Hsla = rgb(0xFFFFFF).into();
+        let sel_border: Hsla = rgb(PALETTE.bright).into();
         for &(sx, sy, sw) in selected_notes {
             let mut q = fill(
                 Bounds::new(
                     point(px(ox + sx), px(oy + sy)),
                     size(px(sw), px(note_h)),
                 ),
-                rgba(0x00000000),
+                tint(PALETTE.accent, 0.0),
             );
             q.corner_radii = Corners::all(px(2.0));
             q.border_widths = Edges::all(px(2.0));
@@ -3213,25 +3215,27 @@ fn paint_piano_roll_canvas(
                     point(px(ox + hx), px(oy + hy)),
                     size(px(hw), px(note_h)),
                 ),
-                rgba(0xFFE08222),
+                tint(PALETTE.hover, 0.13),
             );
             q.corner_radii = Corners::all(px(2.0));
             q.border_widths = Edges::all(px(1.5));
-            q.border_color = rgb(0xFFE082).into();
+            q.border_color = rgb(PALETTE.hover).into();
             window.paint_quad(q);
         }
 
         // 7. Active thin snapped highlight line / solid time selection
-        paint_time_selection_overlay(ox, oy, w, h, px_per_beat, scroll_x, clip_time_sel, window);
+        paint_time_selection_overlay(
+            ox, oy, w, h, px_per_beat, scroll_x, clip_time_sel, &PALETTE, window,
+        );
 
         // 8. Active marquee selection rectangle
         if let Some((mx, my, mw, mh)) = marquee_rect {
             let mut mq = fill(
                 Bounds::new(point(px(ox + mx), px(oy + my)), size(px(mw), px(mh))),
-                rgba(0x7CB8FF33),
+                tint(PALETTE.selection, 0.2),
             );
             mq.border_widths = Edges::all(px(1.0));
-            mq.border_color = rgb(0x7CB8FF).into();
+            mq.border_color = rgb(PALETTE.selection).into();
             window.paint_quad(mq);
         }
 
@@ -3341,13 +3345,13 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                 .rounded(px(3.0))
                 .cursor_pointer()
                 .bg(if warp_on {
-                    rgb(0xE8A85A)
+                    rgb(PALETTE.accent)
                 } else {
                     rgb(p.bg_dark)
                 })
                 .border_1()
                 .border_color(if warp_on {
-                    rgb(0xF2C94C)
+                    rgb(PALETTE.warp)
                 } else {
                     rgb(p.border)
                 })
@@ -3356,7 +3360,7 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                 .text_size(px(9.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if warp_on {
-                    rgb(0x111317)
+                    rgb(PALETTE.bg_dark)
                 } else {
                     rgb(p.text_muted)
                 })
@@ -3687,11 +3691,11 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                     .px(px(6.0))
                     .py(px(1.0))
                     .rounded(px(3.0))
-                    .bg(rgba(0xE8A85A26))
+                    .bg(tint(PALETTE.accent, 0.15))
                     .border_1()
-                    .border_color(rgb(0xE8A85A))
+                    .border_color(rgb(PALETTE.accent))
                     .text_size(px(9.0))
-                    .text_color(rgb(0xF2C94C))
+                    .text_color(rgb(PALETTE.warp))
                     .child("Rendering…"),
             )
         })
@@ -3754,9 +3758,9 @@ fn render_audio_warp_marker_lane<H: DawHost>(
         .flex_none()
         .h(px(WARP_LANE_H))
         .w_full()
-        .bg(rgb(0x181B21))
+        .bg(rgb(PALETTE.bg_ruler))
         .border_b_1()
-        .border_color(rgb(0x2A2F39))
+        .border_color(rgb(PALETTE.border_faint))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -3873,13 +3877,11 @@ fn render_audio_warp_marker_lane<H: DawHost>(
                             } else {
                                 3.0
                             };
-                            let tick_col = if is_bar {
-                                rgba(0xFFFFFF1C)
-                            } else if is_beat {
-                                rgba(0xFFFFFF14)
+                            let tick_col = rgba(if is_bar {
+                                PALETTE.grid_beat
                             } else {
-                                rgba(0xFFFFFF0D)
-                            };
+                                PALETTE.grid_sub
+                            });
                             window.paint_quad(fill(
                                 Bounds::new(
                                     point(px(ox + gx), px(oy + h - tick_h)),
@@ -3899,8 +3901,8 @@ fn render_audio_warp_marker_lane<H: DawHost>(
                             cx,
                             &hint,
                             9.0,
-                            0x636B7A,
-                            rgb(0x636B7A).into(),
+                            PALETTE.text_faint,
+                            rgb(PALETTE.text_faint).into(),
                             point(px(ox + 16.0), px(oy + 3.0)),
                             11.0,
                             TextAlign::Left,
@@ -3918,11 +3920,11 @@ fn render_audio_warp_marker_lane<H: DawHost>(
                         let is_sel = selected_marker == Some(idx);
                         let is_hov = hovered_marker == Some(idx);
                         let fill_col = if is_sel {
-                            rgb(0xFFD54F)
+                            rgb(PALETTE.warp)
                         } else if is_hov {
-                            rgb(0xFFE082)
+                            rgb(PALETTE.hover)
                         } else {
-                            rgb(0xE8A85A)
+                            rgb(PALETTE.accent)
                         };
                         let handle_left = warp_marker_handle_left(mx, HANDLE_W);
                         // Top rectangular handle + downward pointer tip (Ableton-style warp marker flag).
@@ -3948,7 +3950,7 @@ fn render_audio_warp_marker_lane<H: DawHost>(
                                     point(px(ox + handle_left), px(oy + 1.0)),
                                     size(px(HANDLE_W), px(1.5)),
                                 ),
-                                rgb(0xFFFFFF),
+                                rgb(PALETTE.bright),
                             ));
                         }
                     }
@@ -4026,9 +4028,9 @@ pub fn render_warp_mode_dropdown_overlay<H: DawHost>(
                         .items_center()
                         .justify_between()
                         .bg(if is_active {
-                            rgba(0xE8A85A2A)
+                            tint(PALETTE.accent, 0.16)
                         } else {
-                            rgba(0x00000000)
+                            tint(PALETTE.accent, 0.0)
                         })
                         .hover(|s| s.bg(rgb(p.bg_elevated)))
                         .on_mouse_down(
@@ -4052,7 +4054,7 @@ pub fn render_warp_mode_dropdown_overlay<H: DawHost>(
                                     FontWeight::NORMAL
                                 })
                                 .text_color(if is_active {
-                                    rgb(0xF2C94C)
+                                    rgb(PALETTE.warp)
                                 } else {
                                     rgb(p.text_primary)
                                 })
@@ -4062,7 +4064,7 @@ pub fn render_warp_mode_dropdown_overlay<H: DawHost>(
                             el.child(
                                 div()
                                     .text_size(px(9.5))
-                                    .text_color(rgb(0xF2C94C))
+                                    .text_color(rgb(PALETTE.warp))
                                     .child("✓"),
                             )
                         })

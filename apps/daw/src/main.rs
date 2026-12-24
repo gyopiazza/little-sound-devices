@@ -15,6 +15,8 @@ use gpui_kit::{
     component::{Theme, ThemeMode},
     *,
 };
+use ui::widgets::PALETTE;
+use daw_ui::tint;
 
 #[cfg(target_os = "macos")]
 #[global_allocator]
@@ -48,8 +50,8 @@ fn main() {
             // so selected text in inline editors (track rename, BPM, time, bars) is clearly visible.
             {
                 let theme = Theme::global_mut(cx);
-                theme.colors.selection = hsla(0.59, 0.85, 0.56, 0.55);
-                theme.colors.caret = rgb(0xE6E8EC).into();
+                theme.colors.selection = tint(PALETTE.text_selection, 0.55).into();
+                theme.colors.caret = rgb(PALETTE.text_primary).into();
             }
             setup_menus_and_keybindings(cx);
 

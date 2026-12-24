@@ -117,7 +117,7 @@ pub fn render_transport_bar<H: DawHost>(
                 // Arrangement Record button (●, F9) — Ableton Live style
                 .child(
                     TogglePill::new("btn-record", "●", is_recording)
-                        .active_bg(0xE03E3E)
+                        .active_bg(PALETTE.record)
                         .inactive_bg(p.bg_surface)
                         .width(28.0)
                         .height(24.0)
@@ -192,7 +192,7 @@ pub fn render_transport_bar<H: DawHost>(
                 .px(px(12.0))
                 .h(px(26.0))
                 .rounded(px(3.0))
-                .bg(rgb(0x141619))
+                .bg(rgb(PALETTE.bg_inset))
                 .border_1()
                 .border_color(rgb(p.border))
                 .child(render_follow_button(app, cx))

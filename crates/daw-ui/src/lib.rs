@@ -39,7 +39,7 @@ pub use region::{RegionDrag, RegionHandle, RegionHandles, RegionPress};
 pub use scrollbar::{OverlayScrollbar, ScrollbarDrag};
 pub use slider::{HorizontalSlider, SliderDrag, VerticalFader};
 pub use theme::{
-    StudioPalette, format_db, format_pan, paint_text_cached, shape_line_cached, track_rgb,
+    StudioPalette, format_db, format_pan, paint_text_cached, shape_line_cached, tint, track_rgb,
 };
 pub use viewport::{
     PanSession, PlayheadClock, ScrollResult, TimelineViewport, edge_autoscroll_velocity, is_pan_mod,

@@ -182,6 +182,61 @@ pub struct StudioPalette {
     /// Scrollbars over content (`0xRRGGBBAA`).
     pub scroll_rail: u32,
     pub scroll_thumb: u32,
+
+    /// Wells: the audio editor, note lanes, the master's lane and number fields.
+    pub bg_inset: u32,
+    /// Rulers and marker lanes along the timelines.
+    pub bg_ruler: u32,
+    pub bg_ruler_hover: u32,
+    /// Where dragged files, plugins and clips can be dropped.
+    pub bg_drop: u32,
+    /// Lines inside an editor that separate less than `border` does.
+    pub border_faint: u32,
+    /// Hints that are read once.
+    pub text_faint: u32,
+    /// Behind selected text, seen at about half strength.
+    pub text_selection: u32,
+    pub warning: u32,
+    /// Laid thinly over what a clip does not play.
+    pub shade: u32,
+    /// Behind dialogs (`0xRRGGBBAA`).
+    pub backdrop: u32,
+
+    /// The time selection, and rectangles drawn to select.
+    pub selection: u32,
+    pub selection_edge: u32,
+    pub insert_marker: u32,
+    /// Start and end of the loop, and of the region a clip plays.
+    pub region_edge: u32,
+    /// Outline of the clip under the pointer.
+    pub hover_outline: u32,
+    /// Note or marker under the pointer.
+    pub hover: u32,
+    /// Selected notes and markers.
+    pub bright: u32,
+
+    pub record: u32,
+    pub record_dim: u32,
+    pub record_edge: u32,
+    /// Waveform and notes of the take being recorded.
+    pub record_text: u32,
+    pub automation: u32,
+    pub warp: u32,
+    pub probability: u32,
+    pub send_fill: u32,
+    /// Waveform outside the region a clip plays.
+    pub wave_outside: u32,
+
+    pub key_white: u32,
+    pub key_black: u32,
+    pub key_line: u32,
+    /// Line under each C.
+    pub key_octave: u32,
+
+    pub format_vst3: u32,
+    pub format_clap: u32,
+    pub format_au: u32,
+    pub format_native: u32,
 }
 
 impl StudioPalette {
@@ -216,6 +271,40 @@ impl StudioPalette {
         bar_shade: 0xFFFFFF0F,
         scroll_rail: 0x0D0F12AA,
         scroll_thumb: 0x8B949E88,
+        bg_inset: 0x141619,
+        bg_ruler: 0x191C22,
+        bg_ruler_hover: 0x232833,
+        bg_drop: 0x2D333E,
+        border_faint: 0x2A2E37,
+        text_faint: 0x636B7A,
+        text_selection: 0x2F92EE,
+        warning: 0xE07A5F,
+        shade: 0x000000,
+        backdrop: 0x00000099,
+        selection: 0x7CB8FF,
+        selection_edge: 0xA8D4FF,
+        insert_marker: 0x4DD6FF,
+        region_edge: 0xE8ECF2,
+        hover_outline: 0xB4C0D0,
+        hover: 0xFFE082,
+        bright: 0xFFFFFF,
+        record: 0xE03E3E,
+        record_dim: 0xB82828,
+        record_edge: 0xFF5555,
+        record_text: 0xFACDCD,
+        automation: 0xFF5A5A,
+        warp: 0xF2C94C,
+        probability: 0x6BB5D8,
+        send_fill: 0x3D6A8A,
+        wave_outside: 0x7A8290,
+        key_white: 0x2F333C,
+        key_black: 0x181A1F,
+        key_line: 0x22252C,
+        key_octave: 0x4A505C,
+        format_vst3: 0x6BB5D8,
+        format_clap: 0x7CC576,
+        format_au: 0xE8A85A,
+        format_native: 0xA78BFA,
     };
 
     /// Grid line color for a bar, beat, or subdivision line.
@@ -233,6 +322,12 @@ impl Default for StudioPalette {
     fn default() -> Self {
         Self::DARK
     }
+}
+
+/// `color` (`0xRRGGBB`) at `alpha`, for fills that let what is below show through.
+#[inline]
+pub fn tint(color: u32, alpha: f32) -> Rgba {
+    Rgba { a: alpha, ..rgb(color) }
 }
 
 #[inline]

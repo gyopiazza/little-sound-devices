@@ -145,7 +145,7 @@ impl RenderOnce for StatusBanner {
                                 .truncate()
                                 .text_size(px(10.5))
                                 .text_color(if self.subtitle_warning {
-                                    rgb(0xE07A5F)
+                                    rgb(p.warning)
                                 } else {
                                     rgb(p.text_muted)
                                 })
@@ -328,7 +328,7 @@ impl RenderOnce for ModalBackdrop {
             .id(self.id)
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000099))
+            .bg(rgba(StudioPalette::DARK.backdrop))
             .flex()
             .items_center()
             .justify_center()

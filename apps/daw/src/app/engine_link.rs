@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use daw_core::{DawHost, TrackId};
 use daw_engine::AudioEngine;
-use daw_host::{LiveOverlay, OverlayRect};
+use daw_host::{LiveOverlay, OverlayColors, OverlayRect};
 use gpui_kit::*;
 
 use super::{DawApp, TransportEditField};
+use crate::ui::widgets::PALETTE;
 
 impl<H: DawHost> DawApp<H> {
     /// Free what the audio thread replaces shortly after each engine command, for as long as
@@ -129,8 +130,18 @@ impl<H: DawHost> DawApp<H> {
         let (tx, rx) = async_channel::bounded::<()>(2);
         let transport = eng.shared_transport();
         let meters = eng.shared_meters();
+        let colors = OverlayColors {
+            playhead: PALETTE.accent,
+            // The waveform under it already has the accent colour.
+            preview_playhead: PALETTE.text_primary,
+            time: PALETTE.text_primary,
+            bars: PALETTE.accent,
+            meter_low: PALETTE.meter_green,
+            meter_mid: PALETTE.meter_amber,
+            meter_high: PALETTE.meter_red,
+        };
         if let Some(overlay) =
-            LiveOverlay::attach(window, transport, meters, ticks, commits, Some(tx))
+            LiveOverlay::attach(window, transport, meters, &colors, ticks, commits, Some(tx))
         {
             overlay.set_monitoring_active(self.has_any_monitoring_track());
             *self.overlay.borrow_mut() = Some(overlay);

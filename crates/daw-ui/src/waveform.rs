@@ -20,10 +20,12 @@ use std::sync::Arc;
 use daw_core::AudioBuffer;
 use gpui_kit::{
     Bounds, Corners, Hsla, IntoElement, PathBuilder, Pixels, RenderImage, Rgba, Styled, Window,
-    canvas, fill, point, px, rgb, rgba, size,
+    canvas, fill, point, px, rgb, size,
 };
 use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
+
+use crate::theme::{StudioPalette, tint};
 
 /// Zoom threshold (frames per pixel) below which we render a vector sample curve.
 const SAMPLE_CURVE_MAX_FPP: f64 = 1.5;
@@ -692,6 +694,7 @@ pub fn paint_time_selection_overlay(
     px_per_beat: f32,
     scroll_x: f32,
     selection: Option<(f64, f64, bool)>,
+    palette: &StudioPalette,
     window: &mut Window,
 ) {
     let Some((s0, s1, is_range)) = selection else {
@@ -705,19 +708,19 @@ pub fn paint_time_selection_overlay(
         if right > left {
             window.paint_quad(fill(
                 Bounds::new(point(px(ox + left), px(oy)), size(px(right - left), px(h))),
-                rgba(0x7CB8FF40),
+                tint(palette.selection, 0.25),
             ));
         }
         if x0 >= 0.0 && x0 <= w {
             window.paint_quad(fill(
                 Bounds::new(point(px(ox + x0 - 0.75), px(oy)), size(px(1.5), px(h))),
-                rgb(0xA8D4FF),
+                rgb(palette.selection_edge),
             ));
         }
         if x1 >= 0.0 && x1 <= w {
             window.paint_quad(fill(
                 Bounds::new(point(px(ox + x1 - 0.75), px(oy)), size(px(1.5), px(h))),
-                rgb(0xA8D4FF),
+                rgb(palette.selection_edge),
             ));
         }
     } else {
@@ -725,7 +728,7 @@ pub fn paint_time_selection_overlay(
         if hx >= 0.0 && hx <= w {
             window.paint_quad(fill(
                 Bounds::new(point(px(ox + hx - 0.75), px(oy)), size(px(1.5), px(h))),
-                rgb(0xFFFFFF),
+                rgb(palette.bright),
             ));
         }
     }
@@ -743,9 +746,10 @@ pub fn paint_scrub_selection_markers(
     tri_h: f32,
     range_x: Option<(f32, f32)>,
     point_x: Option<f32>,
+    palette: &StudioPalette,
     window: &mut Window,
 ) {
-    let marker_color: Hsla = rgb(0x4DD6FF).into();
+    let marker_color: Hsla = rgb(palette.insert_marker).into();
     let tri_y = oy + (bh - tri_h - 1.0).max(1.0);
     if let Some((sx0, sx1)) = range_x {
         let left = sx0.min(sx1);
@@ -773,6 +777,7 @@ pub fn paint_scrub_area_canvas(
     scroll_x: f32,
     range_x: Option<(f32, f32)>,
     point_x: Option<f32>,
+    palette: &StudioPalette,
     window: &mut Window,
 ) {
     let ox = f32::from(bounds.origin.x);
@@ -793,7 +798,7 @@ pub fn paint_scrub_area_canvas(
     let end_bar = first_bar + visible_bars;
 
     window.with_content_mask(Some(gpui_kit::ContentMask { bounds }), |window| {
-        let tick_color = rgb(0x252830);
+        let tick_color = rgb(palette.border_faint);
         let mut bar = first_bar;
         while bar <= end_bar {
             let beat = (bar * beats_per_bar.max(1) as usize) as f32;
@@ -809,7 +814,9 @@ pub fn paint_scrub_area_canvas(
             }
             bar += bar_step;
         }
-        paint_scrub_selection_markers(ox, oy, bw, bh, 9.0, 6.0, range_x, point_x, window);
+        paint_scrub_selection_markers(
+            ox, oy, bw, bh, 9.0, 6.0, range_x, point_x, palette, window,
+        );
     });
 }
 
