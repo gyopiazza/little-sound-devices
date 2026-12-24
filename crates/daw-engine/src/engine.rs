@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use daw_core::{
+use daw_core::{SharedTransport, 
     AudioConfig, AudioDeviceInfo, AudioInputSource, AudioProcessor, AutomationLane, Clip, ClipKind,
     DeviceId,
     EngineCommand, MeterSnapshot, MidiConfig, MidiInputSource, MidiOutputDest, MonitorMode,
@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use crate::retired::RetiredResource;
 use crate::backend::CpalBackend;
 use crate::graph::{
-    create_meter_triple_buffer, AudioGraph, SharedTransport, MAX_AUDIO_IN_SLOTS,
+    create_meter_triple_buffer, AudioGraph, MAX_AUDIO_IN_SLOTS,
 };
 use crate::midi::{list_midi_input_ports, list_midi_output_ports, MidiRuntime};
 

@@ -18,6 +18,7 @@ pub mod plugin;
 pub mod project_file;
 pub mod settings;
 pub mod time;
+pub mod transport;
 pub mod warp;
 
 pub use atomic_file::write_atomic;
@@ -53,6 +54,7 @@ pub use plugin::{
     PluginParamInfo, PluginScanConfig, looks_bipolar,
 };
 pub use project_file::{LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile};
+pub use transport::SharedTransport;
 pub use settings::{
     BrowserConfig, ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES,
     STANDARD_SAMPLE_RATES, default_clap_paths, default_plugin_scan_config, default_vst3_paths,

@@ -2068,7 +2068,6 @@ dependencies = [
  "clack-extensions",
  "clack-host",
  "daw-core",
- "daw-engine",
  "dispatch2",
  "libc",
  "objc2 0.6.5",

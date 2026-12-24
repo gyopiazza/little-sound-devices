@@ -15,7 +15,7 @@ pub use analysis::{AudioAnalysis, BANDS, analyze};
 pub use backend::{CpalBackend, DEFAULT_MAX_BLOCK_SIZE};
 pub use engine::{AudioBenchResult, AudioEngine, OfflineDevice};
 pub use graph::{
-    create_meter_triple_buffer, AudioGraph, SharedTransport, MAX_AUDIO_IN_SLOTS,
+    create_meter_triple_buffer, AudioGraph, MAX_AUDIO_IN_SLOTS,
     MAX_DEVICES_PER_TRACK, MAX_MIDI_EVENTS, MAX_RETURNS, MAX_TRACKS,
 };
 pub use loader::{

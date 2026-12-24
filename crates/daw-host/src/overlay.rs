@@ -327,8 +327,7 @@ mod macos {
     use std::time::Instant;
 
     use block2::RcBlock;
-    use daw_core::{MeterLevel, MeterSnapshot, TrackId, TransportSnapshot};
-    use daw_engine::SharedTransport;
+    use daw_core::{MeterLevel, MeterSnapshot, SharedTransport, TrackId, TransportSnapshot};
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2_app_kit::{
@@ -2439,8 +2438,7 @@ mod stub {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use daw_core::MeterSnapshot;
-    use daw_engine::SharedTransport;
+    use daw_core::{MeterSnapshot, SharedTransport};
     use parking_lot::Mutex;
     use raw_window_handle::HasWindowHandle;
 
