@@ -6,14 +6,7 @@ mod ui;
 
 use std::sync::Arc;
 
-use actions::{
-    ContinuePlay, CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
-    NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
-    PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, RequestQuit,
-    SaveProject, SaveProjectAs, SearchBrowser, SplitClip, StopAndRewind, StopTransport,
-    ToggleBrowser, ToggleCollapseAllTracks, ToggleCommandPalette, ToggleFollow, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
-    setup_menus_and_keybindings,
-};
+use actions::{run_commands_on, setup_menus_and_keybindings};
 use app::{DawApp, DawShell};
 use daw_control::bridge;
 use daw_core::APP_NAME;
@@ -92,63 +85,7 @@ fn main() {
             })
             .expect("failed to open DAW window");
             let app_entity = shell_entity.read(cx).app.clone();
-
-            // Route global menu bar & shortcut actions directly to `DawApp` without
-            // re-borrowing the `Window` (which is already borrowed during key dispatch).
-            macro_rules! bind_app_action {
-                ($action:ty, |$app:ident, $cx:ident| $body:expr) => {{
-                    let entity = app_entity.downgrade();
-                    cx.on_action(move |_: &$action, cx| {
-                        let _ = entity.update(cx, |$app, $cx| {
-                            $body;
-                        });
-                    });
-                }};
-            }
-
-            bind_app_action!(NewProject, |app, cx| app.request_new_project(cx));
-            bind_app_action!(OpenProject, |app, cx| app.request_open_project(cx));
-            bind_app_action!(SaveProject, |app, cx| app.save_project(cx));
-            bind_app_action!(SaveProjectAs, |app, cx| app.save_project_as(cx));
-            bind_app_action!(OpenSettings, |app, cx| app.open_settings(cx));
-            bind_app_action!(ToggleCommandPalette, |app, cx| {
-                app.toggle_command_palette(cx)
-            });
-            bind_app_action!(ToggleBrowser, |app, cx| app.toggle_browser(cx));
-            bind_app_action!(SearchBrowser, |app, cx| app.search_browser(cx));
-            bind_app_action!(RequestQuit, |app, cx| app.request_quit(cx));
-            bind_app_action!(Undo, |app, cx| app.undo(cx));
-            bind_app_action!(Redo, |app, cx| app.redo(cx));
-            bind_app_action!(CopySelection, |app, cx| app.copy_selection(cx));
-            bind_app_action!(PasteSelection, |app, cx| app.paste_selection(cx));
-            bind_app_action!(PasteWithoutAutomation, |app, cx| {
-                app.paste_selection_without_automation(cx)
-            });
-            bind_app_action!(DuplicateSelection, |app, cx| app.duplicate_selection(cx));
-            bind_app_action!(DeleteSelection, |app, cx| app.delete_selection(cx));
-            bind_app_action!(SplitClip, |app, cx| app.split_at_selection(cx));
-            bind_app_action!(JoinClips, |app, cx| app.join_selection(cx));
-            bind_app_action!(RenameTrack, |app, cx| app.request_rename_selected_track(cx));
-            bind_app_action!(TogglePlay, |app, cx| app.toggle_play(cx));
-            bind_app_action!(ContinuePlay, |app, cx| app.continue_play(cx));
-            bind_app_action!(PlaySelection, |app, cx| app.play_selection(cx));
-            bind_app_action!(PlayFromInsertMarker, |app, cx| {
-                app.play_from_insert_marker(cx)
-            });
-            bind_app_action!(StopTransport, |app, cx| app.stop_transport(cx));
-            bind_app_action!(ToggleRecord, |app, cx| app.toggle_record(cx));
-            bind_app_action!(ToggleLoop, |app, cx| app.toggle_loop(cx));
-            bind_app_action!(ToggleFollow, |app, cx| app.toggle_follow(cx));
-            bind_app_action!(StopAndRewind, |app, cx| app.stop_and_rewind(cx));
-            bind_app_action!(ToggleSnapToGrid, |app, cx| app.toggle_snap_to_grid(cx));
-            bind_app_action!(NarrowGrid, |app, cx| app.narrow_grid(cx));
-            bind_app_action!(WidenGrid, |app, cx| app.widen_grid(cx));
-            bind_app_action!(OptimizeTrackHeights, |app, cx| {
-                app.toggle_optimize_track_heights(cx)
-            });
-            bind_app_action!(ToggleCollapseAllTracks, |app, cx| {
-                app.toggle_collapse_all_tracks(cx)
-            });
+            run_commands_on(&app_entity, cx);
 
             // Bring app to foreground on macOS unless running under non-intrusive profiling/automation.
             if std::env::var_os("DAW_READY").is_none()

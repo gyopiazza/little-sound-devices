@@ -25,8 +25,8 @@ use crate::actions::{
     ContinuePlay, CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
     NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
     PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, SaveProject,
-    SaveProjectAs, SplitClip, StopAndRewind, ToggleCollapseAllTracks, ToggleFollow, ToggleLoop,
-    TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
+    SaveProjectAs, SearchBrowser, SplitClip, StopAndRewind, ToggleBrowser, ToggleCollapseAllTracks,
+    ToggleFollow, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
 };
 use crate::app::{ActivePanel, DawApp, MidiLaneKind, SettingsTab, TransportEditField};
 use crate::ui::widgets::PALETTE;
@@ -63,8 +63,7 @@ pub enum PaletteCommand {
     ToggleTrackAutomation(TrackId),
     SetMonitorMode(TrackId, MonitorMode),
     AddMidiClip(TrackId),
-    ImportMidiClip(TrackId),
-    ImportAudioClip(TrackId),
+    ImportFiles(TrackId),
     // Devices on Selected Track
     OpenDeviceEditor(TrackId, DeviceId),
     ToggleDeviceBypass(TrackId, DeviceId),
@@ -79,8 +78,6 @@ pub enum PaletteCommand {
     // Transport
     EditTransport(TransportEditField),
     // View & Mixer
-    ToggleBrowser,
-    SearchBrowser,
     AddBrowserFolder,
     ToggleMixerIo,
     ToggleMixerDevices,
@@ -104,6 +101,12 @@ struct GroupBuilder {
     commands: Vec<PaletteCommand>,
 }
 
+fn item(label: impl Into<SharedString>, keywords: &[&str]) -> CommandItem {
+    CommandItem::new()
+        .label(label)
+        .keywords(keywords.iter().copied())
+}
+
 impl GroupBuilder {
     fn new(label: impl Into<SharedString>) -> Self {
         Self {
@@ -115,6 +118,27 @@ impl GroupBuilder {
     fn push(&mut self, item: CommandItem, cmd: PaletteCommand) {
         self.group = std::mem::replace(&mut self.group, CommandGroup::new()).item(item);
         self.commands.push(cmd);
+    }
+
+    /// A command of the menu bar, shown with its shortcut.
+    fn action(&mut self, label: impl Into<SharedString>, keywords: &[&str], action: impl Action) {
+        let item = item(label, keywords).action(Box::new(action));
+        self.push(item, PaletteCommand::ActionDispatched);
+    }
+
+    fn command(&mut self, label: impl Into<SharedString>, keywords: &[&str], cmd: PaletteCommand) {
+        self.push(item(label, keywords), cmd);
+    }
+
+    /// A command that is checked while what it turns on is `on`.
+    fn toggle(
+        &mut self,
+        label: impl Into<SharedString>,
+        keywords: &[&str],
+        on: bool,
+        cmd: PaletteCommand,
+    ) {
+        self.push(item(label, keywords).checked(on), cmd);
     }
 
     fn finish(self, groups: &mut Vec<CommandGroup>, commands: &mut Vec<Vec<PaletteCommand>>) {
@@ -214,96 +238,69 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
         });
 
         if selected_note_count > 0 {
-            g.push(
-                CommandItem::new()
-                    .label("Transpose +1 Semitone")
-                    .keywords(["midi", "note", "pitch", "up", "semitone"]),
+            g.command(
+                "Transpose +1 Semitone",
+                &["midi", "note", "pitch", "up", "semitone"],
                 PaletteCommand::TransposeNotes(1),
             );
-            g.push(
-                CommandItem::new()
-                    .label("Transpose −1 Semitone")
-                    .keywords(["midi", "note", "pitch", "down", "semitone"]),
+            g.command(
+                "Transpose −1 Semitone",
+                &["midi", "note", "pitch", "down", "semitone"],
                 PaletteCommand::TransposeNotes(-1),
             );
-            g.push(
-                CommandItem::new()
-                    .label("Transpose +1 Octave")
-                    .keywords(["midi", "note", "pitch", "up", "octave", "12"]),
+            g.command(
+                "Transpose +1 Octave",
+                &["midi", "note", "pitch", "up", "octave", "12"],
                 PaletteCommand::TransposeNotes(12),
             );
-            g.push(
-                CommandItem::new()
-                    .label("Transpose −1 Octave")
-                    .keywords(["midi", "note", "pitch", "down", "octave", "12"]),
+            g.command(
+                "Transpose −1 Octave",
+                &["midi", "note", "pitch", "down", "octave", "12"],
                 PaletteCommand::TransposeNotes(-12),
             );
-            g.push(
-                CommandItem::new()
-                    .label("Duplicate Notes")
-                    .keywords(["midi", "note", "copy"])
-                    .action(Box::new(DuplicateSelection)),
-                PaletteCommand::ActionDispatched,
-            );
-            g.push(
-                CommandItem::new()
-                    .label("Copy Notes")
-                    .keywords(["midi", "note", "clipboard"])
-                    .action(Box::new(CopySelection)),
-                PaletteCommand::ActionDispatched,
-            );
-            g.push(
-                CommandItem::new()
-                    .label("Delete Notes")
-                    .keywords(["midi", "note", "remove"])
-                    .action(Box::new(DeleteSelection)),
-                PaletteCommand::ActionDispatched,
-            );
+            g.action("Duplicate Notes", &["midi", "note", "copy"], DuplicateSelection);
+            g.action("Copy Notes", &["midi", "note", "clipboard"], CopySelection);
+            g.action("Delete Notes", &["midi", "note", "remove"], DeleteSelection);
         }
 
-        g.push(
-            CommandItem::new()
-                .label(if app.piano_roll_draw_mode {
-                    "Disable Draw Mode"
-                } else {
-                    "Enable Draw Mode"
-                })
-                .keywords(["piano roll", "midi", "draw", "pencil", "notes"])
-                .checked(app.piano_roll_draw_mode),
+        g.toggle(
+            if app.piano_roll_draw_mode {
+                "Disable Draw Mode"
+            } else {
+                "Enable Draw Mode"
+            },
+            &["piano roll", "midi", "draw", "pencil", "notes"],
+            app.piano_roll_draw_mode,
             PaletteCommand::ToggleDrawMode,
         );
-        g.push(
-            CommandItem::new()
-                .label(if app.midi_lanes.show_velocity {
-                    "Hide Velocity Lane"
-                } else {
-                    "Show Velocity Lane"
-                })
-                .keywords(["piano roll", "midi", "velocity", "lane"])
-                .checked(app.midi_lanes.show_velocity),
+        g.toggle(
+            if app.midi_lanes.show_velocity {
+                "Hide Velocity Lane"
+            } else {
+                "Show Velocity Lane"
+            },
+            &["piano roll", "midi", "velocity", "lane"],
+            app.midi_lanes.show_velocity,
             PaletteCommand::ToggleVelocityLane,
         );
-        g.push(
-            CommandItem::new()
-                .label(if app.midi_lanes.show_probability {
-                    "Hide Probability Lane"
-                } else {
-                    "Show Probability Lane"
-                })
-                .keywords(["piano roll", "midi", "probability", "chance", "lane"])
-                .checked(app.midi_lanes.show_probability),
+        g.toggle(
+            if app.midi_lanes.show_probability {
+                "Hide Probability Lane"
+            } else {
+                "Show Probability Lane"
+            },
+            &["piano roll", "midi", "probability", "chance", "lane"],
+            app.midi_lanes.show_probability,
             PaletteCommand::ToggleProbabilityLane,
         );
-        g.push(
-            CommandItem::new()
-                .label("Randomize Velocity")
-                .keywords(["piano roll", "midi", "velocity", "humanize", "random"]),
+        g.command(
+            "Randomize Velocity",
+            &["piano roll", "midi", "velocity", "humanize", "random"],
             PaletteCommand::RandomizeMidiLane(clip_tid, clip_cid, MidiLaneKind::Velocity),
         );
-        g.push(
-            CommandItem::new()
-                .label("Randomize Probability")
-                .keywords(["piano roll", "midi", "probability", "chance", "random"]),
+        g.command(
+            "Randomize Probability",
+            &["piano roll", "midi", "probability", "chance", "random"],
             PaletteCommand::RandomizeMidiLane(clip_tid, clip_cid, MidiLaneKind::Probability),
         );
 
@@ -325,28 +322,25 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
             if let (Some((tid, cid)), Some(clip)) = (primary_clip_ref, primary_clip) {
                 if let ClipKind::Audio(audio) = &clip.kind {
                     let warped = audio.warp.enabled;
-                    g.push(
-                        CommandItem::new()
-                            .label(if warped {
-                                "Disable Audio Warp"
-                            } else {
-                                "Enable Audio Warp"
-                            })
-                            .keywords(["warp", "stretch", "tempo", "audio", "clip"])
-                            .checked(warped),
+                    g.toggle(
+                        if warped {
+                            "Disable Audio Warp"
+                        } else {
+                            "Enable Audio Warp"
+                        },
+                        &["warp", "stretch", "tempo", "audio", "clip"],
+                        warped,
                         PaletteCommand::ToggleAudioWarp(tid, cid),
                     );
                     if warped {
-                        g.push(
-                            CommandItem::new()
-                                .label("Double Segment BPM (×2)")
-                                .keywords(["warp", "tempo", "bpm", "double", "audio", "clip"]),
+                        g.command(
+                            "Double Segment BPM (×2)",
+                            &["warp", "tempo", "bpm", "double", "audio", "clip"],
                             PaletteCommand::ScaleAudioSegBpm(tid, cid, 2.0),
                         );
-                        g.push(
-                            CommandItem::new()
-                                .label("Halve Segment BPM (÷2)")
-                                .keywords(["warp", "tempo", "bpm", "half", "halve", "audio"]),
+                        g.command(
+                            "Halve Segment BPM (÷2)",
+                            &["warp", "tempo", "bpm", "half", "halve", "audio"],
                             PaletteCommand::ScaleAudioSegBpm(tid, cid, 0.5),
                         );
                     }
@@ -354,66 +348,22 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
             }
         }
 
-        g.push(
-            CommandItem::new()
-                .label("Split Clip")
-                .keywords(["cut", "slice", "divide", "clip"])
-                .action(Box::new(SplitClip)),
-            PaletteCommand::ActionDispatched,
-        );
+        g.action("Split Clip", &["cut", "slice", "divide", "clip"], SplitClip);
         if selected_clip_count > 1 {
-            g.push(
-                CommandItem::new()
-                    .label("Join Clips")
-                    .keywords(["merge", "consolidate", "combine", "clips"])
-                    .action(Box::new(JoinClips)),
-                PaletteCommand::ActionDispatched,
-            );
+            g.action("Join Clips", &["merge", "consolidate", "combine", "clips"], JoinClips);
         }
-        g.push(
-            CommandItem::new()
-                .label("Duplicate")
-                .keywords(["clone", "repeat", "clip"])
-                .action(Box::new(DuplicateSelection)),
-            PaletteCommand::ActionDispatched,
-        );
-        g.push(
-            CommandItem::new()
-                .label("Copy")
-                .keywords(["clipboard", "clip"])
-                .action(Box::new(CopySelection)),
-            PaletteCommand::ActionDispatched,
-        );
-        g.push(
-            CommandItem::new()
-                .label("Paste")
-                .keywords(["clipboard", "clip"])
-                .action(Box::new(PasteSelection)),
-            PaletteCommand::ActionDispatched,
-        );
+        g.action("Duplicate", &["clone", "repeat", "clip"], DuplicateSelection);
+        g.action("Copy", &["clipboard", "clip"], CopySelection);
+        g.action("Paste", &["clipboard", "clip"], PasteSelection);
         if app.clipboard_has_clip_automation() {
-            g.push(
-                CommandItem::new()
-                    .label("Paste Without Automation")
-                    .keywords(["clipboard", "clip", "automation"])
-                    .action(Box::new(PasteWithoutAutomation)),
-                PaletteCommand::ActionDispatched,
+            g.action(
+                "Paste Without Automation",
+                &["clipboard", "clip", "automation"],
+                PasteWithoutAutomation,
             );
         }
-        g.push(
-            CommandItem::new()
-                .label("Delete")
-                .keywords(["remove", "clip"])
-                .action(Box::new(DeleteSelection)),
-            PaletteCommand::ActionDispatched,
-        );
-        g.push(
-            CommandItem::new()
-                .label("Play Selection")
-                .keywords(["audition", "transport", "clip"])
-                .action(Box::new(PlaySelection)),
-            PaletteCommand::ActionDispatched,
-        );
+        g.action("Delete", &["remove", "clip"], DeleteSelection);
+        g.action("Play Selection", &["audition", "transport", "clip"], PlaySelection);
         play_selection_shown = true;
 
         g.finish(&mut groups, &mut commands);
@@ -428,49 +378,28 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
         });
         if app.selection.time.is_some() {
             if !play_selection_shown {
-                g.push(
-                    CommandItem::new()
-                        .label("Play Selection")
-                        .keywords(["transport", "audition", "range"])
-                        .action(Box::new(PlaySelection)),
-                    PaletteCommand::ActionDispatched,
-                );
+                g.action("Play Selection", &["transport", "audition", "range"], PlaySelection);
                 play_selection_shown = true;
             }
             if selected_clip_count == 0 {
-                g.push(
-                    CommandItem::new()
-                        .label("Split at Selection")
-                        .keywords(["cut", "slice", "split"])
-                        .action(Box::new(SplitClip)),
-                    PaletteCommand::ActionDispatched,
-                );
-                g.push(
-                    CommandItem::new()
-                        .label("Duplicate Selection")
-                        .keywords(["clone", "repeat"])
-                        .action(Box::new(DuplicateSelection)),
-                    PaletteCommand::ActionDispatched,
-                );
+                g.action("Split at Selection", &["cut", "slice", "split"], SplitClip);
+                g.action("Duplicate Selection", &["clone", "repeat"], DuplicateSelection);
             }
-            g.push(
-                CommandItem::new()
-                    .label("Clear Time Selection")
-                    .keywords(["deselect", "selection", "escape"]),
+            g.command(
+                "Clear Time Selection",
+                &["deselect", "selection", "escape"],
                 PaletteCommand::ClearTimeSelection,
             );
         }
         if app.selection.loop_region || app.project.loop_enabled {
-            g.push(
-                CommandItem::new()
-                    .label("Double Loop Length (×2)")
-                    .keywords(["loop", "region", "double", "extend"]),
+            g.command(
+                "Double Loop Length (×2)",
+                &["loop", "region", "double", "extend"],
                 PaletteCommand::ScaleLoopLength(true),
             );
-            g.push(
-                CommandItem::new()
-                    .label("Halve Loop Length (÷2)")
-                    .keywords(["loop", "region", "halve", "shorten"]),
+            g.command(
+                "Halve Loop Length (÷2)",
+                &["loop", "region", "halve", "shorten"],
                 PaletteCommand::ScaleLoopLength(false),
             );
         }
@@ -486,109 +415,92 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
         // Content insertion tailored to track kind
         match track.kind {
             TrackKind::Midi => {
-                g.push(
-                    CommandItem::new()
-                        .label("Add MIDI Clip")
-                        .keywords(["new", "create", "clip", "midi", "track"]),
+                g.command(
+                    "Add MIDI Clip",
+                    &["new", "create", "clip", "midi", "track"],
                     PaletteCommand::AddMidiClip(track.id),
                 );
-                g.push(
-                    CommandItem::new()
-                        .label("Import MIDI File…")
-                        .keywords(["load", "open", "mid", "clip", "midi", "track"]),
-                    PaletteCommand::ImportMidiClip(track.id),
+                g.command(
+                    "Import MIDI File…",
+                    &["load", "open", "mid", "clip", "midi", "track"],
+                    PaletteCommand::ImportFiles(track.id),
                 );
             }
             TrackKind::Audio => {
-                g.push(
-                    CommandItem::new()
-                        .label("Import Audio Clip…")
-                        .keywords(["add", "load", "wav", "mp3", "flac", "aiff", "audio", "clip"]),
-                    PaletteCommand::ImportAudioClip(track.id),
+                g.command(
+                    "Import Audio Clip…",
+                    &["add", "load", "wav", "mp3", "flac", "aiff", "audio", "clip"],
+                    PaletteCommand::ImportFiles(track.id),
                 );
             }
             TrackKind::Return | TrackKind::Master => {}
         }
 
-        g.push(
-            CommandItem::new()
-                .label(if track.muted {
-                    "Unmute Track"
-                } else {
-                    "Mute Track"
-                })
-                .keywords(["mute", "silence", "track", &track.name]),
+        g.command(
+            if track.muted {
+                "Unmute Track"
+            } else {
+                "Mute Track"
+            },
+            &["mute", "silence", "track", &track.name],
             PaletteCommand::ToggleMute(track.id),
         );
 
         if !is_master {
-            g.push(
-                CommandItem::new()
-                    .label(if track.soloed {
-                        "Unsolo Track"
-                    } else {
-                        "Solo Track"
-                    })
-                    .keywords(["solo", "isolate", "track", &track.name]),
+            g.command(
+                if track.soloed {
+                    "Unsolo Track"
+                } else {
+                    "Solo Track"
+                },
+                &["solo", "isolate", "track", &track.name],
                 PaletteCommand::ToggleSolo(track.id),
             );
         }
 
         if is_user_track {
-            g.push(
-                CommandItem::new()
-                    .label(if track.armed {
-                        "Disarm Track for Recording"
-                    } else {
-                        "Arm Track for Recording"
-                    })
-                    .keywords(["record", "arm", "rec", "track", &track.name]),
+            g.command(
+                if track.armed {
+                    "Disarm Track for Recording"
+                } else {
+                    "Arm Track for Recording"
+                },
+                &["record", "arm", "rec", "track", &track.name],
                 PaletteCommand::ToggleArmed(track.id),
             );
         }
 
         if !is_master {
-            g.push(
-                CommandItem::new()
-                    .label("Rename Track")
-                    .keywords(["name", "title", "track", &track.name])
-                    .action(Box::new(RenameTrack)),
-                PaletteCommand::ActionDispatched,
-            );
-            g.push(
-                CommandItem::new()
-                    .label("Duplicate Track")
-                    .keywords(["clone", "copy", "track", &track.name]),
+            g.action("Rename Track", &["name", "title", "track", &track.name], RenameTrack);
+            g.command(
+                "Duplicate Track",
+                &["clone", "copy", "track", &track.name],
                 PaletteCommand::DuplicateTrack(track.id),
             );
-            g.push(
-                CommandItem::new()
-                    .label("Delete Track")
-                    .keywords(["remove", "track", &track.name]),
+            g.command(
+                "Delete Track",
+                &["remove", "track", &track.name],
                 PaletteCommand::DeleteTrack(track.id),
             );
         }
 
-        g.push(
-            CommandItem::new()
-                .label(if track.automation_expanded {
-                    "Hide Automation Lanes"
-                } else {
-                    "Show Automation Lanes"
-                })
-                .keywords(["automation", "lane", "envelope", "track", &track.name]),
+        g.command(
+            if track.automation_expanded {
+                "Hide Automation Lanes"
+            } else {
+                "Show Automation Lanes"
+            },
+            &["automation", "lane", "envelope", "track", &track.name],
             PaletteCommand::ToggleTrackAutomation(track.id),
         );
-        g.push(
-            CommandItem::new()
-                .label("Reset Track Volume (0 dB)")
-                .keywords(["volume", "gain", "fader", "reset", "track"]),
+        g.command(
+            "Reset Track Volume (0 dB)",
+            &["volume", "gain", "fader", "reset", "track"],
             PaletteCommand::ResetTrackVolume(track.id),
         );
-        g.push(
-            CommandItem::new()
-                .label("Reset Track Pan (Center)")
-                .keywords(["pan", "balance", "center", "reset", "track"]),
+        g.command(
+            "Reset Track Pan (Center)",
+            &["pan", "balance", "center", "reset", "track"],
             PaletteCommand::ResetTrackPan(track.id),
         );
 
@@ -599,11 +511,10 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                 (MonitorMode::Auto, "Monitor Mode: Auto", "auto input"),
                 (MonitorMode::Off, "Monitor Mode: Off", "off mute input"),
             ] {
-                g.push(
-                    CommandItem::new()
-                        .label(label)
-                        .keywords(["monitor", "routing", "track", kw])
-                        .checked(current_mode == mode),
+                g.toggle(
+                    label,
+                    &["monitor", "routing", "track", kw],
+                    current_mode == mode,
                     PaletteCommand::SetMonitorMode(track.id, mode),
                 );
             }
@@ -617,26 +528,23 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
             for slot in &track.devices {
                 let vendor = slot.descriptor.vendor.as_str();
                 let fmt = slot.descriptor.format.badge();
-                dg.push(
-                    CommandItem::new()
-                        .label(format!("Open Plugin Editor: {}", slot.name))
-                        .keywords(["open", "editor", "window", "gui", "device", "plugin", vendor, fmt]),
+                dg.command(
+                    format!("Open Plugin Editor: {}", slot.name),
+                    &["open", "editor", "window", "gui", "device", "plugin", vendor, fmt],
                     PaletteCommand::OpenDeviceEditor(track.id, slot.id),
                 );
-                dg.push(
-                    CommandItem::new()
-                        .label(if slot.bypassed {
-                            format!("Enable Device: {}", slot.name)
-                        } else {
-                            format!("Bypass Device: {}", slot.name)
-                        })
-                        .keywords(["bypass", "enable", "disable", "toggle", "device", vendor, fmt]),
+                dg.command(
+                    if slot.bypassed {
+                        format!("Enable Device: {}", slot.name)
+                    } else {
+                        format!("Bypass Device: {}", slot.name)
+                    },
+                    &["bypass", "enable", "disable", "toggle", "device", vendor, fmt],
                     PaletteCommand::ToggleDeviceBypass(track.id, slot.id),
                 );
-                dg.push(
-                    CommandItem::new()
-                        .label(format!("Remove Device: {}", slot.name))
-                        .keywords(["remove", "delete", "device", "plugin", vendor, fmt]),
+                dg.command(
+                    format!("Remove Device: {}", slot.name),
+                    &["remove", "delete", "device", "plugin", vendor, fmt],
                     PaletteCommand::RemoveDevice(track.id, slot.id),
                 );
             }
@@ -683,8 +591,9 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                 PluginKind::Instrument => "synth",
                 PluginKind::Effect | PluginKind::NoteEffect => "fx",
             };
-            pg.push(
-                CommandItem::new().label(label).keywords([
+            pg.command(
+                label,
+                &[
                     "plugin",
                     "add",
                     "insert",
@@ -693,25 +602,25 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                     kind_str,
                     extra_kind_kw,
                     desc.vendor.as_str(),
-                ]),
+                ],
                 PaletteCommand::InsertPlugin(selected_track_id, desc.clone()),
             );
         }
         pg.push(
-            CommandItem::new()
-                .label(if app.scanning_plugins {
+            item(
+                if app.scanning_plugins {
                     "Rescan Plugins (Scanning…)"
                 } else {
                     "Rescan Plugins"
-                })
-                .keywords(["plugin", "scan", "refresh", "vst3", "clap", "au"])
+                },
+                &["plugin", "scan", "refresh", "vst3", "clap", "au"],
+            )
                 .disabled(app.scanning_plugins),
             PaletteCommand::RescanPlugins,
         );
-        pg.push(
-            CommandItem::new()
-                .label("Add Individual Plugin…")
-                .keywords(["plugin", "browse", "load", "vst3", "clap", "au"]),
+        pg.command(
+            "Add Individual Plugin…",
+            &["plugin", "browse", "load", "vst3", "clap", "au"],
             PaletteCommand::AddIndividualPlugin,
         );
         pg.finish(&mut groups, &mut commands);
@@ -720,22 +629,19 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
     // 7. Tracks & Quick Navigation
     {
         let mut tg = GroupBuilder::new("Tracks");
-        tg.push(
-            CommandItem::new()
-                .label("Add Audio Track")
-                .keywords(["new", "create", "track", "audio"]),
+        tg.command(
+            "Add Audio Track",
+            &["new", "create", "track", "audio"],
             PaletteCommand::AddTrack(TrackKind::Audio),
         );
-        tg.push(
-            CommandItem::new()
-                .label("Add MIDI Track")
-                .keywords(["new", "create", "track", "midi", "instrument"]),
+        tg.command(
+            "Add MIDI Track",
+            &["new", "create", "track", "midi", "instrument"],
             PaletteCommand::AddTrack(TrackKind::Midi),
         );
-        tg.push(
-            CommandItem::new()
-                .label("Add Return Track")
-                .keywords(["new", "create", "track", "return", "send", "aux"]),
+        tg.command(
+            "Add Return Track",
+            &["new", "create", "track", "return", "send", "aux"],
             PaletteCommand::AddTrack(TrackKind::Return),
         );
 
@@ -751,10 +657,9 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                 continue;
             }
             let badge = track_kind_badge(track.kind);
-            tg.push(
-                CommandItem::new()
-                    .label(format!("Select Track: {}", track.name))
-                    .keywords(["go", "jump", "focus", "track", badge, &track.name]),
+            tg.command(
+                format!("Select Track: {}", track.name),
+                &["go", "jump", "focus", "track", badge, &track.name],
                 PaletteCommand::SelectTrack(track.id),
             );
         }
@@ -764,93 +669,66 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
     // 8. Transport
     {
         let mut tr = GroupBuilder::new("Transport");
-        tr.push(
-            CommandItem::new()
-                .label(if app.transport.is_playing {
-                    "Stop Playback"
-                } else {
-                    "Play"
-                })
-                .keywords(["transport", "play", "stop", "space"])
-                .action(Box::new(TogglePlay)),
-            PaletteCommand::ActionDispatched,
+        tr.action(
+            if app.transport.is_playing {
+                "Stop Playback"
+            } else {
+                "Play"
+            },
+            &["transport", "play", "stop", "space"],
+            TogglePlay,
         );
-        tr.push(
-            CommandItem::new()
-                .label("Continue Play")
-                .keywords(["transport", "resume", "play"])
-                .action(Box::new(ContinuePlay)),
-            PaletteCommand::ActionDispatched,
-        );
-        tr.push(
-            CommandItem::new()
-                .label("Play from Insert Marker")
-                .keywords(["transport", "play", "marker"])
-                .action(Box::new(PlayFromInsertMarker)),
-            PaletteCommand::ActionDispatched,
+        tr.action("Continue Play", &["transport", "resume", "play"], ContinuePlay);
+        tr.action(
+            "Play from Insert Marker",
+            &["transport", "play", "marker"],
+            PlayFromInsertMarker,
         );
         if !play_selection_shown {
-            tr.push(
-                CommandItem::new()
-                    .label("Play Selection")
-                    .keywords(["transport", "play", "selection"])
-                    .action(Box::new(PlaySelection)),
-                PaletteCommand::ActionDispatched,
-            );
+            tr.action("Play Selection", &["transport", "play", "selection"], PlaySelection);
         }
-        tr.push(
-            CommandItem::new()
-                .label("Stop & Rewind")
-                .keywords(["transport", "stop", "rewind", "start", "home"])
-                .action(Box::new(StopAndRewind)),
-            PaletteCommand::ActionDispatched,
+        tr.action(
+            "Stop & Rewind",
+            &["transport", "stop", "rewind", "start", "home"],
+            StopAndRewind,
+        );
+        tr.action(
+            if app.is_recording() {
+                "Stop Recording"
+            } else {
+                "Start Recording"
+            },
+            &["transport", "record", "rec"],
+            ToggleRecord,
+        );
+        tr.action(
+            if app.project.loop_enabled {
+                "Disable Loop"
+            } else {
+                "Enable Loop"
+            },
+            &["transport", "loop", "cycle"],
+            ToggleLoop,
         );
         tr.push(
-            CommandItem::new()
-                .label(if app.is_recording() {
-                    "Stop Recording"
-                } else {
-                    "Start Recording"
-                })
-                .keywords(["transport", "record", "rec"])
-                .action(Box::new(ToggleRecord)),
-            PaletteCommand::ActionDispatched,
-        );
-        tr.push(
-            CommandItem::new()
-                .label(if app.project.loop_enabled {
-                    "Disable Loop"
-                } else {
-                    "Enable Loop"
-                })
-                .keywords(["transport", "loop", "cycle"])
-                .action(Box::new(ToggleLoop)),
-            PaletteCommand::ActionDispatched,
-        );
-        tr.push(
-            CommandItem::new()
-                .label("Follow Playback")
-                .keywords(["transport", "follow", "scroll", "playhead"])
+            item("Follow Playback", &["transport", "follow", "scroll", "playhead"])
                 .checked(app.settings.follow_playback)
                 .action(Box::new(ToggleFollow)),
             PaletteCommand::ActionDispatched,
         );
-        tr.push(
-            CommandItem::new()
-                .label(format!("Edit BPM ({:.1})", app.project.bpm))
-                .keywords(["tempo", "bpm", "speed", "transport"]),
+        tr.command(
+            format!("Edit BPM ({:.1})", app.project.bpm),
+            &["tempo", "bpm", "speed", "transport"],
             PaletteCommand::EditTransport(TransportEditField::Bpm),
         );
-        tr.push(
-            CommandItem::new()
-                .label("Edit Playhead Position (Bars.Beats)")
-                .keywords(["seek", "jump", "playhead", "bars", "beats", "transport"]),
+        tr.command(
+            "Edit Playhead Position (Bars.Beats)",
+            &["seek", "jump", "playhead", "bars", "beats", "transport"],
             PaletteCommand::EditTransport(TransportEditField::BarsPosition),
         );
-        tr.push(
-            CommandItem::new()
-                .label("Edit Playhead Position (Time)")
-                .keywords(["seek", "jump", "playhead", "time", "seconds", "transport"]),
+        tr.command(
+            "Edit Playhead Position (Time)",
+            &["seek", "jump", "playhead", "time", "seconds", "transport"],
             PaletteCommand::EditTransport(TransportEditField::TimePosition),
         );
         tr.finish(&mut groups, &mut commands);
@@ -860,95 +738,69 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
     {
         let mut vg = GroupBuilder::new("View & Grid");
         vg.push(
-            CommandItem::new()
-                .label(if app.settings.browser.visible {
+            item(
+                if app.settings.browser.visible {
                     "Hide Browser"
                 } else {
                     "Show Browser"
-                })
-                .keywords(["browser", "panel", "samples", "plugins"])
-                .checked(app.settings.browser.visible),
-            PaletteCommand::ToggleBrowser,
+                },
+                &["browser", "panel", "samples", "plugins"],
+            )
+                .checked(app.settings.browser.visible)
+                .action(Box::new(ToggleBrowser)),
+            PaletteCommand::ActionDispatched,
         );
-        vg.push(
-            CommandItem::new()
-                .label("Search in Browser")
-                .keywords(["browser", "find", "samples", "plugins", "files"]),
-            PaletteCommand::SearchBrowser,
+        vg.action(
+            "Search in Browser",
+            &["browser", "find", "samples", "plugins", "files"],
+            SearchBrowser,
         );
-        vg.push(
-            CommandItem::new()
-                .label("Add Folder to Browser…")
-                .keywords(["browser", "samples", "places", "import"]),
+        vg.command(
+            "Add Folder to Browser…",
+            &["browser", "samples", "places", "import"],
             PaletteCommand::AddBrowserFolder,
         );
-        vg.push(
-            CommandItem::new()
-                .label("Toggle Snap to Grid")
-                .keywords(["snap", "grid", "align"])
-                .action(Box::new(ToggleSnapToGrid)),
-            PaletteCommand::ActionDispatched,
+        vg.action("Toggle Snap to Grid", &["snap", "grid", "align"], ToggleSnapToGrid);
+        vg.action("Narrow Grid", &["grid", "subdivision", "finer", "smaller"], NarrowGrid);
+        vg.action("Widen Grid", &["grid", "subdivision", "coarser", "larger"], WidenGrid);
+        vg.action(
+            "Optimize Track Heights",
+            &["arrangement", "height", "fit", "tracks"],
+            OptimizeTrackHeights,
         );
-        vg.push(
-            CommandItem::new()
-                .label("Narrow Grid")
-                .keywords(["grid", "subdivision", "finer", "smaller"])
-                .action(Box::new(NarrowGrid)),
-            PaletteCommand::ActionDispatched,
+        vg.action(
+            "Collapse / Expand All Tracks",
+            &["arrangement", "fold", "unfold", "tracks"],
+            ToggleCollapseAllTracks,
         );
-        vg.push(
-            CommandItem::new()
-                .label("Widen Grid")
-                .keywords(["grid", "subdivision", "coarser", "larger"])
-                .action(Box::new(WidenGrid)),
-            PaletteCommand::ActionDispatched,
-        );
-        vg.push(
-            CommandItem::new()
-                .label("Optimize Track Heights")
-                .keywords(["arrangement", "height", "fit", "tracks"])
-                .action(Box::new(OptimizeTrackHeights)),
-            PaletteCommand::ActionDispatched,
-        );
-        vg.push(
-            CommandItem::new()
-                .label("Collapse / Expand All Tracks")
-                .keywords(["arrangement", "fold", "unfold", "tracks"])
-                .action(Box::new(ToggleCollapseAllTracks)),
-            PaletteCommand::ActionDispatched,
-        );
-        vg.push(
-            CommandItem::new()
-                .label(if app.mixer.show_io {
-                    "Hide Mixer I/O Routing"
-                } else {
-                    "Show Mixer I/O Routing"
-                })
-                .keywords(["mixer", "io", "routing", "inputs", "outputs"])
-                .checked(app.mixer.show_io),
+        vg.toggle(
+            if app.mixer.show_io {
+                "Hide Mixer I/O Routing"
+            } else {
+                "Show Mixer I/O Routing"
+            },
+            &["mixer", "io", "routing", "inputs", "outputs"],
+            app.mixer.show_io,
             PaletteCommand::ToggleMixerIo,
         );
-        vg.push(
-            CommandItem::new()
-                .label(if app.mixer.show_devices {
-                    "Hide Mixer Device Lists"
-                } else {
-                    "Show Mixer Device Lists"
-                })
-                .keywords(["mixer", "devices", "plugins", "inserts"])
-                .checked(app.mixer.show_devices),
+        vg.toggle(
+            if app.mixer.show_devices {
+                "Hide Mixer Device Lists"
+            } else {
+                "Show Mixer Device Lists"
+            },
+            &["mixer", "devices", "plugins", "inserts"],
+            app.mixer.show_devices,
             PaletteCommand::ToggleMixerDevices,
         );
-        vg.push(
-            CommandItem::new()
-                .label("Zoom In")
-                .keywords(["zoom", "timeline", "arrangement", "piano roll"]),
+        vg.command(
+            "Zoom In",
+            &["zoom", "timeline", "arrangement", "piano roll"],
             PaletteCommand::ZoomActivePanel(1.25),
         );
-        vg.push(
-            CommandItem::new()
-                .label("Zoom Out")
-                .keywords(["zoom", "timeline", "arrangement", "piano roll"]),
+        vg.command(
+            "Zoom Out",
+            &["zoom", "timeline", "arrangement", "piano roll"],
             PaletteCommand::ZoomActivePanel(1.0 / 1.25),
         );
         vg.finish(&mut groups, &mut commands);
@@ -963,9 +815,7 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
             .map(|l| format!("Undo: {l}"))
             .unwrap_or_else(|| "Undo".to_string());
         pg.push(
-            CommandItem::new()
-                .label(undo_label)
-                .keywords(["undo", "history", "revert"])
+            item(undo_label, &["undo", "history", "revert"])
                 .disabled(!app.history.can_undo())
                 .action(Box::new(Undo)),
             PaletteCommand::ActionDispatched,
@@ -976,64 +826,29 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
             .map(|l| format!("Redo: {l}"))
             .unwrap_or_else(|| "Redo".to_string());
         pg.push(
-            CommandItem::new()
-                .label(redo_label)
-                .keywords(["redo", "history"])
+            item(redo_label, &["redo", "history"])
                 .disabled(!app.history.can_redo())
                 .action(Box::new(Redo)),
             PaletteCommand::ActionDispatched,
         );
-        pg.push(
-            CommandItem::new()
-                .label("Save Project")
-                .keywords(["file", "save"])
-                .action(Box::new(SaveProject)),
-            PaletteCommand::ActionDispatched,
-        );
-        pg.push(
-            CommandItem::new()
-                .label("Save Project As…")
-                .keywords(["file", "save as"])
-                .action(Box::new(SaveProjectAs)),
-            PaletteCommand::ActionDispatched,
-        );
-        pg.push(
-            CommandItem::new()
-                .label("New Project")
-                .keywords(["file", "new", "blank"])
-                .action(Box::new(NewProject)),
-            PaletteCommand::ActionDispatched,
-        );
-        pg.push(
-            CommandItem::new()
-                .label("Open Project…")
-                .keywords(["file", "open", "load"])
-                .action(Box::new(OpenProject)),
-            PaletteCommand::ActionDispatched,
-        );
-        pg.push(
-            CommandItem::new()
-                .label("Open Settings")
-                .keywords(["preferences", "config", "settings"])
-                .action(Box::new(OpenSettings)),
-            PaletteCommand::ActionDispatched,
-        );
-        pg.push(
-            CommandItem::new()
-                .label("Audio Settings")
-                .keywords(["preferences", "audio", "interface", "buffer", "sample rate"]),
+        pg.action("Save Project", &["file", "save"], SaveProject);
+        pg.action("Save Project As…", &["file", "save as"], SaveProjectAs);
+        pg.action("New Project", &["file", "new", "blank"], NewProject);
+        pg.action("Open Project…", &["file", "open", "load"], OpenProject);
+        pg.action("Open Settings", &["preferences", "config", "settings"], OpenSettings);
+        pg.command(
+            "Audio Settings",
+            &["preferences", "audio", "interface", "buffer", "sample rate"],
             PaletteCommand::OpenSettingsTab(SettingsTab::Audio),
         );
-        pg.push(
-            CommandItem::new()
-                .label("MIDI Settings")
-                .keywords(["preferences", "midi", "ports", "controller"]),
+        pg.command(
+            "MIDI Settings",
+            &["preferences", "midi", "ports", "controller"],
             PaletteCommand::OpenSettingsTab(SettingsTab::Midi),
         );
-        pg.push(
-            CommandItem::new()
-                .label("Plugin Settings")
-                .keywords(["preferences", "plugins", "vst3", "clap", "au", "folders"]),
+        pg.command(
+            "Plugin Settings",
+            &["preferences", "plugins", "vst3", "clap", "au", "folders"],
             PaletteCommand::OpenSettingsTab(SettingsTab::Plugins),
         );
         pg.finish(&mut groups, &mut commands);
@@ -1090,11 +905,7 @@ pub fn execute_palette_command<H: DawHost>(
             let beat = app.effective_insert_marker_beat();
             app.add_midi_clip(tid, beat, cx);
         }
-        PaletteCommand::ImportMidiClip(tid) => {
-            let beat = app.effective_insert_marker_beat();
-            app.import_files_dialog(tid, beat, cx);
-        }
-        PaletteCommand::ImportAudioClip(tid) => {
+        PaletteCommand::ImportFiles(tid) => {
             let beat = app.effective_insert_marker_beat();
             app.import_files_dialog(tid, beat, cx);
         }
@@ -1107,8 +918,6 @@ pub fn execute_palette_command<H: DawHost>(
         PaletteCommand::AddTrack(kind) => app.add_track(kind, cx),
         PaletteCommand::SelectTrack(tid) => app.select_track(tid, cx),
         PaletteCommand::EditTransport(field) => app.begin_edit_transport(field, window, cx),
-        PaletteCommand::ToggleBrowser => app.toggle_browser(cx),
-        PaletteCommand::SearchBrowser => app.search_browser(cx),
         PaletteCommand::AddBrowserFolder => app.add_browser_folder_dialog(cx),
         PaletteCommand::ToggleMixerIo => app.toggle_mixer_io(cx),
         PaletteCommand::ToggleMixerDevices => app.toggle_mixer_devices(cx),

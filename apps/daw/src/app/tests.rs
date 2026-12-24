@@ -2,7 +2,7 @@
 
 use super::test_support::TestPluginHost;
 use super::{ActivePanel, DawApp, DawShell, TimeSelection};
-use crate::actions::{DeleteSelection, setup_menus_and_keybindings};
+use crate::actions::{run_commands_on, setup_menus_and_keybindings};
 use daw_core::{ClipKind, MidiClip, Project, SharedNotes, TrackKind};
 use gpui_kit::{
     AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions,
@@ -37,14 +37,7 @@ pub(super) fn open_test_daw(
                 let app_entity =
                     cx.new(|cx| DawApp::new_headless_for_test(host, window, cx));
                 app_holder = Some(app_entity.clone());
-                let weak = app_entity.downgrade();
-                cx.on_action(move |_: &DeleteSelection, cx| {
-                    let _ = weak.update(cx, |app, cx| app.delete_selection(cx));
-                });
-                let weak_loop = app_entity.downgrade();
-                cx.on_action(move |_: &crate::actions::ToggleLoop, cx| {
-                    let _ = weak_loop.update(cx, |app, cx| app.toggle_loop(cx));
-                });
+                run_commands_on(&app_entity, cx);
                 cx.new(|_| DawShell { app: app_entity })
             })
         })

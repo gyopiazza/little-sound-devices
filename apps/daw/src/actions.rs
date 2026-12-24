@@ -1,117 +1,93 @@
-//! Global GPUI actions, cross-platform keybindings, and native OS application menu.
+//! The commands of the app: what each does, its shortcuts, and the menu bar.
 
-use daw_core::APP_NAME;
+use daw_core::{APP_NAME, DawHost};
 use gpui_kit::*;
 
-actions!(
-    daw,
-    [
-        NewProject,
-        OpenProject,
-        SaveProject,
-        SaveProjectAs,
-        OpenSettings,
-        ToggleCommandPalette,
-        ToggleBrowser,
-        SearchBrowser,
-        RequestQuit,
-        Undo,
-        Redo,
-        CopySelection,
-        PasteSelection,
-        PasteWithoutAutomation,
-        DuplicateSelection,
-        DeleteSelection,
-        SplitClip,
-        JoinClips,
-        RenameTrack,
-        TogglePlay,
-        ContinuePlay,
-        PlaySelection,
-        PlayFromInsertMarker,
-        StopTransport,
-        ToggleRecord,
-        ToggleLoop,
-        ToggleFollow,
-        StopAndRewind,
-        ToggleSnapToGrid,
-        NarrowGrid,
-        WidenGrid,
-        OptimizeTrackHeights,
-        ToggleCollapseAllTracks,
-    ]
-);
+use crate::app::DawApp;
 
-/// Register global keybindings and install the native application menu bar.
+/// Shortcuts that would type text only work outside of text fields.
+const NOT_TYPING: Option<&str> = Some("!Input");
+const ALWAYS: Option<&str> = None;
+
+/// Shortcuts that clash with the system or with common use on one platform.
+const PLAY_SELECTION: &str = if cfg!(target_os = "macos") { "alt-space" } else { "ctrl-space" };
+const FOLLOW: &str = if cfg!(target_os = "macos") { "alt-shift-f" } else { "ctrl-shift-f" };
+
+/// `secondary` in `keys` is Cmd on macOS and Ctrl elsewhere.
+fn shortcut(keys: &str, action: impl Action, when: Option<&str>, cx: &App) -> KeyBinding {
+    let when = when.map(|when| KeyBindingContextPredicate::parse(when).unwrap().into());
+    KeyBinding::load(keys, Box::new(action), when, false, None, cx).expect("a valid shortcut")
+}
+
+/// Declares an action per command, binds its shortcuts, and runs it on the app.
+macro_rules! commands {
+    ($($action:ident $($when:ident [$($keys:expr),+])? => |$app:ident, $cx:ident| $run:expr;)*) => {
+        actions!(daw, [$($action),*]);
+
+        fn shortcuts(cx: &App) -> Vec<KeyBinding> {
+            vec![$($($(shortcut($keys, $action, $when, cx),)+)?)*]
+        }
+
+        /// Run the commands of the menu bar, shortcuts and command palette on `app`. They reach it
+        /// without the window, which is in use while a key is handled.
+        pub fn run_commands_on<H: DawHost>(app: &Entity<DawApp<H>>, cx: &mut App) {
+            $({
+                let app = app.downgrade();
+                cx.on_action(move |_: &$action, cx| {
+                    let _ = app.update(cx, |$app, $cx| $run);
+                });
+            })*
+        }
+    };
+}
+
+commands! {
+    NewProject ALWAYS ["secondary-n"] => |app, cx| app.request_new_project(cx);
+    OpenProject ALWAYS ["secondary-o"] => |app, cx| app.request_open_project(cx);
+    SaveProject ALWAYS ["secondary-s"] => |app, cx| app.save_project(cx);
+    SaveProjectAs ALWAYS ["secondary-shift-s"] => |app, cx| app.save_project_as(cx);
+    OpenSettings ALWAYS ["secondary-,"] => |app, cx| app.open_settings(cx);
+    ToggleCommandPalette ALWAYS ["secondary-p"] => |app, cx| app.toggle_command_palette(cx);
+    ToggleBrowser ALWAYS ["secondary-alt-b"] => |app, cx| app.toggle_browser(cx);
+    SearchBrowser ALWAYS ["secondary-f"] => |app, cx| app.search_browser(cx);
+    RequestQuit ALWAYS ["secondary-q"] => |app, cx| app.request_quit(cx);
+
+    Undo NOT_TYPING ["secondary-z"] => |app, cx| app.undo(cx);
+    Redo NOT_TYPING ["secondary-shift-z"] => |app, cx| app.redo(cx);
+    CopySelection NOT_TYPING ["secondary-c"] => |app, cx| app.copy_selection(cx);
+    PasteSelection NOT_TYPING ["secondary-v"] => |app, cx| app.paste_selection(cx);
+    PasteWithoutAutomation NOT_TYPING ["secondary-shift-v"] => |app, cx| {
+        app.paste_selection_without_automation(cx)
+    };
+    DuplicateSelection NOT_TYPING ["secondary-d"] => |app, cx| app.duplicate_selection(cx);
+    DeleteSelection NOT_TYPING ["backspace", "delete"] => |app, cx| app.delete_selection(cx);
+    SplitClip NOT_TYPING ["secondary-e"] => |app, cx| app.split_at_selection(cx);
+    JoinClips NOT_TYPING ["secondary-j"] => |app, cx| app.join_selection(cx);
+    RenameTrack NOT_TYPING ["secondary-r"] => |app, cx| app.request_rename_selected_track(cx);
+
+    TogglePlay NOT_TYPING ["space"] => |app, cx| app.toggle_play(cx);
+    ContinuePlay NOT_TYPING ["shift-space"] => |app, cx| app.continue_play(cx);
+    PlaySelection NOT_TYPING [PLAY_SELECTION] => |app, cx| app.play_selection(cx);
+    PlayFromInsertMarker => |app, cx| app.play_from_insert_marker(cx);
+    StopTransport => |app, cx| app.stop_transport(cx);
+    StopAndRewind NOT_TYPING ["home"] => |app, cx| app.stop_and_rewind(cx);
+    ToggleRecord NOT_TYPING ["f9"] => |app, cx| app.toggle_record(cx);
+    ToggleLoop NOT_TYPING ["secondary-l"] => |app, cx| app.toggle_loop(cx);
+    ToggleFollow NOT_TYPING [FOLLOW] => |app, cx| app.toggle_follow(cx);
+
+    ToggleSnapToGrid => |app, cx| app.toggle_snap_to_grid(cx);
+    NarrowGrid => |app, cx| app.narrow_grid(cx);
+    WidenGrid => |app, cx| app.widen_grid(cx);
+    OptimizeTrackHeights NOT_TYPING ["h"] => |app, cx| app.toggle_optimize_track_heights(cx);
+    ToggleCollapseAllTracks NOT_TYPING ["alt-u"] => |app, cx| app.toggle_collapse_all_tracks(cx);
+}
+
+/// Register the shortcuts and install the native menu bar.
 pub fn setup_menus_and_keybindings(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    let bindings = vec![
-        KeyBinding::new("cmd-n", NewProject, None),
-        KeyBinding::new("cmd-o", OpenProject, None),
-        KeyBinding::new("cmd-s", SaveProject, None),
-        KeyBinding::new("cmd-shift-s", SaveProjectAs, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-p", ToggleCommandPalette, None),
-        KeyBinding::new("cmd-alt-b", ToggleBrowser, None),
-        KeyBinding::new("cmd-f", SearchBrowser, None),
-        KeyBinding::new("cmd-q", RequestQuit, None),
-        KeyBinding::new("cmd-z", Undo, Some("!Input")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("!Input")),
-        KeyBinding::new("cmd-c", CopySelection, Some("!Input")),
-        KeyBinding::new("cmd-v", PasteSelection, Some("!Input")),
-        KeyBinding::new("cmd-shift-v", PasteWithoutAutomation, Some("!Input")),
-        KeyBinding::new("cmd-d", DuplicateSelection, Some("!Input")),
-        KeyBinding::new("cmd-e", SplitClip, Some("!Input")),
-        KeyBinding::new("cmd-j", JoinClips, Some("!Input")),
-        KeyBinding::new("cmd-r", RenameTrack, Some("!Input")),
-        KeyBinding::new("backspace", DeleteSelection, Some("!Input")),
-        KeyBinding::new("delete", DeleteSelection, Some("!Input")),
-        KeyBinding::new("space", TogglePlay, Some("!Input")),
-        KeyBinding::new("shift-space", ContinuePlay, Some("!Input")),
-        KeyBinding::new("alt-space", PlaySelection, Some("!Input")),
-        KeyBinding::new("home", StopAndRewind, Some("!Input")),
-        KeyBinding::new("f9", ToggleRecord, Some("!Input")),
-        KeyBinding::new("cmd-l", ToggleLoop, Some("!Input")),
-        KeyBinding::new("alt-shift-f", ToggleFollow, Some("!Input")),
-        KeyBinding::new("h", OptimizeTrackHeights, Some("!Input")),
-        KeyBinding::new("alt-u", ToggleCollapseAllTracks, Some("!Input")),
-    ];
-
+    // Bound before the others, so that menus show the shortcut both platforms have.
     #[cfg(not(target_os = "macos"))]
-    let bindings = vec![
-        KeyBinding::new("ctrl-n", NewProject, None),
-        KeyBinding::new("ctrl-o", OpenProject, None),
-        KeyBinding::new("ctrl-s", SaveProject, None),
-        KeyBinding::new("ctrl-shift-s", SaveProjectAs, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("ctrl-p", ToggleCommandPalette, None),
-        KeyBinding::new("ctrl-alt-b", ToggleBrowser, None),
-        KeyBinding::new("ctrl-f", SearchBrowser, None),
-        KeyBinding::new("ctrl-q", RequestQuit, None),
-        KeyBinding::new("ctrl-z", Undo, Some("!Input")),
-        KeyBinding::new("ctrl-y", Redo, Some("!Input")),
-        KeyBinding::new("ctrl-shift-z", Redo, Some("!Input")),
-        KeyBinding::new("ctrl-c", CopySelection, Some("!Input")),
-        KeyBinding::new("ctrl-v", PasteSelection, Some("!Input")),
-        KeyBinding::new("ctrl-shift-v", PasteWithoutAutomation, Some("!Input")),
-        KeyBinding::new("ctrl-d", DuplicateSelection, Some("!Input")),
-        KeyBinding::new("ctrl-e", SplitClip, Some("!Input")),
-        KeyBinding::new("ctrl-j", JoinClips, Some("!Input")),
-        KeyBinding::new("ctrl-r", RenameTrack, Some("!Input")),
-        KeyBinding::new("backspace", DeleteSelection, Some("!Input")),
-        KeyBinding::new("delete", DeleteSelection, Some("!Input")),
-        KeyBinding::new("space", TogglePlay, Some("!Input")),
-        KeyBinding::new("shift-space", ContinuePlay, Some("!Input")),
-        KeyBinding::new("ctrl-space", PlaySelection, Some("!Input")),
-        KeyBinding::new("home", StopAndRewind, Some("!Input")),
-        KeyBinding::new("f9", ToggleRecord, Some("!Input")),
-        KeyBinding::new("ctrl-l", ToggleLoop, Some("!Input")),
-        KeyBinding::new("ctrl-shift-f", ToggleFollow, Some("!Input")),
-        KeyBinding::new("h", OptimizeTrackHeights, Some("!Input")),
-        KeyBinding::new("alt-u", ToggleCollapseAllTracks, Some("!Input")),
-    ];
-
-    cx.bind_keys(bindings);
+    cx.bind_keys([shortcut("ctrl-y", Redo, NOT_TYPING, cx)]);
+    cx.bind_keys(shortcuts(cx));
 
     #[allow(unused_mut)]
     let mut file_items = vec![
