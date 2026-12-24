@@ -230,7 +230,7 @@ impl ProjectFile {
 
         let mut project = Project::new_default(fallback_sr);
         project.name = self.name;
-        project.bpm = self.bpm.clamp(30.0, 300.0);
+        project.bpm = self.bpm.clamp(Project::MIN_BPM, Project::MAX_BPM);
         project.beats_per_bar = self.beats_per_bar.max(1);
         project.sample_rate = fallback_sr;
         project.loop_enabled = self.loop_enabled;

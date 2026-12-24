@@ -12,17 +12,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use daw_core::{
-    APP_NAME, AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
-    ClipKind, ClipTimeline, DawSettings, DeviceId, EngineCommand, FocusTarget, HistoryRestore, MIN_LENGTH_BEATS, MeterLevel, MeterSnapshot,
+    APP_ID, APP_NAME, AudioBuffer, AudioClip, AudioDeviceInfo, AudioInputSource, AudioOutputDest, Clip, ClipId,
+    ClipKind, ClipTimeline, DEFAULT_SAMPLE_RATE, DawSettings, DeviceId, EngineCommand, FocusTarget, HistoryRestore, MIN_LENGTH_BEATS, MeterLevel, MeterSnapshot,
     MidiClip, MidiEventKind, MidiNote, MonitorMode, PEAK_BLOCK_SIZE, PROJECT_FILE_EXTENSION,
     AutomationLane, AutomationTarget, PluginDescriptor, PluginFormat, PluginHost, PluginParamInfo, Project, ProjectFile, STANDARD_BUFFER_SIZES,
     STANDARD_SAMPLE_RATES, TrackId, TrackKind, TrackRouting, TransportSnapshot, UndoHistory,
-    beats_to_samples, default_plugin_scan_config, format_bars_beats, format_mm_ss_mmm,
+    app_config_dir, beats_to_samples, default_plugin_scan_config, format_bars_beats, format_mm_ss_mmm,
     is_plugin_path, latency_ms, nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm,
     samples_to_beats,
 };
 use daw_engine::{
-    AudioEngine, AudioRenderService, is_audio_file, is_midi_file, load_audio_file, load_midi_file,
+    AUDIO_EXTENSIONS, AudioEngine, AudioRenderService, MIDI_EXTENSIONS, is_audio_file, is_midi_file, load_audio_file, load_midi_file,
     write_wav_f32,
 };
 use daw_host::{LiveOverlay, OverlayLayout, OverlayRect, PluginWindowMonitor};
@@ -1172,13 +1172,13 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 }
                 Err(err) => (
                     None,
-                    48_000,
+                    DEFAULT_SAMPLE_RATE,
                     "No Audio Interface".to_string(),
                     Some(format!("Audio init failed: {err}")),
                 ),
             }
         } else {
-            (None, 48_000, "Headless Test".to_string(), None)
+            (None, DEFAULT_SAMPLE_RATE, "Headless Test".to_string(), None)
         };
 
         let project = Project::new_default(sample_rate);
@@ -2122,7 +2122,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .engine
             .as_ref()
             .map(|e| e.sample_rate())
-            .unwrap_or(48_000);
+            .unwrap_or(DEFAULT_SAMPLE_RATE);
         self.project = Project::new_default(sr);
         self.project_path = None;
         self.history.clear();
@@ -2562,11 +2562,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .project_path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.join("Recordings")))
-            .or_else(|| {
-                DawSettings::default_config_path()
-                    .and_then(|p| p.parent().map(|d| d.join("Recordings")))
-            })
-            .unwrap_or_else(|| std::env::temp_dir().join("daw").join("Recordings"));
+            .or_else(|| app_config_dir().map(|d| d.join("Recordings")))
+            .unwrap_or_else(|| std::env::temp_dir().join(APP_ID).join("Recordings"));
         audio_files::new_wav_path(&base_dir, track_name, take_index)
     }
 
@@ -4437,7 +4434,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             self.selected_note_indices.clear();
             self.selected_note_indices.insert(note_idx);
         }
-        self.time_selection = None;
+        self.drop_time_selection(cx);
         self.snapshot_selected_notes_for_drag(track_id, clip_id);
 
         let sel_indices: Vec<usize> = self.selected_note_indices.iter().copied().collect();
@@ -4496,7 +4493,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         ramp: bool,
         cx: &mut Context<Self>,
     ) {
-        self.time_selection = None;
+        self.drop_time_selection(cx);
         self.snapshot_all_notes_for_drag(track_id, clip_id);
         let label = match (lane, ramp) {
             (MidiLaneKind::Velocity, true) => "Ramp MIDI Velocities",
@@ -6714,6 +6711,14 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
     }
 
     /// Hide any active thin highlight line / time-range selection.
+    /// Drop the time selection, which both timelines show.
+    pub fn drop_time_selection(&mut self, cx: &mut Context<Self>) {
+        if self.time_selection.take().is_some() {
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
+        }
+    }
+
     pub fn clear_time_selection(&mut self, cx: &mut Context<Self>) {
         if self.time_selection.is_some() {
             self.time_selection = None;
@@ -6909,7 +6914,10 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         }
         if self.project.remove_track(track_id) {
             self.selected_clips.retain(|&(tid, _)| tid != track_id);
-            if self.time_selection.is_some_and(|s| s.track_id == track_id) {
+            if self
+                .time_selection
+                .is_some_and(|s| s.track_id == track_id || s.end_track_id == track_id)
+            {
                 self.time_selection = None;
             }
             if self.project.selected_clip.is_some_and(|(tid, _)| tid == track_id) {
@@ -7397,10 +7405,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .background_executor()
                 .spawn(async move {
                     let path = rfd::FileDialog::new()
-                        .add_filter(
-                            "Audio",
-                            &["wav", "aiff", "aif", "flac", "mp3", "ogg", "m4a"],
-                        )
+                        .add_filter("Audio", AUDIO_EXTENSIONS)
                         .pick_file()?;
                     let file_name = path
                         .file_name()
@@ -7456,34 +7461,18 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         .detach();
     }
 
-    /// Create a 4-bar MIDI clip with a musical Cmaj7 -> Am7 -> Fmaj7 -> G7 pattern.
+    /// Add an empty MIDI clip of four bars and select it.
     pub fn add_midi_clip(&mut self, track_id: TrackId, start_beat: f64, cx: &mut Context<Self>) {
+        const BARS: u32 = 4;
         let before = self.project.clone();
-        let chords: [(f64, [u8; 4]); 4] = [
-            (0.0, [60, 64, 67, 71]),  // Cmaj7
-            (4.0, [57, 60, 64, 67]),  // Am7
-            (8.0, [53, 57, 60, 64]),  // Fmaj7
-            (12.0, [55, 59, 62, 65]), // G7
-        ];
-        let mut notes = Vec::with_capacity(16);
-        for (bar_beat, pitches) in chords {
-            for (i, pitch) in pitches.into_iter().enumerate() {
-                notes.push(MidiNote {
-                    pitch,
-                    velocity: 96,
-                    start_beat: bar_beat + (i as f64) * 0.25,
-                    duration_beats: 3.5 - (i as f64) * 0.25,
-                    probability: 1.0,
-                });
-            }
-        }
-        if let Some(cid) = self.project.add_clip(
-            track_id,
-            "MIDI Clip (4 Bars)",
-            start_beat,
-            16.0,
-            ClipKind::Midi(MidiClip::new(notes)),
-        ) {
+        let length = (BARS * self.project.beats_per_bar.max(1)) as f64;
+        let clip = ClipKind::Midi(MidiClip::new(Vec::new()));
+        if let Some(cid) = self
+            .project
+            .add_clip(track_id, "MIDI Clip", start_beat, length, clip)
+        {
+            self.selected_clips = BTreeSet::from([(track_id, cid)]);
+            self.selected_note_indices.clear();
             self.center_piano_roll_on_clip(track_id, cid);
             self.record_undo(
                 "Add MIDI Clip",
@@ -7541,7 +7530,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 .background_executor()
                 .spawn(async move {
                     let path = rfd::FileDialog::new()
-                        .add_filter("MIDI", &["mid", "midi"])
+                        .add_filter("MIDI", MIDI_EXTENSIONS)
                         .pick_file()?;
                     let file_name = path
                         .file_name()
@@ -7628,7 +7617,11 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             } else if has_midi && track_kind == TrackKind::Audio {
                 "Drop MIDI files onto a MIDI track".to_string()
             } else {
-                "Unsupported file type (drop WAV/MP3/FLAC/AIFF/OGG or MID)".to_string()
+                format!(
+                    "Unsupported file type. These work: {}, {}",
+                    AUDIO_EXTENSIONS.join(", "),
+                    MIDI_EXTENSIONS.join(", ")
+                )
             });
             cx.notify();
             return;

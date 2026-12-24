@@ -1,5 +1,6 @@
 //! Global GPUI actions, cross-platform keybindings, and native OS application menu.
 
+use daw_core::APP_NAME;
 use gpui_kit::*;
 
 actions!(
@@ -131,12 +132,12 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
 
     let menus = vec![
         Menu {
-            name: daw_core::APP_NAME.into(),
+            name: APP_NAME.into(),
             disabled: false,
             items: vec![
                 MenuItem::action("Settings...", OpenSettings),
                 MenuItem::separator(),
-                MenuItem::action("Quit DAW", RequestQuit),
+                MenuItem::action(format!("Quit {APP_NAME}"), RequestQuit),
             ],
         },
         Menu {

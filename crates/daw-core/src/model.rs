@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioBuffer;
 use crate::automation::{AutomationLane, AutomationTarget, MixerParam, move_automation_ranges};
 use crate::plugin::{PluginDescriptor, PluginFormat};
-use crate::time::MIN_LENGTH_BEATS;
+use crate::time::{DEFAULT_BPM, MIN_LENGTH_BEATS};
 use crate::warp::{
     RenderCacheKey, WarpMap, WarpSettings, default_clip_gain, sanitize_clip_gain,
     sanitize_transpose_semitones,
@@ -436,7 +436,7 @@ impl AudioClip {
         }
         if enabled {
             if self.warp.markers.is_empty() {
-                if (self.warp.seg_bpm - 120.0).abs() < 1e-6 {
+                if (self.warp.seg_bpm - DEFAULT_BPM).abs() < 1e-6 {
                     self.warp.seg_bpm = project_bpm.clamp(
                         crate::warp::MIN_SEG_BPM,
                         crate::warp::MAX_SEG_BPM,
@@ -915,7 +915,7 @@ impl Project {
     pub fn new_default(sample_rate: u32) -> Self {
         let mut project = Self {
             name: "Untitled Project".to_string(),
-            bpm: 120.0,
+            bpm: DEFAULT_BPM,
             beats_per_bar: 4,
             sample_rate,
             loop_enabled: false,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daw_core::{
-    ClipId, ClipKind, FocusTarget, PluginHost, Project, TrackId, WarpMode, clip_gain_to_db, db_to_clip_gain,
+    ClipId, ClipKind, FocusTarget, MAX_SEG_BPM, MIN_SEG_BPM, PluginHost, Project, TrackId, WarpMode, clip_gain_to_db, db_to_clip_gain,
     sanitize_clip_gain, sanitize_transpose_semitones,
 };
 use daw_engine::AudioRenderRequest;
@@ -817,7 +817,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
         {
             match kind {
                 ClipParamDragKind::SegBpm => {
-                    let target = (orig_value + dy * 0.5 * sens).clamp(20.0, 999.0);
+                    let target = (orig_value + dy * 0.5 * sens).clamp(MIN_SEG_BPM, MAX_SEG_BPM);
                     let rounded = (target * 10.0).round() / 10.0;
                     let sel_marker = self
                         .selected_warp_marker

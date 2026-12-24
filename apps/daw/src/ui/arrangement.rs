@@ -2273,7 +2273,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                             ),
                         ),
                         TrackKind::Midi => menu
-                            .item(PopupMenuItem::new("Add MIDI Clip (4 Bars)").on_click(
+                            .item(PopupMenuItem::new("Add MIDI Clip").on_click(
                                 move |_, _w, cx| {
                                     let _ = a_clip.update(cx, |this, cx| {
                                         this.add_midi_clip(track_id, 0.0, cx);

@@ -2381,7 +2381,7 @@ fn render_midi_piano_roll<H: PluginHost + Send + Sync + 'static>(
                                                 this.selected_note_indices.clear();
                                                 this.selected_note_indices.insert(idx);
                                             }
-                                            this.time_selection = None;
+                                            this.drop_time_selection(cx);
                                             this.snapshot_selected_notes_for_drag(track_id, clip_id);
                                             let sel_indices: Vec<usize> =
                                                 this.selected_note_indices.iter().copied().collect();
@@ -2825,7 +2825,7 @@ fn render_midi_lane_canvas<H: PluginHost + Send + Sync + 'static>(
                             } else {
                                 this.selected_note_indices.insert(idx);
                             }
-                            this.time_selection = None;
+                            this.drop_time_selection(cx);
                             this.notify_clip_detail(cx);
                             return;
                         }
@@ -4099,6 +4099,7 @@ pub fn render_warp_mode_dropdown_overlay<H: PluginHost + Send + Sync + 'static>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
+                cx.stop_propagation();
                 this.open_warp_mode_menu = None;
                 cx.notify();
             }),
