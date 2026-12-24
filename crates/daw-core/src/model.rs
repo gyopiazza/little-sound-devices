@@ -325,6 +325,11 @@ impl AudioClip {
         }
     }
 
+    /// Let go of the rendered playback buffer, which can be rendered again from `source`.
+    pub fn drop_render(&mut self) {
+        self.buffer = Arc::clone(&self.source);
+    }
+
     /// Build a [`WarpMap`] for this clip's immutable source duration.
     pub fn warp_map(&self) -> WarpMap {
         WarpMap::from_settings(&self.warp, self.source.duration_secs())
@@ -1167,6 +1172,17 @@ impl Project {
     pub fn all_tracks(&self) -> impl Iterator<Item = &Track> {
         let returns_and_master = self.returns.iter().chain(std::iter::once(&self.master));
         self.tracks.iter().chain(returns_and_master)
+    }
+
+    /// Every audio clip with the track it is on.
+    pub fn audio_clips_mut(&mut self) -> impl Iterator<Item = (TrackId, ClipId, &mut AudioClip)> {
+        self.tracks.iter_mut().flat_map(|track| {
+            let track_id = track.id;
+            track.clips.iter_mut().filter_map(move |clip| match &mut clip.kind {
+                ClipKind::Audio(audio) => Some((track_id, clip.id, audio)),
+                ClipKind::Midi(_) => None,
+            })
+        })
     }
 
     /// Track holding the clip `id`.

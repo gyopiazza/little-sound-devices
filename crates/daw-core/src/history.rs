@@ -153,16 +153,22 @@ impl UndoHistory {
     }
 
     /// Record a completed mutation. Clears the redo stack and advances the revision.
+    ///
+    /// The kept states share the decoded source audio but not the rendered (warped, transposed)
+    /// buffers: almost every step has other ones, and together they would fill the memory.
     pub fn push(
         &mut self,
         label: impl Into<String>,
-        before: Project,
-        after: Project,
+        mut before: Project,
+        mut after: Project,
         focus_before: FocusTarget,
         focus_after: FocusTarget,
         device_states_before: HashMap<DeviceId, Vec<u8>>,
         device_states_after: HashMap<DeviceId, Vec<u8>>,
     ) {
+        for (_, _, audio) in before.audio_clips_mut().chain(after.audio_clips_mut()) {
+            audio.drop_render();
+        }
         let rev_before = self.current_rev;
         let rev_after = self.next_rev;
         self.next_rev += 1;
@@ -274,7 +280,8 @@ impl UndoHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ClipKind, MidiClip, TrackKind};
+    use crate::audio::AudioBuffer;
+    use crate::model::{AudioClip, ClipKind, MidiClip, TrackKind};
 
     #[test]
     fn undo_redo_tracks_dirty_state_and_focus_targets() {
@@ -385,6 +392,28 @@ mod tests {
         );
         let _ = history.undo().unwrap();
         assert!(!history.is_dirty());
+    }
+
+    #[test]
+    fn kept_steps_do_not_hold_rendered_audio() {
+        let silence = || Arc::new(AudioBuffer::from_stereo(48_000, vec![0.0; 64], vec![0.0; 64]));
+        let (source, rendered) = (silence(), silence());
+        let mut audio = AudioClip::new(Arc::clone(&source), "loop.wav".into(), None);
+        audio.buffer = Arc::clone(&rendered);
+
+        let mut project = Project::new_default(48_000);
+        let track = project.add_track(TrackKind::Audio, None);
+        project.add_clip(track, "Loop", 0.0, 4.0, ClipKind::Audio(audio)).unwrap();
+
+        let mut history = UndoHistory::new();
+        let focus = FocusTarget::Global;
+        let none = HashMap::new;
+        history.push("Edit", project.clone(), project, focus.clone(), focus, none(), none());
+        assert_eq!(Arc::strong_count(&rendered), 1);
+
+        let mut restored = history.undo().unwrap().project;
+        let (_, _, audio) = restored.audio_clips_mut().next().unwrap();
+        assert!(Arc::ptr_eq(&audio.buffer, &source));
     }
 
     #[test]

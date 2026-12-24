@@ -17,7 +17,8 @@ use daw_core::{
 };
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
-    GridSelect, GridSettings, KindLabel, TogglePill, is_pan_mod, paint_region_marker_triangle,
+    GridSelect, GridSettings, KindLabel, TogglePill, WaveformTiles, is_pan_mod,
+    paint_region_marker_triangle,
     paint_scrub_area_canvas, paint_text_cached, paint_time_selection_overlay, paint_timeline_grid,
     paint_waveform_segment, snap_to_grid, snap_to_grid_floor, track_rgb,
 };
@@ -454,6 +455,7 @@ pub fn render_clip_detail_panel<H: PluginHost + Send + Sync + 'static>(
                 hovered_warp_marker,
                 view_bounds_cell,
                 Rc::clone(&overlay_layout),
+                app.waveforms.clip_detail.clone(),
                 cx,
             )
             .into_any_element()
@@ -1106,6 +1108,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
     hovered_warp_marker: Option<usize>,
     view_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     overlay_layout: Rc<RefCell<OverlayLayout>>,
+    waveform_tiles: WaveformTiles,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let clip_id: ClipId = clip.id;
@@ -1376,6 +1379,7 @@ fn render_audio_waveform_detail<H: PluginHost + Send + Sync + 'static>(
                                         },
                                         move |bounds, _prepaint, window, _cx| {
                                             paint_audio_waveform_detail(
+                                                &waveform_tiles,
                                                 bounds,
                                                 &buffer,
                                                 warp_map.as_ref(),
@@ -1492,6 +1496,7 @@ fn build_detail_ruler_ticks(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_audio_waveform_detail(
+    tiles: &WaveformTiles,
     bounds: Bounds<Pixels>,
     buffer: &AudioBuffer,
     warp_map: Option<&WarpMap>,
@@ -1591,6 +1596,7 @@ fn paint_audio_waveform_detail(
             let l_end = vis_x1.min(region_x0);
             if l_end > vis_x0 {
                 paint_waveform_segment(
+                    tiles,
                     buffer,
                     ox,
                     wave_oy,
@@ -1608,6 +1614,7 @@ fn paint_audio_waveform_detail(
             let act_e = vis_x1.min(region_x1);
             if act_e > act_s {
                 paint_waveform_segment(
+                    tiles,
                     buffer,
                     ox,
                     wave_oy,
@@ -1624,6 +1631,7 @@ fn paint_audio_waveform_detail(
             let r_start = vis_x0.max(region_x1);
             if vis_x1 > r_start {
                 paint_waveform_segment(
+                    tiles,
                     buffer,
                     ox,
                     wave_oy,
@@ -1663,6 +1671,7 @@ fn paint_audio_waveform_detail(
             let left_end = region_x0.clamp(0.0, vis_buf_end);
             if left_end > 0.0 {
                 paint_waveform_segment(
+                    tiles,
                     buffer,
                     ox,
                     wave_oy,
@@ -1681,6 +1690,7 @@ fn paint_audio_waveform_detail(
             let act_end = region_x1.clamp(act_start, vis_buf_end);
             if act_end > act_start {
                 paint_waveform_segment(
+                    tiles,
                     buffer,
                     ox,
                     wave_oy,
@@ -1698,6 +1708,7 @@ fn paint_audio_waveform_detail(
             let right_start = region_x1.clamp(0.0, vis_buf_end);
             if vis_buf_end > right_start {
                 paint_waveform_segment(
+                    tiles,
                     buffer,
                     ox,
                     wave_oy,

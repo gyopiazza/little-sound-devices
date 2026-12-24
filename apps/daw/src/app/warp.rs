@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daw_core::{
-    ClipId, ClipKind, FocusTarget, PluginHost, TrackId, WarpMode, clip_gain_to_db, db_to_clip_gain,
+    ClipId, ClipKind, FocusTarget, PluginHost, Project, TrackId, WarpMode, clip_gain_to_db, db_to_clip_gain,
     sanitize_clip_gain, sanitize_transpose_semitones,
 };
 use daw_engine::AudioRenderRequest;
@@ -129,6 +129,29 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
                 audio.buffer = cached;
             }
             self.sync_track_clips_only(track_id);
+        }
+    }
+
+    /// Give the clips of `next`, about to replace the open project, the rendered audio that is
+    /// still around: the render they need, or else the one the clip plays now, which it keeps
+    /// playing until the new one is ready.
+    pub(super) fn reuse_audio_renders(&self, next: &mut Project) {
+        let engine_sr = self.engine_sample_rate();
+        let project_bpm = next.bpm;
+        for (track_id, clip_id, audio) in next.audio_clips_mut() {
+            if !audio.needs_render(engine_sr) {
+                continue;
+            }
+            let playing = || match &self.project.clip(track_id, clip_id)?.kind {
+                ClipKind::Audio(now) if Arc::ptr_eq(&now.source, &audio.source) => {
+                    Some(Arc::clone(&now.buffer))
+                }
+                _ => None,
+            };
+            let key = audio.cache_key(engine_sr, project_bpm);
+            if let Some(buffer) = self.audio_render.lookup_cached(key).or_else(playing) {
+                audio.buffer = buffer;
+            }
         }
     }
 
@@ -1037,5 +1060,55 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             HashMap::new(),
         );
         self.notify_clip_detail(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use daw_core::{AudioBuffer, AudioClip, ClipId, ClipKind, Project, TrackId, TrackKind};
+    use gpui_kit::TestAppContext;
+
+    use crate::app::tests::open_test_daw;
+
+    fn audio(project: &mut Project, id: (TrackId, ClipId)) -> &mut AudioClip {
+        match &mut project.clip_mut(id.0, id.1).unwrap().kind {
+            ClipKind::Audio(audio) => audio,
+            ClipKind::Midi(_) => panic!("not an audio clip"),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_restored_project_keeps_playing_the_rendered_audio(cx: &mut TestAppContext) {
+        let (_window, app) = open_test_daw(cx);
+        app.update(cx, |app, _| {
+            let silence =
+                || Arc::new(AudioBuffer::from_stereo(48_000, vec![0.0; 4800], vec![0.0; 4800]));
+            let (source, rendered) = (silence(), silence());
+            let track = app.project.add_track(TrackKind::Audio, None);
+            let clip = AudioClip::new(source, "loop.wav".into(), None);
+            let kind = ClipKind::Audio(clip);
+            let clip = app.project.add_clip(track, "Loop", 0.0, 4.0, kind).unwrap();
+            let id = (track, clip);
+            audio(&mut app.project, id).warp.enabled = true;
+            audio(&mut app.project, id).buffer = Arc::clone(&rendered);
+
+            // As in the undo history: warped, without its render.
+            let mut restored = app.project.clone();
+            audio(&mut restored, id).drop_render();
+            let mut unwarped = restored.clone();
+            audio(&mut unwarped, id).warp.enabled = false;
+
+            app.reuse_audio_renders(&mut restored);
+            assert!(Arc::ptr_eq(&audio(&mut restored, id).buffer, &rendered));
+
+            app.reuse_audio_renders(&mut unwarped);
+            let unwarped = audio(&mut unwarped, id);
+            assert_eq!(
+                unwarped.needs_render(app.engine_sample_rate()),
+                !Arc::ptr_eq(&unwarped.buffer, &unwarped.source)
+            );
+        });
     }
 }

@@ -57,6 +57,7 @@ pub struct AudioEngine {
     input_slots: Vec<Option<ActiveAudioInput>>,
     midi_runtime: Option<MidiRuntime>,
     offline_graph: Option<AudioGraph>,
+    on_command: Option<Box<dyn Fn() + Send>>,
     cmd_tx: rtrb::Producer<EngineCommand>,
     drop_rx: rtrb::Consumer<RetiredResource>,
     rec_audio_rx: rtrb::Consumer<RecordedAudioChunk>,
@@ -192,6 +193,7 @@ impl AudioEngine {
             input_slots,
             midi_runtime: Some(midi_runtime),
             offline_graph: None,
+            on_command: None,
             cmd_tx,
             drop_rx,
             rec_audio_rx,
@@ -230,6 +232,7 @@ impl AudioEngine {
             input_slots: (0..MAX_AUDIO_IN_SLOTS).map(|_| None).collect(),
             midi_runtime: None,
             offline_graph: Some(graph),
+            on_command: None,
             cmd_tx,
             drop_rx,
             rec_audio_rx,
@@ -262,6 +265,16 @@ impl AudioEngine {
             processor.prepare(self.sample_rate as f64, self.max_block_size);
         }
         let _ = self.cmd_tx.push(cmd);
+        if let Some(on_command) = &self.on_command {
+            on_command();
+        }
+    }
+
+    /// Set what to call after every command. The audio thread runs commands a moment later and
+    /// only then hands back what they replaced, so the callback should lead to a delayed
+    /// [`Self::drain_retired`]; otherwise replaced audio stays in memory until the next command.
+    pub fn set_on_command(&mut self, on_command: impl Fn() + Send + 'static) {
+        self.on_command = Some(Box::new(on_command));
     }
 
     /// Drain and drop retired heap resources returned by the audio thread.

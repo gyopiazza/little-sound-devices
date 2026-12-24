@@ -28,7 +28,7 @@ use daw_engine::{
 use daw_host::{LiveOverlay, OverlayLayout, OverlayRect, PluginWindowMonitor};
 use daw_ui::{
     GridSettings, PANEL_GUTTER, PanSession, PlayheadClock, ScrollResult, StudioPalette,
-    TimelineViewport, edge_autoscroll_velocity, is_primary_mod, min_length,
+    TimelineViewport, WaveformTiles, edge_autoscroll_velocity, is_primary_mod, min_length,
     panel_divider_appearance, snap_to_grid, snap_to_grid_ceil,
 };
 use gpui_kit::{
@@ -169,6 +169,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for ArrangementPanelView<H> {
                 .size_full()
                 .relative()
                 .child(render_arrangement_panel(this, daw_cx))
+                .child(this.waveforms.arrangement.sweeper())
                 .child(DawApp::panel_sync_canvas(this, false, daw_cx))
                 .into_any_element()
         })
@@ -201,6 +202,7 @@ impl<H: PluginHost + Send + Sync + 'static> Render for ClipDetailPanelView<H> {
                 .size_full()
                 .relative()
                 .child(render_clip_detail_panel(this, daw_cx))
+                .child(this.waveforms.clip_detail.sweeper())
                 .child(DawApp::panel_sync_canvas(this, false, daw_cx))
                 .into_any_element()
         })
@@ -271,10 +273,19 @@ impl<H: PluginHost + Send + Sync + 'static> Render for BrowserPanelView<H> {
                 .size_full()
                 .relative()
                 .child(render_browser_panel(this, daw_cx))
+                .child(this.waveforms.browser.sweeper())
                 .child(DawApp::panel_sync_canvas(this, false, daw_cx))
                 .into_any_element()
         })
     }
+}
+
+/// Waveform tiles on screen, per panel that paints waveforms.
+#[derive(Default)]
+pub struct PanelWaveforms {
+    pub arrangement: WaveformTiles,
+    pub clip_detail: WaveformTiles,
+    pub browser: WaveformTiles,
 }
 
 /// Which timeline view receives `+` / `-` keyboard zoom commands.
@@ -1064,6 +1075,7 @@ pub struct DawApp<H: PluginHost + Send + Sync + 'static> {
     panel_mixer: Entity<MixerPanelView<H>>,
     panel_devices: Entity<DevicesPanelView<H>>,
     panel_browser: Entity<BrowserPanelView<H>>,
+    pub waveforms: PanelWaveforms,
     /// Snap-inversion modifier (`Cmd` on macOS, `Ctrl` elsewhere) currently held.
     pub snap_bypass: bool,
     pub piano_roll_draw_mode: bool,
@@ -1150,7 +1162,8 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             match AudioEngine::start_with_configs(&settings.audio, &settings.midi)
                 .or_else(|_| AudioEngine::start(settings.audio.sample_rate))
             {
-                Ok(eng) => {
+                Ok(mut eng) => {
+                    Self::collect_retired_resources(&mut eng, cx);
                     let sr = eng.sample_rate();
                     let name = eng.output_device_name().to_string();
                     (Some(eng), sr, name, None)
@@ -1407,6 +1420,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             panel_mixer,
             panel_devices,
             panel_browser,
+            waveforms: PanelWaveforms::default(),
             snap_bypass: false,
             piano_roll_draw_mode: false,
             selected_clips: BTreeSet::new(),
@@ -1609,6 +1623,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             }
         }
         new_project.master.automation_expanded = self.project.master.automation_expanded;
+        self.reuse_audio_renders(&mut new_project);
         self.project = new_project;
         self.open_automation_menu = None;
         self.open_warp_mode_menu = None;
@@ -2454,6 +2469,7 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
 
         match AudioEngine::start_with_configs(&self.settings.audio, &self.settings.midi) {
             Ok(mut eng) => {
+                Self::collect_retired_resources(&mut eng, cx);
                 let sr = eng.sample_rate();
                 let name = eng.output_device_name().to_string();
                 self.project.sample_rate = sr;
@@ -8081,6 +8097,24 @@ impl<H: PluginHost + Send + Sync + 'static> DawApp<H> {
             .find(|(id, _)| *id == track_id)
             .map(|(_, m)| *m)
             .unwrap_or_default()
+    }
+
+    /// Free what the audio thread replaces shortly after each engine command, for as long as
+    /// `engine` lives. Without commands this never wakes up.
+    fn collect_retired_resources(engine: &mut AudioEngine, cx: &mut Context<Self>) {
+        /// Longer than the longest audio block, after which the command has run.
+        const DELAY: Duration = Duration::from_millis(200);
+        let (command_tx, command_rx) = async_channel::bounded(1);
+        engine.set_on_command(move || {
+            let _ = command_tx.try_send(());
+        });
+        cx.spawn(async move |this, cx| {
+            while command_rx.recv().await.is_ok() {
+                cx.background_executor().timer(DELAY).await;
+                let _ = this.update(cx, |app, _| app.engine.as_mut().map(AudioEngine::drain_retired));
+            }
+        })
+        .detach();
     }
 
     fn sync_engine(&mut self) {

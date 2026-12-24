@@ -499,6 +499,7 @@ fn render_preview<H: PluginHost + Send + Sync + 'static>(
     let clicked_bounds = Rc::clone(&waveform_bounds);
     let volume_bounds = Rc::clone(&app.browser.volume_bounds);
     let buffer = app.browser.preview.as_ref().map(|s| Arc::clone(&s.buffer));
+    let waveform_tiles = app.waveforms.browser.clone();
     let has_sample = buffer.is_some();
     let is_playing = app.browser.playhead.is_some();
     let position = app.painted_preview_position(cx);
@@ -547,6 +548,7 @@ fn render_preview<H: PluginHost + Send + Sync + 'static>(
                     };
                     let width = f32::from(bounds.size.width);
                     paint_waveform_segment(
+                        &waveform_tiles,
                         buffer,
                         f32::from(bounds.left()),
                         f32::from(bounds.top()),

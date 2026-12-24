@@ -2008,6 +2008,7 @@ dependencies = [
  "daw-host",
  "daw-ui",
  "gpui-kit",
+ "libc",
  "parking_lot",
  "rfd",
  "serde_json",

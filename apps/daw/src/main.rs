@@ -1,4 +1,6 @@
 mod actions;
+#[cfg(target_os = "macos")]
+mod alloc;
 mod app;
 mod ui;
 
@@ -20,6 +22,10 @@ use gpui_kit::{
     component::{Theme, ThemeMode},
     *,
 };
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: alloc::ReturningAllocator = alloc::ReturningAllocator;
 
 fn main() {
     // Out-of-process plugin scanner mode: runs in a short-lived child process so

@@ -16,7 +16,7 @@ use daw_core::{
 };
 use daw_host::OverlayRect;
 use daw_ui::{
-    GridSelect, GridSettings, KindLabel, TogglePill, is_pan_mod, is_primary_mod,
+    GridSelect, GridSettings, KindLabel, TogglePill, WaveformTiles, is_pan_mod, is_primary_mod,
     paint_midi_clip_preview,
     paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
     paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, shape_line_cached,
@@ -253,6 +253,7 @@ pub fn collect_visible_paint_clips(
 /// Paint all horizontally visible clips for a track inside a single canvas.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_track_clips_in_canvas(
+    tiles: &WaveformTiles,
     clips: &[PaintClipItem],
     bounds: Bounds<Pixels>,
     bpm: f64,
@@ -385,6 +386,7 @@ pub fn paint_track_clips_in_canvas(
                             continue;
                         }
                         paint_waveform_segment(
+                            tiles,
                             buffer,
                             ox + clip_x_local + tile_left,
                             body_top,
@@ -792,6 +794,7 @@ pub fn render_arrangement_panel<H: PluginHost + Send + Sync + 'static>(
                         rename_input,
                         plugins,
                         choosers,
+                        app.waveforms.arrangement.clone(),
                         cx,
                     )
                     .into_any_element(),
@@ -1857,6 +1860,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
     rename_input: Option<&Entity<InputState>>,
     plugins: &Arc<[PluginDescriptor]>,
     automation_choosers: Option<AnyElement>,
+    waveform_tiles: WaveformTiles,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let p = PALETTE;
@@ -2343,6 +2347,7 @@ fn render_user_track_row<H: PluginHost + Send + Sync + 'static>(
                                 &p,
                             );
                             paint_track_clips_in_canvas(
+                                &waveform_tiles,
                                 &paint_clips,
                                 bounds,
                                 bpm,

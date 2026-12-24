@@ -244,6 +244,7 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
     } = view;
 
     // Mirrored clips (dimmed) so waveforms / notes stay visible while editing — painted directly in canvas.
+    let waveform_tiles = app.waveforms.arrangement.clone();
     let mirrored_clips = collect_visible_paint_clips(
         track,
         track_id,
@@ -388,6 +389,7 @@ pub fn render_automation_lane<H: PluginHost + Send + Sync + 'static>(
                                 &p,
                             );
                             paint_track_clips_in_canvas(
+                                &waveform_tiles,
                                 &mirrored_clips,
                                 bounds,
                                 bpm,

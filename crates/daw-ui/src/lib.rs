@@ -42,6 +42,6 @@ pub use viewport::{
     is_pan_mod, is_primary_mod, wheel_zoom_factor,
 };
 pub use waveform::{
-    paint_down_marker_triangle, paint_region_marker_triangle, paint_scrub_area_canvas,
+    WaveformTiles, paint_down_marker_triangle, paint_region_marker_triangle, paint_scrub_area_canvas,
     paint_scrub_selection_markers, paint_time_selection_overlay, paint_waveform_segment,
 };
