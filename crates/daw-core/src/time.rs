@@ -2,6 +2,7 @@
 
 /// Tempo of a new project, and of the engine until it knows the project's.
 pub const DEFAULT_BPM: f64 = 120.0;
+pub const DEFAULT_BEATS_PER_BAR: u32 = 4;
 
 /// Sample rate to assume when no audio device says otherwise.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;

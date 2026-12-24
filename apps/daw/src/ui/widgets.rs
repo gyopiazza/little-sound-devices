@@ -13,6 +13,14 @@ use gpui_kit::{
 use crate::app::{DawApp, DragState};
 
 pub const PALETTE: StudioPalette = StudioPalette::DARK;
+/// What a view is taken to measure before its first layout, so that it has content in it.
+pub const UNMEASURED_W: f32 = 1600.0;
+pub const UNMEASURED_H: f32 = 900.0;
+
+pub fn measured_or(size: f32, unmeasured: f32) -> f32 {
+    if size > 1.0 { size } else { unmeasured }
+}
+
 pub const HEADER_WIDTH: f32 = 220.0;
 pub const MAX_VOLUME: f32 = daw_core::MAX_TRACK_VOLUME;
 

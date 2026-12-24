@@ -99,18 +99,28 @@ use crate::ui::{
 pub const TRANSPORT_H: f32 = 38.0;
 const BROWSER_MIN_W: f32 = 200.0;
 const BROWSER_MAX_W: f32 = 560.0;
+const ARRANGEMENT_MIN_H: f32 = 140.0;
 
-/// A panel below the arrangement, at first `height` and at least `min_height` tall.
+/// How tall a panel below the arrangement is at first, and at least.
+struct PanelHeight {
+    initial: f32,
+    min: f32,
+}
+
+const CLIP_DETAIL_H: PanelHeight = PanelHeight { initial: 190.0, min: 110.0 };
+const MIXER_H: PanelHeight = PanelHeight { initial: 310.0, min: 120.0 };
+const DEVICES_H: PanelHeight = PanelHeight { initial: 120.0, min: 96.0 };
+
+/// A panel below the arrangement.
 fn stacked_panel<H: DawHost>(
-    height: f32,
-    min_height: f32,
+    height: PanelHeight,
     panel: &Entity<PanelView<H>>,
 ) -> ResizablePanel {
     resizable_panel()
         .pt(px(PANEL_GUTTER))
         .bg(rgb(StudioPalette::DARK.seam))
-        .size(px(height))
-        .size_range(px(min_height)..Pixels::MAX)
+        .size(px(height.initial))
+        .size_range(px(height.min)..Pixels::MAX)
         .child(filling(panel))
 }
 
@@ -734,12 +744,12 @@ impl<H: DawHost> Render for DawApp<H> {
                         .with_handle_appearance(panel_divider_appearance(StudioPalette::DARK))
                         .child(
                             resizable_panel()
-                                .size_range(px(140.0)..Pixels::MAX)
+                                .size_range(px(ARRANGEMENT_MIN_H)..Pixels::MAX)
                                 .child(self.render_arrangement_area(cx)),
                         )
-                        .child(stacked_panel(190.0, 110.0, &self.panels.clip_detail))
-                        .child(stacked_panel(310.0, 120.0, &self.panels.mixer))
-                        .child(stacked_panel(120.0, 96.0, &self.panels.devices)),
+                        .child(stacked_panel(CLIP_DETAIL_H, &self.panels.clip_detail))
+                        .child(stacked_panel(MIXER_H, &self.panels.mixer))
+                        .child(stacked_panel(DEVICES_H, &self.panels.devices)),
                 ),
             )
             // Menus are drawn above the panels, which would cut them off.

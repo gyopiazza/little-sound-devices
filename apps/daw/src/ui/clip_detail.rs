@@ -28,7 +28,7 @@ use crate::app::{
     ActivePanel, ClipParamDragKind, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge, Scrollbar,
     WarpModeMenuState,
 };
-use crate::ui::widgets::PALETTE;
+use crate::ui::widgets::{PALETTE, UNMEASURED_W, measured_or};
 
 pub const PIANO_KEY_W: f32 = 44.0;
 pub const PIANO_ROW_H: f32 = 14.0;
@@ -663,7 +663,7 @@ fn render_detail_time_ruler<H: DawHost>(
     playhead_x: Option<f32>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let view_w = if view_w > 1.0 { view_w } else { 1600.0 };
+    let view_w = measured_or(view_w, UNMEASURED_W);
     let ticks = fine_ticks(px_per_beat, px_per_sec, beats_per_bar, scroll_x, view_w);
     div()
         .flex_none()
@@ -692,7 +692,7 @@ fn render_detail_clip_region_lane<H: DawHost>(
     view_w: f32,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let eff_view_w = if view_w > 1.0 { view_w } else { 1600.0 };
+    let eff_view_w = measured_or(view_w, UNMEASURED_W);
 
     div()
         .id("clip-region-marker-lane")
@@ -1617,7 +1617,7 @@ fn render_midi_piano_roll<H: DawHost>(
     let grid_bounds_hover = grid_bounds_cell.clone();
     let grid_bounds_click = grid_bounds_cell;
 
-    let eff_view_w = if view_w > 1.0 { view_w } else { 1600.0 };
+    let eff_view_w = measured_or(view_w, UNMEASURED_W);
     let vis_start_beat = (scroll_x / px_per_beat).max(0.0) as f64;
     let vis_end_beat = ((scroll_x + eff_view_w + 48.0) / px_per_beat).max(0.0) as f64;
 

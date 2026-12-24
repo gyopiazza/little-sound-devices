@@ -37,7 +37,8 @@ use crate::app::{
 };
 use crate::ui::automation::{LaneView, render_automation_lane, render_track_automation_choosers};
 use crate::ui::widgets::{
-    HEADER_WIDTH, PALETTE, append_track_plugin_submenus, inline_rename_input, volume_h_slider,
+    HEADER_WIDTH, PALETTE, UNMEASURED_H, append_track_plugin_submenus, inline_rename_input,
+    measured_or, volume_h_slider,
 };
 
 pub const TRACK_ROW_H: f32 = 58.0;
@@ -723,7 +724,7 @@ pub fn render_arrangement_panel<H: DawHost>(
     let raw_view_h = f32::from(app.arrangement.bounds.get().size.height);
     let (row_specs, total_content_h, natural_content_h) =
         build_arrangement_rows(&app.project, raw_view_h);
-    let eff_view_h = if raw_view_h > 1.0 { raw_view_h } else { 900.0 };
+    let eff_view_h = measured_or(raw_view_h, UNMEASURED_H);
     let max_scroll_y = if raw_view_h > 1.0 {
         (natural_content_h - raw_view_h).max(0.0)
     } else {

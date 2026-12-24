@@ -1,9 +1,8 @@
 //! A menu to pick one of several values, drawn above everything next to where it was opened.
 
-use gpui_kit::{*, prelude::FluentBuilder};
+use gpui_kit::{base::TestSupportExt, prelude::FluentBuilder, *};
 
 use crate::theme::StudioPalette;
-use gpui_kit::base::TestSupportExt;
 
 const ROW_H: f32 = 23.0;
 const ROW_GAP: f32 = 1.0;

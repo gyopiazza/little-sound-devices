@@ -14,6 +14,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
+use crate::time::DEFAULT_BPM;
 
 /// Bumped whenever offline SRC / time-stretching DSP changes so stale caches are ignored.
 pub const RENDER_VERSION: u32 = 1;
@@ -395,14 +396,14 @@ pub struct WarpSettings {
 }
 
 const fn default_seg_bpm() -> f64 {
-    120.0
+    DEFAULT_BPM
 }
 
 impl Default for WarpSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            seg_bpm: 120.0,
+            seg_bpm: DEFAULT_BPM,
             lead_bpm: None,
             mode: WarpMode::default(),
             markers: Vec::new(),
@@ -416,14 +417,14 @@ impl WarpSettings {
         !self.enabled
             && self.markers.is_empty()
             && self.lead_bpm.is_none()
-            && (self.seg_bpm - 120.0).abs() < 1e-6
+            && (self.seg_bpm - DEFAULT_BPM).abs() < 1e-6
             && self.mode == WarpMode::default()
     }
 
     /// Ensure `seg_bpm` is finite/clamped and `markers` are strictly monotonic within `[0, source_dur]`.
     pub fn sanitize(&mut self, source_dur_secs: f64) {
         if !self.seg_bpm.is_finite() {
-            self.seg_bpm = 120.0;
+            self.seg_bpm = DEFAULT_BPM;
         }
         self.seg_bpm = self.seg_bpm.clamp(MIN_SEG_BPM, MAX_SEG_BPM);
 

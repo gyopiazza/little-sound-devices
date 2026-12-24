@@ -45,9 +45,9 @@ pub use identity::{APP_ID, APP_NAME, APP_VENDOR, APP_VERSION, app_config_dir};
 pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
-    DeviceSlot, MIDI_CHANNELS, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote, MidiNoteStats,
-    MidiOutputDest, MonitorMode, Project, SendLevel, SharedNotes, Track, TrackColor, TrackId,
-    TrackKind, TrackRouting, TrackTapPoint, return_track_letter,
+    DeviceSlot, MIDI_CHANNELS, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote,
+    MidiNoteStats, MidiOutputDest, MonitorMode, Project, SendLevel, SharedNotes, Track, TrackColor,
+    TrackId, TrackKind, TrackRouting, TrackTapPoint, return_track_letter,
 };
 pub use plugin::{
     DawHost, EditorWindowId, PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind,
@@ -61,8 +61,9 @@ pub use settings::{
     is_plugin_path, latency_ms,
 };
 pub use time::{
-    DEFAULT_BPM, DEFAULT_SAMPLE_RATE, MIN_LENGTH_BEATS, beats_to_samples, format_bars_beats,
-    format_mm_ss_mmm, nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm, samples_to_beats,
+    DEFAULT_BEATS_PER_BAR, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, MIN_LENGTH_BEATS, beats_to_samples,
+    format_bars_beats, format_mm_ss_mmm, nudge_beat_snapped, parse_bars_beats, parse_mm_ss_mmm,
+    samples_to_beats,
 };
 pub use warp::{
     BeatsLoopMode, BeatsPreserve, MAX_CLIP_GAIN_DB, MAX_CLIP_GAIN_LINEAR,

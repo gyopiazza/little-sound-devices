@@ -18,6 +18,10 @@ use gpui_kit::{
 use ui::widgets::PALETTE;
 use daw_ui::tint;
 
+/// Width and height of the window at first, and the least it can have.
+const DEFAULT_WINDOW: (f32, f32) = (1360.0, 840.0);
+const MIN_WINDOW: (f32, f32) = (900.0, 560.0);
+
 #[cfg(target_os = "macos")]
 #[global_allocator]
 static ALLOCATOR: alloc::ReturningAllocator = alloc::ReturningAllocator;
@@ -64,11 +68,11 @@ fn main() {
                     let (w, h) = s.split_once('x')?;
                     Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
                 })
-                .unwrap_or((1360.0, 840.0));
+                .unwrap_or(DEFAULT_WINDOW);
             let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.0), px(560.0))),
+                window_min_size: Some(size(px(MIN_WINDOW.0), px(MIN_WINDOW.1))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(APP_NAME.into()),
                     ..Default::default()

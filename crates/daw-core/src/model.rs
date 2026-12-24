@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioBuffer;
 use crate::automation::{AutomationLane, AutomationTarget, MixerParam, move_automation_ranges};
 use crate::plugin::{PluginDescriptor, PluginFormat};
-use crate::time::{DEFAULT_BPM, MIN_LENGTH_BEATS};
+use crate::time::{DEFAULT_BEATS_PER_BAR, DEFAULT_BPM, MIN_LENGTH_BEATS};
 use crate::warp::{
     RenderCacheKey, WarpMap, WarpSettings, default_clip_gain, sanitize_clip_gain,
     sanitize_transpose_semitones,
@@ -919,7 +919,7 @@ impl Project {
         let mut project = Self {
             name: "Untitled Project".to_string(),
             bpm: DEFAULT_BPM,
-            beats_per_bar: 4,
+            beats_per_bar: DEFAULT_BEATS_PER_BAR,
             sample_rate,
             loop_enabled: false,
             loop_start_beat: 0.0,

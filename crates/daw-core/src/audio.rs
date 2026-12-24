@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::time::{DEFAULT_BPM, DEFAULT_SAMPLE_RATE, samples_to_beats};
+use crate::time::{DEFAULT_BEATS_PER_BAR, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, samples_to_beats};
 
 static NEXT_AUDIO_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -491,7 +491,7 @@ impl Default for ProcessContext {
             sample_rate: DEFAULT_SAMPLE_RATE as f64,
             sample_position: 0,
             bpm: DEFAULT_BPM,
-            beats_per_bar: 4,
+            beats_per_bar: DEFAULT_BEATS_PER_BAR,
             is_playing: false,
             loop_beats: None,
         }
