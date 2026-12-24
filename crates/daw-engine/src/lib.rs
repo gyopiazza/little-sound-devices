@@ -8,13 +8,14 @@ pub mod loader;
 mod metronome;
 pub mod midi;
 mod preview;
+mod retired;
 pub mod render;
 
 pub use analysis::{AudioAnalysis, BANDS, analyze};
 pub use backend::{CpalBackend, DEFAULT_MAX_BLOCK_SIZE};
 pub use engine::{AudioBenchResult, AudioEngine, OfflineDevice};
 pub use graph::{
-    create_meter_triple_buffer, AudioGraph, RetiredResource, SharedTransport, MAX_AUDIO_IN_SLOTS,
+    create_meter_triple_buffer, AudioGraph, SharedTransport, MAX_AUDIO_IN_SLOTS,
     MAX_DEVICES_PER_TRACK, MAX_MIDI_EVENTS, MAX_RETURNS, MAX_TRACKS,
 };
 pub use loader::{
@@ -22,9 +23,10 @@ pub use loader::{
     AudioLoader, LoadedMidi, AUDIO_EXTENSIONS, MIDI_EXTENSIONS,
 };
 pub use midi::{
-    list_midi_input_ports, list_midi_output_ports,
-    IncomingMidiEvent, MidiRuntime, OutgoingMidiEvent,
+    list_midi_input_ports, list_midi_output_ports, IncomingMidiEvent, MidiRuntime,
+    OutgoingMidiEvent,
 };
+pub use retired::RetiredResource;
 pub use render::{
     AudioRenderCompleted, AudioRenderRequest, AudioRenderService, render_audio_clip,
 };

@@ -12,9 +12,10 @@ use daw_core::{
 };
 use parking_lot::Mutex;
 
+use crate::retired::RetiredResource;
 use crate::backend::CpalBackend;
 use crate::graph::{
-    create_meter_triple_buffer, AudioGraph, RetiredResource, SharedTransport, MAX_AUDIO_IN_SLOTS,
+    create_meter_triple_buffer, AudioGraph, SharedTransport, MAX_AUDIO_IN_SLOTS,
 };
 use crate::midi::{list_midi_input_ports, list_midi_output_ports, MidiRuntime};
 

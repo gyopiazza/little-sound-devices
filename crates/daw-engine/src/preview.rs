@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use daw_core::AudioBuffer;
 
-use crate::graph::RetiredResource;
+use crate::retired::{RetireQueue, RetiredResource};
 
 const FADE_SECS: f32 = 0.004;
 
@@ -45,7 +45,7 @@ impl PreviewPlayer {
         &mut self,
         buffer: Arc<AudioBuffer>,
         start_frame: u64,
-        drop_tx: &mut rtrb::Producer<RetiredResource>,
+        drop_tx: &mut RetireQueue,
     ) {
         let voice = Voice {
             buffer,
@@ -59,7 +59,7 @@ impl PreviewPlayer {
         }
     }
 
-    pub fn stop(&mut self, drop_tx: &mut rtrb::Producer<RetiredResource>) {
+    pub fn stop(&mut self, drop_tx: &mut RetireQueue) {
         retire(self.next.take(), drop_tx);
         self.stopping = true;
     }
@@ -77,7 +77,7 @@ impl PreviewPlayer {
         left: &mut [f32],
         right: &mut [f32],
         sample_rate: u32,
-        drop_tx: &mut rtrb::Producer<RetiredResource>,
+        drop_tx: &mut RetireQueue,
     ) {
         left.fill(0.0);
         right.fill(0.0);
@@ -118,9 +118,9 @@ impl PreviewPlayer {
     }
 }
 
-fn retire(voice: Option<Voice>, drop_tx: &mut rtrb::Producer<RetiredResource>) {
+fn retire(voice: Option<Voice>, drop_tx: &mut RetireQueue) {
     if let Some(voice) = voice {
-        let _ = drop_tx.push(RetiredResource::Preview(voice.buffer));
+        drop_tx.retire(RetiredResource::Preview(voice.buffer));
     }
 }
 

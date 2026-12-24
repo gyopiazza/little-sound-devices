@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use daw_core::{
+    APP_ID,
     AudioBuffer, BeatsLoopMode, ClipId, RenderCacheKey, TrackId, WarpMap, WarpMode, WarpSegment,
     WarpSettings, sanitize_transpose_semitones,
 };
@@ -837,7 +838,7 @@ impl AudioRenderService {
         let state_bg = Arc::clone(&state);
         let wake_bg = Arc::clone(&on_complete);
         let worker = thread::Builder::new()
-            .name("daw-audio-render".into())
+            .name(format!("{APP_ID}-audio-render"))
             .spawn(move || Self::worker_loop(state_bg, tx, wake_bg))
             .ok();
 

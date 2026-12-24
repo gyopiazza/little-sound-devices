@@ -5,17 +5,18 @@ use std::sync::Arc;
 
 use atomic_float::AtomicF64;
 use daw_core::{
-    AudioBuffer, AudioChannel, AudioOutputDest, AudioProcessor, AutomationLane, AutomationTarget, Clip,
+    AudioChannel, AudioOutputDest, AudioProcessor, AutomationTarget,
     ClipKind, DeviceId, EngineCommand, MeterLevel, MeterSnapshot, MidiBuffer, MidiEvent,
     MidiEventKind, MixerParam, MonitorMode, Project, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     ProcessContext, RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
-    SendLevel, SyncTracksPayload, TrackId, TrackKind, TrackRouting, TrackRuntimeState,
+    TrackId, TrackKind, TrackRouting, TrackRuntimeState,
     TrackTapPoint, TransportSnapshot, beats_to_samples, samples_to_beats,
 };
 
 use crate::metronome::Metronome;
 use crate::midi::{IncomingMidiEvent, OutgoingMidiEvent};
 use crate::preview::PreviewPlayer;
+use crate::retired::{RetireQueue, RetiredResource};
 
 /// Maximum number of Audio/MIDI tracks supported without RT allocation.
 pub const MAX_TRACKS: usize = 128;
@@ -29,33 +30,6 @@ pub const MAX_MIDI_EVENTS: usize = 512;
 pub const MAX_AUDIO_IN_SLOTS: usize = 8;
 /// Maximum number of device-parameter automation lanes per track tracked for change detection.
 pub const MAX_AUTOMATION_LANES: usize = 64;
-
-/// Heap-allocated objects retired by the audio thread and dropped on the UI thread.
-/// Kept compact (≤32 bytes) so the lock-free `drop_tx` ring buffer stays cache-friendly.
-pub enum RetiredResource {
-    SyncPayload(Box<SyncTracksPayload>),
-    TrackRouting(Box<daw_core::SetTrackRoutingPayload>),
-    Clips(Vec<Clip>),
-    Sends(Vec<SendLevel>),
-    Automation(Vec<AutomationLane>),
-    Processor(Box<dyn AudioProcessor>),
-    AudioInputRx(rtrb::Consumer<f32>),
-    Preview(Arc<AudioBuffer>),
-}
-
-/// Retire a `TrackRuntimeState`'s heap-owning vectors individually without allocating.
-#[inline]
-fn retire_track_state_vecs(state: TrackRuntimeState, drop_tx: &mut rtrb::Producer<RetiredResource>) {
-    if state.clips.capacity() > 0 {
-        let _ = drop_tx.push(RetiredResource::Clips(state.clips));
-    }
-    if state.sends.capacity() > 0 {
-        let _ = drop_tx.push(RetiredResource::Sends(state.sends));
-    }
-    if state.automation.capacity() > 0 {
-        let _ = drop_tx.push(RetiredResource::Automation(state.automation));
-    }
-}
 
 const STOPPED: u8 = 0;
 const COUNTING_IN: u8 = 1;
@@ -291,10 +265,10 @@ impl DeviceChain {
         midi_replaced
     }
 
-    fn retire_all(&mut self, drop_tx: &mut rtrb::Producer<RetiredResource>) {
+    fn retire_all(&mut self, drop_tx: &mut RetireQueue) {
         for slot in &mut self.slots[..self.len] {
             if let Some(node) = slot.take() {
-                let _ = drop_tx.push(RetiredResource::Processor(node.processor));
+                drop_tx.retire(RetiredResource::Processor(node.processor));
             }
         }
         self.len = 0;
@@ -918,7 +892,7 @@ pub struct AudioGraph {
     rec_midi_tx: Option<rtrb::Producer<RecordedMidiEvent>>,
 
     cmd_rx: rtrb::Consumer<EngineCommand>,
-    drop_tx: rtrb::Producer<RetiredResource>,
+    drop_tx: RetireQueue,
     meter_tx: triple_buffer::Input<MeterSnapshot>,
     transport: Arc<SharedTransport>,
 }
@@ -1007,7 +981,7 @@ impl AudioGraph {
             rec_audio_tx: None,
             rec_midi_tx: None,
             cmd_rx,
-            drop_tx,
+            drop_tx: RetireQueue::new(drop_tx),
             meter_tx,
             transport,
         };
@@ -1030,13 +1004,13 @@ impl AudioGraph {
     ) {
         if slot >= MAX_AUDIO_IN_SLOTS {
             if let Some(r) = rx {
-                let _ = self.drop_tx.push(RetiredResource::AudioInputRx(r));
+                self.drop_tx.retire(RetiredResource::AudioInputRx(r));
             }
             return;
         }
         let s = &mut self.ext_in_slots[slot];
         if let Some(old_rx) = s.rx.take() {
-            let _ = self.drop_tx.push(RetiredResource::AudioInputRx(old_rx));
+            self.drop_tx.retire(RetiredResource::AudioInputRx(old_rx));
         }
         s.rx = rx;
         s.channels = if s.rx.is_some() {
@@ -1179,7 +1153,7 @@ impl AudioGraph {
         dest: &mut Vec<TrackNode>,
         incoming: &mut Vec<TrackRuntimeState>,
         saved: &mut Vec<(TrackId, DeviceChain, [u64; 2], f32, f32)>,
-        drop_tx: &mut rtrb::Producer<RetiredResource>,
+        drop_tx: &mut RetireQueue,
     ) {
         saved.clear();
         // 1. Extract existing device chains and ramp/note state into `saved`, keeping old
@@ -1217,7 +1191,7 @@ impl AudioGraph {
                 if dest.len() < dest.capacity() {
                     dest.push(TrackNode::new(state));
                 } else {
-                    retire_track_state_vecs(state, drop_tx);
+                    drop_tx.retire_track(state);
                 }
             }
         } else {
@@ -1226,7 +1200,7 @@ impl AudioGraph {
                     if incoming.len() < incoming.capacity() {
                         incoming.push(old_node.state);
                     } else {
-                        retire_track_state_vecs(old_node.state, drop_tx);
+                        drop_tx.retire_track(old_node.state);
                     }
                 }
             }
@@ -1426,7 +1400,7 @@ impl AudioGraph {
                 EngineCommand::SetBpm(bpm) => {
                     if bpm.is_finite() && bpm > 0.0 {
                         let previous = self.bpm;
-                        self.bpm = bpm.clamp(20.0, 999.0);
+                        self.bpm = bpm.clamp(Project::MIN_BPM, Project::MAX_BPM);
                         if self.count_in_left > 0 && self.bpm != previous {
                             let left = self.count_in_left as f64 * previous / self.bpm;
                             self.count_in_left = (left.round() as u64).max(1);
@@ -1476,16 +1450,16 @@ impl AudioGraph {
                         &mut self.saved_devices,
                         &mut self.drop_tx,
                     );
-                    let _ = self.drop_tx.push(RetiredResource::SyncPayload(payload));
+                    self.drop_tx.retire(RetiredResource::SyncPayload(payload));
                     self.rebuild_routing_plan();
                     self.idle_zero_meter_publishes = 0;
                 }
                 EngineCommand::SyncTrackClips { track_id, clips } => {
                     if let Some(t) = self.tracks.iter_mut().find(|t| t.state.id == track_id) {
                         let old = std::mem::replace(&mut t.state.clips, clips);
-                        let _ = self.drop_tx.push(RetiredResource::Clips(old));
+                        self.drop_tx.retire(RetiredResource::Clips(old));
                     } else {
-                        let _ = self.drop_tx.push(RetiredResource::Clips(clips));
+                        self.drop_tx.retire(RetiredResource::Clips(clips));
                     }
                 }
                 EngineCommand::SetVolume { track_id, volume } => {
@@ -1525,7 +1499,7 @@ impl AudioGraph {
                         t.state.midi_in_port = payload.midi_in_port;
                         t.state.midi_out_port = payload.midi_out_port;
                     }
-                    let _ = self.drop_tx.push(RetiredResource::TrackRouting(payload));
+                    self.drop_tx.retire(RetiredResource::TrackRouting(payload));
                     self.rebuild_routing_plan();
                     self.idle_zero_meter_publishes = 0;
                 }
@@ -1568,7 +1542,7 @@ impl AudioGraph {
                         Some(node.processor)
                     };
                     if let Some(proc) = rejected {
-                        let _ = self.drop_tx.push(RetiredResource::Processor(proc));
+                        self.drop_tx.retire(RetiredResource::Processor(proc));
                     }
                 }
                 EngineCommand::RemoveDevice {
@@ -1577,9 +1551,8 @@ impl AudioGraph {
                 } => {
                     if let Some(t) = self.find_track_mut(track_id) {
                         if let Some(removed) = t.devices.remove(device_id) {
-                            let _ = self
-                                .drop_tx
-                                .push(RetiredResource::Processor(removed.processor));
+                            self.drop_tx
+                                .retire(RetiredResource::Processor(removed.processor));
                         }
                     }
                 }
@@ -1605,9 +1578,9 @@ impl AudioGraph {
                     if let Some(t) = self.find_track_mut(track_id) {
                         let old = std::mem::replace(&mut t.state.automation, lanes);
                         t.clear_automation();
-                        let _ = self.drop_tx.push(RetiredResource::Automation(old));
+                        self.drop_tx.retire(RetiredResource::Automation(old));
                     } else {
-                        let _ = self.drop_tx.push(RetiredResource::Automation(lanes));
+                        self.drop_tx.retire(RetiredResource::Automation(lanes));
                     }
                 }
                 EngineCommand::LiveMidiEvent { track_id, event } => {
@@ -3346,7 +3319,10 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{GainDevice, TestToneSynth};
     use super::*;
-    use daw_core::{AudioBuffer, AudioClip, Clip, ClipId, MidiClip, MidiNote, SendLevel, TrackColor};
+    use daw_core::{
+        AudioBuffer, AudioClip, AutomationLane, Clip, ClipId, MidiClip, MidiNote, SendLevel,
+        SyncTracksPayload, TrackColor,
+    };
 
     fn dc_audio_clip(level: f32, frames: usize, sr: u32) -> Clip {
         Clip {
@@ -6057,14 +6033,5 @@ mod tests {
             assert!((out_l[i] - 0.75).abs() < 1e-6, "expected audio at frame {}", 23_900 + i);
             assert!((out_r[i] - (-0.5)).abs() < 1e-6);
         }
-    }
-
-    #[test]
-    fn retired_resource_stays_compact() {
-        let size = std::mem::size_of::<RetiredResource>();
-        assert!(
-            size <= 40,
-            "RetiredResource grew to {size} bytes (budget <= 40 bytes); box large variants"
-        );
     }
 }
