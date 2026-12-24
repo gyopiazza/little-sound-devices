@@ -372,6 +372,7 @@ mod tests {
 
     #[test]
     fn overlay_digit_formatting_and_atlas_render_cleanly() {
+        let _turn = super::super::tests::one_at_a_time();
         let mut time_codes = [0u8; TIME_SLOTS];
         format_time_codes(65.123, &mut time_codes);
         assert_eq!(time_codes, [0, 1, 10, 0, 5, 11, 1, 2, 3]);
