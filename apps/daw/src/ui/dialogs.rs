@@ -1,12 +1,9 @@
 //! Modal dialogs (Unsaved Changes confirmation on Quit / New Project / Open Project).
 
 use daw_core::DawHost;
-use daw_ui::{ModalBackdrop, dialog_card, theme};
+use daw_ui::{ModalBackdrop, dialog_button, dialog_card, theme};
 use gpui_kit::{
-    component::{
-        Sizable as _,
-        button::{Button, ButtonVariants as _},
-    },
+    component::button::ButtonVariants as _,
     *,
 };
 
@@ -60,28 +57,21 @@ pub fn render_unsaved_changes_dialog<H: DawHost>(
                 .justify_end()
                 .gap(px(t.space.s8))
                 .child(
-                    Button::new("btn-unsaved-cancel")
-                        .secondary()
-                        .small()
-                        .label("Cancel")
+                    dialog_button("btn-unsaved-cancel", "Cancel")
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.cancel_pending_unsaved_action(cx);
                         })),
                 )
                 .child(
-                    Button::new("btn-unsaved-discard")
+                    dialog_button("btn-unsaved-discard", discard_label)
                         .danger()
-                        .small()
-                        .label(discard_label)
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.confirm_discard_and_proceed(cx);
                         })),
                 )
                 .child(
-                    Button::new("btn-unsaved-save")
+                    dialog_button("btn-unsaved-save", "Save")
                         .primary()
-                        .small()
-                        .label("Save")
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.confirm_save_and_proceed(cx);
                         })),

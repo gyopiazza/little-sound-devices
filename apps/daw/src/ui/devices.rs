@@ -3,12 +3,12 @@
 
 use daw_core::{DawHost, DeviceSlot, TrackColor, TrackId};
 use daw_ui::{
-    FormatBadge, TogglePill, panel_header, panel_message, panel_title, swatch, theme, track_rgb,
+    FormatBadge, TogglePill, button, panel_header, panel_message, panel_title, swatch, theme, track_rgb,
 };
 use gpui_kit::{
     component::{
-        Disableable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        Disableable as _,
+        button::ButtonVariants as _,
         menu::{ContextMenuExt as _, PopupMenuItem},
         tooltip::Tooltip,
     },
@@ -223,10 +223,8 @@ fn render_device_card<H: DawHost>(
                         .child(FormatBadge::new(slot.format)),
                 )
                 .child(
-                    Button::new(("dev-remove", device_id.0))
+                    button(("dev-remove", device_id.0), t.glyph.remove)
                         .ghost()
-                        .xsmall()
-                        .label(t.glyph.remove)
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             this.remove_device(track_id, device_id, cx);
                         })),
@@ -276,12 +274,12 @@ fn render_device_card<H: DawHost>(
             status => {
                 let is_loading = status == DeviceStatus::Loading;
                 el.child(
-                    Button::new(("dev-open-ui", device_id.0))
-                        .secondary()
-                        .xsmall()
+                    button(
+                        ("dev-open-ui", device_id.0),
+                        if is_loading { "Loading…" } else { "Open UI" },
+                    )
                         .w_full()
                         .disabled(is_loading)
-                        .label(if is_loading { "Loading…" } else { "Open UI" })
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             this.open_device_editor(track_id, device_id, cx);
                         })),

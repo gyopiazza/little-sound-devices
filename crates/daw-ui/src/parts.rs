@@ -102,74 +102,6 @@ pub fn name_label(id: impl Into<ElementId>, name: impl Into<SharedString>) -> St
         .child(div().w_full().truncate().child(name.into()))
 }
 
-/// A field that opens a menu to pick its value from.
-pub fn chooser(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    dot: Option<u32>,
-) -> Stateful<Div> {
-    let t = theme();
-    let p = &t.colors;
-    chooser_field(id)
-        .bg(rgb(p.bg_elevated))
-        .hover(|s| s.bg(rgb(p.bg_selected)))
-        .border_color(rgb(p.border_strong))
-        .gap(px(t.space.s4))
-        .cursor_pointer()
-        .when_some(dot, |el, color| {
-            el.child(div().flex_none().size(px(t.parts.dot)).rounded_full().bg(rgb(color)))
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(t.text.label))
-                .text_color(rgb(p.text_primary))
-                .child(label.into()),
-        )
-        .child(menu_arrow(t.text.caption))
-}
-
-/// A [`chooser`] with nothing to pick.
-pub fn disabled_chooser(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-) -> Stateful<Div> {
-    let t = theme();
-    let p = &t.colors;
-    let text = div()
-        .truncate()
-        .text_size(px(t.text.label))
-        .text_color(rgb(p.text_muted))
-        .child(label.into());
-    chooser_field(id).bg(rgb(p.bg_dark)).border_color(rgb(p.border)).child(text)
-}
-
-fn chooser_field(id: impl Into<ElementId>) -> Stateful<Div> {
-    let t = theme();
-    div()
-        .id(id)
-        .min_w_0()
-        .h(px(t.control.small))
-        .px(px(t.space.s4))
-        .rounded(px(t.radius.medium))
-        .border(px(t.stroke.thin))
-        .flex()
-        .flex_row()
-        .items_center()
-}
-
-/// Marks a field that opens a menu.
-pub fn menu_arrow(size: f32) -> Div {
-    let t = theme();
-    div()
-        .flex_none()
-        .text_size(px(size))
-        .text_color(rgb(t.colors.text_muted))
-        .child(t.glyph.menu)
-}
-
 /// A small framed field in a bar of controls.
 pub fn control_frame(id: impl Into<ElementId>) -> Stateful<Div> {
     let t = theme();
@@ -190,7 +122,7 @@ pub fn control_frame(id: impl Into<ElementId>) -> Stateful<Div> {
         .text_color(rgb(p.text_primary))
 }
 
-/// A [`control_frame`] to use: a value to drag, a button, or a menu to open.
+/// A [`control_frame`] with a value to drag.
 pub fn control_field(id: impl Into<ElementId>, enabled: bool) -> Stateful<Div> {
     let t = theme();
     let frame = control_frame(id);

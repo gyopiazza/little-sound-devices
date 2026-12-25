@@ -2,11 +2,14 @@
 
 use daw_core::{DawHost, PluginDescriptor, Track, TrackId, TrackKind};
 use daw_ui::{
-    HorizontalSlider, InlineTextInput, TogglePill, VerticalFader, append_plugin_submenus, format_db,
+    Chooser, HorizontalSlider, InlineTextInput, TogglePill, VerticalFader, append_plugin_submenus, format_db,
     format_pan, name_label, theme,
 };
 use gpui_kit::{
-    component::{input::InputState, menu::PopupMenu},
+    component::{
+        input::InputState,
+        menu::{DropdownMenu as _, PopupMenu},
+    },
     *,
 };
 
@@ -231,4 +234,42 @@ pub fn append_track_plugin_submenus<H: DawHost>(
             this.insert_plugin(track_id, desc, cx);
         });
     })
+}
+
+/// Give `field` a menu to pick its value from. `prepare` runs before `build` adds the items.
+///
+/// The playhead, counters and meters are drawn above GPUI, so they are hidden while it is open.
+pub fn value_menu<H: DawHost>(
+    field: Chooser,
+    cx: &Context<DawApp<H>>,
+    prepare: impl Fn(&mut DawApp<H>, &mut Context<DawApp<H>>) + 'static,
+    build: impl Fn(PopupMenu, &DawApp<H>, &WeakEntity<DawApp<H>>) -> PopupMenu + 'static,
+) -> Div {
+    let app = cx.entity().downgrade();
+    let opened = app.clone();
+    let menu = field
+        .dropdown_menu(move |menu, _, cx| {
+            let Some(entity) = app.upgrade() else {
+                return menu;
+            };
+            let open_menus = entity.read(cx).open_menus.clone();
+            open_menus.opened(cx.entity().downgrade());
+            entity.read(cx).overlay_layout.borrow_mut().occluded = true;
+            // Also when its field is gone, because its track was deleted for example.
+            let closed = app.clone();
+            cx.on_release(move |_, cx| {
+                open_menus.forget_closed();
+                let _ = closed.update(cx, |app, cx| app.notify_transport(cx));
+            })
+            .detach();
+            let menu = menu.scrollable(true).max_h(px(theme().menu.max_h));
+            build(menu, entity.read(cx), &app)
+        })
+        .on_open_change(move |open, _, cx| {
+            if *open {
+                let _ = opened.update(cx, |app, cx| prepare(app, cx));
+            }
+        });
+    // The menu lays its field out as wide as it needs to be, not as wide as there is room.
+    div().min_w_0().flex().flex_col().child(menu)
 }

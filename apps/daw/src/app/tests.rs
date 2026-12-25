@@ -1,7 +1,7 @@
 //! The app as a whole, in a window without audio hardware.
 
 use super::test_support::TestPluginHost;
-use super::{ActivePanel, DawApp, DawShell, RoutingMenuKind, TimeSelection};
+use super::{ActivePanel, DawApp, DawShell, TimeSelection};
 use crate::actions::{run_commands_on, setup_menus_and_keybindings};
 use daw_core::{ClipKind, MidiChannelFilter, MidiClip, Project, SharedNotes, TrackKind};
 use gpui_kit::{
@@ -1664,30 +1664,53 @@ fn an_opened_project_looks_as_it_was_saved(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_routing_is_picked_from_a_menu_that_stays_in_the_window(cx: &mut TestAppContext) {
     let (handle, app) = open_test_daw(cx);
-    let corner = gpui_kit::point(px(1350.0), px(830.0));
     let track_id = app.update(cx, |a, cx| {
-        let track = a.project.tracks.iter().find(|t| t.kind == TrackKind::Midi).unwrap().id;
-        a.open_routing_dropdown(track, RoutingMenuKind::MidiInChannel, corner, cx);
-        track
+        a.mixer.show_io = true;
+        cx.notify();
+        a.project.tracks.iter().find(|t| t.kind == TrackKind::Midi).unwrap().id
     });
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let menu = window.find("choices").bounds();
-        assert!(menu.right() < px(1360.0) && menu.bottom() < px(840.0), "{menu:?}");
-        // "All Ch.", a line, then the channels.
-        window.within("choices").click(4usize, cx);
-    })
-    .unwrap();
-    app.update(cx, |a, cx| {
+    let chooser = ("io-min-ch", track_id.0);
+    let mut step = |act: &mut dyn FnMut(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // A menu whose field is gone is only released after that frame.
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            let menu = window.try_find("popup-menu").map(|menu| menu.bounds());
+            // What is drawn above GPUI would cover the menu.
+            assert_eq!(app.read(cx).overlay_layout.borrow().occluded, menu.is_some());
+            menu
+        })
+        .unwrap()
+    };
+
+    let menu = step(&mut |window, cx| window.click(chooser, cx)).expect("the menu is open");
+    assert!(menu.right() < px(1360.0) && menu.bottom() < px(840.0), "{menu:?}");
+    // "All Ch.", a line, then the channels.
+    let menu = step(&mut |window, cx| window.within("popup-menu").click(4usize, cx));
+    assert!(menu.is_none());
+    step(&mut |_, cx| {
+        let a = app.read(cx);
         let routing = &a.project.track(track_id).unwrap().routing;
         assert_eq!(routing.midi_in_channel, MidiChannelFilter::Channel(3));
-        assert!(a.menus.routing.is_none());
         assert_eq!(a.history.undo_label().as_deref(), Some("Set MIDI Input Channel"));
-        a.open_routing_dropdown(track_id, RoutingMenuKind::AudioOutType, corner, cx);
     });
-    cx.update_window(handle, |_, window, cx| {
-        window.click_at("routing-menu", gpui_kit::point(px(5.0), px(400.0)), cx);
-    })
-    .unwrap();
-    app.read_with(cx, |a, _| assert!(a.menus.routing.is_none(), "a click beside it closes it"));
+
+    // It closes with Escape, with a click on its field, with an undo, and with its field.
+    let mut closes = |close: &mut dyn FnMut(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        assert!(step(&mut |window, cx| window.click(chooser, cx)).is_some());
+        assert!(step(close).is_none());
+    };
+    closes(&mut |window, cx| window.press("escape", cx));
+    closes(&mut |window, cx| window.click(chooser, cx));
+    closes(&mut |_, cx| app.update(cx, |a, cx| a.undo(cx)));
+    closes(&mut |_, cx| app.update(cx, |a, cx| a.toggle_mixer_io(cx)));
 }

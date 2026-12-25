@@ -30,14 +30,6 @@ pub struct KitColors {
     /// Menus and tooltips.
     pub popover: u32,
     pub popover_text: u32,
-    pub primary: u32,
-    pub primary_hover: u32,
-    pub primary_active: u32,
-    pub primary_text: u32,
-    pub secondary: u32,
-    pub secondary_hover: u32,
-    pub secondary_active: u32,
-    pub secondary_text: u32,
     pub danger: u32,
     pub danger_text: u32,
     pub list: u32,
@@ -49,11 +41,11 @@ pub struct KitColors {
     pub scroll_thumb_hover: u32,
     pub radius: f32,
     pub radius_large: f32,
-    /// Size of the text that has no size of its own. The kit also measures its controls in it: their
-    /// heights, padding and text grow and shrink along with this.
-    pub text: f32,
     pub shadow: bool,
 }
+
+/// Text in the menus and tooltips of the kit, in rems.
+const KIT_TEXT_REMS: f32 = 0.875;
 
 /// Call once, after `gpui_kit::init`.
 pub fn apply_theme(cx: &mut App) {
@@ -81,14 +73,16 @@ pub fn apply_theme(cx: &mut App) {
         c.accent_foreground = hex(kit.highlight_text);
         c.popover = hex(kit.popover);
         c.popover_foreground = hex(kit.popover_text);
-        c.primary = hex(kit.primary);
-        c.primary_hover = hex(kit.primary_hover);
-        c.primary_active = hex(kit.primary_active);
-        c.primary_foreground = hex(kit.primary_text);
-        c.secondary = hex(kit.secondary);
-        c.secondary_hover = hex(kit.secondary_hover);
-        c.secondary_active = hex(kit.secondary_active);
-        c.secondary_foreground = hex(kit.secondary_text);
+        // Buttons and switches look like our own pills and choosers. How they look under the
+        // pointer is derived where it is not said.
+        c.primary = hex(ours.colors.accent);
+        c.primary_hover = None;
+        c.primary_active = None;
+        c.primary_foreground = hex(ours.colors.bg_dark);
+        c.secondary = hex(ours.colors.bg_elevated);
+        c.secondary_hover = hex(ours.colors.bg_selected);
+        c.secondary_active = hex(ours.colors.bg_selected);
+        c.secondary_foreground = hex(ours.colors.text_primary);
         c.danger = hex(kit.danger);
         c.danger_foreground = hex(kit.danger_text);
         c.list = hex(kit.list);
@@ -103,7 +97,8 @@ pub fn apply_theme(cx: &mut App) {
             tint(ours.colors.text_selection, ours.opacity.text_selection).into();
         theme.colors.caret = rgb(ours.colors.text_primary).into();
         theme.font_family = ours.font.into();
-        theme.font_size = px(kit.text);
+        // The kit measures its controls in this: their heights, padding and text follow our text.
+        theme.font_size = px(ours.text.body / KIT_TEXT_REMS);
         theme.radius = px(kit.radius);
         theme.radius_lg = px(kit.radius_large);
         theme.shadow = kit.shadow;

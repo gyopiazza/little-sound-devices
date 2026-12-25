@@ -6,14 +6,13 @@ use std::sync::Arc;
 
 use daw_core::{DawHost, PluginKind};
 use daw_ui::{
-    HorizontalSlider, KindLabel, TogglePill, drag_preview, format_db, paint_waveform_segment, theme,
+    HorizontalSlider, KindLabel, TogglePill, button, drag_preview, format_db, paint_waveform_segment, theme,
     tint,
 };
 use daw_host::OverlayRect;
 use gpui_kit::{
     component::{
         Icon, IconName, Sizable as _,
-        button::{Button, ButtonVariants as _},
         input::{Enter, Escape, Input, MoveDown, MoveUp},
         menu::{ContextMenuExt as _, PopupMenuItem},
     },
@@ -102,8 +101,9 @@ pub fn render_browser_panel<H: DawHost>(
                 .border_b(px(t.stroke.thin))
                 .border_color(rgb(p.border))
                 .child(
-                    Input::new(&browser.search)
-                        .xsmall()
+                    // `Input::h` is for fields with several lines.
+                    Styled::h(Input::new(&browser.search).xsmall(), px(t.control.small))
+                        .text_size(px(t.text.label))
                         .cleanable(true)
                         .prefix(
                             Icon::new(IconName::Search)
@@ -481,10 +481,7 @@ fn render_empty_list<H: DawHost>(
         .child(message)
         .when(needs_folder, |el| {
             el.child(
-                Button::new("browser-empty-add-folder")
-                    .secondary()
-                    .xsmall()
-                    .label("Add Folder…")
+                button("browser-empty-add-folder", "Add Folder…")
                     .on_click(cx.listener(|this, _, _w, cx| this.add_browser_folder_dialog(cx))),
             )
         })

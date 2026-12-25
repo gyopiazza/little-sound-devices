@@ -95,9 +95,7 @@ impl<H: DawHost> DawApp<H> {
         layout.occluded = self.settings_window.open
             || self.palette.open
             || self.pending_unsaved_action.is_some()
-            || self.menus.routing.is_some()
-            || self.menus.automation.is_some()
-            || self.menus.warp_mode.is_some();
+            || self.open_menus.any();
         layout.needs_ui_tick = self.needs_ui_tick();
         if self
             .editing_transport

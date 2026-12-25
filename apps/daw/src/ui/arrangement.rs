@@ -17,7 +17,7 @@ use daw_core::{
 use daw_host::OverlayRect;
 use daw_ui::{
     GridSelect, GridSettings, KindLabel, OverlayScrollbar, PeakColumns, RegionHandle, RegionHandles,
-    RegionPress, TimeRuler, TogglePill, WaveformTiles, bar_ticks, drag_preview, fold_arrow,
+    RegionPress, TimeRuler, WaveformTiles, bar_ticks, button, drag_preview, fold_arrow,
     is_pan_mod, is_primary_mod, paint_midi_clip_preview, paint_region_edges,
     paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
     paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, panel_header,
@@ -1613,15 +1613,13 @@ fn render_time_ruler<H: DawHost>(
                         .flex_row()
                         .gap(px(t.space.s4))
                         .child(
-                            TogglePill::new("btn-quick-add-audio", "+Audio", false)
-                                .quiet()
+                            button("btn-quick-add-audio", "+Audio")
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.add_track(TrackKind::Audio, cx);
                                 })),
                         )
                         .child(
-                            TogglePill::new("btn-quick-add-midi", "+MIDI", false)
-                                .quiet()
+                            button("btn-quick-add-midi", "+MIDI")
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.add_track(TrackKind::Midi, cx);
                                 })),

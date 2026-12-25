@@ -12,8 +12,8 @@ use daw_core::{
 };
 use daw_host::{MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
 use daw_ui::{
-    OverlayScrollbar, PeakMeter, TogglePill, WrenchIcon, chooser, disabled_chooser,
-    format_db, segment, theme, track_rgb,
+    Chooser, OverlayScrollbar, PeakMeter, TogglePill, WrenchIcon, disabled_chooser, format_db,
+    segment, theme, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -27,10 +27,10 @@ use gpui_kit::{
 use crate::app::{
     BrowserItem, DawApp, DeviceStatus, DragState, RenameLocation, RoutingMenuKind, Scrollbar,
 };
+use crate::ui::routing_menu::routing_menu;
 use crate::ui::widgets::{
     append_track_plugin_submenus, arm_pill, inline_rename_input, mute_pill, pan_h_slider,
-    send_h_slider, solo_pill,
-    volume_v_fader,
+    send_h_slider, solo_pill, value_menu, volume_v_fader,
 };
 
 pub fn render_mixer_panel<H: DawHost>(
@@ -1145,20 +1145,19 @@ fn io_chooser<H: DawHost>(
     enabled: bool,
     track_id: TrackId,
     kind: RoutingMenuKind,
-    cx: &mut Context<DawApp<H>>,
-) -> impl IntoElement {
+    cx: &Context<DawApp<H>>,
+) -> AnyElement {
     if !enabled {
-        return disabled_chooser(id, label).w_full();
+        return disabled_chooser(id, label).w_full().into_any_element();
     }
-    chooser(id, label, None).w_full().on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-            cx.stop_propagation();
-            this.clear_time_selection(cx);
-            this.select_track_in(track_id, RenameLocation::Mixer, cx);
-            this.open_routing_dropdown(track_id, kind, ev.position, cx);
-        }),
+    value_menu(
+        Chooser::new(id, label),
+        cx,
+        move |app, cx| app.prepare_routing_menu(track_id, kind, cx),
+        move |menu, app, entity| routing_menu(menu, app, entity, track_id, kind),
     )
+    .w_full()
+    .into_any_element()
 }
 
 fn render_monitor_row<H: DawHost>(

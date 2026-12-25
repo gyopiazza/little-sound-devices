@@ -16,14 +16,6 @@ use super::{DawApp, DragState};
 /// Debounce interval while dragging continuous warp/pitch parameters or warp markers.
 pub const WARP_DRAG_DEBOUNCE: Duration = Duration::from_millis(150);
 
-/// Floating Warp Mode dropdown state (anchored at root so it never clips).
-#[derive(Debug, Clone, Copy)]
-pub struct WarpModeMenuState {
-    pub track_id: TrackId,
-    pub clip_id: ClipId,
-    pub anchor: Point<Pixels>,
-}
-
 /// Which scalar parameter in Audio Clip Detail is being vertically dragged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipParamDragKind {
@@ -253,7 +245,6 @@ impl<H: DawHost> DawApp<H> {
         if !audio.set_warp_enabled(new_enabled, bpm) {
             return;
         }
-        self.menus.warp_mode = None;
         self.selection.warp_marker = None;
 
         self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
@@ -270,31 +261,6 @@ impl<H: DawHost> DawApp<H> {
         self.notify_clip_detail(cx);
     }
 
-    /// Open (or toggle closed) the root-anchored Warp Mode dropdown menu.
-    pub fn toggle_warp_mode_menu(
-        &mut self,
-        track_id: TrackId,
-        clip_id: ClipId,
-        anchor: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(open) = self.menus.warp_mode
-            && open.track_id == track_id
-            && open.clip_id == clip_id
-        {
-            self.menus.warp_mode = None;
-        } else {
-            self.menus.routing = None;
-            self.menus.automation = None;
-            self.menus.warp_mode = Some(WarpModeMenuState {
-                track_id,
-                clip_id,
-                anchor,
-            });
-        }
-        cx.notify();
-    }
-
     /// Change an Audio Clip's Warp Mode.
     pub fn set_audio_clip_warp_mode(
         &mut self,
@@ -303,19 +269,15 @@ impl<H: DawHost> DawApp<H> {
         mode: WarpMode,
         cx: &mut Context<Self>,
     ) {
-        self.menus.warp_mode = None;
         let before = self.project.clone();
         let Some(clip) = self.project.clip_mut(track_id, clip_id) else {
-            cx.notify();
             return;
         };
         let start_beat = clip.start_beat;
         let ClipKind::Audio(audio) = &mut clip.kind else {
-            cx.notify();
             return;
         };
         if audio.warp.mode == mode {
-            cx.notify();
             return;
         }
         audio.warp.mode = mode;

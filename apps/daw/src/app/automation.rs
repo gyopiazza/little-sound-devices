@@ -63,19 +63,11 @@ impl Default for AutomationPick {
     }
 }
 
-/// Which automation chooser dropdown is open.
+/// What a menu in the header of a track chooses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutomationMenuKind {
     Device,
     Parameter,
-}
-
-/// Open automation chooser dropdown (rendered at the root so it never clips).
-#[derive(Debug, Clone, Copy)]
-pub struct AutomationMenuState {
-    pub track_id: TrackId,
-    pub kind: AutomationMenuKind,
-    pub anchor: Point<Pixels>,
 }
 
 /// One selectable automation parameter.
@@ -141,15 +133,10 @@ impl<H: DawHost> DawApp<H> {
         if expanded {
             track.collapsed = false;
         }
-        let had_menu = self.menus.automation.take().is_some();
         if expanded {
             self.ensure_arrangement_track_visible(track_id, true);
         }
-        if had_menu {
-            cx.notify();
-        } else {
-            self.notify_arrangement(cx);
-        }
+        self.notify_arrangement(cx);
     }
 
     /// The track's chooser selection, falling back to Mixer/Volume when the chosen device
@@ -229,39 +216,14 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    pub fn open_automation_chooser(
-        &mut self,
-        track_id: TrackId,
-        kind: AutomationMenuKind,
-        anchor: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(open) = self.menus.automation {
-            if open.track_id == track_id && open.kind == kind {
-                self.menus.automation = None;
-                cx.notify();
-                return;
-            }
-        }
-        self.menus.routing = None;
-        if kind == AutomationMenuKind::Parameter {
-            if let Some(track) = self.project.track(track_id) {
-                if let AutomationDevice::Device(device_id) = self.automation_pick(track).device {
-                    self.refresh_plugin_params(device_id);
-                }
-            }
-        }
-        self.menus.automation = Some(AutomationMenuState {
-            track_id,
-            kind,
-            anchor,
-        });
-        cx.notify();
-    }
-
-    pub fn close_automation_chooser(&mut self, cx: &mut Context<Self>) {
-        if self.menus.automation.take().is_some() {
-            cx.notify();
+    /// Before the menu of `kind` opens in the header of a track.
+    pub fn prepare_automation_menu(&mut self, track_id: TrackId, kind: AutomationMenuKind) {
+        self.active_panel = ActivePanel::Arrangement;
+        if kind == AutomationMenuKind::Parameter
+            && let Some(track) = self.project.track(track_id)
+            && let AutomationDevice::Device(device_id) = self.automation_pick(track).device
+        {
+            self.refresh_plugin_params(device_id);
         }
     }
 
@@ -284,8 +246,7 @@ impl<H: DawHost> DawApp<H> {
             .map(|o| o.target);
         self.automation_picks
             .insert(track_id, AutomationPick { device, target });
-        self.menus.automation = None;
-        cx.notify();
+        self.notify_arrangement(cx);
     }
 
     pub fn set_automation_pick_param(
@@ -305,8 +266,7 @@ impl<H: DawHost> DawApp<H> {
                 target: Some(target),
             },
         );
-        self.menus.automation = None;
-        cx.notify();
+        self.notify_arrangement(cx);
     }
 
     /// Add a lane for the track's chosen (device, parameter) and unfold the track.
@@ -490,7 +450,6 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.update_snap_bypass(&ev.modifiers);
-        self.menus.automation = None;
         self.selection.track_active = false;
         self.project.selected_track = track_id;
         if std::mem::take(&mut self.automation_point_just_deleted) && ev.click_count >= 2 {

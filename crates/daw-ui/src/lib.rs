@@ -5,7 +5,7 @@
 
 pub mod automation;
 pub mod badge;
-pub mod choice_menu;
+pub mod button;
 pub mod controls;
 pub mod divider;
 pub mod format;
@@ -29,7 +29,7 @@ pub use automation::{
     AutomationLaneStyle, automation_value_to_y, automation_y_to_value, hit_test_automation_point, paint_automation_lane,
 };
 pub use badge::{FormatBadge, KindLabel, TogglePill, WrenchIcon};
-pub use choice_menu::{Choice, ChoiceMenu};
+pub use button::{Chooser, button, dialog_button, disabled_chooser};
 pub use controls::{
     EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, dialog_card,
 };
@@ -42,14 +42,13 @@ pub use grid::{
     snap_to_grid_floor, zebra_bar_bands,
 };
 pub use input::{EditableReadout, InlineTextInput};
-pub use menu::append_plugin_submenus;
+pub use menu::{MenuGroup, append_plugin_submenus};
 pub use meter::PeakMeter;
 pub use midi_preview::paint_midi_clip_preview;
 pub use paint::{paint_outside_region, paint_playhead, paint_rect, paint_region_edges};
 pub use parts::{
-    chooser, control_field, control_frame, disabled_chooser, drag_preview, field_value, fold_arrow,
-    menu_arrow, name_label, panel_header, panel_message, panel_title, segment, stack, swatch,
-    vertical_rule,
+    control_field, control_frame, drag_preview, field_value, fold_arrow, name_label, panel_header,
+    panel_message, panel_title, segment, stack, swatch, vertical_rule,
 };
 pub use region::{RegionDrag, RegionHandle, RegionHandles, RegionPress};
 pub use scrollbar::{OverlayScrollbar, ScrollbarDrag};

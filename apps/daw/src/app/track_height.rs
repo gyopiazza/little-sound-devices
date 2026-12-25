@@ -101,7 +101,6 @@ impl<H: DawHost> DawApp<H> {
         for track in &mut self.project.tracks {
             track.collapsed = collapse;
         }
-        self.menus.automation = None;
         let selected = self.project.selected_track;
         if self.user_track_index(selected).is_some() {
             self.ensure_arrangement_track_visible(selected, false);

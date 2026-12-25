@@ -7,16 +7,12 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    component::{
-        Sizable as _,
-        button::{Button, ButtonVariants as _},
-        menu::{DropdownMenu as _, PopupMenuItem},
-    },
+    component::menu::{DropdownMenu as _, PopupMenuItem},
     prelude::FluentBuilder as _,
     *,
 };
 
-use crate::theme::theme;
+use crate::{Chooser, theme::theme};
 
 /// Finest musical division the grid ever resolves to (`1/64` note).
 pub const MIN_GRID_BEATS: f64 = daw_core::MIN_LENGTH_BEATS;
@@ -469,11 +465,7 @@ impl RenderOnce for GridSelect {
             format!("Grid {value} · Snap Off")
         };
 
-        Button::new(self.id)
-            .ghost()
-            .xsmall()
-            .dropdown_caret(true)
-            .label(label)
+        Chooser::new(self.id, label)
             .dropdown_menu(move |menu, _window, _cx| {
                 let emit = |next: GridSettings| {
                     let cb = on_change.clone();

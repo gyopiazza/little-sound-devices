@@ -434,15 +434,6 @@ impl<H: DawHost> DawApp<H> {
             .selection.warp_marker
             .and_then(|(_, clip, marker)| Some((track_of(clip)?, clip, marker)));
         self.hover = super::Hover::default();
-        self.menus.warp_mode = None;
-        self.menus.automation = self
-            .menus.automation
-            .take()
-            .filter(|m| has_track(m.track_id));
-        self.menus.routing = self
-            .menus.routing
-            .take()
-            .filter(|m| has_track(m.track_id));
         self.automation_picks.retain(|&track, _| has_track(track));
         self.renaming_track = self.renaming_track.take().filter(|r| has_track(r.track_id));
         self.pending_rename = self.pending_rename.filter(|&(track, _)| has_track(track));

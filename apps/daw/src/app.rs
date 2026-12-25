@@ -67,19 +67,21 @@ use clipboard::notes_span;
 pub use gestures::{Drag, DragState, Scrollbar};
 pub use notes::{MidiLaneKind, MidiLanes, MidiNoteResizeEdge};
 use notes::{resize_midi_note_start, shift_midi_note_start};
-pub use panels::{Menus, PanelView, PanelWaveforms};
+pub use panels::{OpenMenus, PanelView, PanelWaveforms};
 use panels::{Panels, filling};
 pub use project_files::PendingUnsavedAction;
 pub use recording::{ActiveTrackRecording, RecordingSession};
 pub use selection::{Selection, TimeSelection};
-pub use settings::{AudioHardware, CommandPalette, SettingsTab, SettingsWindow};
-pub use tracks::{RenameLocation, RoutingMenuKind, RoutingMenuState, TrackRenameState};
+pub use settings::{
+    AudioHardware, CommandPalette, SettingSelect, SettingsTab, SettingsWindow,
+};
+pub use tracks::{RenameLocation, RoutingMenuKind, TrackRenameState};
 pub use transport::{TransportEditField, TransportEditState};
 pub use view::{ActivePanel, Hover, MixerPanel, TimelinePanel};
-pub use warp::{ClipParamDragKind, WarpModeMenuState};
+pub use warp::ClipParamDragKind;
 
 pub use automation::{
-    AutomationDevice, AutomationMenuKind, AutomationMenuState, AutomationParamOption,
+    AutomationDevice, AutomationMenuKind, AutomationParamOption,
     AutomationPick, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 pub use browser::{BrowserItem, BrowserRow, BrowserState, BrowserView, EntryKind};
@@ -90,9 +92,8 @@ use plugins::PluginEdits;
 use profile::ProfileState;
 
 use crate::ui::{
-    automation::render_automation_menu, clip_detail::render_warp_mode_menu,
     command_palette::render_command_palette, dialogs::render_unsaved_changes_dialog,
-    routing_menu::render_routing_menu, settings::render_settings_panel,
+    settings::render_settings_panel,
 };
 
 /// A panel below the arrangement.
@@ -135,7 +136,7 @@ pub struct DawApp<H: DawHost> {
     pub settings: DawSettings,
     pub settings_window: SettingsWindow,
     pub palette: CommandPalette,
-    pub menus: Menus,
+    pub open_menus: OpenMenus,
     restore_focus_pending: bool,
     pub browser: BrowserState,
     pub(crate) audio_render: AudioRenderService,
@@ -320,7 +321,7 @@ impl<H: DawHost> DawApp<H> {
             settings,
             settings_window: SettingsWindow::new(hardware, window, cx),
             palette: CommandPalette::new(window, cx),
-            menus: Menus::default(),
+            open_menus: OpenMenus::default(),
             restore_focus_pending: false,
             browser,
             audio_render,
@@ -610,13 +611,6 @@ impl<H: DawHost> Render for DawApp<H> {
                             this.cancel_edit_transport(window, cx);
                         } else if this.renaming_track.is_some() {
                             this.cancel_rename_track(window, cx);
-                        } else if this.menus.warp_mode.is_some() {
-                            this.menus.warp_mode = None;
-                            cx.notify();
-                        } else if this.menus.automation.is_some() {
-                            this.close_automation_chooser(cx);
-                        } else if this.menus.routing.is_some() {
-                            this.close_routing_dropdown(cx);
                         } else if this.pending_unsaved_action.is_some() {
                             this.cancel_pending_unsaved_action(cx);
                         } else if this.palette.open {
@@ -663,7 +657,6 @@ impl<H: DawHost> Render for DawApp<H> {
                             && !this.palette.open
                             && !this.settings_window.open
                             && this.pending_unsaved_action.is_none()
-                            && this.menus.routing.is_none()
                             && !ev.keystroke.modifiers.alt =>
                     {
                         let dir = if ev.keystroke.key == "left" { -1 } else { 1 };
@@ -694,7 +687,6 @@ impl<H: DawHost> Render for DawApp<H> {
                             && !this.palette.open
                             && !this.settings_window.open
                             && this.pending_unsaved_action.is_none()
-                            && this.menus.routing.is_none()
                             && !ev.keystroke.modifiers.alt =>
                     {
                         let primary = is_primary_mod(&ev.keystroke.modifiers);
@@ -741,10 +733,6 @@ impl<H: DawHost> Render for DawApp<H> {
                         .child(stacked_panel(t.panels.devices, &self.panels.devices)),
                 ),
             )
-            // Menus are drawn above the panels, which would cut them off.
-            .children(self.menus.routing.and_then(|menu| render_routing_menu(self, menu, cx)))
-            .children(self.menus.automation.and_then(|menu| render_automation_menu(self, menu, cx)))
-            .children(self.menus.warp_mode.map(|menu| render_warp_mode_menu(self, menu, cx)))
             // Command Palette Modal Overlay
             .when(command_palette_open, |el| {
                 el.child(render_command_palette(self, cx))

@@ -1,5 +1,5 @@
 //! Arrangement automation UI: header device/parameter choosers, automation lanes
-//! (mirrored clip contents + editable envelope), and the chooser dropdown overlay.
+//! (mirrored clip contents + editable envelope), and the menus of the choosers.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -9,21 +9,22 @@ use daw_core::{
     TrackId,
 };
 use daw_ui::{
-    AutomationLaneStyle, Choice, ChoiceMenu, TogglePill, chooser, format_db,
-    format_pan, is_pan_mod, paint_automation_lane, paint_timeline_grid, theme, tint, track_rgb,
+    AutomationLaneStyle, Chooser, MenuGroup as _, button, format_db, format_pan, is_pan_mod, paint_automation_lane, paint_timeline_grid, theme, tint, track_rgb,
 };
 use gpui_kit::{
-    component::menu::{ContextMenuExt as _, PopupMenuItem},
+    component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    prelude::FluentBuilder as _,
     *,
 };
 
 use crate::app::{
-    ActivePanel, AutomationDevice, AutomationMenuKind, AutomationMenuState, AutomationParamOption,
+    ActivePanel, AutomationDevice, AutomationMenuKind, AutomationParamOption,
     DawApp, DragState, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 use crate::ui::arrangement::{
     collect_visible_paint_clips, paint_track_clips_in_canvas,
 };
+use crate::ui::widgets::value_menu;
 
 
 fn automation_lane_style() -> AutomationLaneStyle {
@@ -76,16 +77,14 @@ fn automation_chooser<H: DawHost>(
     automated: bool,
     track_id: TrackId,
     kind: AutomationMenuKind,
-    cx: &mut Context<DawApp<H>>,
-) -> Stateful<Div> {
+    cx: &Context<DawApp<H>>,
+) -> Div {
     let dot = automated.then_some(theme().colors.automation);
-    chooser(id, label, dot).on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-            cx.stop_propagation();
-            this.active_panel = ActivePanel::Arrangement;
-            this.open_automation_chooser(track_id, kind, ev.position, cx);
-        }),
+    value_menu(
+        Chooser::new(id, label).dot(dot),
+        cx,
+        move |app, _| app.prepare_automation_menu(track_id, kind),
+        move |menu, app, entity| automation_menu(menu, app, entity, track_id, kind),
     )
 }
 
@@ -160,8 +159,8 @@ pub fn render_track_automation_choosers<H: DawHost>(
                     .flex_1(),
                 )
                 .child(
-                    TogglePill::new(("auto-add-lane", track_id.0), t.glyph.add, false)
-                        .width(t.parts.toggle_w)
+                    button(("auto-add-lane", track_id.0), t.glyph.add)
+                        .w(px(t.parts.toggle_w))
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             cx.stop_propagation();
                             this.add_automation_lane_from_pick(track_id, cx);
@@ -486,55 +485,71 @@ fn lane_hash(target: AutomationTarget) -> u64 {
 }
 
 /// The menu of the device or parameter chooser in the header of a track.
-pub fn render_automation_menu<H: DawHost>(
+fn automation_menu<H: DawHost>(
+    menu: PopupMenu,
     app: &DawApp<H>,
-    menu: AutomationMenuState,
-    cx: &mut Context<DawApp<H>>,
-) -> Option<impl IntoElement> {
-    enum Pick {
-        Device(AutomationDevice),
-        Param(AutomationTarget),
-    }
-
-    let AutomationMenuState { track_id, kind, anchor } = menu;
-    let track = app.project.track(track_id)?;
+    entity: &WeakEntity<DawApp<H>>,
+    track_id: TrackId,
+    kind: AutomationMenuKind,
+) -> PopupMenu {
+    let Some(track) = app.project.track(track_id) else {
+        return menu;
+    };
+    let menu = menu.min_w(px(theme().menu.wide_w));
     let pick = app.automation_pick(track);
-    // The mixer is what no device has.
-    let is_automated =
-        |device: Option<DeviceId>| track.automation.iter().any(|l| l.target.device_id() == device);
-    let choices = match kind {
+    match kind {
         AutomationMenuKind::Device => {
-            let device = |name: &str, device, id| {
-                Choice::new(name.to_string(), Pick::Device(device))
-                    .selected(pick.device == device)
-                    .marked(is_automated(id))
+            // The mixer is what no device has.
+            let is_automated = |device: Option<DeviceId>| {
+                track.automation.iter().any(|l| l.target.device_id() == device)
             };
-            std::iter::once(device("Mixer", AutomationDevice::Mixer, None))
+            let item = |name: &str, device, id| {
+                let entity = entity.clone();
+                automation_item(name.to_string().into(), is_automated(id))
+                    .checked(pick.device == device)
+                    .on_click(move |_, _w, cx| {
+                        let _ = entity.update(cx, |app, cx| {
+                            app.set_automation_pick_device(track_id, device, cx);
+                        });
+                    })
+            };
+            menu.group([item("Mixer", AutomationDevice::Mixer, None)]
+                .into_iter()
                 .chain(track.devices.iter().map(|slot| {
-                    device(&slot.name, AutomationDevice::Device(slot.id), Some(slot.id))
-                }))
-                .collect()
+                    item(&slot.name, AutomationDevice::Device(slot.id), Some(slot.id))
+                })))
         }
         AutomationMenuKind::Parameter => {
             let params = app.automation_param_options(track, pick.device);
             if params.is_empty() {
-                vec![Choice::note("No automatable parameters")]
-            } else {
-                let param = |param: AutomationParamOption| {
-                    Choice::new(param.name, Pick::Param(param.target))
-                        .selected(pick.target == Some(param.target))
-                        .marked(track.automation_lane(param.target).is_some())
-                };
-                params.into_iter().map(param).collect::<Vec<_>>()
+                return menu.item(PopupMenuItem::new("No automatable parameters").disabled(true));
             }
+            menu.group(params.into_iter().map(|AutomationParamOption { target, name, .. }| {
+                let entity = entity.clone();
+                automation_item(name.into(), track.automation_lane(target).is_some())
+                    .checked(pick.target == Some(target))
+                    .on_click(move |_, _w, cx| {
+                        let _ = entity.update(cx, |app, cx| {
+                            app.set_automation_pick_param(track_id, target, cx);
+                        });
+                    })
+            }))
         }
-    };
-    let menu = ChoiceMenu::new("automation-menu", anchor, theme().menu.wide_w)
-        .group(choices)
-        .on_pick(cx.listener(move |this, pick: &Pick, _w, cx| match *pick {
-            Pick::Device(device) => this.set_automation_pick_device(track_id, device, cx),
-            Pick::Param(target) => this.set_automation_pick_param(track_id, target, cx),
-        }))
-        .on_dismiss(cx.listener(|this, _: &(), _w, cx| this.close_automation_chooser(cx)));
-    Some(menu)
+    }
+}
+
+/// A menu item with a dot if there is automation for it.
+fn automation_item(name: SharedString, automated: bool) -> PopupMenuItem {
+    PopupMenuItem::element(move |_w, _cx| {
+        let t = theme();
+        let dot = div().flex_none().size(px(t.parts.dot)).rounded_full();
+        div()
+            .flex_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(t.space.s6))
+            .child(dot.when(automated, |dot| dot.bg(rgb(t.colors.automation))))
+            .child(name.clone())
+    })
 }

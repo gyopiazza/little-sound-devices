@@ -4,7 +4,7 @@ use daw_core::{ClipKind, DawHost, DeviceStates, Edit, FocusTarget, HistoryRestor
 use gpui_kit::*;
 
 use super::follow;
-use super::{ActivePanel, DawApp, Menus};
+use super::{ActivePanel, DawApp};
 
 impl<H: DawHost> DawApp<H> {
     pub fn begin_drag_undo(&mut self, label: impl Into<String>, focus: FocusTarget) {
@@ -89,7 +89,7 @@ impl<H: DawHost> DawApp<H> {
         let removed = self.stop_devices_missing_from(&new_project);
         self.reuse_audio_renders(&mut new_project);
         self.project = new_project;
-        self.menus = Menus::default();
+        self.open_menus.close(cx);
         self.selection.warp_marker = None;
         self.hover.warp_marker = None;
         self.transport.bpm = self.project.bpm;

@@ -9,13 +9,13 @@ use std::path::PathBuf;
 
 use daw_core::{DawHost, PluginFormat, latency_ms};
 use daw_ui::{
-    EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, TogglePill, dialog_card,
-    stack, theme,
+    EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, TogglePill,
+    dialog_button, dialog_card, stack, theme,
 };
 use gpui_kit::{
     component::{
         Sizable as _,
-        button::{Button, ButtonVariants as _},
+        button::ButtonVariants as _,
         select::Select,
         switch::Switch,
     },
@@ -23,7 +23,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::{DawApp, SettingsTab};
+use crate::app::{DawApp, SettingSelect, SettingsTab};
 
 pub fn render_settings_panel<H: DawHost>(
     app: &DawApp<H>,
@@ -45,7 +45,7 @@ pub fn render_settings_panel<H: DawHost>(
             TogglePill::new(id, label, active_tab == tab)
                 .quiet()
                 .width(width)
-                .height(t.control.large)
+                .height(t.control.medium)
                 .on_click(cx.listener(move |this, _, _w, cx| {
                     this.settings_window.tab = tab;
                     match tab {
@@ -57,12 +57,7 @@ pub fn render_settings_panel<H: DawHost>(
         },
     ));
 
-    let done_button = Button::new("settings-close-btn")
-        .secondary()
-        .small()
-        // As high as the tabs next to it.
-        .h(px(t.control.large))
-        .label("Done")
+    let done_button = dialog_button("settings-close-btn", "Done")
         .on_click(cx.listener(|this, _, _w, cx| {
             this.close_settings(cx);
         }));
@@ -199,10 +194,7 @@ fn render_agent_settings<H: DawHost>(
                 SettingRow::new("Connect an agent")
                     .description("Add this entry to your agent's MCP server configuration.")
                     .control(
-                        Button::new("copy-agent-config")
-                            .secondary()
-                            .small()
-                            .label("Copy Configuration")
+                        dialog_button("copy-agent-config", "Copy Configuration")
                             .on_click(|_, _w, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     daw_control::bridge::client_config(),
@@ -282,9 +274,7 @@ fn render_audio_settings_tab<H: DawHost>(
             )
             .subtitle(input_summary, has_in_err)
             .trailing(
-                TogglePill::new("btn-refresh-audio-devs", "Refresh Interfaces", false)
-                    .quiet()
-                    .height(t.control.large)
+                dialog_button("btn-refresh-audio-devs", "Refresh Interfaces")
                     .on_click(cx.listener(|this, _, _w, cx| {
                         this.refresh_audio_devices(cx);
                     })),
@@ -298,39 +288,40 @@ fn render_audio_settings_tab<H: DawHost>(
                     SettingRow::new("Audio Output Interface")
                         .description("Primary playback interface for the Master track.")
                         .control(
-                            Select::new(&app.settings_window.selects.output_device.state)
-                                .small()
-                                .w(px(t.dialogs.settings_select_w)),
+                            setting_select(&app.settings_window.selects.output_device),
                         ),
                 )
                 .child(
                     SettingRow::new("Audio Input Interface")
                         .description("Default hardware capture interface for audio tracks.")
                         .control(
-                            Select::new(&app.settings_window.selects.input_device.state)
-                                .small()
-                                .w(px(t.dialogs.settings_select_w)),
+                            setting_select(&app.settings_window.selects.input_device),
                         ),
                 )
                 .child(
                     SettingRow::new("Sample Rate")
                         .description("Audio engine sample rate in Hz.")
                         .control(
-                            Select::new(&app.settings_window.selects.sample_rate.state)
-                                .small()
-                                .w(px(t.dialogs.settings_select_w)),
+                            setting_select(&app.settings_window.selects.sample_rate),
                         ),
                 )
                 .child(
                     SettingRow::new("Buffer Size & Output Latency")
                         .description("Smaller buffers reduce latency at higher CPU cost.")
                         .control(
-                            Select::new(&app.settings_window.selects.buffer_size.state)
-                                .small()
-                                .w(px(t.dialogs.settings_select_w)),
+                            setting_select(&app.settings_window.selects.buffer_size),
                         ),
                 ),
         )
+}
+
+fn setting_select<T: Clone + PartialEq + 'static>(select: &SettingSelect<T>) -> impl IntoElement {
+    let t = theme();
+    Select::new(&select.state)
+        .small()
+        .w(px(t.dialogs.settings_select_w))
+        .h(px(t.control.medium))
+        .text_size(px(t.text.label))
 }
 
 fn render_midi_settings_tab<H: DawHost>(
@@ -361,9 +352,7 @@ fn render_midi_settings_tab<H: DawHost>(
                 ),
             )
             .trailing(
-                TogglePill::new("btn-refresh-midi-ports", "Refresh MIDI Ports", false)
-                    .quiet()
-                    .height(t.control.large)
+                dialog_button("btn-refresh-midi-ports", "Refresh MIDI Ports")
                     .on_click(cx.listener(|this, _, _w, cx| {
                         this.refresh_midi_ports(cx);
                     })),
@@ -384,17 +373,13 @@ fn render_midi_settings_tab<H: DawHost>(
                     SettingRow::new(port_name.clone())
                         .muted_title(!enabled)
                         .control(
-                            TogglePill::new(
-                                ("midi-in-track-toggle", idx),
-                                if enabled { "Track: On" } else { "Track: Off" },
-                                enabled,
-                            )
-                            .quiet()
-                            .width(t.dialogs.settings_button_w)
-                            .height(t.control.large)
-                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                this.toggle_midi_input_port(name_clone.clone(), cx);
-                            })),
+                            Switch::new(("midi-in-track-toggle", idx))
+                                .small()
+                                .checked(enabled)
+                                .accessibility_label(port_name.clone())
+                                .on_change(cx.listener(move |this, _, _w, cx| {
+                                    this.toggle_midi_input_port(name_clone.clone(), cx);
+                                })),
                         )
                 })),
         )
@@ -411,17 +396,13 @@ fn render_midi_settings_tab<H: DawHost>(
                     SettingRow::new(port_name.clone())
                         .muted_title(!enabled)
                         .control(
-                            TogglePill::new(
-                                ("midi-out-track-toggle", idx),
-                                if enabled { "Track: On" } else { "Track: Off" },
-                                enabled,
-                            )
-                            .quiet()
-                            .width(t.dialogs.settings_button_w)
-                            .height(t.control.large)
-                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                this.toggle_midi_output_port(name_clone.clone(), cx);
-                            })),
+                            Switch::new(("midi-out-track-toggle", idx))
+                                .small()
+                                .checked(enabled)
+                                .accessibility_label(port_name.clone())
+                                .on_change(cx.listener(move |this, _, _w, cx| {
+                                    this.toggle_midi_output_port(name_clone.clone(), cx);
+                                })),
                         )
                 })),
         )
@@ -432,7 +413,6 @@ fn render_plugins_settings_tab<H: DawHost>(
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
     let t = theme();
-    let p = &t.colors;
     let cfg = &app.settings.plugins;
 
     stack(t.space.s16)
@@ -452,17 +432,14 @@ fn render_plugins_settings_tab<H: DawHost>(
                     .flex_row()
                     .gap(px(t.space.s6))
                     .child(
-                        TogglePill::new("btn-reset-plugin-paths", "Reset Defaults", false)
-                            .quiet()
-                            .height(t.control.large)
+                        dialog_button("btn-reset-plugin-paths", "Reset Defaults")
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.reset_plugin_paths_to_defaults(cx);
                             })),
                     )
                     .child(
-                        TogglePill::new("btn-settings-rescan", "Rescan Plugins", true)
-                            .active_bg(p.accent)
-                            .height(t.control.large)
+                        dialog_button("btn-settings-rescan", "Rescan Plugins")
+                            .primary()
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.rescan_plugins(cx);
                             })),
@@ -493,20 +470,13 @@ fn render_plugins_settings_tab<H: DawHost>(
                         cfg!(target_os = "macos"),
                         |el| {
                             el.trailing(
-                                TogglePill::new(
-                                    "toggle-au-registry",
-                                    if cfg.scan_au_registry {
-                                        "AU Scanning: On"
-                                    } else {
-                                        "AU Scanning: Off"
-                                    },
-                                    cfg.scan_au_registry,
-                                )
-                                .quiet()
-                                .height(t.control.medium)
-                                .on_click(cx.listener(|this, _, _w, cx| {
-                                    this.toggle_au_scanning(cx);
-                                })),
+                                Switch::new("toggle-au-registry")
+                                    .small()
+                                    .checked(cfg.scan_au_registry)
+                                    .accessibility_label("Scan AudioUnits")
+                                    .on_change(cx.listener(|this, _, _w, cx| {
+                                        this.toggle_au_scanning(cx);
+                                    })),
                             )
                         },
                     ),
@@ -522,9 +492,7 @@ fn render_plugins_settings_tab<H: DawHost>(
             stack(t.space.s6)
                 .child(
                     SectionHeader::new("Individual Plugins (.vst3 / .clap / .component)").trailing(
-                        TogglePill::new("btn-add-individual-plugin", "+ Add Plugin...", false)
-                            .quiet()
-                            .height(t.control.medium)
+                        dialog_button("btn-add-individual-plugin", "+ Add Plugin...")
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.add_individual_plugin_dialog(cx);
                             })),
@@ -558,9 +526,7 @@ fn render_path_list_section<H: DawHost>(
     stack(t.space.s6)
         .child(
             SectionHeader::new(title).trailing(
-                TogglePill::new(("btn-add-path", format as usize), "+ Add Folder...", false)
-                    .quiet()
-                    .height(t.control.medium)
+                dialog_button(("btn-add-path", format as usize), "+ Add Folder...")
                     .on_click(cx.listener(move |this, _, _w, cx| {
                         this.add_plugin_path_dialog(format, cx);
                     })),
@@ -589,10 +555,8 @@ fn render_path_row(
     SettingRow::new(path.display().to_string())
         .muted_title(!exists)
         .control(
-            Button::new(id)
-                .danger()
-                .xsmall()
-                .label(theme().glyph.remove)
+            dialog_button(id, theme().glyph.remove)
+                .ghost()
                 .on_click(on_remove),
         )
 }

@@ -1,12 +1,13 @@
 //! Cached views of the panels, so that a change in one does not redraw the others.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use daw_core::DawHost;
 use daw_ui::WaveformTiles;
-use gpui_kit::*;
+use gpui_kit::{component::menu::PopupMenu, *};
 
-use super::{
-    ActivePanel, AutomationMenuState, DawApp, DragState, RoutingMenuState, WarpModeMenuState,
-};
+use super::{ActivePanel, DawApp, DragState};
 use crate::ui::arrangement::render_arrangement_panel;
 use crate::ui::browser::render_browser_panel;
 use crate::ui::clip_detail::render_clip_detail_panel;
@@ -131,12 +132,33 @@ fn browser<H: DawHost>(
         .into_any_element()
 }
 
-/// Menus drawn above all panels.
-#[derive(Default)]
-pub struct Menus {
-    pub routing: Option<RoutingMenuState>,
-    pub automation: Option<AutomationMenuState>,
-    pub warp_mode: Option<WarpModeMenuState>,
+/// The menus of a [`value_menu`](crate::ui::widgets::value_menu) that are open. The one that was
+/// opened last is often still there when the next one opens.
+#[derive(Clone, Default)]
+pub struct OpenMenus(Rc<RefCell<Vec<WeakEntity<PopupMenu>>>>);
+
+impl OpenMenus {
+    pub fn opened(&self, menu: WeakEntity<PopupMenu>) {
+        self.0.borrow_mut().push(menu);
+    }
+
+    pub fn any(&self) -> bool {
+        self.0.borrow().iter().any(|menu| menu.upgrade().is_some())
+    }
+
+    pub fn forget_closed(&self) {
+        self.0.borrow_mut().retain(|menu| menu.upgrade().is_some());
+    }
+
+    pub fn close(&self, cx: &mut App) {
+        let menus = std::mem::take(&mut *self.0.borrow_mut());
+        // Later, because this may be called by an item of the menu.
+        cx.defer(move |cx| {
+            for menu in menus {
+                let _ = menu.update(cx, |_, cx| cx.emit(DismissEvent));
+            }
+        });
+    }
 }
 
 /// Waveform tiles on screen, per panel that paints waveforms.

@@ -39,14 +39,6 @@ pub enum RoutingMenuKind {
     MidiOutChannel,
 }
 
-/// Open mixer routing dropdown anchor state (rendered at root so it never clips).
-#[derive(Debug, Clone, Copy)]
-pub struct RoutingMenuState {
-    pub track_id: TrackId,
-    pub kind: RoutingMenuKind,
-    pub anchor: Point<Pixels>,
-}
-
 impl<H: DawHost> DawApp<H> {
     /// Duplicate an Audio, MIDI, or Return track (including its clips, routing, and
     /// plugin devices with cloned plugin state), placing the duplicate right after it.
@@ -143,7 +135,6 @@ impl<H: DawHost> DawApp<H> {
             self.commit_rename_track_without_window(cx);
         }
 
-        self.menus.routing = None;
         self.last_rename_location = location;
         self.project.selected_track = track_id;
         match location {
@@ -277,20 +268,6 @@ impl<H: DawHost> DawApp<H> {
                 self.project.selected_clip = None;
             }
             self.selection.notes.clear();
-            if self
-                .menus.automation
-                .as_ref()
-                .is_some_and(|m| m.track_id == track_id)
-            {
-                self.menus.automation = None;
-            }
-            if self
-                .menus.routing
-                .as_ref()
-                .is_some_and(|m| m.track_id == track_id)
-            {
-                self.menus.routing = None;
-            }
             self.automation_picks.remove(&track_id);
             let next_track = self.project.selected_track;
             self.selection.track_active = next_track != Project::MASTER_ID;
@@ -554,7 +531,6 @@ impl<H: DawHost> DawApp<H> {
         } else {
             None
         };
-        let was_menu_open = self.menus.routing.take().is_some();
         if let Some(routing) = updated {
             if let Some(ref mut eng) = self.engine {
                 if let Some(err) = eng.update_audio_inputs(&self.project) {
@@ -577,42 +553,21 @@ impl<H: DawHost> DawApp<H> {
             self.record_undo(Edit::new(label, before, focus));
         }
         self.sync_overlay_monitoring();
-        if was_menu_open {
-            cx.notify();
-        } else {
-            self.notify_mixer(cx);
-            self.notify_transport(cx);
-        }
+        self.notify_mixer(cx);
+        self.notify_transport(cx);
     }
 
-    pub fn open_routing_dropdown(
+    /// Before the menu of `kind` opens in a mixer strip.
+    pub fn prepare_routing_menu(
         &mut self,
         track_id: TrackId,
         kind: RoutingMenuKind,
-        anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(existing) = self.menus.routing {
-            if existing.track_id == track_id && existing.kind == kind {
-                self.menus.routing = None;
-                cx.notify();
-                return;
-            }
-        }
+        self.clear_time_selection(cx);
+        self.select_track_in(track_id, RenameLocation::Mixer, cx);
         if kind == RoutingMenuKind::AudioInType {
             self.settings_window.hardware.inputs = AudioEngine::list_input_devices();
-        }
-        self.menus.routing = Some(RoutingMenuState {
-            track_id,
-            kind,
-            anchor,
-        });
-        cx.notify();
-    }
-
-    pub fn close_routing_dropdown(&mut self, cx: &mut Context<Self>) {
-        if self.menus.routing.take().is_some() {
-            cx.notify();
         }
     }
 

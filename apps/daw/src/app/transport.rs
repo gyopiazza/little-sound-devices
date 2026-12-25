@@ -413,7 +413,6 @@ impl<H: DawHost> DawApp<H> {
         if self.renaming_track.is_some() {
             self.commit_rename_track(window, cx);
         }
-        self.menus.routing = None;
 
         let sr = self.transport.sample_rate.max(1) as f64;
         let initial_value = match field {

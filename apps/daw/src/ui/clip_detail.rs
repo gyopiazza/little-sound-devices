@@ -16,21 +16,28 @@ use daw_core::{
 };
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
-    Choice, ChoiceMenu, GridSelect, GridSettings, KindLabel, OverlayScrollbar, RegionHandle,
-    RegionHandles, RegionPress, TimeRuler, TogglePill, WaveformTiles, control_field, control_frame,
-    field_value, fine_ticks, is_pan_mod, menu_arrow, paint_outside_region, paint_playhead,
+    Chooser, GridSelect, GridSettings, KindLabel, OverlayScrollbar, RegionHandle,
+    RegionHandles, RegionPress, TimeRuler, TogglePill, WaveformTiles, button, control_field, control_frame,
+    disabled_chooser, field_value, fine_ticks, is_pan_mod, paint_outside_region, paint_playhead,
     paint_region_edges, paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
     paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, panel_header,
     panel_message, panel_title, snap_to_grid, snap_to_grid_floor, swatch, theme, tint, track_rgb,
     vertical_rule,
 };
-use gpui_kit::{*, prelude::FluentBuilder};
+use gpui_kit::{
+    component::{
+        Disableable as _,
+        button::Button,
+        menu::{PopupMenu, PopupMenuItem},
+    },
+    prelude::FluentBuilder,
+    *,
+};
 
 use crate::app::{
     ActivePanel, ClipParamDragKind, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge, Scrollbar,
-    WarpModeMenuState,
 };
-use crate::ui::widgets::{UNMEASURED_W, measured_or};
+use crate::ui::widgets::{UNMEASURED_W, measured_or, value_menu};
 
 pub const MIN_PITCH: u8 = 24; // C1
 pub const MAX_PITCH: u8 = 96; // C7
@@ -2958,23 +2965,13 @@ fn render_clip_drag_param_pill<H: DawHost>(
 fn clip_button<H: DawHost, F: Fn(&mut DawApp<H>, &mut Context<DawApp<H>>) + 'static>(
     id: &'static str,
     label: impl Into<SharedString>,
-    padding: f32,
     enabled: bool,
     on_press: F,
     cx: &mut Context<DawApp<H>>,
-) -> Stateful<Div> {
-    control_field(id, enabled)
-        .px(px(padding))
-        .when(enabled, |el| {
-            el.cursor_pointer().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
-                    cx.stop_propagation();
-                    on_press(this, cx);
-                }),
-            )
-        })
-        .child(label.into())
+) -> Button {
+    button(id, label)
+        .disabled(!enabled)
+        .on_click(cx.listener(move |this, _, _w, cx| on_press(this, cx)))
 }
 
 /// Second bar of controls, for audio clips:
@@ -2992,8 +2989,6 @@ fn render_audio_warp_controls_bar<H: DawHost>(
     let warp_on = audio.warp.enabled;
     let mode = audio.warp.mode;
     let repitch_locks_pitch = warp_on && mode.is_repitch();
-    let mode_btn_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
-    let mode_btn_bounds_click = Rc::clone(&mode_btn_bounds);
 
     let left_group = div()
         .flex()
@@ -3040,7 +3035,6 @@ fn render_audio_warp_controls_bar<H: DawHost>(
         .child(clip_button(
             "clip-seg-bpm-half",
             "÷2",
-            t.space.s4,
             warp_on,
             move |this, cx| this.scale_audio_clip_seg_bpm(track_id, clip_id, 0.5, cx),
             cx,
@@ -3048,40 +3042,22 @@ fn render_audio_warp_controls_bar<H: DawHost>(
         .child(clip_button(
             "clip-seg-bpm-double",
             "×2",
-            t.space.s4,
             warp_on,
             move |this, cx| this.scale_audio_clip_seg_bpm(track_id, clip_id, 2.0, cx),
             cx,
         ))
-        // 3. Warp Mode dropdown button
-        .child(
-            control_field("clip-warp-mode-btn", warp_on)
-                .relative()
-                .px(px(t.space.s8))
-                .when(warp_on, |el| {
-                    el.cursor_pointer().on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                            let below = mode_btn_bounds_click.get().bottom_left();
-                            let anchor = below + point(px(0.0), px(t.space.s2));
-                            this.toggle_warp_mode_menu(track_id, clip_id, anchor, cx);
-                        }),
-                    )
-                })
-                .child(
-                    canvas(
-                        move |bounds, _w, _cx| {
-                            mode_btn_bounds.set(bounds);
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
-                .child(field_value(mode.label()))
-                .child(menu_arrow(t.text.caption)),
-        )
+        // 3. Warp Mode
+        .child(if warp_on {
+            value_menu(
+                Chooser::new("clip-warp-mode-btn", mode.label()),
+                cx,
+                |_, _| {},
+                move |menu, _, entity| warp_mode_menu(menu, entity, track_id, clip_id, mode),
+            )
+            .into_any_element()
+        } else {
+            disabled_chooser("clip-warp-mode-btn", mode.label()).into_any_element()
+        })
         // 4. Mode-specific inline parameters
         .child(match mode {
             WarpMode::Beats {
@@ -3096,7 +3072,6 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                 .child(clip_button(
                     "clip-beats-preserve",
                     format!("Pres: {}", preserve.label()),
-                    t.space.s6,
                     warp_on,
                     move |this, cx| this.cycle_audio_clip_beats_preserve(track_id, clip_id, cx),
                     cx,
@@ -3104,7 +3079,6 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                 .child(clip_button(
                     "clip-beats-loop",
                     loop_mode.label(),
-                    t.space.s6,
                     warp_on,
                     move |this, cx| this.cycle_audio_clip_beats_loop_mode(track_id, clip_id, cx),
                     cx,
@@ -3497,28 +3471,25 @@ fn render_audio_warp_marker_lane<H: DawHost>(
 }
 
 /// The menu of the Warp Modes.
-pub fn render_warp_mode_menu<H: DawHost>(
-    app: &DawApp<H>,
-    menu: WarpModeMenuState,
-    cx: &mut Context<DawApp<H>>,
-) -> impl IntoElement + use<H> {
-    let WarpModeMenuState { track_id, clip_id, anchor } = menu;
-    let current = app.project.clip(track_id, clip_id).and_then(|c| match &c.kind {
-        ClipKind::Audio(a) => Some(a.warp.mode.kind_index()),
-        _ => None,
-    });
-    let choices = WarpMode::KIND_LABELS.iter().enumerate().map(|(kind, &label)| {
-        Choice::new(label, WarpMode::default_for_kind(kind)).selected(current == Some(kind))
-    });
-    ChoiceMenu::new("warp-mode-menu", anchor, theme().menu.narrow_w)
-        .group(choices)
-        .on_pick(cx.listener(move |this, mode: &WarpMode, _w, cx| {
-            this.set_audio_clip_warp_mode(track_id, clip_id, *mode, cx);
-        }))
-        .on_dismiss(cx.listener(|this, _: &(), _w, cx| {
-            this.menus.warp_mode = None;
-            cx.notify();
-        }))
+fn warp_mode_menu<H: DawHost>(
+    menu: PopupMenu,
+    entity: &WeakEntity<DawApp<H>>,
+    track_id: TrackId,
+    clip_id: ClipId,
+    current: WarpMode,
+) -> PopupMenu {
+    let menu = menu.min_w(px(theme().menu.narrow_w));
+    WarpMode::KIND_LABELS.iter().enumerate().fold(menu, |menu, (kind, &label)| {
+        let entity = entity.clone();
+        menu.item(PopupMenuItem::new(label).checked(current.kind_index() == kind).on_click(
+            move |_, _w, cx| {
+                let _ = entity.update(cx, |app, cx| {
+                    let mode = WarpMode::default_for_kind(kind);
+                    app.set_audio_clip_warp_mode(track_id, clip_id, mode, cx);
+                });
+            },
+        ))
+    })
 }
 
 #[cfg(test)]

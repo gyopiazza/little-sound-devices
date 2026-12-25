@@ -66,7 +66,7 @@ pub struct ControlHeights {
     pub small: f32,
     /// Rows of lists, and buttons and fields in a dialog.
     pub medium: f32,
-    /// The transport bar, panel headers, and rows of menus.
+    /// The transport bar and panel headers.
     pub large: f32,
 }
 

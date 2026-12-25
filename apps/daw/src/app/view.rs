@@ -586,11 +586,7 @@ impl<H: DawHost> DawApp<H> {
         self.mixer.show_io = !self.mixer.show_io;
         let max_x = self.max_mixer_scroll_x();
         self.mixer.scroll_x = self.mixer.scroll_x.clamp(0.0, max_x);
-        if self.menus.routing.take().is_some() {
-            cx.notify();
-        } else {
-            self.notify_mixer(cx);
-        }
+        self.notify_mixer(cx);
     }
 
     pub fn toggle_mixer_devices(&mut self, cx: &mut Context<Self>) {

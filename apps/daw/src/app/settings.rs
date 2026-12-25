@@ -12,7 +12,7 @@ use daw_engine::AudioEngine;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectItem, SelectState};
 use gpui_kit::*;
 
-use super::{DawApp, Menus};
+use super::DawApp;
 use gpui_kit::component::command::CommandState;
 
 /// Active tab inside the Settings modal.
@@ -200,8 +200,8 @@ impl<H: DawHost> DawApp<H> {
         self.commit_rename_track_without_window(cx);
         self.commit_edit_transport_without_window(cx);
         self.close_command_palette(cx);
+        self.open_menus.close(cx);
         self.settings_window.hardware = AudioHardware::list();
-        self.menus.routing = None;
         self.settings_window.selects_dirty = true;
         self.settings_window.tab = tab;
         self.settings_window.open = true;
@@ -227,7 +227,7 @@ impl<H: DawHost> DawApp<H> {
         }
         self.commit_rename_track_without_window(cx);
         self.commit_edit_transport_without_window(cx);
-        self.menus = Menus::default();
+        self.open_menus.close(cx);
         self.settings_window.open = false;
         self.palette.open = true;
         self.palette.focus_pending = true;
