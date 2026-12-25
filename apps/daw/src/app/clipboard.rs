@@ -245,7 +245,7 @@ impl<H: DawHost> DawApp<H> {
         })
     }
 
-    /// Paste copied clips/range at the active thin highlight line (or playhead), or paste MIDI notes.
+    /// Paste copied clips/range at the Insert Marker, or paste MIDI notes.
     pub fn paste_selection(&mut self, cx: &mut Context<Self>) {
         self.paste_clipboard(true, cx);
     }
@@ -359,11 +359,7 @@ impl<H: DawHost> DawApp<H> {
                 let (target_track, target_beat) = if let Some(sel) = self.selection.time {
                     (sel.track_id, sel.start())
                 } else {
-                    let beat = Self::snap_beat(
-                        self.current_playhead_beat(),
-                        self.arrangement_snap_beats(),
-                    );
-                    (self.project.selected_track, beat)
+                    (self.project.selected_track, self.effective_insert_marker_beat())
                 };
 
                 let Some(base_idx) = self

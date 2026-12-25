@@ -297,7 +297,6 @@ impl<H: DawHost> DawApp<H> {
             .project
             .resize_clip(track_id, clip_id, orig_start_beat, snapped_len)
         {
-            self.sync_time_selection_to_selected_clips_silent();
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
         }
@@ -349,7 +348,6 @@ impl<H: DawHost> DawApp<H> {
                 new_end_secs,
                 true,
             ) {
-                self.sync_time_selection_to_selected_clips_silent();
                 self.notify_arrangement(cx);
                 self.notify_clip_detail(cx);
             }
@@ -371,7 +369,6 @@ impl<H: DawHost> DawApp<H> {
                 new_end_beats,
                 true,
             ) {
-                self.sync_time_selection_to_selected_clips_silent();
                 self.notify_arrangement(cx);
                 self.notify_clip_detail(cx);
             }
@@ -381,7 +378,6 @@ impl<H: DawHost> DawApp<H> {
                 .project
                 .resize_clip(track_id, clip_id, new_start, new_len)
             {
-                self.sync_time_selection_to_selected_clips_silent();
                 self.notify_arrangement(cx);
                 self.notify_clip_detail(cx);
             }

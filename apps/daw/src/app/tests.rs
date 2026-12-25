@@ -754,7 +754,7 @@ fn notes_keep_their_place_in_a_clip_without_its_beginning(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn select_clip_sets_loopable_time_selection_and_multi_track_split_splits_all_spanned_clips(
+fn selected_clip_can_be_looped_and_multi_track_split_splits_all_spanned_clips(
     cx: &mut TestAppContext,
 ) {
     use daw_core::{ClipKind, MidiClip};
@@ -786,15 +786,14 @@ fn select_clip_sets_loopable_time_selection_and_multi_track_split_splits_all_spa
             )
             .unwrap();
 
-        // 1. Selecting a clip sets time_selection to [start, end] so Cmd+L loops it directly.
+        // 1. Selecting a clip replaces the time selection and leaves the Insert Marker alone,
+        //    and Cmd+L loops the clip.
         a.project.loop_enabled = false;
+        a.selection.time = Some(TimeSelection::range(t0, t1, 5.0, 6.0));
+        a.set_insert_marker_beat(5.0, cx);
         a.select_clip(t0, c0, cx);
-        let sel = a.selection.time.expect("select_clip should set time_selection");
-        assert_eq!(sel.track_id, t0);
-        assert_eq!(sel.end_track_id, t0);
-        assert!((sel.start() - 2.0).abs() < 1e-6);
-        assert!((sel.end() - 10.0).abs() < 1e-6);
-        assert!((a.insert_marker_beat - 2.0).abs() < 1e-6);
+        assert!(a.selection.time.is_none());
+        assert!((a.effective_insert_marker_beat() - 5.0).abs() < 1e-6);
 
         a.toggle_loop(cx);
         assert!(a.project.loop_enabled);
@@ -816,6 +815,54 @@ fn select_clip_sets_loopable_time_selection_and_multi_track_split_splits_all_spa
             assert!((clip.start_beat - 4.0).abs() < 1e-6);
             assert!((clip.length_beats - 4.0).abs() < 1e-6);
         }
+    });
+}
+
+/// Moving, copying and deleting selected clips works without a time selection.
+#[gpui_kit::test]
+fn selected_clips_are_edited_without_a_time_selection(cx: &mut TestAppContext) {
+    use daw_core::{
+        AutomationLane, AutomationTarget, AutomationValueKind, ClipKind, MidiClip, MixerParam,
+    };
+
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        let track = a.project.add_track(TrackKind::Midi, None);
+        let mut add = |start| {
+            let kind = ClipKind::Midi(MidiClip::new(daw_core::SharedNotes::default()));
+            a.project.add_clip(track, "Clip", start, 4.0, kind).unwrap()
+        };
+        let (first, second) = (add(0.0), add(4.0));
+        a.active_panel = ActivePanel::Arrangement;
+        a.set_insert_marker_beat(16.0, cx);
+        a.select_clip(track, first, cx);
+        a.select_clip_with_shift(track, second, true, cx);
+        assert_eq!(a.selection.clips.len(), 2);
+        assert!(a.selection.time.is_none());
+        assert_eq!(a.selected_span(), Some((0.0, 8.0)));
+
+        // Copies go to the Insert Marker.
+        a.copy_selection(cx);
+        a.paste_selection(cx);
+        let starts = |a: &DawApp<_>| -> Vec<f64> {
+            a.project.track(track).unwrap().clips.iter().map(|c| c.start_beat).collect()
+        };
+        assert_eq!(starts(a), [0.0, 4.0, 16.0, 20.0]);
+
+        // Deleting a clip takes the automation under it along, and nothing else.
+        let target = AutomationTarget::Mixer(MixerParam::Volume);
+        let mut lane = AutomationLane::new(target, "Volume", AutomationValueKind::Continuous, 0.5);
+        lane.insert_point(2.0, 0.5);
+        lane.insert_point(10.0, 0.5);
+        a.project.add_automation_lane(track, lane);
+        let points = |a: &DawApp<_>| -> Vec<f64> {
+            let lane = a.project.track(track).unwrap().automation_lane(target).unwrap();
+            lane.points.iter().map(|p| p.beat).collect()
+        };
+        a.select_clip(track, first, cx);
+        a.delete_selection(cx);
+        assert_eq!(starts(a), [4.0, 16.0, 20.0]);
+        assert!(!points(a).contains(&2.0) && points(a).contains(&10.0));
     });
 }
 

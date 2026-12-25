@@ -245,6 +245,7 @@ pub fn render_automation_lane<H: DawHost>(
         track_id,
         None,
         &app.selection.clips,
+        false,
         None,
         px_per_beat,
         scroll_x,

@@ -93,7 +93,7 @@ mod tests {
     use daw_core::TrackKind;
     use gpui_kit::TestAppContext;
 
-    use crate::app::tests::open_test_daw;
+    use crate::app::{TimeSelection, tests::open_test_daw};
 
     /// Without any device by that name, no real audio starts in the test.
     #[gpui_kit::test]
@@ -106,6 +106,7 @@ mod tests {
             a.add_midi_clip(track, 0.0, cx);
             let clip = a.project.track(track).unwrap().clips[0].id;
             a.select_clip(track, clip, cx);
+            a.selection.time = Some(TimeSelection::range(track, track, 0.0, 4.0));
             let selected = a.selection.clips.clone();
             assert!(!selected.is_empty());
             let marker = a.insert_marker_beat;

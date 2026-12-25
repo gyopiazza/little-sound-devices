@@ -185,23 +185,7 @@ impl<H: DawHost> DawApp<H> {
     /// `Option+Space` (macOS) / `Ctrl+Space` (Windows/Linux): Play the active time selection
     /// (or selected clips span) and automatically stop at its end.
     pub fn play_selection(&mut self, cx: &mut Context<Self>) {
-        let range = self
-            .selection.time
-            .filter(|s| s.is_range())
-            .map(|s| (s.start(), s.end()))
-            .or_else(|| {
-                let mut min_start = f64::INFINITY;
-                let mut max_end = 0.0f64;
-                for &(tid, cid) in &self.selection.clips {
-                    if let Some(clip) = self.project.clip(tid, cid) {
-                        min_start = min_start.min(clip.start_beat);
-                        max_end = max_end.max(clip.start_beat + clip.length_beats);
-                    }
-                }
-                (min_start.is_finite() && max_end > min_start + 1e-6).then_some((min_start, max_end))
-            });
-
-        if let Some((start_beat, end_beat)) = range {
+        if let Some((start_beat, end_beat)) = self.selected_span() {
             let sr = self.transport.sample_rate.max(1) as f64;
             let bpm = self.project.bpm;
             self.insert_marker_beat = start_beat.max(0.0);
@@ -227,12 +211,8 @@ impl<H: DawHost> DawApp<H> {
         let before = self.project.clone();
         let mut region_changed = false;
         if !self.project.loop_enabled {
-            if let Some(sel) = self.selection.time {
-                let s0 = sel.anchor_beat.min(sel.head_beat);
-                let s1 = sel.anchor_beat.max(sel.head_beat);
-                if s1 > s0 + 1e-6 {
-                    region_changed = self.project.set_loop_bounds(s0, s1);
-                }
+            if let Some((start, end)) = self.selected_span() {
+                region_changed = self.project.set_loop_bounds(start, end);
             }
             self.project.loop_enabled = true;
         } else {

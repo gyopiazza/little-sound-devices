@@ -266,55 +266,21 @@ impl<H: DawHost> DawApp<H> {
         self.selection.notes.clear();
     }
 
-    /// Update `time_selection` and `insert_marker_beat` to match the bounding `[start, end]`
-    /// and track span of the currently selected clip(s) without notifying.
-    pub(super) fn sync_time_selection_to_selected_clips_silent(&mut self) -> Option<f64> {
-        let mut min_start = f64::INFINITY;
-        let mut max_end = 0.0_f64;
-        let mut min_track_idx = usize::MAX;
-        let mut max_track_idx = 0usize;
-        let mut found = false;
-
-        let keys: Vec<(TrackId, ClipId)> = if !self.selection.clips.is_empty() {
-            self.selection.clips.iter().copied().collect()
-        } else if let Some(sel) = self.project.selected_clip {
-            vec![sel]
-        } else {
-            Vec::new()
-        };
-
-        for (tid, cid) in keys {
-            if let (Some(idx), Some(clip)) = (
-                self.project.tracks.iter().position(|t| t.id == tid),
-                self.project.clip(tid, cid),
-            ) {
-                min_start = min_start.min(clip.start_beat);
-                max_end = max_end.max(clip.start_beat + clip.length_beats);
-                min_track_idx = min_track_idx.min(idx);
-                max_track_idx = max_track_idx.max(idx);
-                found = true;
-            }
+    /// The beats the selection covers: the time selection or, without a range, the selected clips.
+    pub(super) fn selected_span(&self) -> Option<(f64, f64)> {
+        if let Some(sel) = self.selection.time.filter(|s| s.is_range()) {
+            return Some((sel.start(), sel.end()));
         }
-
-        if found && max_end > min_start + 1e-4 {
-            let t0 = self.project.tracks[min_track_idx].id;
-            let t1 = self.project.tracks[max_track_idx].id;
-            self.selection.time = Some(TimeSelection::range(t0, t1, min_start, max_end));
-            self.insert_marker_beat = min_start;
-            Some(min_start)
-        } else {
-            self.selection.time = None;
-            None
-        }
+        let clips = self.selection.clips.iter();
+        clips
+            .filter_map(|&(tid, cid)| self.project.clip(tid, cid))
+            .map(|c| (c.start_beat, c.start_beat + c.length_beats))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            .filter(|(start, end)| end - start > 1e-4)
     }
 
-    /// Sync `time_selection` and the Insert Marker (and stopped playhead) to the selected clip(s).
-    pub fn sync_time_selection_to_selected_clips(&mut self, cx: &mut Context<Self>) {
-        if let Some(min_start) = self.sync_time_selection_to_selected_clips_silent() {
-            self.set_insert_marker_beat(min_start, cx);
-        }
-    }
-
+    /// Select a clip as a whole. This drops the time selection, so that commands apply to the
+    /// clip, and leaves the Insert Marker where it is.
     pub fn select_clip(&mut self, track_id: TrackId, clip_id: ClipId, cx: &mut Context<Self>) {
         self.select_clip_with_shift(track_id, clip_id, false, cx);
     }
@@ -328,6 +294,7 @@ impl<H: DawHost> DawApp<H> {
     ) {
         self.selection.track_active = false;
         self.selection.loop_region = false;
+        self.selection.time = None;
         self.project.selected_track = track_id;
         let key = (track_id, clip_id);
         if shift {
@@ -345,7 +312,6 @@ impl<H: DawHost> DawApp<H> {
                     self.focus_detail_on_selected_clip(track_id, clip_id);
                 }
             }
-            self.sync_time_selection_to_selected_clips(cx);
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
             self.notify_mixer(cx);
@@ -361,7 +327,6 @@ impl<H: DawHost> DawApp<H> {
             self.selection.notes.clear();
             self.focus_detail_on_selected_clip(track_id, clip_id);
         }
-        self.sync_time_selection_to_selected_clips(cx);
         self.notify_arrangement(cx);
         self.notify_clip_detail(cx);
         self.notify_mixer(cx);

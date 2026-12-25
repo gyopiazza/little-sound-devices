@@ -71,7 +71,6 @@ impl<H: DawHost> DawApp<H> {
                 self.carry_clip_automation(&edit.before, &keys);
                 self.drag.undo = Some(edit);
             }
-            self.sync_time_selection_to_selected_clips_silent();
         }
         updated
     }
@@ -307,6 +306,13 @@ impl<H: DawHost> DawApp<H> {
                     }
                 }
                 last
+            } else if let (Some(&(tid, _)), Some((start, end))) =
+                (self.selection.clips.first(), self.selected_span())
+            {
+                // A single clip becomes one without repeats.
+                self.project
+                    .join_clips_in_range(tid, start, end)
+                    .map(|cid| (tid, cid, start))
             } else {
                 None
             };
@@ -404,7 +410,8 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    /// Delete all currently selected clips in a single undoable action.
+    /// Delete all currently selected clips and the automation under them in a single undoable
+    /// action.
     pub fn delete_selected_clips(&mut self, cx: &mut Context<Self>) {
         let targets: Vec<(TrackId, ClipId)> = if !self.selection.clips.is_empty() {
             self.selection.clips.iter().copied().collect()
@@ -420,7 +427,12 @@ impl<H: DawHost> DawApp<H> {
         let before = self.project.clone();
         let mut removed = 0usize;
         for (tid, cid) in targets {
+            let Some(clip) = self.project.clip(tid, cid) else {
+                continue;
+            };
+            let (start, end) = (clip.start_beat, clip.start_beat + clip.length_beats);
             if self.project.remove_clip(tid, cid) {
+                self.project.clear_track_automation(tid, start, end);
                 removed += 1;
             }
         }
