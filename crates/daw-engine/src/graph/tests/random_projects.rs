@@ -342,7 +342,9 @@ impl Session {
                     }
                     ClipKind::Audio(audio)
                 } else {
-                    let notes: Vec<_> = (0..self.rng.below(40))
+                    // Now and then more than what fits in the queue between two tracks.
+                    let most = if self.rng.chance(10) { 2_000 } else { 40 };
+                    let notes: Vec<_> = (0..self.rng.below(most))
                         .map(|_| MidiNote {
                             pitch: 30 + self.rng.below(40) as u8,
                             velocity: 1 + self.rng.below(127) as u8,

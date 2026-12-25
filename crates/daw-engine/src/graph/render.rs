@@ -1,0 +1,540 @@
+//! Renders a track for one block.
+//!
+//! First [`AudioGraph::collect_inputs`] reads what the track takes from others, which are done by
+//! then. [`TrackNode::render`] does the rest with nothing but what belongs to the track. What
+//! leaves it is noted in [`TrackOutput`]: tracks and returns after it read that, and `mix.rs`
+//! passes the rest on in the order of the tracks. So no track ever writes to another.
+
+use super::*;
+
+/// What is the same for all tracks during a block.
+#[derive(Clone, Copy)]
+pub(super) struct Block {
+    pub(super) frames: usize,
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) sample_rate: u32,
+    pub(super) is_recording: bool,
+    pub(super) midi_rng_generation: u64,
+    /// How far mute and solo fade per sample.
+    pub(super) ramp_step: f32,
+    pub(super) meter_decay: f32,
+    pub(super) context: ProcessContext,
+}
+
+/// Where the signal a track rendered in this block goes.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct TrackOutput {
+    /// `signal` goes to the master or the hardware output.
+    pub(super) to_main: bool,
+    /// `signal` goes to the returns the track sends to.
+    pub(super) to_returns: bool,
+    /// `post_mixer` goes to the track set as `Audio To`.
+    pub(super) to_track: bool,
+    /// The MIDI goes to the track set as `MIDI To`.
+    pub(super) midi_to_track: bool,
+    /// The MIDI goes to the device set as `MIDI To`.
+    pub(super) midi_to_device: bool,
+    /// `input` is to be recorded.
+    pub(super) records_audio: bool,
+    /// The MIDI in `recorded` is to be recorded.
+    pub(super) records_midi: bool,
+    pub(super) meter: MeterLevel,
+}
+
+impl AudioGraph {
+    /// Find out which tracks are heard, and which are only needed by a soloed track they feed.
+    pub(super) fn update_audibility(&mut self) {
+        let any_soloed = self.tracks.iter().any(|t| t.state.soloed);
+        for t in &mut self.tracks {
+            t.audible = !t.eff_muted() && (!any_soloed || t.state.soloed);
+            t.produces_signal = t.audible;
+        }
+        if !any_soloed {
+            return;
+        }
+        // From the last track to the first, so that each is done before the tracks that feed it.
+        let mut solo_needed = [false; MAX_TRACKS];
+        for order_pos in (0..self.track_order_len).rev() {
+            let u = self.track_order[order_pos];
+            let track = &self.tracks[u];
+            let r = &track.resolved;
+            let feeds_needed = [r.audio_out_track_idx, r.midi_out_track_idx]
+                .into_iter()
+                .flatten()
+                .any(|dst| solo_needed[dst]);
+            if track.eff_muted() || !(solo_needed[u] || track.state.soloed || feeds_needed) {
+                continue;
+            }
+            solo_needed[u] = true;
+            for src in [r.audio_in_track_idx, r.midi_in_track_idx].into_iter().flatten() {
+                solo_needed[src] = true;
+            }
+        }
+        for (track, needed) in self.tracks.iter_mut().zip(solo_needed) {
+            track.produces_signal |= needed && !track.eff_muted();
+        }
+    }
+
+    pub(super) fn render_track(&mut self, track_idx: usize, block: &Block) {
+        self.collect_inputs(track_idx, block);
+        self.tracks[track_idx].render(
+            self.track_buses.of(track_idx, block.frames),
+            &mut self.track_midi[track_idx],
+            block,
+        );
+    }
+
+    /// Copy what other tracks and the hardware have for this track into its own buffers.
+    fn collect_inputs(&mut self, track_idx: usize, block: &Block) {
+        let frames = block.frames;
+        let mut feed = self.tracks[track_idx].resolved.first_midi_feed;
+        while let Some(src) = feed {
+            self.pass_midi_on(src, track_idx);
+            feed = self.tracks[src].resolved.next_midi_feed;
+        }
+
+        let track = &self.tracks[track_idx];
+        if !track.has_work(block) {
+            return;
+        }
+
+        let mut feed = track.resolved.first_audio_feed;
+        while let Some(src) = feed {
+            self.track_buses.pass_audio_on(&self.tracks[src], src, track_idx, frames);
+            feed = self.tracks[src].resolved.next_audio_feed;
+        }
+
+        if !(track.is_monitoring() || track.is_recorded(block)) {
+            return;
+        }
+        let routing = &track.state.routing;
+        match track.state.kind {
+            TrackKind::Audio => {
+                let buses = &mut self.track_buses;
+                let mut input = buses.input.of(track_idx, frames);
+                input.clear();
+                match routing.audio_in {
+                    RtAudioInputSource::ExtIn | RtAudioInputSource::Device => {
+                        let slot = track.resolved.audio_in_slot;
+                        if let Some(slot) = slot.and_then(|idx| self.ext_in_slots.get(idx)) {
+                            mix_ext_audio_in(
+                                &slot.buf,
+                                slot.channels,
+                                routing.audio_in_channel,
+                                input.left,
+                                input.right,
+                                frames,
+                            );
+                        }
+                    }
+                    RtAudioInputSource::Track(_) => {
+                        if let Some(src) = track.resolved.audio_in_track_idx {
+                            let tap = match routing.audio_in_tap {
+                                TrackTapPoint::PreFx => &buses.pre_fx,
+                                TrackTapPoint::PostFx => &buses.post_fx,
+                                TrackTapPoint::PostMixer => &buses.post_mixer,
+                            };
+                            let (left, right) = tap.get(src, frames);
+                            add(input.left, left);
+                            add(input.right, right);
+                        }
+                    }
+                    RtAudioInputSource::NoInput => {}
+                }
+            }
+            TrackKind::Midi => {
+                let incoming = &mut self.track_midi[track_idx].incoming;
+                incoming.clear();
+                let channel = routing.midi_in_channel;
+                let port = match routing.midi_in {
+                    RtMidiInputSource::NoInput => return,
+                    RtMidiInputSource::Track(_) => {
+                        if let Some(src) = track.resolved.midi_in_track_idx {
+                            let src = &self.tracks[src];
+                            for ev in src.last_midi[..src.last_midi_len].iter().flatten() {
+                                if channel.matches_zero_based(ev.kind.channel()) {
+                                    push_midi(incoming, *ev);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    RtMidiInputSource::AllIns => None,
+                    RtMidiInputSource::Device => match track.state.midi_in_port {
+                        Some(port) => Some(port),
+                        None => return,
+                    },
+                };
+                for ev in &self.midi_in_frame {
+                    if port.is_none_or(|port| port == ev.port_idx)
+                        && channel.matches_zero_based(ev.event.channel())
+                    {
+                        push_midi(incoming, MidiEvent { sample_offset: 0, kind: ev.event });
+                    }
+                }
+            }
+            TrackKind::Return | TrackKind::Master => {}
+        }
+    }
+
+    /// Queue the MIDI that track `src` rendered in this block for `dest`, if it goes there.
+    pub(super) fn pass_midi_on(&mut self, src: usize, dest: usize) {
+        if !self.tracks[src].output.midi_to_track {
+            return;
+        }
+        let channel = self.tracks[src].midi_out_channel();
+        for i in 0..self.tracks[src].last_midi_len {
+            if let Some(ev) = self.tracks[src].last_midi[i] {
+                self.tracks[dest].push_routed_midi(MidiEvent {
+                    sample_offset: ev.sample_offset,
+                    kind: ev.kind.with_channel(channel),
+                });
+            }
+        }
+    }
+}
+
+impl TrackNode {
+    #[inline]
+    fn is_recorded(&self, block: &Block) -> bool {
+        block.is_recording && self.state.armed
+    }
+
+    #[inline]
+    fn is_ramping_out(&self) -> bool {
+        self.mute_gain > 0.0 || self.route_gain > 0.0
+    }
+
+    #[inline]
+    fn is_tapped_pre_mixer(&self) -> bool {
+        self.resolved.pre_fx_tapped || self.resolved.post_fx_tapped
+    }
+
+    /// Whether anything of the track could be heard, recorded or read by another track.
+    #[inline]
+    fn has_work(&self, block: &Block) -> bool {
+        self.produces_signal
+            || self.devices.has_active()
+            || self.is_monitoring()
+            || self.is_recorded(block)
+            || self.is_tapped_pre_mixer()
+            || self.is_ramping_out()
+    }
+
+    /// 0-based.
+    #[inline]
+    pub(super) fn midi_out_channel(&self) -> u8 {
+        self.state.routing.midi_out_channel.clamp(1, 16) - 1
+    }
+
+    fn render(&mut self, mut audio: TrackAudio<'_>, midi: &mut TrackMidi, block: &Block) {
+        self.output = TrackOutput::default();
+        if !self.has_work(block) {
+            if self.resolved.post_mixer_tapped {
+                audio.post_mixer.clear();
+            }
+            if self.resolved.has_in_bus_source {
+                audio.in_bus.clear();
+            }
+            self.last_midi_len = 0;
+            // Or they would all sound at once when the track is unmuted.
+            self.live_midi_len = 0;
+            self.routed_midi_len = 0;
+            self.reset_meter();
+            return;
+        }
+
+        let kind = self.state.kind;
+        let has_devices = self.devices.has_active();
+        let monitoring = self.is_monitoring();
+        let recording = self.is_recorded(block);
+        let mut signal = audio.signal;
+
+        // `signal` holds whatever the previous block left until something is written to it.
+        let mut cleared = false;
+        let mut has_in_bus = false;
+        if self.resolved.has_in_bus_source {
+            has_in_bus = signal.take(audio.in_bus);
+            cleared = true;
+        }
+        let mut has_audio = has_in_bus;
+
+        let flushed_all_notes_off = self.gather_midi(midi, monitoring, recording);
+
+        // Recording captures the input before faders and devices, even with `MonitorMode::Off`.
+        if kind == TrackKind::Audio && (monitoring || recording) {
+            let has_input = self.state.routing.audio_in != RtAudioInputSource::NoInput;
+            if monitoring && has_input {
+                if !cleared {
+                    signal.clear();
+                    cleared = true;
+                }
+                add(signal.left, audio.input.left);
+                add(signal.right, audio.input.right);
+                has_audio = true;
+            }
+            if recording && (has_input || has_in_bus) {
+                if has_in_bus {
+                    if monitoring && has_input {
+                        // Has both already.
+                        audio.input.left.copy_from_slice(signal.left);
+                        audio.input.right.copy_from_slice(signal.right);
+                    } else {
+                        add(audio.input.left, signal.left);
+                        add(audio.input.right, signal.right);
+                    }
+                }
+                self.output.records_audio = true;
+            }
+        }
+        self.output.records_midi = recording && kind == TrackKind::Midi;
+
+        // Clip playback (Ableton Live rules):
+        // - Monitor::In: clips are always muted.
+        // - Monitor::Auto: clips play back even when armed, and are only muted while actively recording.
+        // - Monitor::Off: clips play back unless actively recording.
+        // - Tracks with active devices keep receiving clips/MIDI even when muted/un-soloed so
+        //   delays, reverbs, and synth notes stay seamless when unmuted/unsoloed (post-FX mute).
+        // - Tracks ramping down keep rendering their audio for the 5ms fade-out.
+        let monitor_in = self.state.routing.monitor == MonitorMode::In
+            && self.state.routing.has_input(kind);
+        if block.context.is_playing
+            && (self.produces_signal
+                || has_devices
+                || self.is_tapped_pre_mixer()
+                || self.is_ramping_out())
+            && !monitor_in
+            && !recording
+        {
+            match kind {
+                TrackKind::Audio => {
+                    has_audio |= mix_audio_clips(
+                        &self.state.clips,
+                        signal.left,
+                        signal.right,
+                        &mut cleared,
+                        block.start,
+                        block.end,
+                        block.sample_rate,
+                        block.context.bpm,
+                    );
+                }
+                TrackKind::Midi => {
+                    if has_devices
+                        || self.resolved.midi_tapped
+                        || self.state.routing.midi_out != RtMidiOutputDest::NoOutput
+                    {
+                        collect_midi_events(
+                            self,
+                            &mut midi.events,
+                            block.start,
+                            block.end,
+                            block.context.sample_rate,
+                            block.context.bpm,
+                            block.midi_rng_generation,
+                        );
+                    }
+                }
+                TrackKind::Return | TrackKind::Master => {}
+            }
+        }
+
+        if self.resolved.pre_fx_tapped {
+            if cleared {
+                audio.pre_fx.copy_from(&signal);
+            } else {
+                audio.pre_fx.clear();
+            }
+        }
+
+        if has_devices {
+            if !cleared {
+                signal.clear();
+            }
+            let midi_replaced = self.devices.process_in_place(
+                signal.left,
+                signal.right,
+                &mut midi.events,
+                &mut midi.from_device,
+                &block.context,
+                flushed_all_notes_off,
+            );
+            if midi_replaced && kind == TrackKind::Midi && !flushed_all_notes_off {
+                self.follow_notes(&midi.events);
+            }
+            has_audio = true;
+        }
+
+        if self.resolved.post_fx_tapped {
+            if has_audio {
+                audio.post_fx.copy_from(&signal);
+            } else {
+                audio.post_fx.clear();
+            }
+        }
+
+        if kind == TrackKind::Midi {
+            if self.resolved.midi_tapped {
+                self.record_last_midi(&midi.events);
+            } else {
+                self.last_midi_len = 0;
+            }
+            if self.produces_signal && !midi.events.is_empty() {
+                match self.state.routing.midi_out {
+                    RtMidiOutputDest::Device => self.output.midi_to_device = self.audible,
+                    RtMidiOutputDest::Track(_) => self.output.midi_to_track = true,
+                    RtMidiOutputDest::NoOutput => {}
+                }
+            }
+        }
+
+        self.apply_mixer(signal, audio.post_mixer, has_audio, block);
+    }
+
+    /// Put together the MIDI of a block, except for that of clips. Returns whether it ends all
+    /// notes.
+    fn gather_midi(&mut self, midi: &mut TrackMidi, monitoring: bool, recording: bool) -> bool {
+        midi.events.clear();
+        midi.recorded.clear();
+
+        let flushed_all_notes_off = self.pending_all_notes_off;
+        if flushed_all_notes_off {
+            self.flush_active_notes_to_midi(&mut midi.events);
+        }
+
+        let plays_live = self.produces_signal || self.devices.has_active();
+        if plays_live || recording {
+            self.drain_live_midi_to(&mut midi.recorded);
+            if plays_live {
+                push_all_midi(&mut midi.events, &midi.recorded);
+            }
+        } else {
+            self.live_midi_len = 0;
+        }
+
+        // From tracks that have this one as `MIDI To`.
+        let plays_routed = plays_live || monitoring;
+        if plays_routed || recording {
+            let before = midi.recorded.len();
+            self.drain_routed_midi_to(&mut midi.recorded);
+            if plays_routed {
+                push_all_midi(&mut midi.events, &midi.recorded[before..]);
+            }
+        } else {
+            self.routed_midi_len = 0;
+        }
+
+        if self.state.kind == TrackKind::Midi && (monitoring || recording) {
+            let before = midi.recorded.len();
+            push_all_midi(&mut midi.recorded, &midi.incoming);
+            if monitoring {
+                push_all_midi(&mut midi.events, &midi.recorded[before..]);
+            }
+        }
+        flushed_all_notes_off
+    }
+
+    /// Keep track of the notes a MIDI effect plays instead of those of the track.
+    fn follow_notes(&mut self, events: &[MidiEvent]) {
+        let active = &mut self.active_notes;
+        for ev in events {
+            match ev.kind {
+                MidiEventKind::NoteOn { note, velocity, .. } if velocity > 0 => {
+                    let p = (note & 0x7F) as usize;
+                    active[p / 64] |= 1u64 << (p % 64);
+                }
+                MidiEventKind::NoteOff { note, .. }
+                | MidiEventKind::NoteOn { note, velocity: 0, .. } => {
+                    let p = (note & 0x7F) as usize;
+                    active[p / 64] &= !(1u64 << (p % 64));
+                }
+                MidiEventKind::ControlChange { controller: 123, .. } => *active = [0, 0],
+                _ => {}
+            }
+        }
+    }
+
+    /// Volume, pan, mute and solo. Leaves in `signal` what the master and the returns get, and in
+    /// `post_mixer` what other tracks do.
+    fn apply_mixer(
+        &mut self,
+        signal: StereoMut<'_>,
+        mut post_mixer: StereoMut<'_>,
+        has_audio: bool,
+        block: &Block,
+    ) {
+        let target_mute = if self.audible { 1.0f32 } else { 0.0f32 };
+        let target_route = if self.produces_signal { 1.0f32 } else { 0.0f32 };
+        let mut cur_mute = self.mute_gain;
+        let mut cur_route = self.route_gain;
+        let active_mute = self.audible || cur_mute > 0.0;
+        let active_route = self.produces_signal || cur_route > 0.0;
+        let is_active = active_mute || active_route;
+
+        if !has_audio {
+            // Advance the ramps without going through the samples.
+            self.mute_gain = advance_ramp(cur_mute, target_mute, block.ramp_step, block.frames);
+            self.route_gain = advance_ramp(cur_route, target_route, block.ramp_step, block.frames);
+            self.sync_gain_targets();
+        }
+        if !has_audio || !is_active {
+            if self.resolved.post_mixer_tapped {
+                post_mixer.clear();
+            }
+            if is_active {
+                self.output.meter = self.update_meter(0.0, 0.0, block.meter_decay);
+            } else {
+                self.reset_meter();
+            }
+            return;
+        }
+
+        let mut peak_l = 0.0f32;
+        let mut peak_r = 0.0f32;
+        let (mut gain_l, mut gain_r, step_l, step_r) = self.gain_ramp(block.frames);
+        let settled = step_l == 0.0
+            && step_r == 0.0
+            && cur_mute == target_mute
+            && cur_route == target_route;
+        let is_master_out = matches!(self.state.routing.audio_out, AudioOutputDest::Master);
+
+        if settled && active_mute && !self.resolved.post_mixer_tapped && is_master_out {
+            let eff_gl = gain_l * cur_mute;
+            let eff_gr = gain_r * cur_mute;
+            for (t_l, t_r) in signal.left.iter_mut().zip(signal.right.iter_mut()) {
+                let l = *t_l * eff_gl;
+                let r = *t_r * eff_gr;
+                *t_l = l;
+                *t_r = r;
+                peak_l = peak_l.max(l.abs());
+                peak_r = peak_r.max(r.abs());
+            }
+        } else {
+            let (t_l, t_r) = (signal.left, signal.right);
+            let (out_l, out_r) = (post_mixer.left, post_mixer.right);
+            for i in 0..block.frames {
+                cur_mute = step_ramp(cur_mute, target_mute, block.ramp_step);
+                cur_route = step_ramp(cur_route, target_route, block.ramp_step);
+                gain_l += step_l;
+                gain_r += step_r;
+                let base_l = t_l[i] * gain_l;
+                let base_r = t_r[i] * gain_r;
+                let routed_l = base_l * cur_route;
+                let routed_r = base_r * cur_route;
+                out_l[i] = routed_l;
+                out_r[i] = routed_r;
+                t_l[i] = base_l * cur_mute;
+                t_r[i] = base_r * cur_mute;
+                peak_l = peak_l.max(routed_l.abs());
+                peak_r = peak_r.max(routed_r.abs());
+            }
+            self.mute_gain = cur_mute;
+            self.route_gain = cur_route;
+            self.output.to_track = active_route && self.resolved.audio_out_track_idx.is_some();
+        }
+        self.output.to_main = active_mute;
+        self.output.to_returns = active_mute;
+        self.output.meter = self.update_meter(peak_l, peak_r, block.meter_decay);
+    }
+}

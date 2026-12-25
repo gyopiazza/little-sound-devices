@@ -88,17 +88,15 @@ impl AudioGraph {
         let track_count = self.tracks.len().min(MAX_TRACKS);
         let active_returns = self.returns.len().min(MAX_RETURNS);
         let mut in_degree = [0u16; MAX_TRACKS];
-        self.pre_fx_tapped = [false; MAX_TRACKS];
-        self.post_fx_tapped = [false; MAX_TRACKS];
-        self.post_mixer_tapped = [false; MAX_TRACKS];
-        self.has_in_bus_source = [false; MAX_TRACKS];
-        self.midi_tapped = [false; MAX_TRACKS];
-        self.send_return_idx = [[None; MAX_RETURNS]; MAX_TRACKS];
+        for t in &mut self.tracks {
+            t.resolved = ResolvedRouting::default();
+        }
 
         // 1. Resolve all track-index, return-send, and hardware-slot references once.
         for i in 0..track_count {
+            let mut send_return_idx = [None; MAX_RETURNS];
             for (s_idx, send) in self.tracks[i].state.sends.iter().take(MAX_RETURNS).enumerate() {
-                self.send_return_idx[i][s_idx] = self.returns[..active_returns]
+                send_return_idx[s_idx] = self.returns[..active_returns]
                     .iter()
                     .position(|r| r.state.id == send.return_id)
                     .map(|idx| idx as u8);
@@ -143,34 +141,37 @@ impl AudioGraph {
                 _ => None,
             };
 
-            self.tracks[i].resolved = ResolvedRouting {
-                audio_in_slot,
-                audio_in_track_idx,
-                audio_out_track_idx,
-                midi_in_track_idx,
-                midi_out_track_idx,
-            };
+            // Not replaced as a whole: tracks before this one may have set its taps.
+            let resolved = &mut self.tracks[i].resolved;
+            resolved.audio_in_slot = audio_in_slot;
+            resolved.audio_in_track_idx = audio_in_track_idx;
+            resolved.audio_out_track_idx = audio_out_track_idx;
+            resolved.midi_in_track_idx = midi_in_track_idx;
+            resolved.midi_out_track_idx = midi_out_track_idx;
+            resolved.send_return_idx = send_return_idx;
 
             if let Some(src_idx) = audio_in_track_idx {
                 in_degree[i] = in_degree[i].saturating_add(1);
-                match self.tracks[i].state.routing.audio_in_tap {
-                    TrackTapPoint::PreFx => self.pre_fx_tapped[src_idx] = true,
-                    TrackTapPoint::PostFx => self.post_fx_tapped[src_idx] = true,
-                    TrackTapPoint::PostMixer => self.post_mixer_tapped[src_idx] = true,
+                let tap = self.tracks[i].state.routing.audio_in_tap;
+                let src = &mut self.tracks[src_idx].resolved;
+                match tap {
+                    TrackTapPoint::PreFx => src.pre_fx_tapped = true,
+                    TrackTapPoint::PostFx => src.post_fx_tapped = true,
+                    TrackTapPoint::PostMixer => src.post_mixer_tapped = true,
                 }
             }
             if let Some(src_idx) = midi_in_track_idx {
                 in_degree[i] = in_degree[i].saturating_add(1);
-                self.midi_tapped[src_idx] = true;
+                self.tracks[src_idx].resolved.midi_tapped = true;
             }
             if let Some(dst_idx) = audio_out_track_idx {
                 in_degree[dst_idx] = in_degree[dst_idx].saturating_add(1);
-                self.has_in_bus_source[dst_idx] = true;
-                self.post_mixer_tapped[i] = true;
+                self.tracks[dst_idx].resolved.has_in_bus_source = true;
+                self.tracks[i].resolved.post_mixer_tapped = true;
             }
             if let Some(dst_idx) = midi_out_track_idx {
                 in_degree[dst_idx] = in_degree[dst_idx].saturating_add(1);
-                self.midi_tapped[i] = true;
+                self.tracks[i].resolved.midi_tapped = true;
             }
         }
 
@@ -209,6 +210,32 @@ impl AudioGraph {
             }
         }
         self.track_order_len = order_len;
+
+        // 3. Link the tracks that feed each track. From the last to the first, so that each list
+        //    ends up in the order they are rendered.
+        let mut position = [0usize; MAX_TRACKS];
+        for (pos, &u) in self.track_order[..order_len].iter().enumerate() {
+            position[u] = pos;
+        }
+        for &u in self.track_order[..order_len].iter().rev() {
+            let resolved = self.tracks[u].resolved;
+            if let Some(dst) = resolved.audio_out_track_idx {
+                if position[u] < position[dst] {
+                    let first = self.tracks[dst].resolved.first_audio_feed.replace(u);
+                    self.tracks[u].resolved.next_audio_feed = first;
+                } else {
+                    self.tracks[u].resolved.audio_out_is_late = true;
+                }
+            }
+            if let Some(dst) = resolved.midi_out_track_idx {
+                if position[u] < position[dst] {
+                    let first = self.tracks[dst].resolved.first_midi_feed.replace(u);
+                    self.tracks[u].resolved.next_midi_feed = first;
+                } else {
+                    self.tracks[u].resolved.midi_out_is_late = true;
+                }
+            }
+        }
     }
 
     pub(super) fn drain_commands(&mut self) {

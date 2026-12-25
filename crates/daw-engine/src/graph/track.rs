@@ -20,12 +20,38 @@ pub(super) struct ResolvedRouting {
     pub(super) audio_out_track_idx: Option<usize>,
     pub(super) midi_in_track_idx: Option<usize>,
     pub(super) midi_out_track_idx: Option<usize>,
+    /// The return each of `state.sends` goes to.
+    pub(super) send_return_idx: [Option<u8>; MAX_RETURNS],
+    /// Whether other tracks read what this one plays at that point.
+    pub(super) pre_fx_tapped: bool,
+    pub(super) post_fx_tapped: bool,
+    pub(super) post_mixer_tapped: bool,
+    pub(super) midi_tapped: bool,
+    /// Whether other tracks have this one as `Audio To`.
+    pub(super) has_in_bus_source: bool,
+    /// The first of the tracks rendered before this one that have it as `Audio To`, in the order
+    /// they are rendered. Each has the one after it in `next_audio_feed`.
+    pub(super) first_audio_feed: Option<usize>,
+    pub(super) next_audio_feed: Option<usize>,
+    /// The same for `MIDI To`.
+    pub(super) first_midi_feed: Option<usize>,
+    pub(super) next_midi_feed: Option<usize>,
+    /// Whether `Audio To` and `MIDI To` are rendered before this track, in a routing loop. They
+    /// get the signal in the next block.
+    pub(super) audio_out_is_late: bool,
+    pub(super) midi_out_is_late: bool,
 }
 
 pub(super) struct TrackNode {
     pub(super) state: TrackRuntimeState,
     pub(super) devices: DeviceChain,
     pub(super) resolved: ResolvedRouting,
+    /// Whether the track is heard in the current block, considering mute and solo.
+    pub(super) audible: bool,
+    /// Whether it is, or feeds a soloed track.
+    pub(super) produces_signal: bool,
+    /// What the current block rendered.
+    pub(super) output: TrackOutput,
     /// Click-free smoothed output gain for Master/ExtOut/Sends (`0.0..=1.0`).
     pub(super) mute_gain: f32,
     /// Click-free smoothed routing gain for inter-track feeds (`0.0..=1.0`).
@@ -67,6 +93,9 @@ impl TrackNode {
             state,
             devices: DeviceChain::new(),
             resolved: ResolvedRouting::default(),
+            audible: false,
+            produces_signal: false,
+            output: TrackOutput::default(),
             mute_gain: initial_gain,
             route_gain: initial_gain,
             active_notes: [0, 0],
@@ -345,6 +374,13 @@ impl TrackNode {
 pub(super) fn push_midi(buf: &mut Vec<MidiEvent>, event: MidiEvent) {
     if buf.len() < buf.capacity() {
         buf.push(event);
+    }
+}
+
+#[inline]
+pub(super) fn push_all_midi(buf: &mut Vec<MidiEvent>, events: &[MidiEvent]) {
+    for &event in events {
+        push_midi(buf, event);
     }
 }
 

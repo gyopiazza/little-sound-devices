@@ -22,6 +22,16 @@ impl FlatBusSlab {
         self.data.resize(tracks * block, 0.0);
     }
 
+    /// Have the system provide the memory now. It would otherwise do so when a track first writes
+    /// to its buffer, which takes the audio thread longer than rendering the track.
+    fn touch(&mut self) {
+        // 4 KiB, the smallest memory page of any system.
+        for sample in self.data.iter_mut().step_by(1024) {
+            // SAFETY: a valid reference. Volatile, as writing zeros over zeros is optimized out.
+            unsafe { std::ptr::write_volatile(sample, 0.0) };
+        }
+    }
+
     #[inline]
     pub(super) fn slice(&self, track_idx: usize, frames: usize) -> &[f32] {
         let base = track_idx * self.stride;
@@ -32,6 +42,190 @@ impl FlatBusSlab {
     pub(super) fn slice_mut(&mut self, track_idx: usize, frames: usize) -> &mut [f32] {
         let base = track_idx * self.stride;
         &mut self.data[base..base + frames]
+    }
+}
+
+/// A stereo buffer for each track or return.
+pub(super) struct StereoSlab {
+    pub(super) left: FlatBusSlab,
+    pub(super) right: FlatBusSlab,
+}
+
+impl StereoSlab {
+    pub(super) fn new(tracks: usize, block: usize) -> Self {
+        Self {
+            left: FlatBusSlab::new(tracks, block),
+            right: FlatBusSlab::new(tracks, block),
+        }
+    }
+
+    pub(super) fn resize(&mut self, tracks: usize, block: usize) {
+        self.left.resize(tracks, block);
+        self.right.resize(tracks, block);
+    }
+
+    pub(super) fn touch(&mut self) {
+        self.left.touch();
+        self.right.touch();
+    }
+
+    #[inline]
+    pub(super) fn get(&self, idx: usize, frames: usize) -> (&[f32], &[f32]) {
+        (self.left.slice(idx, frames), self.right.slice(idx, frames))
+    }
+
+    #[inline]
+    pub(super) fn of(&mut self, idx: usize, frames: usize) -> StereoMut<'_> {
+        StereoMut {
+            left: self.left.slice_mut(idx, frames),
+            right: self.right.slice_mut(idx, frames),
+        }
+    }
+}
+
+/// One stereo buffer, as long as the block.
+pub(super) struct StereoMut<'a> {
+    pub(super) left: &'a mut [f32],
+    pub(super) right: &'a mut [f32],
+}
+
+impl StereoMut<'_> {
+    pub(super) fn clear(&mut self) {
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+    }
+
+    pub(super) fn copy_from(&mut self, other: &StereoMut<'_>) {
+        self.left.copy_from_slice(other.left);
+        self.right.copy_from_slice(other.right);
+    }
+
+    /// Replace this with `other`, and leave `other` silent. Returns whether it was not before.
+    pub(super) fn take(&mut self, mut other: StereoMut<'_>) -> bool {
+        self.copy_from(&other);
+        other.clear();
+        self.left.iter().chain(self.right.iter()).any(|&s| s != 0.0)
+    }
+}
+
+/// The buffers of all tracks. A track writes only to its own.
+pub(super) struct TrackBuses {
+    /// What the track plays: its input and clips, then the output of its devices, and in the end
+    /// what the master and the returns get.
+    pub(super) signal: StereoSlab,
+    /// `Audio From`, before faders and devices.
+    pub(super) input: StereoSlab,
+    /// Taps for tracks that have this one as `Audio From`. `post_mixer` also is what a track
+    /// gets that this one has as `Audio To`.
+    pub(super) pre_fx: StereoSlab,
+    pub(super) post_fx: StereoSlab,
+    pub(super) post_mixer: StereoSlab,
+    /// Sum of the tracks that have this one as `Audio To`.
+    pub(super) in_bus: StereoSlab,
+}
+
+/// The buffers of one track.
+pub(super) struct TrackAudio<'a> {
+    pub(super) signal: StereoMut<'a>,
+    pub(super) input: StereoMut<'a>,
+    pub(super) pre_fx: StereoMut<'a>,
+    pub(super) post_fx: StereoMut<'a>,
+    pub(super) post_mixer: StereoMut<'a>,
+    pub(super) in_bus: StereoMut<'a>,
+}
+
+impl TrackBuses {
+    pub(super) fn new(block: usize) -> Self {
+        let slab = || StereoSlab::new(MAX_TRACKS, block);
+        // The others are used by few tracks, if any, and would take five times the memory.
+        let mut signal = slab();
+        signal.touch();
+        Self {
+            signal,
+            input: slab(),
+            pre_fx: slab(),
+            post_fx: slab(),
+            post_mixer: slab(),
+            in_bus: slab(),
+        }
+    }
+
+    pub(super) fn resize(&mut self, block: usize) {
+        for slab in [
+            &mut self.signal,
+            &mut self.input,
+            &mut self.pre_fx,
+            &mut self.post_fx,
+            &mut self.post_mixer,
+            &mut self.in_bus,
+        ] {
+            slab.resize(MAX_TRACKS, block);
+        }
+        self.signal.touch();
+    }
+
+    #[inline]
+    pub(super) fn of(&mut self, idx: usize, frames: usize) -> TrackAudio<'_> {
+        TrackAudio {
+            signal: self.signal.of(idx, frames),
+            input: self.input.of(idx, frames),
+            pre_fx: self.pre_fx.of(idx, frames),
+            post_fx: self.post_fx.of(idx, frames),
+            post_mixer: self.post_mixer.of(idx, frames),
+            in_bus: self.in_bus.of(idx, frames),
+        }
+    }
+
+    /// Add what `track`, at `src`, rendered in this block to the bus of `dest`, if it goes there.
+    pub(super) fn pass_audio_on(
+        &mut self,
+        track: &TrackNode,
+        src: usize,
+        dest: usize,
+        frames: usize,
+    ) {
+        if track.output.to_track {
+            let (left, right) = self.post_mixer.get(src, frames);
+            add(self.in_bus.left.slice_mut(dest, frames), left);
+            add(self.in_bus.right.slice_mut(dest, frames), right);
+        }
+    }
+}
+
+/// The MIDI of a track during a block.
+pub(super) struct TrackMidi {
+    /// What the devices of the track get, and then what they put out.
+    pub(super) events: Vec<MidiEvent>,
+    /// What to record: everything but clips.
+    pub(super) recorded: Vec<MidiEvent>,
+    /// `MIDI From`.
+    pub(super) incoming: Vec<MidiEvent>,
+    /// Scratch space for the output of a device.
+    pub(super) from_device: MidiBuffer,
+}
+
+impl TrackMidi {
+    pub(super) fn new() -> Self {
+        Self {
+            events: Vec::with_capacity(MAX_MIDI_EVENTS),
+            recorded: Vec::with_capacity(MAX_MIDI_EVENTS),
+            incoming: Vec::with_capacity(MAX_MIDI_EVENTS),
+            from_device: MidiBuffer::with_capacity(MAX_MIDI_EVENTS),
+        }
+    }
+}
+
+#[inline]
+pub(super) fn add(dst: &mut [f32], src: &[f32]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d += s;
+    }
+}
+
+#[inline]
+pub(super) fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d += s * gain;
     }
 }
 

@@ -10,7 +10,8 @@ Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A cha
 
 - **Commands**: `actions.rs` declares each command once, with its shortcuts (`secondary` is Cmd or Ctrl) and what it does. Menu bar and command palette refer to it.
 - **Dragging**: `app/gestures.rs` passes the mouse on to one method per gesture in `app/gestures/*.rs`.
-- **Engine**: `graph.rs` mixes a block; its tracks, devices, buses, clips and commands are in `graph/*.rs`.
+- **Engine**: `graph.rs` runs a block, `graph/render.rs` renders one track, and `graph/mix.rs` sums tracks and returns into the output; devices, buses, clips and commands are in `graph/*.rs`. A track reads from the tracks before it and writes only to its own buffers, so that tracks can render at the same time.
+- **Engine changes must not change the sound**: compare the output with that of the previous version, bit for bit, as described in `graph/tests/random_projects.rs`.
 - **Overlay**: what it draws is in `overlay/macos/*.rs`, a type each for playheads, readouts and meters. Change layers only through `Layer` and `Commit`, so that an update that changes nothing costs nothing.
 
 ## Launching & Profiling (Mandatory)

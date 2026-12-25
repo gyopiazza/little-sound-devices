@@ -613,9 +613,9 @@ fn audio_from_track_respects_pre_fx_post_fx_and_post_mixer_taps() {
     graph.process_block(&mut out, 2);
 
     // Pre FX = 0.2, Post FX = 0.4, Post Mixer = 0.0 (source is muted)
-    assert!((graph.track_out_left.slice(1, 1)[0] - 0.2).abs() < 1e-4);
-    assert!((graph.track_out_left.slice(2, 1)[0] - 0.4).abs() < 1e-4);
-    assert!(graph.track_out_left.slice(3, 1)[0].abs() < 1e-5);
+    assert!((graph.track_buses.post_mixer.left.slice(1, 1)[0] - 0.2).abs() < 1e-4);
+    assert!((graph.track_buses.post_mixer.left.slice(2, 1)[0] - 0.4).abs() < 1e-4);
+    assert!(graph.track_buses.post_mixer.left.slice(3, 1)[0].abs() < 1e-5);
 
     // Unmute source -> Post Mixer ramps up to 0.4 * 0.5 = 0.2
     cmd_tx
@@ -625,7 +625,7 @@ fn audio_from_track_respects_pre_fx_post_fx_and_post_mixer_taps() {
         })
         .unwrap();
     graph.process_block(&mut out, 2);
-    assert!((graph.track_out_left.slice(3, 256)[255] - 0.2).abs() < 1e-4);
+    assert!((graph.track_buses.post_mixer.left.slice(3, 256)[255] - 0.2).abs() < 1e-4);
 }
 
 #[test]
