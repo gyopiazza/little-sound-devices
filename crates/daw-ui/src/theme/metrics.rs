@@ -174,7 +174,7 @@ pub struct PianoRollMetrics {
     pub probability_corner: f32,
     /// The velocity or probability lane.
     pub lane_h: f32,
-    /// Above and below the values in a lane.
+    /// Above and below the values in a lane. The stems go through it to the bottom edge.
     pub lane_padding: f32,
     /// Radii of the end of a value, and of one that is selected or under the pointer.
     pub head: f32,

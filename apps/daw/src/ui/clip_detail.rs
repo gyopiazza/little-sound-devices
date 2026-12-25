@@ -1403,7 +1403,6 @@ fn hit_test_midi_lane_marker(
     if px_per_beat <= 0.0 || lane_h <= 1.0 {
         return None;
     }
-    let y_base = lane_h - theme().piano_roll.lane_padding;
     let mut best: Option<(usize, f32, bool)> = None; // (idx, score, is_selected)
     for (idx, note) in midi.notes.iter().enumerate() {
         let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
@@ -1418,7 +1417,7 @@ fn hit_test_midi_lane_marker(
         let ny = midi_lane_y_for_norm(norm, lane_h);
         let dy_head = (local_y - ny).abs();
         let on_head = dx <= 8.0 && dy_head <= 8.0;
-        let on_stem = dx <= 4.5 && local_y >= ny - 2.0 && local_y <= y_base + 4.0;
+        let on_stem = dx <= 4.5 && local_y >= ny - 2.0 && local_y <= lane_h;
         if !on_head && !on_stem {
             continue;
         }
@@ -2536,7 +2535,6 @@ fn paint_midi_lane_canvas(
         dim_color.a *= t.opacity.outside_values;
         let sel_ring: Hsla = rgb(t.colors.bright).into();
         let hover_ring: Hsla = rgb(t.colors.hover).into();
-        let y_base = oy + h - t.piano_roll.lane_padding;
 
         let sizes = &t.piano_roll;
         let paint_one = |m: &MidiLaneMarker, window: &mut Window| {
@@ -2553,8 +2551,8 @@ fn paint_midi_lane_canvas(
                 col.a *= lowest + (1.0 - lowest) * m.norm;
             }
 
-            // Stem
-            let stem_h = (y_base - my).max(1.0);
+            // Stem, down to the bottom edge of the lane
+            let stem_h = (oy + h - my).max(1.0);
             window.paint_quad(fill(
                 Bounds::new(
                     point(px(mx - stem_w * 0.5), px(my)),
@@ -3761,6 +3759,20 @@ mod tests {
                 &empty
             ),
             Some(1)
+        );
+        // The stem reaches the bottom edge of the lane
+        assert_eq!(
+            hit_test_midi_lane_marker(
+                &midi,
+                MidiLaneKind::Velocity,
+                x,
+                lane_h,
+                lane_h,
+                px_per_beat,
+                0.0,
+                &empty
+            ),
+            Some(0)
         );
         // Far horizontally -> miss
         assert_eq!(
