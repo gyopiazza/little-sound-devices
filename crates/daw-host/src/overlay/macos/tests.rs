@@ -1,5 +1,6 @@
 //! The parts of the overlay on layers that are in no window.
 
+use daw_core::ChannelLevel;
 use parking_lot::MutexGuard;
 
 use super::*;
@@ -149,7 +150,7 @@ fn a_readout_centres_its_digits_and_changes_only_with_them() {
 }
 
 #[test]
-fn meters_follow_their_level_and_spare_ones_are_hidden() {
+fn meters_show_the_level_at_once_and_spare_ones_are_hidden() {
     let _turn = one_at_a_time();
     let root = CALayer::new();
     let (low, high) = (0x00FF00, 0xFF0000);
@@ -161,38 +162,79 @@ fn meters_follow_their_level_and_spare_ones_are_hidden() {
         meter_low: low,
         meter_mid: 0xFFFF00,
         meter_high: high,
+        meter_peak_opacity: 0.5,
     });
     let mut strip = MeterStrip::new(&root);
+    // 0 dB is 100 above the bottom, -20 dB is 50.
     let slot = |id, x| MeterSlot {
         id: TrackId(id),
         kind: MeterSlotKind::Track,
-        bounds: rect(x, 10.0, 11.5, 100.0),
+        bounds: rect(x, 10.0, 11.5, 115.0),
         clipped_to_scroll: true,
     };
     let levels = |left, right| MeterSnapshot {
         track_meters: [1, 2].map(|id| (TrackId(id), MeterLevel { left, right })).to_vec(),
         ..Default::default()
     };
-    let place = rect(0.0, 10.0, 200.0, 100.0);
+    let level = |peak, held, rms| ChannelLevel { peak, held, rms };
+    let place = rect(0.0, 10.0, 200.0, 115.0);
     let both = [slot(1, 20.0), slot(2, 40.0)];
-    commit(|c| strip.update(place, both.iter(), &levels(0.5, 1.0), &colors, false, c));
+    let played = levels(level(0.1, 1.0, 0.01), level(1.0, 1.0, 0.1));
+    commit(|c| strip.update(place, both.iter(), &played, &colors, false, c));
     let clip = &sublayers(&root)[0];
-    let bars = sublayers(clip);
-    assert_eq!(bars.len(), 4);
-    assert_eq!(frame(&bars[0]), (20.0, 50.0, 5.0, 50.0));
-    assert_eq!(frame(&bars[1]), (26.5, 0.0, 5.0, 100.0));
-    let color = |bar: &CALayer| bar.backgroundColor().unwrap();
-    assert!(CGColor::equal_to_color(Some(&color(&bars[0])), Some(&cg_color(low))));
-    assert!(CGColor::equal_to_color(Some(&color(&bars[1])), Some(&cg_color(high))));
+    let meters = sublayers(clip);
+    assert_eq!(meters.len(), 2);
+    assert_eq!(frame(&meters[1]), (40.0, 0.0, 11.5, 115.0));
+    let parts = sublayers(&meters[0]);
+    assert_eq!(parts.len(), 6);
+    let tops = || parts.iter().map(|part| frame(part).1).collect::<Vec<_>>();
+    assert_eq!(tops(), [65.0, 100.0, 15.0, 15.0, 65.0, 15.0]);
+    assert_eq!(frame(&parts[3]), (6.5, 15.0, 5.0, 115.0));
+    assert_eq!(frame(&parts[2]), (0.0, 15.0, 5.0, 1.0));
+    assert!(parts.iter().all(|part| !is_gliding(part)));
 
-    let quiet = levels(0.0, 0.0);
+    // A peak that clipped stays red as long as it is held.
+    let color = |part: &CALayer| part.backgroundColor().unwrap();
+    let is = |part, hex| CGColor::equal_to_color(Some(&color(part)), Some(&cg_color(hex)));
+    assert!(is(&parts[0], low) && is(&parts[2], high) && is(&parts[3], high));
+
+    let quiet = levels(ChannelLevel::default(), ChannelLevel::default());
     assert!(!commit(|c| strip.update(place, both.iter(), &quiet, &colors, true, c)));
     commit(|c| strip.update(place, both[..1].iter(), &quiet, &colors, false, c));
-    assert_eq!(frame(&bars[0]).3, 0.0, "falls before it hides");
-    assert!(!bars[0].isHidden() && bars[2].isHidden() && bars[3].isHidden());
-    commit(|c| strip.update(place, both[..1].iter(), &quiet, &colors, false, c));
-    assert!(bars[0].isHidden());
+    assert_eq!(tops(), [115.0; 6], "below what the meter shows");
+    assert!(!commit(|c| strip.update(place, both[..1].iter(), &quiet, &colors, false, c)));
+    assert!(!meters[0].isHidden() && meters[1].isHidden());
 
     commit(|c| strip.update(place, [].iter(), &quiet, &colors, false, c));
     assert!(clip.isHidden());
+}
+
+#[test]
+fn live_views_run_while_in_view_and_until_all_are_silent() {
+    struct View {
+        in_view: bool,
+        active: bool,
+        reads: Rc<std::cell::Cell<usize>>,
+    }
+    impl LiveView for View {
+        fn is_in_view(&self, _: &OverlayLayout) -> bool {
+            self.in_view
+        }
+        fn read(&mut self) -> bool {
+            self.reads.set(self.reads.get() + 1);
+            self.active
+        }
+        fn show(&mut self, _: &OverlayLayout, _: bool, _: &mut Commit) {}
+    }
+    let layout = OverlayLayout::default();
+    for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
+        let reads = Rc::default();
+        let view = |on| -> Box<dyn LiveView> {
+            Box::new(View { in_view: on, active: on, reads: Rc::clone(&reads) })
+        };
+        let mut views = LiveViews(vec![view(first), view(second)]);
+        assert_eq!(views.is_in_view(&layout), first || second);
+        assert_eq!(views.read(), first || second);
+        assert_eq!(reads.get(), 2, "every view reads, whatever the others do");
+    }
 }

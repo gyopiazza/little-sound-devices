@@ -1,34 +1,21 @@
-//! Peak meters of the mixer.
+//! Meters of the mixer.
+//!
+//! The engine decides how the levels rise and fall. Here they are only drawn, so what shows is
+//! what was measured.
+
+use daw_core::{ChannelLevel, MeterZone, meter_position};
 
 use super::*;
 
 /// Space between the bars of the left and right channel.
 const GAP: f32 = 1.5;
-
-/// How close to clipping a level is.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Zone {
-    Low,
-    Mid,
-    High,
-}
-
-impl Zone {
-    fn of(level: f32) -> Self {
-        if level > 0.95 {
-            Self::High
-        } else if level > 0.72 {
-            Self::Mid
-        } else {
-            Self::Low
-        }
-    }
-}
+const HELD_LINE_H: f32 = 1.0;
 
 pub(super) struct MeterColors {
     low: CFRetained<CGColor>,
     mid: CFRetained<CGColor>,
     high: CFRetained<CGColor>,
+    peak_opacity: f32,
 }
 
 impl MeterColors {
@@ -37,75 +24,82 @@ impl MeterColors {
             low: cg_color(colors.meter_low),
             mid: cg_color(colors.meter_mid),
             high: cg_color(colors.meter_high),
+            peak_opacity: colors.meter_peak_opacity,
         }
     }
 
-    fn of(&self, zone: Zone) -> &CGColor {
+    fn of(&self, zone: MeterZone) -> &CGColor {
         match zone {
-            Zone::Low => &self.low,
-            Zone::Mid => &self.mid,
-            Zone::High => &self.high,
+            MeterZone::Low => &self.low,
+            MeterZone::Mid => &self.mid,
+            MeterZone::Clipping => &self.high,
         }
     }
 }
 
-/// The meter of one channel.
-struct Bar {
+/// Something in a meter that goes up and down as a whole, and out of the meter at the bottom. Only
+/// its position changes, which costs less than changing its size.
+struct Slider {
     layer: Layer,
-    zone: Zone,
+    zone: MeterZone,
 }
 
-impl Bar {
-    fn new(parent: &CALayer, colors: &MeterColors, commit: &Commit) -> Self {
-        let layer = Layer::solid(parent, colors.of(Zone::Low));
-        install_glides(&layer.layer, &["position", "bounds"], commit.linear);
-        Self { layer, zone: Zone::Low }
+impl Slider {
+    fn new(parent: &CALayer, colors: &MeterColors, opacity: f32, commit: &mut Commit) -> Self {
+        let mut layer = Layer::solid(parent, colors.of(MeterZone::Low));
+        layer.layer.setOpacity(opacity);
+        layer.set_hidden(false, commit);
+        Self { layer, zone: MeterZone::Low }
     }
 
-    /// Show `level` in `rect`: at once if `snap`, else over one tick.
+    fn update(&mut self, rect: OverlayRect, zone: MeterZone, colors: &MeterColors, commit: &mut Commit) {
+        if self.zone != zone {
+            commit.at_once(|| self.layer.layer.setBackgroundColor(Some(colors.of(zone))));
+            self.zone = zone;
+        }
+        self.layer.set_frame(commit.rect(rect.x, rect.y, rect.w, rect.h), commit);
+    }
+}
+
+/// One channel: the peak dimmed, the average power in front of it, and a line at the held peak.
+struct Channel {
+    peak: Slider,
+    rms: Slider,
+    held: Slider,
+}
+
+impl Channel {
+    fn new(parent: &CALayer, colors: &MeterColors, commit: &mut Commit) -> Self {
+        Self {
+            peak: Slider::new(parent, colors, colors.peak_opacity, commit),
+            rms: Slider::new(parent, colors, 1.0, commit),
+            held: Slider::new(parent, colors, 1.0, commit),
+        }
+    }
+
+    /// Show `level` in `rect`, a part of the meter as high as the meter.
     fn update(
         &mut self,
         rect: OverlayRect,
-        level: f32,
+        level: ChannelLevel,
         colors: &MeterColors,
-        snap: bool,
         commit: &mut Commit,
     ) {
-        let level = level.clamp(0.0, 1.0);
-        let bottom = rect.y + rect.h;
-        let fill_h = level * rect.h;
-        let was_hidden = self.layer.is_hidden();
-        if fill_h < 1.0 / commit.scale as f32 || rect.h <= 0.0 {
-            let falls = self.layer.frame().is_some_and(|f| f.size.height > 0.0);
-            if falls && !snap && !was_hidden && rect.h > 0.0 {
-                self.layer.glide_to(commit.rect(rect.x, bottom, rect.w, 0.0), commit);
-            } else {
-                self.layer.set_hidden(true, commit);
-            }
-            return;
-        }
-        self.layer.set_hidden(false, commit);
-        let zone = Zone::of(level);
-        if self.zone != zone {
-            let color = colors.of(zone);
-            commit.at_once(|| self.layer.layer.setBackgroundColor(Some(color)));
-            self.zone = zone;
-        }
-        let frame = commit.rect(rect.x, bottom - fill_h, rect.w, fill_h);
-        if snap || was_hidden {
-            let keys = [ns_string!("position"), ns_string!("bounds")];
-            self.layer.snap_to(frame, &keys, false, commit);
-        } else {
-            self.layer.glide_to(frame, commit);
-        }
+        let at = |level| OverlayRect { y: rect.h * (1.0 - meter_position(level)), ..rect };
+        let zone = MeterZone::of(level.peak);
+        self.peak.update(at(level.peak), zone, colors, commit);
+        self.rms.update(at(level.rms), zone, colors, commit);
+        let line = OverlayRect { h: HELD_LINE_H, ..at(level.held) };
+        self.held.update(line, MeterZone::of(level.held), colors, commit);
     }
 }
 
 /// The meter of one track, or a spare one.
 struct Meter {
     shown: Option<(TrackId, MeterSlotKind, OverlayRect)>,
-    left: Bar,
-    right: Bar,
+    clip: Layer,
+    left: Channel,
+    right: Channel,
 }
 
 /// Meters that are cut off together, such as those of the tracks that scroll.
@@ -141,11 +135,10 @@ impl MeterStrip {
         let mut used = 0;
         for slot in slots {
             if used == self.meters.len() {
-                self.meters.push(Meter {
-                    shown: None,
-                    left: Bar::new(&self.clip.layer, colors, commit),
-                    right: Bar::new(&self.clip.layer, colors, commit),
-                });
+                let clip = Layer::clip(&self.clip.layer);
+                let left = Channel::new(&clip.layer, colors, commit);
+                let right = Channel::new(&clip.layer, colors, commit);
+                self.meters.push(Meter { shown: None, clip, left, right });
             }
             let meter = &mut self.meters[used];
             used += 1;
@@ -156,42 +149,86 @@ impl MeterStrip {
                 ..slot.bounds
             };
             let shown = Some((slot.id, slot.kind, place));
-            let changed = meter.shown != shown;
-            if layout_only && !changed && meter.left.layer.frame().is_some() {
+            if layout_only && meter.shown == shown {
                 continue;
             }
             meter.shown = shown;
+            if !meter.clip.show_in(place, commit) {
+                continue;
+            }
 
             let level = lookup_meter(levels, slot.kind, slot.id);
             let w = ((place.w - GAP) * 0.5).max(1.0);
-            let left = OverlayRect { w, ..place };
-            let right = OverlayRect { x: place.x + place.w - w, w, ..place };
-            meter.left.update(left, level.left, colors, changed, commit);
-            meter.right.update(right, level.right, colors, changed, commit);
+            let left = OverlayRect { x: 0.0, y: 0.0, w, h: place.h };
+            let right = OverlayRect { x: place.w - w, ..left };
+            meter.left.update(left, level.left, colors, commit);
+            meter.right.update(right, level.right, colors, commit);
         }
         for spare in &mut self.meters[used..] {
             spare.shown = None;
-            spare.left.layer.set_hidden(true, commit);
-            spare.right.layer.set_hidden(true, commit);
+            spare.clip.set_hidden(true, commit);
         }
     }
 }
 
-#[inline]
-pub(super) fn lookup_meter(snap: &MeterSnapshot, kind: MeterSlotKind, id: TrackId) -> MeterLevel {
-    match kind {
-        MeterSlotKind::Master => snap.master_meter,
-        MeterSlotKind::Track => snap
-            .track_meters
-            .iter()
-            .find(|(tid, _)| *tid == id)
-            .map(|(_, m)| *m)
-            .unwrap_or_default(),
-        MeterSlotKind::Return => snap
-            .return_meters
-            .iter()
-            .find(|(tid, _)| *tid == id)
-            .map(|(_, m)| *m)
-            .unwrap_or_default(),
+/// The meters of all tracks in the mixer.
+pub(super) struct MixerMeters {
+    /// Tracks, which scroll.
+    scrolling: MeterStrip,
+    /// Returns and the master.
+    pinned: MeterStrip,
+    colors: MeterColors,
+    source: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
+    levels: MeterSnapshot,
+}
+
+impl MixerMeters {
+    pub(super) fn new(
+        root: &CALayer,
+        colors: &OverlayColors,
+        source: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
+    ) -> Self {
+        Self {
+            scrolling: MeterStrip::new(root),
+            pinned: MeterStrip::new(root),
+            colors: MeterColors::new(colors),
+            source,
+            levels: MeterSnapshot::default(),
+        }
     }
+}
+
+impl LiveView for MixerMeters {
+    fn is_in_view(&self, layout: &OverlayLayout) -> bool {
+        let shows = !layout.mixer_scroll_clip.is_empty() || !layout.mixer_pinned_clip.is_empty();
+        shows && !layout.meter_slots.is_empty()
+    }
+
+    fn read(&mut self) -> bool {
+        if let Some(mut source) = self.source.try_lock() {
+            self.levels.clone_from(source.read());
+        }
+        let (tracks, returns) = (&self.levels.track_meters, &self.levels.return_meters);
+        let strips = tracks.iter().chain(returns).map(|(_, level)| level);
+        strips.chain([&self.levels.master_meter]).any(|level| !level.is_silent())
+    }
+
+    fn show(&mut self, layout: &OverlayLayout, layout_only: bool, commit: &mut Commit) {
+        for (strip, rect, scrolls) in [
+            (&mut self.scrolling, layout.mixer_scroll_clip, true),
+            (&mut self.pinned, layout.mixer_pinned_clip, false),
+        ] {
+            let slots = layout.meter_slots.iter().filter(|s| s.clipped_to_scroll == scrolls);
+            strip.update(rect, slots, &self.levels, &self.colors, layout_only, commit);
+        }
+    }
+}
+
+fn lookup_meter(snap: &MeterSnapshot, kind: MeterSlotKind, id: TrackId) -> MeterLevel {
+    let levels = match kind {
+        MeterSlotKind::Master => return snap.master_meter,
+        MeterSlotKind::Track => &snap.track_meters,
+        MeterSlotKind::Return => &snap.return_meters,
+    };
+    levels.iter().find(|(track, _)| *track == id).map(|(_, level)| *level).unwrap_or_default()
 }

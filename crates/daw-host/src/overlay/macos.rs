@@ -2,6 +2,7 @@
 
 mod digits;
 mod layers;
+mod live;
 mod meters;
 mod playhead;
 #[cfg(test)]
@@ -16,7 +17,7 @@ use std::time::Instant;
 use block2::RcBlock;
 use daw_core::{MeterLevel, MeterSnapshot, SharedTransport, TrackId, TransportSnapshot};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightSemibold, NSView, NSWindow,
 };
@@ -26,11 +27,11 @@ use objc2_core_graphics::{
     CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSDictionary, NSNumber, NSRunLoop, NSRunLoopCommonModes,
+    MainThreadMarker, NSArray, NSNumber, NSRunLoop, NSRunLoopCommonModes,
     NSString, NSTimer, NSValue, ns_string,
 };
 use objc2_quartz_core::{
-    CAAction, CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming,
+    CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming,
     CAMediaTimingFunction, CATextLayer, CATransaction, kCAAlignmentCenter,
     kCAFillModeBackwards, kCAMediaTimingFunctionLinear,
 };
@@ -39,17 +40,20 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::playhead::{GlideStep, PlayheadTarget, compute_playhead_target, samples_ahead};
 use super::{
-    LaneGeometry, LanePath, MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS, OverlayColors, OverlayLayout, OverlayRect,
-    PreviewPlayhead,
+    LaneGeometry, LanePath, LIVE_TICK_SECS, MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS,
+    OverlayColors, OverlayLayout, OverlayRect, PreviewPlayhead,
 };
 use digits::*;
 use layers::*;
+use live::*;
 use meters::*;
 use playhead::*;
 
 struct OverlayInner {
     self_weak: Weak<RefCell<OverlayInner>>,
     timer: Option<Retained<NSTimer>>,
+    /// The clock of `live`. Runs while any of it shows.
+    live_timer: Option<Retained<NSTimer>>,
     parent_layer: Retained<CALayer>,
     _window: Retained<NSWindow>,
     root: Retained<CALayer>,
@@ -62,8 +66,7 @@ struct OverlayInner {
     detail: PlayheadLane,
     time: Readout,
     bars: Readout,
-    scrolling_meters: MeterStrip,
-    pinned_meters: MeterStrip,
+    live: LiveViews,
     preview: PreviewLane,
 
     linear: Retained<CAMediaTimingFunction>,
@@ -71,11 +74,9 @@ struct OverlayInner {
     scale: f64,
     /// For the mask, of which only the shape counts.
     opaque: CFRetained<CGColor>,
-    meter_colors: MeterColors,
     tracker: PlayheadTracker,
     was_playing: bool,
-    meter_cache: MeterSnapshot,
-    meters_active: bool,
+    live_active: bool,
     monitoring_active: bool,
     wake_grace_until: Option<Instant>,
     pending_start_sample: Option<u64>,
@@ -86,15 +87,14 @@ struct OverlayInner {
     layout: OverlayLayout,
 
     transport: Arc<SharedTransport>,
-    meters: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
     ticks: Arc<AtomicU64>,
     commits: Arc<AtomicU64>,
     ui_tick_tx: Option<async_channel::Sender<()>>,
     shutdown: Arc<AtomicBool>,
 }
 
-/// macOS Core Animation overlay hosting independent 8 Hz playheads, digital counters,
-/// and peak meter bars above `GPUIView`.
+/// macOS Core Animation overlay hosting independent 8 Hz playheads and digital counters,
+/// and live views such as meters at [`LIVE_TICK_SECS`], above `GPUIView`.
 pub struct LiveOverlay {
     inner: Option<Rc<RefCell<OverlayInner>>>,
     ticks: Arc<AtomicU64>,
@@ -161,8 +161,7 @@ impl LiveOverlay {
         let detail = PlayheadLane::new(&root, &playhead, false);
         let time = Readout::new(&root, TIME_SLOTS, time_atlas);
         let bars = Readout::new(&root, BARS_SLOTS, bars_atlas);
-        let scrolling_meters = MeterStrip::new(&root);
-        let pinned_meters = MeterStrip::new(&root);
+        let live = LiveViews(vec![Box::new(MixerMeters::new(&root, colors, meters))]);
         let preview = PreviewLane::new(&root, &cg_color(colors.preview_playhead));
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -170,6 +169,7 @@ impl LiveOverlay {
             RefCell::new(OverlayInner {
                 self_weak: weak.clone(),
                 timer: None,
+                live_timer: None,
                 parent_layer,
                 _window: ns_window,
                 root,
@@ -180,17 +180,14 @@ impl LiveOverlay {
                 detail,
                 time,
                 bars,
-                scrolling_meters,
-                pinned_meters,
+                live,
                 preview,
                 linear,
                 scale,
                 opaque: playhead,
-                meter_colors: MeterColors::new(colors),
                 tracker: PlayheadTracker::new(),
                 was_playing: false,
-                meter_cache: MeterSnapshot::default(),
-                meters_active: false,
+                live_active: false,
                 monitoring_active: false,
                 wake_grace_until: None,
                 pending_start_sample: None,
@@ -200,7 +197,6 @@ impl LiveOverlay {
                 layout_dirty: true,
                 layout: OverlayLayout::default(),
                 transport,
-                meters,
                 ticks: Arc::clone(&ticks),
                 commits: Arc::clone(&commits),
                 ui_tick_tx,
@@ -267,7 +263,7 @@ impl LiveOverlay {
             guard.pending_stop_sample = None;
             guard.stop_at_sample = stop_at_sample;
             guard.initial_glide_active = false;
-            guard.stop_timer();
+            guard.stop_timers();
             guard.layout_dirty = true;
             guard.tick(true);
             // Flush the snapped transaction so Core Animation commits `start_sample`
@@ -344,7 +340,7 @@ impl LiveOverlay {
         self.shutdown.store(true, Ordering::Release);
         if let Some(inner) = self.inner.take() {
             if let Ok(mut guard) = inner.try_borrow_mut() {
-                guard.stop_timer();
+                guard.stop_timers();
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
                 guard.root.removeFromSuperlayer();
@@ -361,31 +357,61 @@ impl Drop for LiveOverlay {
 }
 
 impl OverlayInner {
-    fn ensure_timer(&mut self) {
-        if self.timer.is_some() || self.shutdown.load(Ordering::Acquire) {
+    fn ensure_timers(&mut self) {
+        if self.shutdown.load(Ordering::Acquire) {
             return;
         }
+        if self.timer.is_none() {
+            self.timer = Some(self.start_timer(OVERLAY_TICK_SECS, |inner| inner.tick(false)));
+        }
+        if !self.live.is_in_view(&self.layout) {
+            self.stop_live_timer();
+        } else if self.live_timer.is_none() {
+            self.live_timer = Some(self.start_timer(LIVE_TICK_SECS, Self::tick_live));
+        }
+    }
+
+    fn start_timer(&self, secs: f64, tick: fn(&mut Self)) -> Retained<NSTimer> {
         let weak = self.self_weak.clone();
         let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
             if let Some(inner) = weak.upgrade() {
                 if let Ok(mut guard) = inner.try_borrow_mut() {
-                    guard.tick(false);
+                    tick(&mut guard);
                 }
             }
         });
         let timer = unsafe {
-            NSTimer::timerWithTimeInterval_repeats_block(OVERLAY_TICK_SECS, true, &block)
+            NSTimer::timerWithTimeInterval_repeats_block(secs, true, &block)
         };
         unsafe {
             let run_loop = NSRunLoop::mainRunLoop();
             run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
         }
-        self.timer = Some(timer);
+        timer
     }
 
-    fn stop_timer(&mut self) {
+    fn stop_timers(&mut self) {
         if let Some(timer) = self.timer.take() {
             timer.invalidate();
+        }
+        self.stop_live_timer();
+    }
+
+    fn stop_live_timer(&mut self) {
+        if let Some(timer) = self.live_timer.take() {
+            timer.invalidate();
+        }
+    }
+
+    fn tick_live(&mut self) {
+        if self.shutdown.load(Ordering::Acquire) || self.layout.occluded {
+            return;
+        }
+        self.live.read();
+        let mut commit = Commit::new(&self.linear, self.scale);
+        self.live.show(&self.layout, false, &mut commit);
+        if commit.finish() {
+            self.commits.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -478,40 +504,33 @@ impl OverlayInner {
             self.wake_grace_until = None;
         }
 
-        // Only advance stats/meters when active, monitoring, in wake grace, or a layout update arrived.
+        // Only advance stats/live views when active, monitoring, in wake grace, or a layout update arrived.
         let active_now = is_playing
             || counting_in
             || is_recording
-            || self.meters_active
+            || self.live_active
             || self.monitoring_active
             || in_grace;
         if !from_layout && !self.layout_dirty && !active_now {
-            self.stop_timer();
+            self.stop_timers();
             return;
         }
 
         if from_layout || active_now {
-            if let Some(mut rx) = self.meters.try_lock() {
-                self.meter_cache.clone_from(rx.read());
-            }
-            let levels = &self.meter_cache;
-            let (tracks, returns) = (&levels.track_meters, &levels.return_meters);
-            self.meters_active = std::iter::once(&levels.master_meter)
-                .chain(tracks.iter().chain(returns).map(|(_, level)| level))
-                .any(|level| level.left > 1e-4 || level.right > 1e-4);
+            self.live_active = self.live.read();
         }
 
         let keep_timer = !self.layout.occluded
             && (is_playing
                 || counting_in
                 || is_recording
-                || self.meters_active
+                || self.live_active
                 || self.monitoring_active
                 || in_grace);
         if keep_timer {
-            self.ensure_timer();
+            self.ensure_timers();
         } else {
-            self.stop_timer();
+            self.stop_timers();
         }
 
         self.ticks.fetch_add(1, Ordering::Relaxed);
@@ -575,15 +594,8 @@ impl OverlayInner {
         let used = format_bars_codes(ph.current_beat, layout.beats_per_bar.max(1), &mut codes);
         self.bars.update(layout.bars_rect, &codes[..used], &mut commit);
 
-        for (strip, rect, scrolls) in [
-            (&mut self.scrolling_meters, layout.mixer_scroll_clip, true),
-            (&mut self.pinned_meters, layout.mixer_pinned_clip, false),
-        ] {
-            let slots = layout.meter_slots.iter().filter(|s| s.clipped_to_scroll == scrolls);
-            let colors = &self.meter_colors;
-            strip.update(rect, slots, &self.meter_cache, colors, from_layout, &mut commit);
-        }
         self.preview.update(layout.preview_clip, layout.preview, now, &mut commit);
+        self.live.show(layout, from_layout, &mut commit);
 
         if commit.finish() {
             self.commits.fetch_add(1, Ordering::Relaxed);

@@ -5,6 +5,7 @@ mod cells;
 mod clips;
 mod commands;
 mod devices;
+mod meter;
 mod mix;
 mod render;
 mod schedule;
@@ -33,7 +34,9 @@ use crate::workers::{MAX_TASKS, Workers};
 use buses::*;
 use cells::*;
 use clips::*;
+use commands::*;
 use devices::*;
+use meter::*;
 use render::*;
 use schedule::*;
 use track::*;
@@ -98,14 +101,13 @@ pub struct AudioGraph {
     tracks: Vec<TrackNode>,
     returns: Vec<TrackNode>,
     master: TrackNode,
-    saved_devices: Vec<(TrackId, DeviceChain, [u64; 2], f32, f32)>,
+    saved_tracks: Vec<SavedTrack>,
     /// Cached topological processing order of `tracks` (recomputed only on `SyncTracks`/`SetTrackRouting`).
     track_order: [usize; MAX_TRACKS],
     track_order_len: usize,
     schedule: Schedule,
     idle_zero_meter_publishes: u8,
-    last_decay_frames: usize,
-    last_meter_decay: f32,
+    ballistics: Ballistics,
 
     track_buses: TrackBuses,
     /// Like `TrackBuses::signal`, for the returns.
@@ -183,13 +185,12 @@ impl AudioGraph {
             tracks: Vec::with_capacity(MAX_TRACKS),
             returns: Vec::with_capacity(MAX_RETURNS),
             master: TrackNode::new(master_state),
-            saved_devices: Vec::with_capacity(MAX_TRACKS),
+            saved_tracks: Vec::with_capacity(MAX_TRACKS),
             track_order: [0; MAX_TRACKS],
             track_order_len: 0,
             schedule: Schedule::new(),
             idle_zero_meter_publishes: 0,
-            last_decay_frames: 0,
-            last_meter_decay: 0.0,
+            ballistics: Ballistics::default(),
             track_buses: TrackBuses::new(block),
             return_buses: StereoSlab::new(MAX_RETURNS, block),
             master_left: vec![0.0; block],
@@ -402,15 +403,19 @@ impl AudioGraph {
             for t in &mut self.tracks {
                 t.active_notes = [0, 0];
                 t.pending_all_notes_off = false;
-                t.reset_meter();
             }
             if self.idle_zero_meter_publishes < 3 {
-                for r in &mut self.returns {
-                    r.reset_meter();
+                self.ballistics.set_chunk(out_interleaved.len() / channels, self.sample_rate);
+                let strips = self.tracks.iter_mut().chain(&mut self.returns);
+                let mut silent = true;
+                for strip in strips.chain([&mut self.master]) {
+                    strip.meter.fall(&self.ballistics);
+                    silent &= strip.meter.level().is_silent();
                 }
-                self.master.reset_meter();
-                self.publish_zero_meters();
-                self.idle_zero_meter_publishes += 1;
+                self.publish_meters();
+                if silent {
+                    self.idle_zero_meter_publishes += 1;
+                }
             }
             self.publish_transport();
             return;
@@ -509,12 +514,7 @@ impl AudioGraph {
                 .loop_enabled
                 .then_some((self.loop_start_beat, self.loop_end_beat)),
         };
-        if self.last_decay_frames != frames {
-            self.last_decay_frames = frames;
-            self.last_meter_decay =
-                (-(frames as f32) / (0.180 * self.sample_rate.max(1) as f32)).exp();
-        }
-        let meter_decay = self.last_meter_decay;
+        self.ballistics.set_chunk(frames, self.sample_rate);
 
         out_interleaved.fill(0.0);
         self.master_left[..frames].fill(0.0);
@@ -567,7 +567,7 @@ impl AudioGraph {
             is_recording: is_playing && self.is_recording,
             midi_rng_generation: self.midi_rng_generation,
             ramp_step: 1.0 / (MUTE_RAMP_SECS * self.sample_rate.max(1) as f32).max(1.0),
-            meter_decay,
+            ballistics: self.ballistics,
             context,
         };
 
@@ -619,27 +619,5 @@ impl AudioGraph {
             midi_in: &self.midi_in_frame,
         };
         self.schedule.run(&renderer, &costs, block_ns);
-    }
-
-    fn publish_zero_meters(&mut self) {
-        let meter_buf = self.meter_tx.input_buffer_mut();
-        meter_buf.track_meters.clear();
-        for t in &self.tracks {
-            if meter_buf.track_meters.len() < meter_buf.track_meters.capacity() {
-                meter_buf
-                    .track_meters
-                    .push((t.state.id, MeterLevel::default()));
-            }
-        }
-        meter_buf.return_meters.clear();
-        for r in &self.returns {
-            if meter_buf.return_meters.len() < meter_buf.return_meters.capacity() {
-                meter_buf
-                    .return_meters
-                    .push((r.state.id, MeterLevel::default()));
-            }
-        }
-        meter_buf.master_meter = MeterLevel::default();
-        self.meter_tx.publish();
     }
 }

@@ -9,5 +9,5 @@ Cargo workspace for CLAP/VST3/standalone audio plugins (`crates/ui`, `apps/sonom
 
 ## Judgment & Performance Budget
 - **Reuse before duplicating**: put shared plugin UI in `crates/ui` and shared DAW logic/UI in `crates/daw-*` without over-fragmenting into tiny crates.
-- **CPU budget (release)**: ~2% playing, ~0% stopped; `present_hz = 0`, `overlay_hz = 8` on macOS during steady playback.
+- **CPU budget (release)**: ~2% playing, ~0% stopped; `present_hz = 0`, `overlay_hz = 8` on macOS during steady playback. Moving mixer meters add up to ~1% (60 Hz).
 - **Measurement**: verify rendering/audio/poll changes on `--release` via `proc_pidinfo` (`scripts/profile-daw.py`, `scripts/profile-cpu.py`), never `ps`.

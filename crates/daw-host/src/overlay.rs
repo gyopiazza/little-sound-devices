@@ -1,7 +1,7 @@
 //! Hardware-composited live playback overlay (macOS Core Animation `CALayer`s).
 //!
-//! Renders dynamic 8 Hz playback indicators (arrangement & clip-detail playheads,
-//! digital time/bars-beats readouts, and mixer peak meters) on independent Core Animation
+//! Renders dynamic playback indicators (arrangement & clip-detail playheads and digital
+//! time/bars-beats readouts at 8 Hz, mixer meters at 60 Hz) on independent Core Animation
 //! sublayers so GPUI does not re-render or present full Retina Metal frames during
 //! steady playback (`present_hz == 0`).
 
@@ -17,6 +17,8 @@ use daw_core::TrackId;
 use playhead::GlideStep;
 
 const OVERLAY_TICK_SECS: f64 = 1.0 / 8.0;
+/// For what shows the sound as it is now, such as meters. It is as late as this is long.
+const LIVE_TICK_SECS: f64 = 1.0 / 60.0;
 
 #[cfg(target_os = "macos")]
 pub use macos::LiveOverlay;
@@ -34,6 +36,8 @@ pub struct OverlayColors {
     pub meter_low: u32,
     pub meter_mid: u32,
     pub meter_high: u32,
+    /// Of the bars for the peaks, which are behind those for the average power.
+    pub meter_peak_opacity: f32,
 }
 
 /// Where the playhead is drawn, out of sight, while it is outside the clip in Clip Detail.

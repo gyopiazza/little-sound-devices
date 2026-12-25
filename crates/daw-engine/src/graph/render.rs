@@ -20,7 +20,7 @@ pub(super) struct Block {
     pub(super) midi_rng_generation: u64,
     /// How far mute and solo fade per sample.
     pub(super) ramp_step: f32,
-    pub(super) meter_decay: f32,
+    pub(super) ballistics: Ballistics,
     pub(super) context: ProcessContext,
 }
 
@@ -41,7 +41,6 @@ pub(super) struct TrackOutput {
     pub(super) records_audio: bool,
     /// The MIDI in `recorded` is to be recorded.
     pub(super) records_midi: bool,
-    pub(super) meter: MeterLevel,
 }
 
 impl AudioGraph {
@@ -344,7 +343,7 @@ impl TrackNode {
             // Or they would all sound at once when the track is unmuted.
             self.live_midi_len = 0;
             self.routed_midi_len = 0;
-            self.reset_meter();
+            self.meter.fall(&block.ballistics);
             return;
         }
 
@@ -585,16 +584,10 @@ impl TrackNode {
             if self.resolved.post_mixer_tapped {
                 post_mixer.clear();
             }
-            if is_active {
-                self.output.meter = self.update_meter(0.0, 0.0, block.meter_decay);
-            } else {
-                self.reset_meter();
-            }
+            self.meter.fall(&block.ballistics);
             return;
         }
 
-        let mut peak_l = 0.0f32;
-        let mut peak_r = 0.0f32;
         let (mut gain_l, mut gain_r, step_l, step_r) = self.gain_ramp(block.frames);
         let settled = step_l == 0.0
             && step_r == 0.0
@@ -606,13 +599,10 @@ impl TrackNode {
             let eff_gl = gain_l * cur_mute;
             let eff_gr = gain_r * cur_mute;
             for (t_l, t_r) in signal.left.iter_mut().zip(signal.right.iter_mut()) {
-                let l = *t_l * eff_gl;
-                let r = *t_r * eff_gr;
-                *t_l = l;
-                *t_r = r;
-                peak_l = peak_l.max(l.abs());
-                peak_r = peak_r.max(r.abs());
+                *t_l *= eff_gl;
+                *t_r *= eff_gr;
             }
+            self.meter.measure(signal.left, signal.right, &block.ballistics);
         } else {
             let (t_l, t_r) = (signal.left, signal.right);
             let (out_l, out_r) = (post_mixer.left, post_mixer.right);
@@ -629,15 +619,13 @@ impl TrackNode {
                 out_r[i] = routed_r;
                 t_l[i] = base_l * cur_mute;
                 t_r[i] = base_r * cur_mute;
-                peak_l = peak_l.max(routed_l.abs());
-                peak_r = peak_r.max(routed_r.abs());
             }
+            self.meter.measure(out_l, out_r, &block.ballistics);
             self.mute_gain = cur_mute;
             self.route_gain = cur_route;
             self.output.to_track = active_route && self.resolved.audio_out_track_idx.is_some();
         }
         self.output.to_main = active_mute;
         self.output.to_returns = active_mute;
-        self.output.meter = self.update_meter(peak_l, peak_r, block.meter_decay);
     }
 }

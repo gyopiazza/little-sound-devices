@@ -1,13 +1,20 @@
-//! Reusable stereo peak level meter component.
+//! Reusable stereo level meter component.
 
 use std::rc::Rc;
 
-use daw_core::MeterLevel;
+use daw_core::{ChannelLevel, MeterLevel, MeterZone, meter_position, meter_position_db};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use crate::theme::StudioPalette;
+use crate::theme::{StudioPalette, tint};
 
-/// Lightweight vertical stereo peak meter (`RenderOnce`) drawn in a single `canvas`.
+/// Levels marked beside the meter, in dB. The first is where clipping starts.
+const MARKS_DB: [f32; 5] = [0.0, -12.0, -24.0, -36.0, -48.0];
+/// Room for the marks, with the space before them.
+const MARKS_W: f32 = 6.0;
+const CHANNEL_GAP: f32 = 1.5;
+
+/// Lightweight vertical stereo meter (`RenderOnce`) drawn in a single `canvas`: the average power
+/// in front of the peak, a line at the held peak, and marks in dB.
 #[derive(IntoElement)]
 pub struct PeakMeter {
     level: MeterLevel,
@@ -19,6 +26,9 @@ pub struct PeakMeter {
 }
 
 impl PeakMeter {
+    /// Of the bars for the peaks, which are behind those for the average power.
+    pub const PEAK_OPACITY: f32 = 0.45;
+
     pub fn new(level: MeterLevel) -> Self {
         Self {
             level,
@@ -57,7 +67,7 @@ impl PeakMeter {
         self
     }
 
-    /// Report painted window-space bounds during paint (for `LiveOverlay` meter slot registration).
+    /// Report the window-space bounds of the bars during paint (for `LiveOverlay` meter slot registration).
     pub fn on_bounds(mut self, handler: Rc<dyn Fn(Bounds<Pixels>)>) -> Self {
         self.on_bounds = Some(handler);
         self
@@ -69,8 +79,7 @@ impl RenderOnce for PeakMeter {
         let p = self.palette;
         let height = self.height;
         let ch_w = self.channel_width;
-        let gap = 1.5f32;
-        let total_w = ch_w * 2.0 + gap;
+        let bars_w = ch_w * 2.0 + CHANNEL_GAP;
         let level = self.level;
         let overlay_active = self.overlay_active;
         let on_bounds = self.on_bounds;
@@ -78,8 +87,9 @@ impl RenderOnce for PeakMeter {
         canvas(
             |_bounds, _w, _cx| {},
             move |bounds, _, window, _cx| {
+                let bars = Bounds::new(bounds.origin, size(px(bars_w), bounds.size.height));
                 if let Some(ref cb) = on_bounds {
-                    cb(bounds);
+                    cb(bars);
                 }
                 let ox = f32::from(bounds.origin.x);
                 let oy = f32::from(bounds.origin.y);
@@ -87,36 +97,42 @@ impl RenderOnce for PeakMeter {
                 if h <= 0.0 {
                     return;
                 }
-                let bg: Hsla = rgb(p.bg_dark).into();
-                let mut paint_ch = |x: f32, val: f32| {
-                    let ch_bounds = Bounds::new(point(px(x), px(oy)), size(px(ch_w), px(h)));
-                    window.paint_quad(fill(ch_bounds, bg));
+                let mut paint = |x: f32, y: f32, w: f32, h: f32, color: Rgba| {
+                    let place = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+                    window.paint_quad(fill(place, color));
+                };
+                for db in MARKS_DB {
+                    let (w, color) = if db == 0.0 { (4.0, p.text_muted) } else { (3.0, p.border_strong) };
+                    let y = oy + h * (1.0 - meter_position_db(db));
+                    paint(ox + bars_w + MARKS_W - 4.0, y, w, 1.0, rgb(color));
+                }
+                let zone_color = |level: f32| match MeterZone::of(level) {
+                    MeterZone::Low => p.meter_green,
+                    MeterZone::Mid => p.meter_amber,
+                    MeterZone::Clipping => p.meter_red,
+                };
+                let mut paint_ch = |x: f32, level: ChannelLevel| {
+                    paint(x, oy, ch_w, h, rgb(p.bg_dark));
                     if overlay_active {
                         return;
                     }
-                    let clamped = val.clamp(0.0, 1.0);
-                    let fill_h = clamped * h;
-                    if fill_h <= 0.5 {
-                        return;
+                    let color = zone_color(level.peak);
+                    let mut paint_bar = |level: f32, color: Rgba| {
+                        let bar_h = meter_position(level) * h;
+                        paint(x, oy + h - bar_h, ch_w, bar_h, color);
+                    };
+                    paint_bar(level.peak, tint(color, Self::PEAK_OPACITY));
+                    paint_bar(level.rms, rgb(color));
+                    let held = meter_position(level.held);
+                    if held > 0.0 {
+                        paint(x, oy + h * (1.0 - held), ch_w, 1.0, rgb(zone_color(level.held)));
                     }
-                    let color: Hsla = rgb(if clamped > 0.95 {
-                        p.meter_red
-                    } else if clamped > 0.72 {
-                        p.meter_amber
-                    } else {
-                        p.meter_green
-                    })
-                    .into();
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(x), px(oy + (h - fill_h))), size(px(ch_w), px(fill_h))),
-                        color,
-                    ));
                 };
                 paint_ch(ox, level.left);
-                paint_ch(ox + ch_w + gap, level.right);
+                paint_ch(ox + ch_w + CHANNEL_GAP, level.right);
             },
         )
-        .w(px(total_w))
+        .w(px(bars_w + MARKS_W))
         .when_some(height, |el, h| el.h(px(h)))
         .when(height.is_none(), |el| el.h_full())
     }

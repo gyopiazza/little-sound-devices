@@ -455,8 +455,7 @@ impl Plugin for Sonomori {
             self.shared.meter.store(peak, Ordering::Relaxed);
             peak
         } else if held > 0.0 {
-            let decay = 0.25f32.powf(frames as f32 / (sample_rate * 0.15).max(1.0));
-            let decayed = held * decay;
+            let decayed = held * meter_fall(frames, sample_rate);
             let next = if decayed < 1.0e-7 { 0.0 } else { decayed };
             self.shared.meter.store(next, Ordering::Relaxed);
             next
@@ -586,6 +585,13 @@ impl Default for UiView {
     }
 }
 
+/// What is left of a level on the meter after `frames` of anything quieter. It falls by 35 dB per
+/// second, as in the mixer of the DAW: slowly enough that the editor, which reads it 60 times per
+/// second, is never more than 0.6 dB below a peak it did not see.
+fn meter_fall(frames: usize, sample_rate: f32) -> f32 {
+    10.0f32.powf(-35.0 / 20.0 * frames as f32 / sample_rate.max(1.0))
+}
+
 fn ui_wake(previous: UiView, next: UiView, was_hot: bool, hot: bool) -> bool {
     previous != next || was_hot != hot
 }
@@ -606,6 +612,17 @@ mod ui_wake_tests {
             bpm_tenth: 1200,
             pattern: 1,
             params: 42,
+        }
+    }
+
+    #[test]
+    fn the_meter_falls_as_fast_with_any_block_size() {
+        let after_a_second = |frames: usize| {
+            (0..48_000 / frames).fold(1.0, |level, _| level * meter_fall(frames, 48_000.0))
+        };
+        for frames in [32, 480, 4_800] {
+            let db = 20.0 * after_a_second(frames).log10();
+            assert!((db + 35.0).abs() < 0.05, "{frames}: {db}");
         }
     }
 

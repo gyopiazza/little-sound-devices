@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use daw_core::{DawHost, TrackId};
 use daw_engine::AudioEngine;
 use daw_host::{LiveOverlay, OverlayColors, OverlayRect};
+use daw_ui::PeakMeter;
 use gpui_kit::*;
 
 use super::{DawApp, TransportEditField};
@@ -139,6 +140,7 @@ impl<H: DawHost> DawApp<H> {
             meter_low: PALETTE.meter_green,
             meter_mid: PALETTE.meter_amber,
             meter_high: PALETTE.meter_red,
+            meter_peak_opacity: PeakMeter::PEAK_OPACITY,
         };
         if let Some(overlay) =
             LiveOverlay::attach(window, transport, meters, &colors, ticks, commits, Some(tx))

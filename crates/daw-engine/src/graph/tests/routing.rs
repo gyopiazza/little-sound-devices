@@ -433,7 +433,7 @@ fn audio_from_track_works_regardless_of_track_order_and_when_soloed() {
         .track_meters
         .iter()
         .find(|(id, _)| *id == TrackId(10))
-        .map(|(_, m)| m.left)
+        .map(|(_, m)| m.left.peak)
         .unwrap_or(0.0);
     assert!(dst_peak > 0.1, "expected Track 1 meter > 0.1, got {dst_peak}");
 
@@ -509,19 +509,22 @@ fn transitive_solo_pruning_keeps_upstream_chain_and_prunes_unrelated_pair() {
         out[0]
     );
 
-    // Unrelated T4 and T5 should have 0 meter after ramp finishes.
+    // The meters of T4 and T5, which are unrelated, fall to 0 after the ramp.
+    for _ in 0..5 * sr as usize / 256 {
+        graph.process_block(&mut out, 2);
+    }
     let meters = meter_rx.read();
     let t4_peak = meters
         .track_meters
         .iter()
         .find(|(id, _)| *id == TrackId(4))
-        .map(|(_, m)| m.left)
+        .map(|(_, m)| m.left.peak)
         .unwrap_or(-1.0);
     let t5_peak = meters
         .track_meters
         .iter()
         .find(|(id, _)| *id == TrackId(5))
-        .map(|(_, m)| m.left)
+        .map(|(_, m)| m.left.peak)
         .unwrap_or(-1.0);
     assert!(t4_peak < 1e-5, "expected unrelated T4 pruned, got {t4_peak}");
     assert!(t5_peak < 1e-5, "expected unrelated T5 pruned, got {t5_peak}");

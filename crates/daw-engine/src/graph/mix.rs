@@ -125,8 +125,6 @@ impl AudioGraph {
             );
         }
 
-        let mut peak_l = 0.0f32;
-        let mut peak_r = 0.0f32;
         let audible = !master.eff_muted();
         let target = if audible { 1.0f32 } else { 0.0f32 };
         let mut cur_mute = master.mute_gain;
@@ -138,17 +136,8 @@ impl AudioGraph {
                 let eff_gr = gain_r * cur_mute;
                 if (eff_gl - 1.0).abs() > f32::EPSILON || (eff_gr - 1.0).abs() > f32::EPSILON {
                     for i in 0..frames {
-                        let l = m_l[i] * eff_gl;
-                        let r = m_r[i] * eff_gr;
-                        m_l[i] = l;
-                        m_r[i] = r;
-                        peak_l = peak_l.max(l.abs());
-                        peak_r = peak_r.max(r.abs());
-                    }
-                } else {
-                    for i in 0..frames {
-                        peak_l = peak_l.max(m_l[i].abs());
-                        peak_r = peak_r.max(m_r[i].abs());
+                        m_l[i] *= eff_gl;
+                        m_r[i] *= eff_gr;
                     }
                 }
             } else {
@@ -156,26 +145,18 @@ impl AudioGraph {
                     cur_mute = step_ramp(cur_mute, target, block.ramp_step);
                     gain_l += step_l;
                     gain_r += step_r;
-                    let l = m_l[i] * gain_l * cur_mute;
-                    let r = m_r[i] * gain_r * cur_mute;
-                    m_l[i] = l;
-                    m_r[i] = r;
-                    peak_l = peak_l.max(l.abs());
-                    peak_r = peak_r.max(r.abs());
+                    m_l[i] = m_l[i] * gain_l * cur_mute;
+                    m_r[i] = m_r[i] * gain_r * cur_mute;
                 }
                 master.mute_gain = cur_mute;
             }
 
             let channel = master.state.routing.audio_out_channel;
             add_to_hw_out(out, channels, channel, m_l, m_r, frames);
-        }
-
-        master.output.meter = if audible || cur_mute > 0.0 {
-            master.update_meter(peak_l, peak_r, block.meter_decay)
+            master.meter.measure(m_l, m_r, &block.ballistics);
         } else {
-            master.reset_meter();
-            MeterLevel::default()
-        };
+            master.meter.fall(&block.ballistics);
+        }
     }
 
     /// The metronome and the sample preview go straight to the output, so the master fader,
@@ -216,15 +197,15 @@ impl AudioGraph {
         for &idx in &self.track_order[..self.track_order_len] {
             let track = &self.tracks[idx];
             if meters.track_meters.len() < meters.track_meters.capacity() {
-                meters.track_meters.push((track.state.id, track.output.meter));
+                meters.track_meters.push((track.state.id, track.meter.level()));
             }
         }
         for ret in self.returns.iter().take(MAX_RETURNS) {
             if meters.return_meters.len() < meters.return_meters.capacity() {
-                meters.return_meters.push((ret.state.id, ret.output.meter));
+                meters.return_meters.push((ret.state.id, ret.meter.level()));
             }
         }
-        meters.master_meter = self.master.output.meter;
+        meters.master_meter = self.master.meter.level();
         self.meter_tx.publish();
     }
 }
@@ -248,11 +229,7 @@ impl TrackNode {
             self.mute_gain =
                 advance_ramp(self.mute_gain, target_mute, block.ramp_step, block.frames);
             self.sync_gain_targets();
-            if audible || self.mute_gain > 0.0 {
-                self.output.meter = self.update_meter(0.0, 0.0, block.meter_decay);
-            } else {
-                self.reset_meter();
-            }
+            self.meter.fall(&block.ballistics);
             return;
         }
 
@@ -273,12 +250,10 @@ impl TrackNode {
 
         let mut cur_mute = self.mute_gain;
         if !audible && cur_mute <= 0.0 {
-            self.reset_meter();
+            self.meter.fall(&block.ballistics);
             return;
         }
 
-        let mut peak_l = 0.0f32;
-        let mut peak_r = 0.0f32;
         let (mut gain_l, mut gain_r, step_l, step_r) = self.gain_ramp(block.frames);
         let settled = step_l == 0.0 && step_r == 0.0 && cur_mute == target_mute;
         let samples = signal.left.iter_mut().zip(signal.right.iter_mut());
@@ -286,33 +261,21 @@ impl TrackNode {
             let eff_gl = gain_l * cur_mute;
             let eff_gr = gain_r * cur_mute;
             for (r_l, r_r) in samples {
-                let l = *r_l * eff_gl;
-                let r = *r_r * eff_gr;
-                *r_l = l;
-                *r_r = r;
-                peak_l = peak_l.max(l.abs());
-                peak_r = peak_r.max(r.abs());
+                *r_l *= eff_gl;
+                *r_r *= eff_gr;
             }
         } else {
             for (r_l, r_r) in samples {
                 cur_mute = step_ramp(cur_mute, target_mute, block.ramp_step);
                 gain_l += step_l;
                 gain_r += step_r;
-                let l = *r_l * gain_l * cur_mute;
-                let r = *r_r * gain_r * cur_mute;
-                *r_l = l;
-                *r_r = r;
-                peak_l = peak_l.max(l.abs());
-                peak_r = peak_r.max(r.abs());
+                *r_l = *r_l * gain_l * cur_mute;
+                *r_r = *r_r * gain_r * cur_mute;
             }
             self.mute_gain = cur_mute;
         }
         self.output.to_main = true;
-        if audible || cur_mute > 0.0 {
-            self.output.meter = self.update_meter(peak_l, peak_r, block.meter_decay);
-        } else {
-            self.reset_meter();
-        }
+        self.meter.measure(signal.left, signal.right, &block.ballistics);
     }
 }
 

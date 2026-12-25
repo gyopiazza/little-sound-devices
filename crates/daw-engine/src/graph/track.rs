@@ -82,9 +82,7 @@ pub(super) struct TrackNode {
     pub(super) gain_l: f32,
     pub(super) gain_r: f32,
     pub(super) gain_init: bool,
-    /// Smoothed meter levels (~180ms decay) maintained on the RT thread.
-    pub(super) meter_l: f32,
-    pub(super) meter_r: f32,
+    pub(super) meter: Meter,
 }
 
 impl TrackNode {
@@ -117,8 +115,7 @@ impl TrackNode {
             gain_l: 1.0,
             gain_r: 1.0,
             gain_init: false,
-            meter_l: 0.0,
-            meter_r: 0.0,
+            meter: Meter::default(),
         }
     }
 
@@ -248,27 +245,6 @@ impl TrackNode {
         self.gain_l = vol * pan_l;
         self.gain_r = vol * pan_r;
         self.gain_init = true;
-    }
-
-    #[inline]
-    pub(super) fn update_meter(&mut self, peak_l: f32, peak_r: f32, decay: f32) -> MeterLevel {
-        let mut l = peak_l.max(self.meter_l * decay);
-        let mut r = peak_r.max(self.meter_r * decay);
-        if l < 1e-4 {
-            l = 0.0;
-        }
-        if r < 1e-4 {
-            r = 0.0;
-        }
-        self.meter_l = l;
-        self.meter_r = r;
-        MeterLevel { left: l, right: r }
-    }
-
-    #[inline]
-    pub(super) fn reset_meter(&mut self) {
-        self.meter_l = 0.0;
-        self.meter_r = 0.0;
     }
 
     #[inline]

@@ -4,19 +4,13 @@ use std::sync::Arc;
 
 use crate::audio::{AudioBuffer, AudioProcessor, MidiEventKind};
 use crate::automation::AutomationLane;
+use crate::meter::MeterLevel;
 use crate::metronome::MetronomeConfig;
 use crate::model::{
     AudioChannel, AudioInputSource, AudioOutputDest, Clip, DeviceId, MidiChannelFilter,
     MidiInputSource, MidiOutputDest, MonitorMode, SendLevel, TrackId, TrackKind, TrackRouting,
     TrackTapPoint,
 };
-
-/// Stereo peak meter level (linear amplitude `0.0..=2.0+`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MeterLevel {
-    pub left: f32,
-    pub right: f32,
-}
 
 /// Real-time (`Copy`, zero-heap) mirror of [`AudioInputSource`].
 /// Device names are pre-resolved to `TrackRuntimeState::audio_in_slot` on the UI thread.
@@ -383,6 +377,7 @@ impl TransportSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meter::ChannelLevel;
 
     fn assert_copy<T: Copy>() {}
 
@@ -431,10 +426,14 @@ mod tests {
         let track_ptr = dst.track_meters.as_ptr();
         let ret_ptr = dst.return_meters.as_ptr();
 
+        let level = |peak| {
+            let channel = ChannelLevel { peak, ..Default::default() };
+            MeterLevel { left: channel, right: channel }
+        };
         let src = MeterSnapshot {
-            track_meters: vec![(TrackId(1), MeterLevel { left: 0.5, right: 0.25 })],
-            return_meters: vec![(TrackId(2), MeterLevel { left: 0.1, right: 0.2 })],
-            master_meter: MeterLevel { left: 0.8, right: 0.7 },
+            track_meters: vec![(TrackId(1), level(0.5))],
+            return_meters: vec![(TrackId(2), level(0.1))],
+            master_meter: level(0.8),
         };
         dst.clone_from(&src);
 
@@ -442,6 +441,6 @@ mod tests {
         assert_eq!(dst.return_meters.as_ptr(), ret_ptr);
         assert_eq!(dst.track_meters.len(), 1);
         assert_eq!(dst.return_meters.len(), 1);
-        assert!((dst.master_meter.left - 0.8).abs() < 1e-6);
+        assert_eq!(dst.master_meter, src.master_meter);
     }
 }

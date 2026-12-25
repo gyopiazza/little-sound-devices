@@ -146,7 +146,7 @@ fn metronome_clicks_on_beats_past_the_master_fader_and_meters() {
     assert_eq!(click_starts(&left), [0, 24_000, 48_000, 72_000, 96_000]);
     let peak = left.iter().fold(0.0f32, |a, s| a.max(s.abs()));
     assert!((0.4..=0.5).contains(&peak), "peak {peak}");
-    assert_eq!(meter_rx.read().master_meter.left, 0.0);
+    assert_eq!(meter_rx.read().master_meter.left.peak, 0.0);
 
     // The first beat of each 3-beat bar is higher: more zero crossings.
     let crossings = |start: usize| {

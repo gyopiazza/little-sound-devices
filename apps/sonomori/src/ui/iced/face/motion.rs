@@ -1,8 +1,8 @@
 //! Playhead and meter, plus the Sonomori [`OverlaySource`] adapter.
 //!
 //! `draw` reads the audio thread's atomics and records where those marks sit.
-//! Once the Core Animation overlay is up, it moves them at 8 Hz and this canvas
-//! does not ask for another present. Before that (or on non-macOS), a slow
+//! Once the Core Animation overlay is up, it moves the playheads at 8 Hz and the
+//! meter at 60 Hz, and this canvas does not ask for another present. Before that (or on non-macOS), a slow
 //! redraw keeps the marks visible.
 
 use std::cell::{Cell, RefCell};
@@ -28,6 +28,9 @@ const METER_TRACK: Color = Color::rgb(85, 137, 137);
 const METER_FILL: Color = Color::rgb(21, 43, 42);
 const METER_INK: Color = Color::rgb(223, 240, 243);
 
+/// The number on the meter changes at most this often, and shows the loudest level since.
+const LABEL_HOLD: Duration = Duration::from_millis(200);
+
 /// Sample position is below this when the lane is silent.
 const SILENT: f32 = 0.0;
 
@@ -51,8 +54,31 @@ static LANE_STEPS: [AtomicU16; LANES] = [const { AtomicU16::new(16) }; LANES];
 pub(super) struct SonomoriOverlay {
     shared: Shared,
     cursor_hit: [u32; LANES],
+    loudest: Loudest,
     cached_tenth: i16,
     cached_label: String,
+}
+
+/// Holds a level for [`LABEL_HOLD`] unless a higher one comes.
+#[derive(Default)]
+struct Loudest {
+    level: f32,
+    since: Option<Instant>,
+}
+
+impl Loudest {
+    fn of(&mut self, level: f32, now: Instant) -> f32 {
+        let held = self.since.is_some_and(|since| now.duration_since(since) < LABEL_HOLD);
+        if !held || level >= self.level {
+            self.level = level;
+            self.since = Some(now);
+        }
+        self.level
+    }
+}
+
+fn meter_db(level: f32) -> f32 {
+    if level > 1.0e-8 { 20.0 * level.log10() } else { -80.0 }
 }
 
 impl SonomoriOverlay {
@@ -60,6 +86,7 @@ impl SonomoriOverlay {
         Self {
             shared,
             cursor_hit: [0; LANES],
+            loudest: Loudest::default(),
             cached_tenth: i16::MAX,
             cached_label: String::with_capacity(16),
         }
@@ -151,13 +178,9 @@ impl SonomoriOverlay {
             ctx.hide(LAYER_METER_LABEL);
             return;
         };
-        let db = if meter > 1.0e-8 {
-            20.0 * meter.log10()
-        } else {
-            -80.0
-        };
-        let tenth = (db * 10.0).round() as i16;
-        let fraction = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let loudest = self.loudest.of(meter, Instant::now());
+        let tenth = (meter_db(loudest) * 10.0).round() as i16;
+        let fraction = ((meter_db(meter) + 60.0) / 60.0).clamp(0.0, 1.0);
         let bar_w = fraction * bounds.width;
         if bar_w < 0.5 {
             ctx.hide(LAYER_METER_BAR);
@@ -200,13 +223,17 @@ impl OverlaySource for SonomoriOverlay {
         let meter = self.shared.meter.load(Ordering::Relaxed);
         let hot = playing || meter >= METER_ACTIVE;
         ctx.set_active(hot);
+        ctx.set_live(hot);
         if !hot {
             self.cursor_hit = [0; LANES];
             return;
         }
         self.layout_waves(ctx, playing);
         self.layout_lanes(ctx, playing);
-        self.layout_meter(ctx, meter);
+    }
+
+    fn tick_live(&mut self, ctx: &mut OverlayTick<'_>) {
+        self.layout_meter(ctx, self.shared.meter.load(Ordering::Relaxed));
     }
 }
 
@@ -348,11 +375,7 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
         let playing = self.shared.playing.load(Ordering::Relaxed);
         let meter = self.shared.meter.load(Ordering::Relaxed);
         let hot = playing || meter >= METER_ACTIVE;
-        let db = if meter > 1.0e-8 {
-            20.0 * meter.log10()
-        } else {
-            -80.0
-        };
+        let db = meter_db(meter);
         let tenth = (db * 10.0).round() as i16;
         if state.tenth.get() != tenth {
             state.tenth.set(tenth);
@@ -394,5 +417,22 @@ impl canvas::Program<Message, Theme, Renderer> for Meter {
             &state.label.borrow(),
         );
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_number_shows_a_peak_that_came_between_two_changes() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut loudest = Loudest::default();
+        assert_eq!(loudest.of(0.2, at(0)), 0.2);
+        assert_eq!(loudest.of(0.9, at(50)), 0.9);
+        assert_eq!(loudest.of(0.5, at(66)), 0.9);
+        assert_eq!(loudest.of(0.3, at(249)), 0.9);
+        assert_eq!(loudest.of(0.2, at(250)), 0.2);
     }
 }

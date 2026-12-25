@@ -9,7 +9,7 @@ Designed to hold a **~2% CPU playing / ~0% CPU idle** budget on release standalo
 - **`ui::core`** — Always-reused performance runtime:
   - `shell`: `wgpu`-only `nice-plug-iced` editor bootstrap (`always_redraw = false`, `1/64` s poll, `Repaint`).
   - `scene`: Single instanced quad batch (`SceneRoot`) + hash-cached static text, live text, and vector icon layers.
-  - `overlay`: Generic macOS Core Animation overlay host (`OverlaySource` + `OverlayTick` with `glide_line`, `glide_line_from`, `step_cell`, `bar`, `label`, `hide`) and automatic non-macOS fallback.
+  - `overlay`: Generic macOS Core Animation overlay host (`OverlaySource` with an 8 Hz `tick` for playheads and a 60 Hz `tick_live` for meters + `OverlayTick` with `glide_line`, `glide_line_from`, `step_cell`, `bar`, `label`, `hide`) and automatic non-macOS fallback.
   - `drop`: macOS Finder + DAW clip (`NSFilePromiseReceiver`) drag-and-drop.
   - `keys`: Opt-in macOS standalone Spacebar monitor (silences `NSBeep()`).
   - `icon`: Zero-rasterizer `OnceLock`-cached SVG `<path d="...">` parser (`SvgAsset`, `SvgIcon`).

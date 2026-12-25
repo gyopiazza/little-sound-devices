@@ -2,11 +2,21 @@
 
 use super::*;
 
+/// What a track keeps when the app sends its state anew.
+pub(super) struct SavedTrack {
+    id: TrackId,
+    devices: DeviceChain,
+    active_notes: [u64; 2],
+    mute_gain: f32,
+    route_gain: f32,
+    meter: Meter,
+}
+
 impl AudioGraph {
     pub(super) fn sync_track_list(
         dest: &mut Vec<TrackNode>,
         incoming: &mut Vec<TrackRuntimeState>,
-        saved: &mut Vec<(TrackId, DeviceChain, [u64; 2], f32, f32)>,
+        saved: &mut Vec<SavedTrack>,
         drop_tx: &mut RetireQueue,
     ) {
         saved.clear();
@@ -15,13 +25,14 @@ impl AudioGraph {
         for node in dest.iter_mut() {
             let devices = std::mem::replace(&mut node.devices, DeviceChain::new());
             if saved.len() < saved.capacity() {
-                saved.push((
-                    node.state.id,
+                saved.push(SavedTrack {
+                    id: node.state.id,
                     devices,
-                    node.active_notes,
-                    node.mute_gain,
-                    node.route_gain,
-                ));
+                    active_notes: node.active_notes,
+                    mute_gain: node.mute_gain,
+                    route_gain: node.route_gain,
+                    meter: node.meter,
+                });
             } else {
                 let mut devs = devices;
                 devs.retire_all(drop_tx);
@@ -38,7 +49,6 @@ impl AudioGraph {
             dest[i].routed_midi_len = 0;
             dest[i].last_midi_len = 0;
             dest[i].resolved = ResolvedRouting::default();
-            dest[i].reset_meter();
         }
         if incoming.len() > common {
             for state in incoming.drain(common..) {
@@ -63,13 +73,15 @@ impl AudioGraph {
         // 3. Re-attach preserved device chains and smooth gain/note state by TrackId.
         for node in dest.iter_mut() {
             let default_gain = if node.state.muted { 0.0 } else { 1.0 };
-            if let Some(pos) = saved.iter().position(|(id, _, _, _, _)| *id == node.state.id) {
-                let (_, devs, notes, mg, rg) = saved.swap_remove(pos);
-                node.devices = devs;
-                node.active_notes = notes;
-                node.mute_gain = mg;
-                node.route_gain = rg;
+            if let Some(pos) = saved.iter().position(|old| old.id == node.state.id) {
+                let old = saved.swap_remove(pos);
+                node.devices = old.devices;
+                node.active_notes = old.active_notes;
+                node.mute_gain = old.mute_gain;
+                node.route_gain = old.route_gain;
+                node.meter = old.meter;
             } else {
+                node.meter = Meter::default();
                 node.active_notes = [0, 0];
                 node.mute_gain = default_gain;
                 node.route_gain = default_gain;
@@ -77,8 +89,8 @@ impl AudioGraph {
         }
 
         // 4. Retire any processors that belonged to removed tracks.
-        while let Some((_, mut devs, _, _, _)) = saved.pop() {
-            devs.retire_all(drop_tx);
+        while let Some(mut old) = saved.pop() {
+            old.devices.retire_all(drop_tx);
         }
     }
 
@@ -347,13 +359,13 @@ impl AudioGraph {
                     Self::sync_track_list(
                         &mut self.tracks,
                         &mut payload.tracks,
-                        &mut self.saved_devices,
+                        &mut self.saved_tracks,
                         &mut self.drop_tx,
                     );
                     Self::sync_track_list(
                         &mut self.returns,
                         &mut payload.returns,
-                        &mut self.saved_devices,
+                        &mut self.saved_tracks,
                         &mut self.drop_tx,
                     );
                     self.drop_tx.retire(RetiredResource::SyncPayload(payload));

@@ -72,7 +72,9 @@ impl Fingerprint {
 
     fn meter(&mut self, id: TrackId, level: MeterLevel) {
         self.add(id.0);
-        self.samples(&[level.left, level.right]);
+        for channel in [level.left, level.right] {
+            self.samples(&[channel.peak, channel.held, channel.rms]);
+        }
     }
 }
 

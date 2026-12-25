@@ -103,7 +103,12 @@ A **Track**'s stereo balance from left to right.
 _Avoid_: Panning
 
 **Peak Meter**:
-A **Track**'s stereo output level readout with smoothed decay.
+A **Track**'s stereo output level after **Volume**, **Pan** and **Mute**, in dB. A bright bar shows the average power (RMS), close to how loud it sounds; the dimmed bar above it shows the peak, which rises at once and falls steadily. Red means clipping: 0 dB or more.
+_Avoid_: VU Meter, Level Meter
+
+**Held Peak**:
+The line in a **Peak Meter** at the highest peak of the last moments.
+_Avoid_: Peak Line, Peak Hold
 
 ---
 

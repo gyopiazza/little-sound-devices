@@ -7,13 +7,18 @@
 //! linear `CABasicAnimation` actions so the compositor glides smoothly between
 //! updates.
 //!
+//! Where a playhead goes is known in advance; how loud the sound will be is not.
+//! What shows the sound as it is now, such as a meter, is drawn in
+//! [`OverlaySource::tick_live`] at 60 Hz instead. Nearly all of that costs the same
+//! however much is drawn, so everything live shares that one clock.
+//!
 //! Performance invariants preserved here:
 //! - Sibling `CALayer` on the editor `NSView` at `zPosition = 8.0` (never a child window).
 //! - `geometryFlipped = !parent.isGeometryFlipped()` (never derived from `view.isFlipped()`).
 //! - Host `NSWindow` cached at attach (calling `view.window()` on ticks triggers KVO).
-//! - `TICK = 1.0 / 8.0` (8 Hz `NSTimer` on `NSRunLoopCommonModes`).
+//! - `TICK = 1.0 / 8.0` (8 Hz `NSTimer` on `NSRunLoopCommonModes`); `LIVE_TICK` only while a source asks for it.
 //! - Lazy `CATransaction` opened only on the first real property change in a tick.
-//! - Preinstalled linear `CABasicAnimation` on `position` (lines) and `position`+`bounds` (bars).
+//! - Preinstalled linear `CABasicAnimation` on `position` (lines). Bars step.
 //! - Frames compared against stored `Option<CGRect>` slots (never `layer.frame()`).
 //! - Frames snapped in points (`rect(scale, ...)`); never multiplied by backing scale.
 //! - Text readouts rendered into cached `CGImage` bitmaps refreshed at most every 200 ms
@@ -31,7 +36,7 @@ pub struct OverlayLineStyle {
     pub color: Color,
 }
 
-/// Style descriptor for a gliding meter bar.
+/// Style descriptor for a meter bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverlayBarStyle {
     pub color: Color,
@@ -58,6 +63,14 @@ pub struct OverlayReadoutStyle {
 /// per-tick heap allocations.
 pub trait OverlaySource: Send + 'static {
     fn tick(&mut self, ctx: &mut OverlayTick<'_>);
+
+    /// Draw what shows the sound as it is now, such as a meter. Runs at 60 Hz while
+    /// [`Self::tick`] asks for it with [`OverlayTick::set_live`], and after each `tick`.
+    /// What it reads has to include anything that happened since the last time, such as
+    /// a peak that falls slowly enough.
+    fn tick_live(&mut self, ctx: &mut OverlayTick<'_>) {
+        let _ = ctx;
+    }
 }
 
 /// Zero-allocation command context passed to [`OverlaySource::tick`].
@@ -67,11 +80,23 @@ pub struct OverlayTick<'a> {
     #[cfg(not(target_os = "macos"))]
     _marker: std::marker::PhantomData<&'a mut ()>,
     explicit_active: Option<bool>,
+    live: bool,
     any_drawn: bool,
     repaint_requested: bool,
 }
 
-impl OverlayTick<'_> {
+impl<'a> OverlayTick<'a> {
+    #[cfg(target_os = "macos")]
+    fn new(inner: &'a mut mac::EngineState) -> Self {
+        Self {
+            inner,
+            explicit_active: None,
+            live: false,
+            any_drawn: false,
+            repaint_requested: false,
+        }
+    }
+
     /// Look up the most recently recorded layout bounds for `slot_id`.
     #[inline]
     pub fn bounds(&self, slot_id: u32) -> Option<Rectangle> {
@@ -92,6 +117,13 @@ impl OverlayTick<'_> {
     #[inline]
     pub fn set_active(&mut self, active: bool) {
         self.explicit_active = Some(active);
+    }
+
+    /// Run [`OverlaySource::tick_live`] until the next tick, as long as the overlay is
+    /// active. Off unless each tick turns it on.
+    #[inline]
+    pub fn set_live(&mut self, live: bool) {
+        self.live = live;
     }
 
     /// Ask iced for a repaint after this tick finishes.
@@ -132,8 +164,7 @@ impl OverlayTick<'_> {
         let _ = (id, rect, radius, color);
     }
 
-    /// Place or glide a bar whose `position` and `bounds` animate together so
-    /// the left edge stays pinned while the width changes.
+    /// Place a bar at once. For a level, call this from [`OverlaySource::tick_live`].
     #[inline]
     pub fn bar(&mut self, id: u32, rect: Rectangle, radius: f32, color: Color) {
         self.any_drawn = true;
@@ -263,6 +294,8 @@ mod mac {
     /// Playhead commits per second. Eight is enough to follow a step and stays
     /// within the playback CPU budget.
     const TICK: f64 = 1.0 / 8.0;
+    /// For what shows the sound as it is now. It is as late as this is long.
+    const LIVE_TICK: f64 = 1.0 / 60.0;
     /// The text bitmap is typeset from scratch. Cap it so a noisy readout
     /// cannot re-typeset on every tick.
     const LABEL_INTERVAL: Duration = Duration::from_millis(200);
@@ -318,6 +351,7 @@ mod mac {
         root: Retained<CALayer>,
         layers: HashMap<u32, SlotLayer>,
         timer: Option<Retained<NSTimer>>,
+        live_timer: Option<Retained<NSTimer>>,
         active: bool,
         bounds: Vec<(u32, Rectangle)>,
         /// Points per physical pixel. Frames are snapped to this grid so a
@@ -338,7 +372,7 @@ mod mac {
 
     impl Drop for EngineState {
         fn drop(&mut self) {
-            self.stop_timer();
+            self.stop_timers();
             self.root.removeFromSuperlayer();
         }
     }
@@ -488,34 +522,50 @@ mod mac {
         }
     }
 
+    fn on_live_tick() {
+        let wake_needed = ENGINE.with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                return false;
+            };
+            slot.as_mut().is_some_and(Engine::tick_live)
+        });
+        if wake_needed {
+            wake();
+        }
+    }
+
     impl Engine {
+        fn tick_live(&mut self) -> bool {
+            let mut ctx = OverlayTick::new(&mut self.state);
+            self.source.tick_live(&mut ctx);
+            let repaint_requested = ctx.repaint_requested;
+            self.state.commit();
+            repaint_requested
+        }
+
         fn reconcile(&mut self) -> bool {
             self.state.fit_root();
-            let (active, repaint_requested) = {
-                let mut ctx = OverlayTick {
-                    inner: &mut self.state,
-                    explicit_active: None,
-                    any_drawn: false,
-                    repaint_requested: false,
-                };
+            let (active, live, repaint_requested) = {
+                let mut ctx = OverlayTick::new(&mut self.state);
                 self.source.tick(&mut ctx);
+                if ctx.live {
+                    self.source.tick_live(&mut ctx);
+                }
                 (
                     ctx.explicit_active.unwrap_or(ctx.any_drawn),
+                    ctx.live,
                     ctx.repaint_requested,
                 )
             };
             let crossed = active != self.state.active;
             self.state.active = active;
             if active {
-                self.state.ensure_timer();
+                self.state.ensure_timers(live);
             } else {
                 self.state.hide_all();
-                self.state.stop_timer();
+                self.state.stop_timers();
             }
-            if self.state.batch {
-                CATransaction::commit();
-                self.state.batch = false;
-            }
+            self.state.commit();
             crossed || repaint_requested
         }
     }
@@ -548,6 +598,7 @@ mod mac {
                 root,
                 layers: HashMap::new(),
                 timer: None,
+                live_timer: None,
                 active: false,
                 bounds: Vec::new(),
                 scale,
@@ -564,22 +615,25 @@ mod mac {
                 .map(|(_, rect)| *rect)
         }
 
-        fn ensure_timer(&mut self) {
-            if self.timer.is_some() {
-                return;
+        fn ensure_timers(&mut self, live: bool) {
+            self.timer.get_or_insert_with(|| start_timer(TICK, on_tick));
+            if live {
+                self.live_timer.get_or_insert_with(|| start_timer(LIVE_TICK, on_live_tick));
+            } else {
+                stop_timer(&mut self.live_timer);
             }
-            // The block is 'static and Send. It only touches main-thread state,
-            // and the timer is scheduled on this thread's run loop.
-            let block = RcBlock::new(|_timer: NonNull<NSTimer>| on_tick());
-            let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(TICK, true, &block) };
-            let mode = unsafe { NSRunLoopCommonModes };
-            unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, mode) };
-            self.timer = Some(timer);
         }
 
-        fn stop_timer(&mut self) {
-            if let Some(timer) = self.timer.take() {
-                timer.invalidate();
+        fn stop_timers(&mut self) {
+            stop_timer(&mut self.timer);
+            stop_timer(&mut self.live_timer);
+        }
+
+        /// End the transaction of a tick, if anything changed in it.
+        fn commit(&mut self) {
+            if self.batch {
+                CATransaction::commit();
+                self.batch = false;
             }
         }
 
@@ -648,7 +702,6 @@ mod mac {
                         paint(&layer, color);
                         layer.setCornerRadius(radius as f64);
                         layer.setMasksToBounds(true);
-                        install_meter_glide(&layer);
                         layer.setZPosition(1.0);
                     }
                     LayerKind::GlideLine => {
@@ -761,7 +814,7 @@ mod mac {
             let Some(entry) = self.layers.get_mut(&id) else {
                 return;
             };
-            place_meter(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot, frame);
+            place(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot, frame);
         }
 
         pub(super) fn label(
@@ -812,6 +865,22 @@ mod mac {
                 }
             }
             place(&mut self.batch, &self.linear, &entry.layer, &mut entry.slot, frame);
+        }
+    }
+
+    fn start_timer(secs: f64, tick: fn()) -> Retained<NSTimer> {
+        // The block is 'static and Send. It only touches main-thread state,
+        // and the timer is scheduled on this thread's run loop.
+        let block = RcBlock::new(move |_timer: NonNull<NSTimer>| tick());
+        let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(secs, true, &block) };
+        let mode = unsafe { NSRunLoopCommonModes };
+        unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, mode) };
+        timer
+    }
+
+    fn stop_timer(timer: &mut Option<Retained<NSTimer>>) {
+        if let Some(timer) = timer.take() {
+            timer.invalidate();
         }
     }
 
@@ -940,28 +1009,6 @@ mod mac {
         *slot = Some(frame);
     }
 
-    /// Ease a meter bar across the tick. The first frame snaps so the bar does
-    /// not travel in from the origin when playback starts.
-    fn place_meter(
-        batch: &mut bool,
-        linear: &CAMediaTimingFunction,
-        layer: &CALayer,
-        slot: &mut Option<CGRect>,
-        frame: CGRect,
-    ) {
-        if slot.is_none() {
-            place(batch, linear, layer, slot, frame);
-            return;
-        }
-        if *slot == Some(frame) {
-            return;
-        }
-        begin_batch(batch, linear);
-        CATransaction::setDisableActions(false);
-        layer.setFrame(frame);
-        *slot = Some(frame);
-    }
-
     fn conceal(
         batch: &mut bool,
         linear: &CAMediaTimingFunction,
@@ -1075,10 +1122,6 @@ mod mac {
 
     /// A bar grows from the left, so a width change also moves its center.
     /// Both properties glide together, or the left edge would step.
-    fn install_meter_glide(layer: &CALayer) {
-        install_glides(layer, &["position", "bounds"]);
-    }
-
     fn install_glides(layer: &CALayer, paths: &[&str]) {
         let linear =
             CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionLinear });

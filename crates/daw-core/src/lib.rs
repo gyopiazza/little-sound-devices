@@ -12,6 +12,7 @@ pub mod device_history;
 pub mod engine;
 pub mod history;
 pub mod identity;
+pub mod meter;
 pub mod metronome;
 pub mod model;
 pub mod plugin;
@@ -34,7 +35,7 @@ pub use automation::{
 pub use clip_time::ClipTimeline;
 pub use device_history::{DeviceHistory, DeviceRestore, DeviceSnapshot, PARAM_EPSILON, ParamChange};
 pub use engine::{
-    EngineCommand, MeterLevel, MeterSnapshot, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
+    EngineCommand, MeterSnapshot, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
     SetTrackRoutingPayload, SyncTracksPayload, TrackRuntimeState, TransportSnapshot,
 };
@@ -42,6 +43,7 @@ pub use history::{
     DeviceParamChange, DeviceStates, Edit, FocusTarget, HistoryEntry, HistoryRestore, UndoHistory,
 };
 pub use identity::{APP_ID, APP_NAME, APP_VENDOR, APP_VERSION, app_config_dir};
+pub use meter::{ChannelLevel, MeterLevel, MeterZone, meter_position, meter_position_db};
 pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,

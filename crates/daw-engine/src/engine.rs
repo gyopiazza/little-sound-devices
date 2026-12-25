@@ -1038,7 +1038,7 @@ mod tests {
         assert_eq!(t.sample_position, 256);
         assert_eq!(t.bpm, 120.0);
 
-        let peak = engine.meters().master_meter.left;
+        let peak = engine.meters().master_meter.left.peak;
         assert!(peak > 0.1, "expected audible synth output, got {peak}");
 
         // Re-syncing retires previous TrackRuntimeStates and drain_retired cleans them up.

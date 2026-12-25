@@ -16,27 +16,13 @@ impl<'a> Commit<'a> {
         Self { linear, scale, open: false }
     }
 
-    fn begin(&mut self) {
+    /// Change layers, without the animations Core Animation would add.
+    pub(super) fn at_once(&mut self, change: impl FnOnce()) {
         if !self.open {
             CATransaction::begin();
-            CATransaction::setDisableActions(false);
-            CATransaction::setAnimationDuration(OVERLAY_TICK_SECS);
-            CATransaction::setAnimationTimingFunction(Some(self.linear));
+            CATransaction::setDisableActions(true);
             self.open = true;
         }
-    }
-
-    /// Change layers at once, without the animation Core Animation would add.
-    pub(super) fn at_once(&mut self, change: impl FnOnce()) {
-        self.begin();
-        CATransaction::setDisableActions(true);
-        change();
-        CATransaction::setDisableActions(false);
-    }
-
-    /// Change layers over one tick.
-    fn over_a_tick(&mut self, change: impl FnOnce()) {
-        self.begin();
         change();
     }
 
@@ -82,10 +68,6 @@ impl Layer {
         let layer = CALayer::new();
         layer.setBackgroundColor(Some(color));
         Self::add_to(parent, layer)
-    }
-
-    pub(super) fn frame(&self) -> Option<CGRect> {
-        self.frame
     }
 
     pub(super) fn is_hidden(&self) -> bool {
@@ -139,14 +121,6 @@ impl Layer {
         self.frame = Some(frame);
     }
 
-    /// Move the layer to `frame` over one tick. Needs [`install_glides`].
-    pub(super) fn glide_to(&mut self, frame: CGRect, commit: &mut Commit) {
-        if self.frame != Some(frame) {
-            commit.over_a_tick(|| self.layer.setFrame(frame));
-            self.frame = Some(frame);
-        }
-    }
-
     /// Run an animation of the layer that ends in `frame`.
     pub(super) fn animate_to(
         &mut self,
@@ -157,26 +131,6 @@ impl Layer {
         commit.at_once(|| animate(&self.layer));
         self.frame = Some(frame);
     }
-}
-
-pub(super) fn install_glides(layer: &CALayer, paths: &[&str], linear: &CAMediaTimingFunction) {
-    let animations: Vec<Retained<CABasicAnimation>> = paths
-        .iter()
-        .map(|path| {
-            let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(path)));
-            anim.setDuration(OVERLAY_TICK_SECS);
-            anim.setTimingFunction(Some(linear));
-            anim
-        })
-        .collect();
-    let keys: Vec<Retained<NSString>> = paths.iter().map(|p| NSString::from_str(p)).collect();
-    let key_refs: Vec<&NSString> = keys.iter().map(|k| k.as_ref()).collect();
-    let action_refs: Vec<&ProtocolObject<dyn CAAction>> = animations
-        .iter()
-        .map(|a| ProtocolObject::from_ref(&**a))
-        .collect();
-    let actions = NSDictionary::from_slices::<NSString>(&key_refs, &action_refs);
-    layer.setActions(Some(&actions));
 }
 
 #[inline]
