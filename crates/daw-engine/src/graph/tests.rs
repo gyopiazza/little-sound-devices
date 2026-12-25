@@ -2,6 +2,7 @@ mod automation;
 mod clips;
 mod devices;
 mod mix;
+mod random_projects;
 mod routing;
 mod transport;
 
