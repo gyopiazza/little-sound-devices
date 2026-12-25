@@ -9,8 +9,10 @@ pub mod loader;
 mod metronome;
 pub mod midi;
 mod preview;
+mod realtime;
 mod retired;
 pub mod render;
+mod workers;
 
 pub use analysis::{AudioAnalysis, BANDS, analyze};
 pub use backend::{CpalBackend, DEFAULT_MAX_BLOCK_SIZE};

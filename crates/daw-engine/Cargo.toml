@@ -24,5 +24,10 @@ signalsmith-stretch.workspace = true
 symphonia.workspace = true
 triple_buffer.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+objc2-core-audio.workspace = true
+objc2-core-foundation.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 cpal = { workspace = true, features = ["asio"] }
