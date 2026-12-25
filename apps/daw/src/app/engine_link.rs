@@ -8,12 +8,11 @@ use std::time::{Duration, Instant};
 
 use daw_core::{DawHost, TrackId};
 use daw_engine::AudioEngine;
-use daw_host::{LiveOverlay, OverlayColors, OverlayRect};
-use daw_ui::PeakMeter;
+use daw_host::{DigitStyle, LiveOverlay, OverlayRect, OverlayStyle};
+use daw_ui::theme;
 use gpui_kit::*;
 
 use super::{DawApp, TransportEditField};
-use crate::ui::widgets::PALETTE;
 
 impl<H: DawHost> DawApp<H> {
     /// Free what the audio thread replaces shortly after each engine command, for as long as
@@ -117,6 +116,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn attach_overlay_if_needed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let t = theme();
         if self.overlay_attach_attempted {
             return;
         }
@@ -131,19 +131,31 @@ impl<H: DawHost> DawApp<H> {
         let (tx, rx) = async_channel::bounded::<()>(2);
         let transport = eng.shared_transport();
         let meters = eng.shared_meters();
-        let colors = OverlayColors {
-            playhead: PALETTE.accent,
+        let style = OverlayStyle {
+            playhead: t.colors.accent,
             // The waveform under it already has the accent colour.
-            preview_playhead: PALETTE.text_primary,
-            time: PALETTE.text_primary,
-            bars: PALETTE.accent,
-            meter_low: PALETTE.meter_green,
-            meter_mid: PALETTE.meter_amber,
-            meter_high: PALETTE.meter_red,
-            meter_peak_opacity: PeakMeter::PEAK_OPACITY,
+            preview_playhead: t.colors.text_primary,
+            playhead_w: t.stroke.thick,
+            playhead_cap: t.timeline.marker,
+            time: DigitStyle {
+                color: t.colors.text_primary,
+                size: t.text.title,
+                weight: t.weight.strong.0,
+            },
+            bars: DigitStyle {
+                color: t.colors.accent,
+                size: t.text.title,
+                weight: t.weight.medium.0,
+            },
+            meter_low: t.colors.meter_green,
+            meter_mid: t.colors.meter_amber,
+            meter_high: t.colors.meter_red,
+            meter_peak_opacity: t.opacity.meter_peak,
+            meter_gap: t.meter.channel_gap,
+            meter_held_h: t.stroke.thin,
         };
         if let Some(overlay) =
-            LiveOverlay::attach(window, transport, meters, &colors, ticks, commits, Some(tx))
+            LiveOverlay::attach(window, transport, meters, &style, ticks, commits, Some(tx))
         {
             overlay.set_monitoring_active(self.has_any_monitoring_track());
             *self.overlay.borrow_mut() = Some(overlay);

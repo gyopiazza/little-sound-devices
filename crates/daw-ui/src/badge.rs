@@ -3,7 +3,7 @@
 use daw_core::PluginFormat;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use crate::theme::StudioPalette;
+use crate::theme::theme;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -11,26 +11,20 @@ type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 #[derive(IntoElement)]
 pub struct FormatBadge {
     format: PluginFormat,
-    palette: StudioPalette,
 }
 
 impl FormatBadge {
     pub fn new(format: PluginFormat) -> Self {
         Self {
             format,
-            palette: StudioPalette::DARK,
         }
-    }
-
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
-        self
     }
 }
 
 impl RenderOnce for FormatBadge {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
+        let t = theme();
+        let p = &t.colors;
         let color = match self.format {
             PluginFormat::Vst3 => p.format_vst3,
             PluginFormat::Clap => p.format_clap,
@@ -38,13 +32,15 @@ impl RenderOnce for FormatBadge {
             PluginFormat::Native => p.format_native,
         };
         div()
-            .px(px(4.0))
-            .py(px(1.0))
-            .rounded(px(2.0))
+            .h(px(t.control.small))
+            .px(px(t.space.s4))
+            .flex()
+            .items_center()
+            .rounded(px(t.radius.small))
             .bg(rgb(p.bg_dark))
-            .border_1()
+            .border(px(t.stroke.thin))
             .border_color(rgb(color))
-            .text_size(px(9.0))
+            .text_size(px(t.text.caption))
             .text_color(rgb(color))
             .child(self.format.badge())
     }
@@ -62,13 +58,14 @@ impl KindLabel {
 
 impl RenderOnce for KindLabel {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = StudioPalette::DARK;
+        let t = theme();
+        let p = &t.colors;
         div()
             .flex_none()
-            .px(px(4.0))
-            .rounded(px(2.0))
+            .px(px(t.space.s4))
+            .rounded(px(t.radius.small))
             .bg(rgb(p.bg_dark))
-            .text_size(px(9.0))
+            .text_size(px(t.text.caption))
             .text_color(rgb(p.text_muted))
             .child(self.0)
     }
@@ -92,7 +89,8 @@ pub struct TogglePill {
 
 impl TogglePill {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Self {
-        let p = StudioPalette::DARK;
+        let t = theme();
+        let p = &t.colors;
         Self {
             id: id.into(),
             label: label.into(),
@@ -102,10 +100,15 @@ impl TogglePill {
             active_fg: p.bg_dark,
             inactive_fg: p.text_primary,
             width: None,
-            height: 18.0,
+            height: t.control.small,
             join_right: false,
             on_click: None,
         }
+    }
+
+    /// Blend in with a panel while off.
+    pub fn quiet(self) -> Self {
+        self.inactive_bg(theme().colors.bg_surface)
     }
 
     pub fn active_bg(mut self, hex: u32) -> Self {
@@ -150,6 +153,7 @@ impl TogglePill {
 
 impl RenderOnce for TogglePill {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = theme();
         let bg = if self.active {
             self.active_bg
         } else {
@@ -166,11 +170,11 @@ impl RenderOnce for TogglePill {
             .flex_none()
             .h(px(self.height))
             .when_some(self.width, |el, w| el.w(px(w)))
-            .when(self.width.is_none(), |el| el.px(px(6.0)))
-            .rounded(px(2.0))
+            .when(self.width.is_none(), |el| el.px(px(t.space.s6)))
+            .rounded(px(t.radius.medium))
             .when(self.join_right, |el| el.rounded_r(px(0.0)))
             .bg(rgb(bg))
-            .text_size(px(10.0))
+            .text_size(px(t.text.label))
             .text_color(rgb(fg))
             .flex()
             .items_center()

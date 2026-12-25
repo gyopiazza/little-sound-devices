@@ -5,7 +5,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use daw_core::{DawHost, PluginKind};
-use daw_ui::{HorizontalSlider, KindLabel, TogglePill, format_db, paint_waveform_segment};
+use daw_ui::{
+    HorizontalSlider, KindLabel, TogglePill, drag_preview, format_db, paint_waveform_segment, theme,
+    tint,
+};
 use daw_host::OverlayRect;
 use gpui_kit::{
     component::{
@@ -20,12 +23,7 @@ use gpui_kit::{
 
 use crate::actions::DeleteSelection;
 use crate::app::{BrowserRow, BrowserView, DawApp, DragState, EntryKind};
-use crate::ui::widgets::PALETTE;
 
-const SIDEBAR_W: f32 = 92.0;
-const ROW_H: f32 = 22.0;
-const INDENT: f32 = 12.0;
-const WAVEFORM_H: f32 = 30.0;
 
 /// Name of a library view, also used as the title of its results.
 const fn library_view_name(view: BrowserView) -> &'static str {
@@ -42,7 +40,8 @@ pub fn render_browser_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let browser = &app.browser;
 
     div()
@@ -91,7 +90,7 @@ pub fn render_browser_panel<H: DawHost>(
         }))
         // Folders dropped from the OS become places.
         .drag_over::<ExternalPaths>(move |style, _, _, _| {
-            style.border_2().border_color(rgb(p.accent))
+            style.border(px(t.stroke.thick)).border_color(rgb(p.accent))
         })
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
             this.add_browser_folders(paths.paths().to_vec(), cx);
@@ -99,8 +98,8 @@ pub fn render_browser_panel<H: DawHost>(
         .child(
             div()
                 .flex_none()
-                .p(px(6.0))
-                .border_b_1()
+                .p(px(t.space.s6))
+                .border_b(px(t.stroke.thin))
                 .border_color(rgb(p.border))
                 .child(
                     Input::new(&browser.search)
@@ -158,7 +157,8 @@ fn render_sidebar<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let view = app.browser.view;
     let library = [
         BrowserView::All,
@@ -196,7 +196,7 @@ fn render_sidebar<H: DawHost>(
             let app = cx.entity().downgrade();
             let target = BrowserView::Place(ix);
             sidebar_label(("place", ix), place.name.clone(), target, view, cx)
-                .when(place.missing, |el| el.opacity(0.5))
+                .when(place.missing, |el| el.opacity(t.opacity.missing))
                 .context_menu(move |menu, _w, _cx| {
                     let (rescan, remove) = (app.clone(), app.clone());
                     menu.item(
@@ -217,11 +217,11 @@ fn render_sidebar<H: DawHost>(
     div()
         .id("browser-sidebar")
         .flex_none()
-        .w(px(SIDEBAR_W))
+        .w(px(t.browser.sidebar_w))
         .h_full()
-        .py(px(4.0))
+        .py(px(t.space.s4))
         .bg(rgb(p.bg_dark))
-        .border_r_1()
+        .border_r(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .overflow_y_scroll()
         .child(sidebar_heading("Library"))
@@ -237,27 +237,29 @@ fn render_sidebar<H: DawHost>(
 }
 
 fn sidebar_heading(title: &'static str) -> impl IntoElement {
+    let t = theme();
     div()
-        .px(px(8.0))
-        .pt(px(6.0))
-        .pb(px(2.0))
-        .text_size(px(9.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(PALETTE.text_muted))
+        .px(px(t.space.s8))
+        .pt(px(t.space.s6))
+        .pb(px(t.space.s2))
+        .text_size(px(t.text.label))
+        .font_weight(t.weight.strong)
+        .text_color(rgb(t.colors.text_muted))
         .child(title)
 }
 
 fn sidebar_row(id: impl Into<ElementId>) -> Stateful<Div> {
+    let t = theme();
     div()
         .id(id)
         .w_full()
-        .h(px(ROW_H - 2.0))
-        .px(px(8.0))
+        .h(px(t.control.medium))
+        .px(px(t.space.s8))
         .flex()
         .items_center()
         .cursor_pointer()
-        .text_size(px(11.0))
-        .hover(|s| s.bg(rgb(PALETTE.bg_surface)))
+        .text_size(px(t.text.body))
+        .hover(|s| s.bg(rgb(t.colors.bg_surface)))
 }
 
 fn sidebar_label<H: DawHost>(
@@ -267,7 +269,8 @@ fn sidebar_label<H: DawHost>(
     current: BrowserView,
     cx: &mut Context<DawApp<H>>,
 ) -> Stateful<Div> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     sidebar_row(id)
         .text_color(rgb(p.text_primary))
         .when(target == current, |el| el.bg(rgb(p.bg_selected)))
@@ -279,6 +282,7 @@ fn render_plugin_kinds<H: DawHost>(
     current: Option<PluginKind>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
+    let t = theme();
     let kinds = [
         ("All", None),
         ("Instruments", Some(PluginKind::Instrument)),
@@ -288,16 +292,16 @@ fn render_plugin_kinds<H: DawHost>(
         .flex_none()
         .flex()
         .flex_row()
-        .gap(px(4.0))
-        .px(px(6.0))
-        .py(px(5.0))
+        .gap(px(t.space.s4))
+        .px(px(t.space.s6))
+        .py(px(t.space.s6))
         .children(kinds.map(|(label, kind)| {
             TogglePill::new(
                 SharedString::from(format!("kind-{label}")),
                 label,
                 current == kind,
             )
-            .inactive_bg(PALETTE.bg_surface)
+            .quiet()
             .on_click(cx.listener(move |this, _, _w, cx| {
                 this.set_browser_plugin_kind(kind, cx);
             }))
@@ -309,20 +313,21 @@ fn render_row<H: DawHost>(
     ix: usize,
     cx: &mut Context<DawApp<H>>,
 ) -> Option<AnyElement> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let row = *app.browser.rows.get(ix)?;
     let icon = |name| Icon::new(name).xsmall().text_color(rgb(p.text_muted));
     let base = div()
         .id(("browser-row", ix))
         .w_full()
-        .h(px(ROW_H))
-        .px(px(6.0))
+        .h(px(t.control.medium))
+        .px(px(t.space.s6))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(t.space.s6))
         .overflow_hidden()
-        .text_size(px(11.0))
+        .text_size(px(t.text.body))
         .text_color(rgb(p.text_primary))
         .map(|el| {
             if app.browser.selected == Some(ix) {
@@ -336,16 +341,16 @@ fn render_row<H: DawHost>(
         BrowserRow::Heading { view, count } => {
             let heading = div()
                 .w_full()
-                .h(px(ROW_H))
-                .px(px(6.0))
+                .h(px(t.control.medium))
+                .px(px(t.space.s6))
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(9.5))
+                .text_size(px(t.text.label))
                 .text_color(rgb(p.text_muted))
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(t.weight.strong)
                         .child(library_view_name(view)),
                 )
                 .child(count.to_string());
@@ -367,7 +372,7 @@ fn render_row<H: DawHost>(
             let is_tree =
                 app.browser.view == BrowserView::Place(place) && !app.browser.is_searching();
             let depth = if is_tree { entry.depth } else { 0 };
-            let base = base.pl(px(6.0 + INDENT * f32::from(depth)));
+            let base = base.pl(px(t.space.s6 + t.browser.indent * f32::from(depth)));
             let base = match entry.kind {
                 EntryKind::Folder if app.browser.is_open(&entry.path) => {
                     base.child(icon(IconName::ChevronDown))
@@ -411,12 +416,13 @@ fn render_row<H: DawHost>(
 }
 
 fn row_detail(text: SharedString) -> impl IntoElement {
+    let t = theme();
     div()
         .flex_1()
         .min_w_0()
         .truncate()
-        .text_size(px(9.5))
-        .text_color(rgb(PALETTE.text_muted))
+        .text_size(px(t.text.label))
+        .text_color(rgb(t.colors.text_muted))
         .child(text)
 }
 
@@ -425,16 +431,11 @@ struct DraggedItemPreview(SharedString);
 
 impl Render for DraggedItemPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let p = PALETTE;
-        div()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(3.0))
-            .bg(rgb(p.bg_elevated))
-            .border_1()
-            .border_color(rgb(p.accent))
-            .text_size(px(11.0))
-            .text_color(rgb(p.text_primary))
+        let t = theme();
+        drag_preview()
+            .px(px(t.space.s8))
+            .py(px(t.space.s4))
+            .rounded(px(t.radius.medium))
             .child(self.0.clone())
     }
 }
@@ -443,6 +444,7 @@ fn render_empty_list<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
+    let t = theme();
     let browser = &app.browser;
     let lists_plugins = matches!(browser.view, BrowserView::All | BrowserView::Plugins);
     let shown = match browser.view {
@@ -468,14 +470,14 @@ fn render_empty_list<H: DawHost>(
     };
     div()
         .flex_1()
-        .p(px(12.0))
+        .p(px(t.space.s12))
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(8.0))
-        .text_size(px(11.0))
+        .gap(px(t.space.s8))
+        .text_size(px(t.text.body))
         .text_center()
-        .text_color(rgb(PALETTE.text_muted))
+        .text_color(rgb(t.colors.text_muted))
         .child(message)
         .when(needs_folder, |el| {
             el.child(
@@ -492,7 +494,8 @@ fn render_preview<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let config = &app.settings.browser;
     let volume = config.preview_volume;
     let waveform_bounds = Rc::clone(&app.browser.preview_bounds);
@@ -515,8 +518,8 @@ fn render_preview<H: DawHost>(
         .relative()
         .flex_1()
         .min_w_0()
-        .h(px(WAVEFORM_H))
-        .rounded(px(2.0))
+        .h(px(t.browser.preview_h))
+        .rounded(px(t.radius.medium))
         .bg(rgb(p.bg_panel))
         .overflow_hidden()
         .when(has_sample, |el| el.cursor_pointer())
@@ -560,10 +563,10 @@ fn render_preview<H: DawHost>(
                         window,
                     );
                     if let Some(position) = position {
-                        let x = bounds.left() + bounds.size.width * position - px(0.75);
+                        let x = bounds.left() + bounds.size.width * position - px(t.stroke.thick * 0.5);
                         let line = Bounds::new(
                             point(x, bounds.top()),
-                            size(px(1.5), bounds.size.height),
+                            size(px(t.stroke.thick), bounds.size.height),
                         );
                         window.paint_quad(fill(line, rgb(p.text_primary)));
                     }
@@ -577,10 +580,10 @@ fn render_preview<H: DawHost>(
                 .top_0()
                 .left_0()
                 .max_w_full()
-                .px(px(3.0))
+                .px(px(t.space.s4))
                 .truncate()
-                .bg(rgba((p.bg_panel << 8) | 0xB0))
-                .text_size(px(9.0))
+                .bg(tint(p.bg_panel, t.opacity.file_name))
+                .text_size(px(t.text.caption))
                 .text_color(rgb(p.text_muted))
                 .child(name)
         }))
@@ -589,30 +592,30 @@ fn render_preview<H: DawHost>(
     div()
         .flex_none()
         .w_full()
-        .p(px(5.0))
+        .p(px(t.space.s6))
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(px(t.space.s4))
         .bg(rgb(p.bg_dark))
-        .border_t_1()
+        .border_t(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .child(
             div()
                 .w_full()
                 .flex()
                 .flex_row()
-                .gap(px(4.0))
+                .gap(px(t.space.s4))
                 .child(
                     TogglePill::new(
                         "browser-play",
-                        if is_playing { "■" } else { "▶" },
+                        if is_playing { t.glyph.stop } else { t.glyph.play },
                         is_playing,
                     )
                     .active_bg(p.bg_selected)
                     .active_fg(p.text_primary)
-                    .inactive_bg(p.bg_surface)
-                    .width(22.0)
-                    .height(WAVEFORM_H)
+                    .quiet()
+                    .width(t.control.large)
+                    .height(t.browser.preview_h)
                     .on_click(cx.listener(|this, _, _w, cx| this.toggle_preview_playback(cx))),
                 )
                 .child(waveform),
@@ -623,10 +626,9 @@ fn render_preview<H: DawHost>(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(t.space.s6))
                 .child(
                     TogglePill::new("browser-preview", "Preview", config.preview)
-                        .height(16.0)
                         .on_click(cx.listener(|this, _, _w, cx| this.toggle_preview(cx))),
                 )
                 .child(
@@ -635,8 +637,6 @@ fn render_preview<H: DawHost>(
                         .flex_1()
                         .child(
                             HorizontalSlider::new("browser-preview-volume", volume, 0.0, 1.0)
-                                .fill_width()
-                                .height(16.0)
                                 .label(format!("{} dB", format_db(volume)))
                                 .on_double_click(cx.listener(|this, _, _w, cx| {
                                     this.reset_preview_volume(cx);

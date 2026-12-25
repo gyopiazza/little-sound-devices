@@ -7,7 +7,7 @@ use daw_core::{
     ClipId, ClipKind, DawHost, Edit, EngineCommand, FocusTarget, MidiEventKind, MidiNote, TrackId,
     nudge_beat_snapped,
 };
-use daw_ui::snap_to_grid;
+use daw_ui::{snap_to_grid, theme};
 use gpui_kit::*;
 
 use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH};
@@ -112,13 +112,12 @@ impl<H: DawHost> DawApp<H> {
     /// Map a window Y coordinate to normalized `[0.0, 1.0]` inside the given MIDI lane
     /// (top pad = `1.0`, bottom pad = `0.0`).
     pub fn midi_lane_norm_at_y(&self, lane: MidiLaneKind, window_y: Pixels) -> f32 {
-        const TOP_PAD: f32 = 8.0;
-        const BOT_PAD: f32 = 6.0;
+        let sizes = &theme().piano_roll;
         let b = self.midi_lane_bounds(lane);
         let h = f32::from(b.size.height);
-        let usable = (h - TOP_PAD - BOT_PAD).max(1.0);
+        let usable = (h - 2.0 * sizes.lane_padding).max(1.0);
         let ly = f32::from(window_y - b.origin.y);
-        (1.0 - (ly - TOP_PAD) / usable).clamp(0.0, 1.0)
+        (1.0 - (ly - sizes.lane_padding) / usable).clamp(0.0, 1.0)
     }
 
     pub fn snapshot_all_notes_for_drag(&mut self, track_id: TrackId, clip_id: ClipId) {
@@ -185,8 +184,9 @@ impl<H: DawHost> DawApp<H> {
             },
         );
 
+        let sizes = &theme().piano_roll;
         let b = self.midi_lane_bounds(lane);
-        let lane_height = (f32::from(b.size.height) - 14.0).max(24.0);
+        let lane_height = (f32::from(b.size.height) - 2.0 * sizes.lane_padding).max(24.0);
         let orig_norm = match lane {
             MidiLaneKind::Velocity => (orig_note.velocity.clamp(1, 127) as f32) / 127.0,
             MidiLaneKind::Probability => orig_note.probability.clamp(0.0, 1.0),

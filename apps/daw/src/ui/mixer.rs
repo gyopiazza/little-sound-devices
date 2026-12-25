@@ -11,7 +11,10 @@ use daw_core::{
     return_track_letter,
 };
 use daw_host::{MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
-use daw_ui::{OverlayScrollbar, PeakMeter, TogglePill, WrenchIcon, format_db, track_rgb};
+use daw_ui::{
+    OverlayScrollbar, PeakMeter, TogglePill, WrenchIcon, chooser, disabled_chooser,
+    format_db, segment, theme, track_rgb,
+};
 use gpui_kit::{
     component::{
         input::InputState,
@@ -25,21 +28,17 @@ use crate::app::{
     BrowserItem, DawApp, DeviceStatus, DragState, RenameLocation, RoutingMenuKind, Scrollbar,
 };
 use crate::ui::widgets::{
-    PALETTE, append_track_plugin_submenus, inline_rename_input, pan_h_slider, send_h_slider,
+    append_track_plugin_submenus, arm_pill, inline_rename_input, mute_pill, pan_h_slider,
+    send_h_slider, solo_pill,
     volume_v_fader,
 };
-
-const MIXER_BOTTOM_ROW_PX: f32 = 4.0;
-const MIXER_BOTTOM_ROW_GAP: f32 = 3.0;
-const MIXER_MUTE_PILL_W: f32 = 24.0;
-const MIXER_SOLO_PILL_W: f32 = 20.0;
-const MIXER_ARM_PILL_W: f32 = 20.0;
 
 pub fn render_mixer_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let selected_id = app.project.selected_track;
     let show_io = app.mixer.show_io;
     let show_devices = app.mixer.show_devices;
@@ -249,13 +248,13 @@ pub fn render_mixer_panel<H: DawHost>(
                 .relative()
                 .flex_none()
                 .h_full()
-                .border_l_2()
+                .border_l(px(t.stroke.thick))
                 .border_color(rgb(p.border_strong))
                 .bg(rgb(p.bg_dark))
                 .flex()
                 .flex_row()
                 .items_stretch()
-                .gap(px(1.0))
+                .gap(px(t.stroke.thin))
                 .child(
                     canvas(
                         move |bounds, _w, _cx| {
@@ -277,32 +276,30 @@ pub fn render_mixer_panel<H: DawHost>(
                 .child(
                     div()
                         .flex_none()
-                        .w(px(26.0))
+                        .w(px(t.mixer.rail_w))
                         .h_full()
                         .bg(rgb(p.bg_panel))
-                        .border_l_1()
+                        .border_l(px(t.stroke.thin))
                         .border_color(rgb(p.border))
-                        .py(px(6.0))
+                        .py(px(t.space.s6))
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(t.space.s4))
                         .child(
                             TogglePill::new("mixer-toggle-io", "I-O", show_io)
-                                .active_bg(p.accent)
-                                .inactive_bg(p.bg_surface)
-                                .width(20.0)
-                                .height(20.0)
+                                .quiet()
+                                .width(t.parts.toggle_w)
+                                .height(t.control.medium)
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.toggle_mixer_io(cx);
                                 })),
                         )
                         .child(
                             TogglePill::new("mixer-toggle-devices", "D", show_devices)
-                                .active_bg(p.accent)
-                                .inactive_bg(p.bg_surface)
-                                .width(20.0)
-                                .height(20.0)
+                                .quiet()
+                                .width(t.parts.toggle_w)
+                                .height(t.control.medium)
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.toggle_mixer_devices(cx);
                                 })),
@@ -327,7 +324,8 @@ fn render_channel_strip<H: DawHost>(
     overlay_layout: &Rc<RefCell<OverlayLayout>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let track_id = track.id;
     let is_selected = track_id == selected_id;
     let is_master = track.kind == TrackKind::Master;
@@ -347,7 +345,7 @@ fn render_channel_strip<H: DawHost>(
         .id(("mixer-strip", track_id.0))
         .flex_none()
         .w(px(strip_w))
-        .when(clipped_to_scroll, |el| el.mr(px(1.0)))
+        .when(clipped_to_scroll, |el| el.mr(px(t.stroke.thin)))
         .h_full()
         .relative()
         .bg(if is_selected {
@@ -355,7 +353,7 @@ fn render_channel_strip<H: DawHost>(
         } else {
             rgb(p.bg_surface)
         })
-        .border_r_1()
+        .border_r(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .flex()
         .flex_col()
@@ -369,7 +367,7 @@ fn render_channel_strip<H: DawHost>(
             }),
         )
         .drag_over::<BrowserItem>(move |style, _, _, _| {
-            style.border_2().border_color(rgb(p.accent))
+            style.border(px(t.stroke.thick)).border_color(rgb(p.accent))
         })
         .on_drop(cx.listener(move |this, item: &BrowserItem, _w, cx| {
             let beat = this.effective_insert_marker_beat();
@@ -456,18 +454,18 @@ fn render_channel_strip<H: DawHost>(
                 .flex_none()
                 .flex()
                 .flex_col()
-                .child(div().h(px(4.0)).w_full().bg(track_rgb(track.color)))
+                .child(div().h(px(t.parts.color_strip)).w_full().bg(track_rgb(track.color)))
                 .child(
                     div()
                         .id(("mixer-track-name", track_id.0))
-                        .h(px(20.0))
-                        .px(px(4.0))
+                        .h(px(t.control.medium))
+                        .px(px(t.space.s4))
                         .bg(if is_selected {
                             rgb(p.bg_selected_strong)
                         } else {
                             rgb(p.bg_panel)
                         })
-                        .border_b_1()
+                        .border_b(px(t.stroke.thin))
                         .border_color(rgb(p.border))
                         .flex()
                         .items_center()
@@ -492,9 +490,6 @@ fn render_channel_strip<H: DawHost>(
                             inline_rename_input(
                                 ("mixer-rename-input", track_id.0),
                                 input,
-                                17.0,
-                                10.0,
-                                12.0,
                                 true,
                                 cx,
                             )
@@ -502,9 +497,8 @@ fn render_channel_strip<H: DawHost>(
                         } else {
                             div()
                                 .truncate()
-                                .text_size(px(10.0))
-                                .line_height(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(t.text.body))
+                                .font_weight(t.weight.medium)
                                 .text_color(rgb(p.text_primary))
                                 .child(track.name.clone())
                                 .into_any_element()
@@ -538,25 +532,25 @@ fn render_channel_strip<H: DawHost>(
                         cx,
                     ));
                 }
-                let max_sends_h = if show_io { 72.0 } else { 124.0 };
-                let sends_overflow = (return_labels.len() as f32 * 16.0 + 6.0) > max_sends_h;
+                let max_sends = if show_io { t.mixer.sends_io_max } else { t.mixer.sends_max };
+                let sends_overflow = return_labels.len() > max_sends;
                 el.child(
                     div()
                         .id(("mixer-sends-scroll", track_id.0))
                         .flex_none()
                         .w_full()
                         .when(sends_overflow, |s| {
-                            s.max_h(px(max_sends_h))
+                            s.max_h(px(rows_h(max_sends)))
                                 .overflow_y_scroll()
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
                         })
-                        .px(px(4.0))
-                        .py(px(3.0))
-                        .border_b_1()
+                        .px(px(t.space.s4))
+                        .py(px(t.space.s4))
+                        .border_b(px(t.stroke.thin))
                         .border_color(rgb(p.border))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(t.space.s2))
                         .children(send_els),
                 )
             },
@@ -567,8 +561,8 @@ fn render_channel_strip<H: DawHost>(
                 div()
                     .flex_none()
                     .w_full()
-                    .px(px(4.0))
-                    .py(px(3.0))
+                    .px(px(t.space.s4))
+                    .py(px(t.space.s4))
                     .flex()
                     .items_center()
                     .child(pan_h_slider(
@@ -583,24 +577,24 @@ fn render_channel_strip<H: DawHost>(
         .child(
             div()
                 .flex_1()
-                .min_h(px(48.0))
+                .min_h(px(t.mixer.fader_min_h))
                 .w_full()
-                .px(px(4.0))
-                .py(px(4.0))
+                .px(px(t.space.s4))
+                .py(px(t.space.s4))
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(t.space.s4))
                 .child(
                     div()
                         .flex_1()
-                        .min_h(px(28.0))
+                        .min_h(px(t.mixer.meter_min_h))
                         .w_full()
                         .flex()
                         .flex_row()
                         .items_stretch()
                         .justify_center()
-                        .gap(px(6.0))
+                        .gap(px(t.space.s6))
                         .child(volume_v_fader(
                             ("mixer-fader", track_id.0),
                             track_id,
@@ -609,8 +603,6 @@ fn render_channel_strip<H: DawHost>(
                         ))
                         .child(
                             PeakMeter::new(meter)
-                                .fill_height()
-                                .channel_width(5.0)
                                 .overlay_active(overlay_active)
                                 .on_bounds(Rc::new(move |bounds| {
                                     let rect = OverlayRect {
@@ -641,7 +633,7 @@ fn render_channel_strip<H: DawHost>(
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(9.0))
+                        .text_size(px(t.text.caption))
                         .text_color(rgb(p.text_muted))
                         .child(format!("{} dB", format_db(track.volume))),
                 ),
@@ -650,57 +642,40 @@ fn render_channel_strip<H: DawHost>(
         .child(
             div()
                 .flex_none()
-                .h(px(24.0))
-                .px(px(MIXER_BOTTOM_ROW_PX))
-                .pb(px(3.0))
+                .h(px(t.control.large))
+                .px(px(t.space.s4))
+                .pb(px(t.space.s4))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(MIXER_BOTTOM_ROW_GAP))
+                .gap(px(t.space.s4))
                 .when(!is_master, |el| {
                     let mute_label = activator_label.unwrap_or_else(|| "M".to_string());
-                    el.child(
-                        TogglePill::new(("mixer-mute", track_id.0), mute_label, !track.muted)
-                            .active_bg(p.mute_active)
-                            .inactive_bg(p.mute_off)
-                            .width(MIXER_MUTE_PILL_W)
-                            .height(17.0)
-                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                cx.stop_propagation();
-                                this.toggle_mute(track_id, cx);
-                            })),
-                    )
-                    .child(
-                        TogglePill::new(("mixer-solo", track_id.0), "S", track.soloed)
-                            .active_bg(p.solo_active)
-                            .inactive_bg(p.mute_off)
-                            .width(MIXER_SOLO_PILL_W)
-                            .height(17.0)
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
-                                cx.stop_propagation();
-                                this.toggle_solo(track_id, ev.modifiers().shift, cx);
-                            })),
-                    )
+                    el.child(mute_pill(
+                        "mixer-mute",
+                        mute_label,
+                        track,
+                        cx,
+                    ))
+                    .child(solo_pill(
+                        "mixer-solo",
+                        track,
+                        cx,
+                    ))
                     .when(!is_return, |el| {
-                        el.child(
-                            TogglePill::new(("mixer-arm", track_id.0), "●", track.armed)
-                                .active_bg(p.meter_red)
-                                .inactive_bg(p.mute_off)
-                                .width(MIXER_ARM_PILL_W)
-                                .height(17.0)
-                                .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_armed(track_id, ev.modifiers().shift, cx);
-                                })),
-                        )
+                        el.child(arm_pill(
+                            "mixer-arm",
+                            track,
+                            cx,
+                        ))
                     })
                 })
                 .when(is_master, |el| {
                     el.child(
                         div()
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(t.text.label))
+                            .font_weight(t.weight.strong)
                             .text_color(rgb(p.text_muted))
                             .child("MASTER"),
                     )
@@ -713,15 +688,17 @@ fn render_channel_strip<H: DawHost>(
                 div()
                     .absolute()
                     .inset_0()
-                    .border_1()
+                    .border(px(t.stroke.thin))
                     .border_color(rgb(p.selected_outline)),
             )
         })
 }
 
-const MIXER_DEVICE_ROW_H: f32 = 18.0;
-const MIXER_DEVICE_ROW_GAP: f32 = 2.0;
-const MIXER_DEVICE_SECTION_PAD_Y: f32 = 6.0;
+/// Height of a section that shows `count` rows, with the space around and between them.
+fn rows_h(count: usize) -> f32 {
+    let t = theme();
+    count as f32 * (t.control.small + t.space.s2) - t.space.s2 + 2.0 * t.space.s4
+}
 
 /// Compact vertical list of Device slots on a Mixer strip with direct on/off
 /// bypass and Plugin Editor buttons (usable without selecting the track).
@@ -731,11 +708,10 @@ fn render_devices_section<H: DawHost>(
     visible_rows: usize,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let track_id = track.id;
-    let section_h = (visible_rows as f32) * MIXER_DEVICE_ROW_H
-        + (visible_rows.saturating_sub(1) as f32) * MIXER_DEVICE_ROW_GAP
-        + MIXER_DEVICE_SECTION_PAD_Y;
+    let section_h = rows_h(visible_rows);
     let overflows = track.devices.len() > visible_rows;
 
     let mut rows = Vec::with_capacity(track.devices.len());
@@ -750,13 +726,13 @@ fn render_devices_section<H: DawHost>(
         .w_full()
         .h(px(section_h))
         .bg(rgb(p.bg_dark))
-        .border_b_1()
+        .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
-        .px(px(3.0))
-        .py(px(3.0))
+        .px(px(t.space.s4))
+        .py(px(t.space.s4))
         .flex()
         .flex_col()
-        .gap(px(MIXER_DEVICE_ROW_GAP))
+        .gap(px(t.space.s2))
         .when(overflows, |el| {
             el.overflow_y_scroll()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -771,7 +747,8 @@ fn render_mixer_device_slot<H: DawHost>(
     status: DeviceStatus,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let device_id = slot.id;
     let bypassed = slot.bypassed;
     let is_ready = status == DeviceStatus::Ready;
@@ -783,15 +760,15 @@ fn render_mixer_device_slot<H: DawHost>(
         .id(("mixer-device-slot", device_id.0))
         .flex_none()
         .w_full()
-        .h(px(MIXER_DEVICE_ROW_H))
-        .px(px(2.0))
-        .rounded(px(3.0))
+        .h(px(t.control.small))
+        .px(px(t.space.s2))
+        .rounded(px(t.radius.medium))
         .bg(if bypassed {
             rgb(p.bg_panel)
         } else {
             rgb(p.bg_surface)
         })
-        .border_1()
+        .border(px(t.stroke.thin))
         .border_color(if bypassed {
             rgb(p.border)
         } else {
@@ -800,7 +777,7 @@ fn render_mixer_device_slot<H: DawHost>(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(2.0))
+        .gap(px(t.space.s2))
         .context_menu(move |menu, _window, _cx| {
             let a_editor = app_weak.clone();
             let a_bypass = app_weak.clone();
@@ -837,8 +814,8 @@ fn render_mixer_device_slot<H: DawHost>(
             div()
                 .id(("mixer-dev-bypass", device_id.0))
                 .flex_none()
-                .w(px(13.0))
-                .h(px(14.0))
+                .w(px(t.control.small))
+                .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -852,8 +829,7 @@ fn render_mixer_device_slot<H: DawHost>(
                 )
                 .child(
                     div()
-                        .w(px(7.0))
-                        .h(px(7.0))
+                        .size(px(t.parts.dot))
                         .rounded_full()
                         .bg(rgb(match status {
                             DeviceStatus::Failed(_) => p.meter_red,
@@ -868,9 +844,8 @@ fn render_mixer_device_slot<H: DawHost>(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(9.5))
-                .line_height(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(t.text.label))
+                .font_weight(t.weight.medium)
                 .text_color(rgb(if bypassed || !is_ready {
                     p.text_muted
                 } else {
@@ -884,11 +859,11 @@ fn render_mixer_device_slot<H: DawHost>(
                 div()
                     .id(("mixer-dev-editor", device_id.0))
                     .flex_none()
-                    .w(px(14.0))
-                    .h(px(14.0))
-                    .rounded(px(3.0))
+                    .w(px(t.control.small))
+                    .h_full()
+                    .rounded(px(t.radius.medium))
                     .bg(rgb(p.bg_dark))
-                    .border_1()
+                    .border(px(t.stroke.thin))
                     .border_color(rgb(p.border))
                     .hover(|s| s.bg(rgb(p.bg_elevated)).border_color(rgb(p.border_strong)))
                     .flex()
@@ -903,7 +878,7 @@ fn render_mixer_device_slot<H: DawHost>(
                         }),
                     )
                     .child(WrenchIcon::new(
-                        9.5,
+                        t.parts.icon,
                         if bypassed {
                             p.text_muted
                         } else {
@@ -920,7 +895,8 @@ fn render_io_section<H: DawHost>(
     track: &Track,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let track_id = track.id;
     let routing = &track.routing;
     let has_input = routing.has_input(track.kind);
@@ -928,14 +904,14 @@ fn render_io_section<H: DawHost>(
     let container = div()
         .flex_none()
         .w_full()
-        .px(px(4.0))
-        .py(px(3.0))
+        .px(px(t.space.s4))
+        .py(px(t.space.s4))
         .bg(rgb(p.bg_panel))
-        .border_b_1()
+        .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .flex()
         .flex_col()
-        .gap(px(2.0));
+        .gap(px(t.space.s2));
 
     match track.kind {
         TrackKind::Audio => {
@@ -950,9 +926,9 @@ fn render_io_section<H: DawHost>(
                 format!(
                     "{} {}",
                     if routing.audio_in_channel.is_stereo() {
-                        "‖"
+                        t.glyph.stereo
                     } else {
-                        "|"
+                        t.glyph.mono
                     },
                     routing.audio_in_channel.label()
                 )
@@ -1104,7 +1080,7 @@ fn render_io_section<H: DawHost>(
 
             container
                 // Spacer matching From + Monitor height so Audio To aligns across strips
-                .child(div().h(px(74.0)))
+                .child(input_spacer())
                 .child(io_label("Audio To"))
                 .child(io_chooser(
                     ("io-ret-out-type", track_id.0),
@@ -1126,7 +1102,7 @@ fn render_io_section<H: DawHost>(
         TrackKind::Master => {
             let out_ch_label = routing.audio_out_channel.label();
             container
-                .child(div().h(px(74.0)))
+                .child(input_spacer())
                 .child(io_label("Master Out"))
                 .child(io_chooser(
                     ("io-master-out-ch", track_id.0),
@@ -1136,17 +1112,30 @@ fn render_io_section<H: DawHost>(
                     RoutingMenuKind::AudioOutChannel,
                     cx,
                 ))
-                .child(div().h(px(16.0)))
+                .child(div().h(px(t.control.small)))
         }
     }
 }
 
+/// As high as what other strips show for their input, so that the outputs line up.
+fn input_spacer() -> impl IntoElement {
+    let t = theme();
+    div().h(px(t.mixer.io_label_h + 2.0 * t.control.small + monitor_h() + 3.0 * t.space.s2))
+}
+
+/// "Monitor" and its buttons.
+fn monitor_h() -> f32 {
+    let t = theme();
+    t.mixer.io_label_h + t.space.s2 + t.control.small
+}
+
 fn io_label(text: &'static str) -> impl IntoElement {
+    let t = theme();
     div()
-        .h(px(11.0))
-        .text_size(px(8.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(PALETTE.text_muted))
+        .h(px(t.mixer.io_label_h))
+        .text_size(px(t.text.caption))
+        .font_weight(t.weight.strong)
+        .text_color(rgb(t.colors.text_muted))
         .child(text)
 }
 
@@ -1158,68 +1147,18 @@ fn io_chooser<H: DawHost>(
     kind: RoutingMenuKind,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
     if !enabled {
-        return div()
-            .id(id)
-            .w_full()
-            .h(px(16.0))
-            .px(px(4.0))
-            .rounded(px(2.0))
-            .bg(rgb(p.bg_dark))
-            .border_1()
-            .border_color(rgb(p.border))
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(8.5))
-                    .text_color(rgb(p.text_muted))
-                    .child(label),
-            );
+        return disabled_chooser(id, label).w_full();
     }
-
-    div()
-        .id(id)
-        .w_full()
-        .h(px(16.0))
-        .px(px(4.0))
-        .rounded(px(2.0))
-        .bg(rgb(p.bg_elevated))
-        .hover(|s| s.bg(rgb(p.bg_selected)))
-        .border_1()
-        .border_color(rgb(p.border_strong))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(2.0))
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                cx.stop_propagation();
-                this.clear_time_selection(cx);
-                this.select_track_in(track_id, RenameLocation::Mixer, cx);
-                this.open_routing_dropdown(track_id, kind, ev.position, cx);
-            }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .truncate()
-                .text_size(px(9.0))
-                .text_color(rgb(p.text_primary))
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(8.0))
-                .text_color(rgb(p.text_muted))
-                .child("▾"),
-        )
+    chooser(id, label, None).w_full().on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+            cx.stop_propagation();
+            this.clear_time_selection(cx);
+            this.select_track_in(track_id, RenameLocation::Mixer, cx);
+            this.open_routing_dropdown(track_id, kind, ev.position, cx);
+        }),
+    )
 }
 
 fn render_monitor_row<H: DawHost>(
@@ -1228,12 +1167,12 @@ fn render_monitor_row<H: DawHost>(
     visible: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
+    let t = theme();
     if !visible {
         // Reserve identical height so "Audio To" stays horizontally aligned across strips
         // (matching the 4th track in Ableton Live's I/O view).
-        return div().h(px(28.0)).w_full();
+        return div().h(px(monitor_h())).w_full();
     }
-    let p = PALETTE;
     let modes = [
         ("In", MonitorMode::In, 0u64),
         ("Auto", MonitorMode::Auto, 1u64),
@@ -1241,48 +1180,21 @@ fn render_monitor_row<H: DawHost>(
     ];
 
     div()
-        .h(px(28.0))
+        .h(px(monitor_h()))
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        .gap(px(t.space.s2))
         .child(io_label("Monitor"))
         .child(
             div()
                 .w_full()
                 .flex()
                 .flex_row()
-                .gap(px(2.0))
+                .gap(px(t.space.s2))
                 .children(modes.into_iter().map(move |(label, mode, idx)| {
                     let active = current == mode;
-                    div()
-                        .id(("io-mon", track_id.0 * 10 + idx))
-                        .flex_1()
-                        .h(px(15.0))
-                        .rounded(px(2.0))
-                        .bg(if active {
-                            rgb(p.accent)
-                        } else {
-                            rgb(p.bg_surface)
-                        })
-                        .hover(|s| if active { s } else { s.bg(rgb(p.bg_elevated)) })
-                        .border_1()
-                        .border_color(if active { rgb(p.accent) } else { rgb(p.border) })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(8.5))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            rgb(p.bg_dark)
-                        } else {
-                            rgb(p.text_primary)
-                        })
+                    segment(("io-mon", track_id.0 * 10 + idx), label, active)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _w, cx| {
@@ -1290,7 +1202,6 @@ fn render_monitor_row<H: DawHost>(
                                 this.set_monitor_mode(track_id, mode, cx);
                             }),
                         )
-                        .child(label)
                 })),
         )
 }
@@ -1362,17 +1273,11 @@ fn midi_out_dest_label<H: DawHost>(
 mod tests {
     use super::*;
 
-    const MIXER_STRIP_OUTER_W: f32 = 82.0;
-    const MIXER_STRIP_BORDER_W: f32 = 1.0;
-
     #[::core::prelude::v1::test]
     fn mixer_bottom_control_row_fits_within_strip_inner_width() {
-        let inner_w = MIXER_STRIP_OUTER_W - 2.0 * MIXER_STRIP_BORDER_W;
-        let row_w = 2.0 * MIXER_BOTTOM_ROW_PX
-            + MIXER_MUTE_PILL_W
-            + MIXER_SOLO_PILL_W
-            + MIXER_ARM_PILL_W
-            + 2.0 * MIXER_BOTTOM_ROW_GAP;
+        let t = theme();
+        let inner_w = t.mixer.strip_w - 2.0 * t.stroke.thin;
+        let row_w = t.parts.mute_w + 2.0 * t.parts.toggle_w + 4.0 * t.space.s4;
         assert!(
             row_w <= inner_w,
             "Mixer bottom row ({row_w}px) overflows strip inner width ({inner_w}px)"

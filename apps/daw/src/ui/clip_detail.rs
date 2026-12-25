@@ -17,10 +17,12 @@ use daw_core::{
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
     Choice, ChoiceMenu, GridSelect, GridSettings, KindLabel, OverlayScrollbar, RegionHandle,
-    RegionHandles, RegionPress, TimeRuler, TogglePill, WaveformTiles, fine_ticks, is_pan_mod,
-    paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
-    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, snap_to_grid,
-    snap_to_grid_floor, tint, track_rgb,
+    RegionHandles, RegionPress, TimeRuler, TogglePill, WaveformTiles, control_field, control_frame,
+    field_value, fine_ticks, is_pan_mod, menu_arrow, paint_outside_region, paint_playhead,
+    paint_region_edges, paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
+    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, panel_header,
+    panel_message, panel_title, snap_to_grid, snap_to_grid_floor, swatch, theme, tint, track_rgb,
+    vertical_rule,
 };
 use gpui_kit::{*, prelude::FluentBuilder};
 
@@ -28,21 +30,10 @@ use crate::app::{
     ActivePanel, ClipParamDragKind, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge, Scrollbar,
     WarpModeMenuState,
 };
-use crate::ui::widgets::{PALETTE, UNMEASURED_W, measured_or};
+use crate::ui::widgets::{UNMEASURED_W, measured_or};
 
-pub const PIANO_KEY_W: f32 = 44.0;
-pub const PIANO_ROW_H: f32 = 14.0;
 pub const MIN_PITCH: u8 = 24; // C1
 pub const MAX_PITCH: u8 = 96; // C7
-const RULER_H: f32 = 20.0;
-const MARKER_LANE_H: f32 = 16.0;
-const SCRUB_AREA_H: f32 = 16.0;
-const WARP_LANE_H: f32 = 18.0;
-const AUDIO_GUTTER_W: f32 = 36.0;
-const MIDI_LANE_H_SINGLE: f32 = 76.0;
-const MIDI_LANE_H_BOTH: f32 = 64.0;
-const MIDI_LANE_TOP_PAD: f32 = 8.0;
-const MIDI_LANE_BOT_PAD: f32 = 6.0;
 
 #[inline]
 fn is_black_key(pitch: u8) -> bool {
@@ -105,7 +96,7 @@ fn hit_test_piano_roll_note(
     if content_y < 0.0 || px_per_beat <= 0.0 {
         return None;
     }
-    let hit_row = (content_y / PIANO_ROW_H).floor() as i32;
+    let hit_row = (content_y / theme().piano_roll.row_h).floor() as i32;
     let hit_pitch_i = MAX_PITCH as i32 - hit_row;
     if hit_pitch_i < MIN_PITCH as i32 || hit_pitch_i > MAX_PITCH as i32 {
         return None;
@@ -116,7 +107,7 @@ fn hit_test_piano_roll_note(
             continue;
         }
         let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
-        let nw = ((note.duration_beats as f32) * px_per_beat).max(10.0);
+        let nw = ((note.duration_beats as f32) * px_per_beat).max(theme().piano_roll.note_min_w);
         if local_x >= nx && local_x <= nx + nw {
             let edge_w = 6.0_f32.min(nw * 0.3);
             let zone = if local_x <= nx + edge_w {
@@ -168,7 +159,8 @@ pub fn render_clip_detail_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let overlay_active = app.overlay_active();
     let overlay_layout = Rc::clone(&app.overlay_layout);
 
@@ -198,22 +190,8 @@ pub fn render_clip_detail_panel<H: DawHost>(
                 }),
             )
             .child(
-                div()
-                    .flex_none()
-                    .h(px(26.0))
-                    .px(px(10.0))
-                    .bg(rgb(p.bg_panel))
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.text_primary))
-                            .child("Clip Detail"),
-                    ),
+                panel_header()
+                    .child(panel_title("Clip Detail")),
             )
             .child(
                 div()
@@ -223,10 +201,9 @@ pub fn render_clip_detail_panel<H: DawHost>(
                     .items_center()
                     .justify_center()
                     .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(p.text_muted))
-                            .child("Select an audio or MIDI clip in the arrangement to view its waveform or edit notes"),
+                        panel_message(
+                            "Select an audio or MIDI clip in the arrangement to view its waveform or edit notes",
+                        ),
                     ),
             )
             .into_any_element();
@@ -531,7 +508,8 @@ fn render_detail_header<H: DawHost>(
     beats_per_bar: u32,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let app_snap = cx.entity().downgrade();
     let badge_text = if is_midi { "MIDI" } else { "AUDIO" };
     let extra_info = match &clip.kind {
@@ -544,47 +522,23 @@ fn render_detail_header<H: DawHost>(
         ClipKind::Midi(m) => format!("{} notes", m.notes.len()),
     };
 
-    div()
-        .flex_none()
-        .h(px(26.0))
-        .px(px(10.0))
-        .bg(rgb(p.bg_panel))
-        .border_b_1()
-        .border_color(rgb(p.border))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
+    panel_header()
+        .gap(px(t.space.s12))
         // Left: color swatch, clip name, kind badge, metadata
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(7.0))
+                .gap(px(t.space.s8))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded(px(2.0))
-                        .bg(track_rgb(clip.color)),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.text_primary))
-                        .child(clip.name.clone()),
-                )
+                .child(swatch(track_rgb(clip.color)))
+                .child(panel_title(clip.name.clone()).truncate())
                 .child(KindLabel::new(badge_text))
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(10.0))
+                        .text_size(px(t.text.label))
                         .text_color(rgb(p.text_muted))
                         .child(format!("{extra_info} · {loop_info}")),
                 ),
@@ -596,11 +550,11 @@ fn render_detail_header<H: DawHost>(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(t.space.s12))
                 .when(is_midi, |el| {
                     el.child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(t.text.label))
                             .text_color(rgb(p.text_muted))
                             .child(if draw_mode {
                                 "Drag: draw note · Alt+Drag: select · Right-click: delete"
@@ -610,27 +564,22 @@ fn render_detail_header<H: DawHost>(
                     )
                     .child(
                         TogglePill::new("detail-vel-lane", "Vel", show_velocity_lane)
-                            .active_bg(p.accent)
-                            .inactive_bg(p.bg_surface)
-                            .height(16.0)
+                            .quiet()
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.toggle_velocity_lane(cx);
                             })),
                     )
                     .child(
                         TogglePill::new("detail-prob-lane", "Prob", show_probability_lane)
-                            .active_bg(PALETTE.probability)
-                            .inactive_bg(p.bg_surface)
-                            .height(16.0)
+                            .active_bg(t.colors.probability)
+                            .quiet()
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.toggle_probability_lane(cx);
                             })),
                     )
                     .child(
                         TogglePill::new("detail-draw-mode", "Draw", draw_mode)
-                            .active_bg(p.accent)
-                            .inactive_bg(p.bg_surface)
-                            .height(16.0)
+                            .quiet()
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.toggle_piano_roll_draw_mode(cx);
                             })),
@@ -663,15 +612,16 @@ fn render_detail_time_ruler<H: DawHost>(
     playhead_x: Option<f32>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
+    let t = theme();
     let view_w = measured_or(view_w, UNMEASURED_W);
     let ticks = fine_ticks(px_per_beat, px_per_sec, beats_per_bar, scroll_x, view_w);
     div()
         .flex_none()
-        .h(px(RULER_H))
+        .h(px(t.timeline.ruler_h))
         .w_full()
-        .bg(rgb(PALETTE.bg_dark))
-        .border_b_1()
-        .border_color(rgb(PALETTE.border))
+        .bg(rgb(t.colors.bg_dark))
+        .border_b(px(t.stroke.thin))
+        .border_color(rgb(t.colors.border))
         .child(TimeRuler::new(id, ticks).playhead(playhead_x).on_press(cx.listener(
             move |this, ev: &MouseDownEvent, _w, cx| {
                 this.press_time_ruler(ActivePanel::ClipDetail, clip_origin_beat, is_midi, ev, cx);
@@ -692,18 +642,19 @@ fn render_detail_clip_region_lane<H: DawHost>(
     view_w: f32,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
+    let t = theme();
     let eff_view_w = measured_or(view_w, UNMEASURED_W);
 
     div()
         .id("clip-region-marker-lane")
         .flex_none()
         .relative()
-        .h(px(MARKER_LANE_H))
+        .h(px(t.timeline.lane_h))
         .w_full()
         .overflow_hidden()
-        .bg(rgb(PALETTE.bg_ruler))
-        .border_b_1()
-        .border_color(rgb(PALETTE.border_faint))
+        .bg(rgb(t.colors.bg_ruler))
+        .border_b(px(t.stroke.thin))
+        .border_color(rgb(t.colors.border_faint))
         .child(
             canvas(
                 |_, _, _| {},
@@ -720,23 +671,23 @@ fn render_detail_clip_region_lane<H: DawHost>(
                                 point(px(ox + active_left), px(oy)),
                                 size(px(active_right - active_left), px(bh)),
                             ),
-                            tint(PALETTE.bright, 0.09),
+                            tint(t.colors.bright, t.opacity.region_fill),
                         ));
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(px(ox + active_left), px(oy)),
-                                size(px(active_right - active_left), px(2.0)),
+                                size(px(active_right - active_left), px(t.stroke.thick)),
                             ),
                             track_rgb(clip_color),
                         ));
                     }
-                    let marker_color: Hsla = rgb(PALETTE.region_edge).into();
+                    let marker_color: Hsla = rgb(t.colors.region_edge).into();
                     if region_x0 >= -12.0 && region_x0 <= w + 12.0 {
                         paint_region_marker_triangle(
                             ox + region_x0,
-                            oy + 2.0,
-                            10.0,
-                            bh - 4.0,
+                            oy + t.space.s2,
+                            t.timeline.handle_w,
+                            bh - 2.0 * t.space.s2,
                             true,
                             marker_color,
                             window,
@@ -745,9 +696,9 @@ fn render_detail_clip_region_lane<H: DawHost>(
                     if region_x1 >= -12.0 && region_x1 <= w + 12.0 {
                         paint_region_marker_triangle(
                             ox + region_x1,
-                            oy + 2.0,
-                            10.0,
-                            bh - 4.0,
+                            oy + t.space.s2,
+                            t.timeline.handle_w,
+                            bh - 2.0 * t.space.s2,
                             false,
                             marker_color,
                             window,
@@ -786,19 +737,20 @@ fn render_detail_scrub_area<H: DawHost>(
     detail_insert_marker_beat: f64,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     div()
         .id(id)
         .flex_none()
         .relative()
-        .h(px(SCRUB_AREA_H))
+        .h(px(t.timeline.lane_h))
         .w_full()
         .overflow_hidden()
-        .bg(rgb(PALETTE.bg_ruler))
-        .border_b_1()
+        .bg(rgb(t.colors.bg_ruler))
+        .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(PALETTE.bg_ruler_hover)))
+        .hover(|s| s.bg(rgb(t.colors.bg_ruler_hover)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -837,7 +789,6 @@ fn render_detail_scrub_area<H: DawHost>(
                         scroll_x,
                         range_x,
                         point_x,
-                        &PALETTE,
                         window,
                     );
                 },
@@ -849,41 +800,42 @@ fn render_detail_scrub_area<H: DawHost>(
 /// Shared uninterrupted vertical Clip Region boundary lines running from the `▶`/`◀` region
 /// markers continuously through the Scrub Area and into the Waveform / Piano Roll content.
 fn render_detail_clip_region_lines(region_x0: f32, region_x1: f32) -> impl IntoElement {
+    let t = theme();
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _cx| {
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             if w <= 0.0 || h <= 0.0 {
                 return;
             }
-            let boundary_color = tint(PALETTE.region_edge, 0.67);
+            let boundary_color = tint(t.colors.region_edge, t.opacity.region_edge);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                if region_x0 >= 0.0 && region_x0 <= w {
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(ox + region_x0), px(oy)), size(px(1.5), px(h))),
-                        boundary_color,
-                    ));
-                }
-                if region_x1 >= 0.0 && region_x1 <= w {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(px(ox + region_x1 - 1.5), px(oy)),
-                            size(px(1.5), px(h)),
-                        ),
-                        boundary_color,
-                    ));
-                }
+                paint_region_edges(window, bounds, (region_x0, region_x1), boundary_color);
             });
         },
     )
     .absolute()
-    .top(px(RULER_H + MARKER_LANE_H - 3.0))
+    .top(px(t.timeline.ruler_h + t.timeline.lane_h - t.space.s4))
     .bottom_0()
     .left_0()
     .right_0()
+}
+
+/// Name of a row above the waveform, left of it.
+fn gutter_label(title: &'static str, height: f32) -> impl IntoElement {
+    let t = theme();
+    div()
+        .flex_none()
+        .h(px(height))
+        .border_b(px(t.stroke.thin))
+        .border_color(rgb(t.colors.border))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(t.text.caption))
+        .text_color(rgb(t.colors.text_muted))
+        .child(title)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -907,6 +859,7 @@ fn render_audio_waveform_detail<H: DawHost>(
     waveform_tiles: WaveformTiles,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
+    let t = theme();
     let clip_id: ClipId = clip.id;
     let bpm = bpm.max(1.0);
     let secs_per_beat = 60.0 / bpm;
@@ -959,74 +912,38 @@ fn render_audio_waveform_detail<H: DawHost>(
         is_rendering,
         cx,
     );
-    let p = PALETTE;
+    let p = &t.colors;
 
     // Left gutter (36 px) keeps beat 0.0 clear of macOS window resize chrome so
     // Warp Markers at the very start of the clip can be added and dragged freely.
     let audio_left_gutter = div()
         .flex_none()
-        .w(px(AUDIO_GUTTER_W))
+        .w(px(t.clip_detail.gutter_w))
         .h_full()
         .bg(rgb(p.bg_panel))
-        .border_r_1()
+        .border_r(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .flex()
         .flex_col()
-        .child(
-            div()
-                .flex_none()
-                .h(px(RULER_H))
-                .border_b_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(8.0))
-                .text_color(rgb(p.text_muted))
-                .child("BARS"),
-        )
-        .child(
-            div()
-                .flex_none()
-                .h(px(MARKER_LANE_H))
-                .border_b_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(8.0))
-                .text_color(rgb(p.text_muted))
-                .child("LOOP"),
-        )
-        .child(
-            div()
-                .flex_none()
-                .h(px(SCRUB_AREA_H))
-                .border_b_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(8.0))
-                .text_color(rgb(p.text_muted))
-                .child("SCRUB"),
-        )
+        .child(gutter_label("BARS", t.timeline.ruler_h))
+        .child(gutter_label("LOOP", t.timeline.lane_h))
+        .child(gutter_label("SCRUB", t.timeline.lane_h))
         .when(warp_enabled, |el| {
             el.child(
                 div()
                     .id("clip-detail-warp-gutter")
                     .flex_none()
-                    .h(px(WARP_LANE_H))
-                    .border_b_1()
-                    .border_color(rgb(PALETTE.border_faint))
-                    .bg(rgb(PALETTE.bg_ruler))
+                    .h(px(t.timeline.lane_h))
+                    .border_b(px(t.stroke.thin))
+                    .border_color(rgb(t.colors.border_faint))
+                    .bg(rgb(t.colors.bg_ruler))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(8.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(PALETTE.accent))
+                    .text_size(px(t.text.caption))
+                    .font_weight(t.weight.strong)
+                    .text_color(rgb(t.colors.accent))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -1046,7 +963,7 @@ fn render_audio_waveform_detail<H: DawHost>(
         .flex_1()
         .w_full()
         .overflow_hidden()
-        .bg(rgb(PALETTE.bg_inset))
+        .bg(rgb(t.colors.bg_inset))
         .flex()
         .flex_col()
         .child(warp_controls_bar)
@@ -1065,7 +982,7 @@ fn render_audio_waveform_detail<H: DawHost>(
                         .flex_1()
                         .h_full()
                         .overflow_hidden()
-                        .bg(rgb(PALETTE.bg_inset))
+                        .bg(rgb(t.colors.bg_inset))
                         .flex()
                         .flex_col()
                         .on_mouse_down(
@@ -1223,6 +1140,7 @@ fn paint_audio_waveform_detail(
     clip_time_sel: Option<(f64, f64, bool)>,
     window: &mut Window,
 ) {
+    let t = theme();
     let w = f32::from(bounds.size.width).max(1.0);
     let h = f32::from(bounds.size.height).max(1.0);
     let ox = f32::from(bounds.origin.x);
@@ -1237,38 +1155,20 @@ fn paint_audio_waveform_detail(
     paint_timeline_grid(
         window,
         Bounds::new(point(px(ox), px(wave_oy)), size(px(w), px(wave_h))),
-        Some(rgb(PALETTE.bg_lane)),
+        Some(rgb(t.colors.bg_lane)),
         px_per_beat,
         bpb,
         scroll_x,
         grid_step,
-        &PALETTE,
     );
 
     // 2. Dim outside the active playback region so the active part matches the arrangement.
-    let active_left = region_x0.clamp(0.0, w);
-    let active_right = region_x1.clamp(active_left, w);
-    let outside_dim = tint(PALETTE.shade, 0.35);
-    if active_left > 0.0 {
-        window.paint_quad(fill(
-            Bounds::new(point(px(ox), px(wave_oy)), size(px(active_left), px(wave_h))),
-            outside_dim,
-        ));
-    }
-    if active_right < w {
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(ox + active_right), px(wave_oy)),
-                size(px(w - active_right), px(wave_h)),
-            ),
-            outside_dim,
-        ));
-    }
+    paint_outside_region(window, bounds, (region_x0, region_x1));
 
     // 4. Center zero line
     window.paint_quad(fill(
-        Bounds::new(point(px(ox), px(mid_y)), size(px(w), px(1.0))),
-        rgb(PALETTE.border_faint),
+        Bounds::new(point(px(ox), px(mid_y)), size(px(w), px(t.stroke.thin))),
+        rgb(t.colors.border_faint),
     ));
 
     // 5. Full-buffer continuous LOD waveform:
@@ -1276,7 +1176,7 @@ fn paint_audio_waveform_detail(
     //    - Full clip color inside [region_x0, region_x1]
     //    When warped, paint piecewise-linear segments directly from `source` so dragging
     //    Warp Markers stretches the waveform smoothly at display refresh rate.
-    let grey_color: Hsla = tint(PALETTE.wave_outside, 0.35).into();
+    let grey_color: Hsla = tint(t.colors.wave_outside, t.opacity.outside_wave).into();
     let active_color: Hsla = track_rgb(clip_color).into();
 
     if let Some(map) = warp_map {
@@ -1361,12 +1261,12 @@ fn paint_audio_waveform_detail(
             if mx >= -2.0 && mx <= w + 2.0 {
                 let is_sel = selected_warp_marker == Some(idx);
                 let line_color = if is_sel {
-                    tint(PALETTE.warp, 0.8)
+                    tint(t.colors.warp, t.opacity.warp_line)
                 } else {
-                    tint(PALETTE.warp, 0.33)
+                    tint(t.colors.warp, t.opacity.warp_line_off)
                 };
                 window.paint_quad(fill(
-                    Bounds::new(point(px(ox + mx), px(wave_oy)), size(px(1.0), px(wave_h))),
+                    Bounds::new(point(px(ox + mx), px(wave_oy)), size(px(t.stroke.thin), px(wave_h))),
                     line_color,
                 ));
             }
@@ -1442,19 +1342,11 @@ fn paint_audio_waveform_detail(
         px_per_beat,
         scroll_x,
         clip_time_sel,
-        &PALETTE,
         window,
     );
 
     // 8. Live playhead
-    if let Some(px_pos) = playhead_x {
-        if px_pos >= 0.0 && px_pos <= w {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox + px_pos), px(oy)), size(px(1.5), px(h))),
-                rgb(PALETTE.accent),
-            ));
-        }
-    }
+    paint_playhead(window, bounds, playhead_x);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1494,8 +1386,8 @@ struct MidiLaneMarker {
 
 #[inline]
 fn midi_lane_y_for_norm(norm: f32, lane_h: f32) -> f32 {
-    let usable = (lane_h - MIDI_LANE_TOP_PAD - MIDI_LANE_BOT_PAD).max(1.0);
-    MIDI_LANE_TOP_PAD + (1.0 - norm.clamp(0.0, 1.0)) * usable
+    let usable = (lane_h - 2.0 * theme().piano_roll.lane_padding).max(1.0);
+    theme().piano_roll.lane_padding + (1.0 - norm.clamp(0.0, 1.0)) * usable
 }
 
 fn hit_test_midi_lane_marker(
@@ -1511,7 +1403,7 @@ fn hit_test_midi_lane_marker(
     if px_per_beat <= 0.0 || lane_h <= 1.0 {
         return None;
     }
-    let y_base = lane_h - MIDI_LANE_BOT_PAD;
+    let y_base = lane_h - theme().piano_roll.lane_padding;
     let mut best: Option<(usize, f32, bool)> = None; // (idx, score, is_selected)
     for (idx, note) in midi.notes.iter().enumerate() {
         let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
@@ -1583,7 +1475,8 @@ fn render_midi_piano_roll<H: DawHost>(
     overlay_layout: Rc<RefCell<OverlayLayout>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let clip_id = clip.id;
     let clip_color = clip.color;
     let beats_per_bar = grid_lines.1.max(1);
@@ -1595,7 +1488,7 @@ fn render_midi_piano_roll<H: DawHost>(
     let region_x0 = (region_start_beat as f32) * px_per_beat - scroll_x;
     let region_x1 = (region_end_beat as f32) * px_per_beat - scroll_x;
     let total_rows = (MAX_PITCH - MIN_PITCH) as usize + 1;
-    let total_h = (total_rows as f32) * PIANO_ROW_H;
+    let total_h = (total_rows as f32) * t.piano_roll.row_h;
     let playhead_x = detail_playhead_beat.map(|b| (b as f32) * px_per_beat - scroll_x);
 
     let raw_view_h = f32::from(vscroll_bounds_cell.get().size.height);
@@ -1607,10 +1500,10 @@ fn render_midi_piano_roll<H: DawHost>(
     };
     let clamped_scroll_y = scroll_y.clamp(0.0, max_scroll_y);
 
-    let first_row = ((clamped_scroll_y / PIANO_ROW_H).floor().max(0.0) as usize)
+    let first_row = ((clamped_scroll_y / t.piano_roll.row_h).floor().max(0.0) as usize)
         .saturating_sub(1)
         .min(total_rows);
-    let last_row = (((clamped_scroll_y + eff_view_h) / PIANO_ROW_H).ceil().max(0.0) as usize + 1)
+    let last_row = (((clamped_scroll_y + eff_view_h) / t.piano_roll.row_h).ceil().max(0.0) as usize + 1)
         .min(total_rows);
 
     let grid_bounds_paint = grid_bounds_cell.clone();
@@ -1643,11 +1536,11 @@ fn render_midi_piano_roll<H: DawHost>(
             continue;
         }
         let x = (note.start_beat as f32) * px_per_beat - scroll_x;
-        let w = ((note.duration_beats as f32) * px_per_beat).max(10.0);
-        let y = (row as f32) * PIANO_ROW_H - clamped_scroll_y + 1.0;
+        let w = ((note.duration_beats as f32) * px_per_beat).max(t.piano_roll.note_min_w);
+        let y = (row as f32) * t.piano_roll.row_h - clamped_scroll_y + t.stroke.thin;
         let in_region =
             note.start_beat >= region_start_beat - 1e-6 && note.start_beat < region_end_beat - 1e-6;
-        let label = if w >= 26.0 {
+        let label = if w >= t.piano_roll.note_named_w {
             Some(note_name(note.pitch))
         } else {
             None
@@ -1684,16 +1577,12 @@ fn render_midi_piano_roll<H: DawHost>(
                 return None;
             }
             let x = (note.start_beat as f32) * px_per_beat - scroll_x;
-            let w = ((note.duration_beats as f32) * px_per_beat).max(10.0);
-            let y = (row as f32) * PIANO_ROW_H - clamped_scroll_y + 1.0;
+            let w = ((note.duration_beats as f32) * px_per_beat).max(t.piano_roll.note_min_w);
+            let y = (row as f32) * t.piano_roll.row_h - clamped_scroll_y + t.stroke.thin;
             Some((x, y, w))
         });
 
-    let lane_h = if show_velocity_lane && show_probability_lane {
-        MIDI_LANE_H_BOTH
-    } else {
-        MIDI_LANE_H_SINGLE
-    };
+    let lane_h = t.piano_roll.lane_h;
     let cross_hovered_idx = hovered_piano_note_idx
         .or(hovered_lane_note.map(|(_, idx)| idx))
         .or_else(|| match active_lane_drag {
@@ -1795,8 +1684,8 @@ fn render_midi_piano_roll<H: DawHost>(
             continue;
         }
         let x = (note.start_beat as f32) * px_per_beat - scroll_x;
-        let w = ((note.duration_beats as f32) * px_per_beat).max(10.0);
-        let y = (row as f32) * PIANO_ROW_H - clamped_scroll_y + 1.0;
+        let w = ((note.duration_beats as f32) * px_per_beat).max(t.piano_roll.note_min_w);
+        let y = (row as f32) * t.piano_roll.row_h - clamped_scroll_y + t.stroke.thin;
         selected_notes.push((x, y, w));
     }
 
@@ -1814,7 +1703,7 @@ fn render_midi_piano_roll<H: DawHost>(
         .child(
             div()
                 .flex_none()
-                .w(px(PIANO_KEY_W))
+                .w(px(t.clip_detail.gutter_w))
                 .h_full()
                 .bg(rgb(p.bg_dark))
                 .flex()
@@ -1823,31 +1712,31 @@ fn render_midi_piano_roll<H: DawHost>(
                 .child(
                     div()
                         .flex_none()
-                        .h(px(RULER_H))
+                        .h(px(t.timeline.ruler_h))
                         .w_full()
                         .bg(rgb(p.bg_dark))
-                        .border_r_1()
-                        .border_b_1()
+                        .border_r(px(t.stroke.thin))
+                        .border_b(px(t.stroke.thin))
                         .border_color(rgb(p.border)),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .h(px(MARKER_LANE_H))
+                        .h(px(t.timeline.lane_h))
                         .w_full()
-                        .bg(rgb(PALETTE.bg_ruler))
-                        .border_r_1()
-                        .border_b_1()
-                        .border_color(rgb(PALETTE.border_faint)),
+                        .bg(rgb(t.colors.bg_ruler))
+                        .border_r(px(t.stroke.thin))
+                        .border_b(px(t.stroke.thin))
+                        .border_color(rgb(t.colors.border_faint)),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .h(px(SCRUB_AREA_H))
+                        .h(px(t.timeline.lane_h))
                         .w_full()
-                        .bg(rgb(PALETTE.bg_ruler))
-                        .border_r_1()
-                        .border_b_1()
+                        .bg(rgb(t.colors.bg_ruler))
+                        .border_r(px(t.stroke.thin))
+                        .border_b(px(t.stroke.thin))
                         .border_color(rgb(p.border)),
                 )
                 // Virtualized Piano Keys canvas
@@ -1872,7 +1761,7 @@ fn render_midi_piano_roll<H: DawHost>(
                                     return;
                                 }
                                 let ly = this.detail_content_y(ev.position.y);
-                                let row_idx = (ly / PIANO_ROW_H).floor() as i32;
+                                let row_idx = (ly / t.piano_roll.row_h).floor() as i32;
                                 let pitch = (MAX_PITCH as i32 - row_idx)
                                     .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
                                     as u8;
@@ -1984,7 +1873,7 @@ fn render_midi_piano_roll<H: DawHost>(
                         .flex_1()
                         .w_full()
                         .overflow_hidden()
-                        .bg(rgb(PALETTE.bg_ruler))
+                        .bg(rgb(t.colors.bg_ruler))
                         .child(
                             canvas(
                                 move |bounds, _w, _cx| {
@@ -2162,7 +2051,7 @@ fn render_midi_piano_roll<H: DawHost>(
                                             let snapped_beat =
                                                 snap_to_grid_floor(raw_beat, this.detail_snap_beats())
                                                     .max(0.0);
-                                            let row_idx = (content_y / PIANO_ROW_H).floor() as i32;
+                                            let row_idx = (content_y / t.piano_roll.row_h).floor() as i32;
                                             let pitch = (MAX_PITCH as i32 - row_idx)
                                                 .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
                                                 as u8;
@@ -2314,7 +2203,8 @@ fn render_midi_lane_gutter<H: DawHost>(
     prob_rand_amount: f32,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let (id_prefix, title, accent_hex, amt_text) = match lane {
         MidiLaneKind::Velocity => (
             "vel-lane",
@@ -2325,7 +2215,7 @@ fn render_midi_lane_gutter<H: DawHost>(
         MidiLaneKind::Probability => (
             "prob-lane",
             "PROB",
-            PALETTE.probability,
+            t.colors.probability,
             format!("±{}%", (prob_rand_amount * 100.0).round() as u8),
         ),
     };
@@ -2335,12 +2225,12 @@ fn render_midi_lane_gutter<H: DawHost>(
         .flex_none()
         .h(px(lane_h))
         .w_full()
-        .bg(rgb(PALETTE.bg_ruler))
-        .border_t_1()
-        .border_r_1()
+        .bg(rgb(t.colors.bg_ruler))
+        .border_t(px(t.stroke.thin))
+        .border_r(px(t.stroke.thin))
         .border_color(rgb(p.border))
-        .px(px(3.0))
-        .py(px(3.0))
+        .px(px(t.space.s4))
+        .py(px(t.space.s4))
         .flex()
         .flex_col()
         .justify_between()
@@ -2351,8 +2241,8 @@ fn render_midi_lane_gutter<H: DawHost>(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(8.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(t.text.caption))
+                .font_weight(t.weight.strong)
                 .text_color(rgb(accent_hex))
                 .child(title),
         )
@@ -2360,17 +2250,17 @@ fn render_midi_lane_gutter<H: DawHost>(
             div()
                 .id((id_prefix, 1u32))
                 .w_full()
-                .h(px(16.0))
-                .rounded(px(2.5))
+                .h(px(t.control.small))
+                .rounded(px(t.radius.medium))
                 .bg(rgb(p.bg_surface))
-                .hover(|s| s.bg(rgb(PALETTE.bg_selected_soft)))
-                .border_1()
+                .hover(|s| s.bg(rgb(t.colors.bg_selected_soft)))
+                .border(px(t.stroke.thin))
                 .border_color(rgb(p.border))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(px(8.5))
+                .text_size(px(t.text.caption))
                 .text_color(rgb(p.text_primary))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2386,16 +2276,16 @@ fn render_midi_lane_gutter<H: DawHost>(
             div()
                 .id((id_prefix, 2u32))
                 .w_full()
-                .h(px(15.0))
-                .rounded(px(2.0))
-                .bg(rgb(PALETTE.bg_inset))
-                .border_1()
-                .border_color(rgb(PALETTE.border_faint))
+                .h(px(t.control.small))
+                .rounded(px(t.radius.medium))
+                .bg(rgb(t.colors.bg_inset))
+                .border(px(t.stroke.thin))
+                .border_color(rgb(t.colors.border_faint))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_ns_resize()
-                .text_size(px(8.0))
+                .text_size(px(t.text.caption))
                 .text_color(rgb(p.text_muted))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2428,7 +2318,8 @@ fn render_midi_lane_canvas<H: DawHost>(
     lane_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let id = match lane {
         MidiLaneKind::Velocity => "clip-detail-velocity-lane",
         MidiLaneKind::Probability => "clip-detail-probability-lane",
@@ -2456,8 +2347,8 @@ fn render_midi_lane_canvas<H: DawHost>(
         .h(px(lane_h))
         .w_full()
         .overflow_hidden()
-        .bg(rgb(PALETTE.bg_inset))
-        .border_t_1()
+        .bg(rgb(t.colors.bg_inset))
+        .border_t(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
             if this.drag.state.is_some() {
@@ -2608,6 +2499,7 @@ fn paint_midi_lane_canvas(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let t = theme();
     let w = f32::from(bounds.size.width).max(1.0);
     let h = f32::from(bounds.size.height).max(1.0);
     let ox = f32::from(bounds.origin.x);
@@ -2617,69 +2509,48 @@ fn paint_midi_lane_canvas(
         // 1. Beat grid + horizontal reference guides (25%, 50%, 75%)
         let (step_beats, bpb) = grid_lines;
         paint_timeline_grid(
-            window, bounds, None, px_per_beat, bpb, scroll_x, step_beats, &PALETTE,
+            window, bounds, None, px_per_beat, bpb, scroll_x, step_beats,
         );
         for &ref_norm in &[0.25f32, 0.5, 0.75] {
             let gy = oy + midi_lane_y_for_norm(ref_norm, h);
             let col = rgba(if (ref_norm - 0.5).abs() < 0.01 {
-                PALETTE.grid_beat
+                t.colors.grid_beat
             } else {
-                PALETTE.grid_sub
+                t.colors.grid_sub
             });
             window.paint_quad(fill(
-                Bounds::new(point(px(ox), px(gy)), size(px(w), px(1.0))),
+                Bounds::new(point(px(ox), px(gy)), size(px(w), px(t.stroke.thin))),
                 col,
             ));
         }
 
         // 2. Dim outside active Clip Region
-        let active_left = region_x0.clamp(0.0, w);
-        let active_right = region_x1.clamp(active_left, w);
-        let outside_dim = tint(PALETTE.shade, 0.35);
-        if active_left > 0.0 {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox), px(oy)), size(px(active_left), px(h))),
-                outside_dim,
-            ));
-        }
-        if active_right < w {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(ox + active_right), px(oy)),
-                    size(px(w - active_right), px(h)),
-                ),
-                outside_dim,
-            ));
-        }
+        paint_outside_region(window, bounds, (region_x0, region_x1));
 
         // 3. Lollipop markers (unselected -> selected -> hovered for clean chord stacking)
         let base_color: Hsla = match lane {
             MidiLaneKind::Velocity => track_rgb(clip_color).into(),
-            MidiLaneKind::Probability => rgb(PALETTE.probability).into(),
+            MidiLaneKind::Probability => rgb(t.colors.probability).into(),
         };
         let mut dim_color = base_color;
-        dim_color.a *= 0.35;
-        let sel_ring: Hsla = rgb(PALETTE.bright).into();
-        let hover_ring: Hsla = rgb(PALETTE.hover).into();
-        let y_base = oy + h - MIDI_LANE_BOT_PAD;
+        dim_color.a *= t.opacity.outside_values;
+        let sel_ring: Hsla = rgb(t.colors.bright).into();
+        let hover_ring: Hsla = rgb(t.colors.hover).into();
+        let y_base = oy + h - t.piano_roll.lane_padding;
 
+        let sizes = &t.piano_roll;
         let paint_one = |m: &MidiLaneMarker, window: &mut Window| {
             let mx = ox + m.x;
             if mx < ox - 10.0 || mx > ox + w + 10.0 {
                 return;
             }
             let my = oy + midi_lane_y_for_norm(m.norm, h);
-            let stem_w = if m.selected || m.hovered { 2.4 } else { 1.8 };
-            let head_r = if m.hovered {
-                4.2
-            } else if m.selected {
-                3.8
-            } else {
-                3.2
-            };
+            let stem_w = t.stroke.thick;
+            let head_r = if m.hovered || m.selected { sizes.head_active } else { sizes.head };
             let mut col = if m.in_region { base_color } else { dim_color };
             if m.in_region && !m.selected && !m.hovered {
-                col.a *= 0.65 + 0.35 * m.norm;
+                let lowest = t.opacity.value_lowest;
+                col.a *= lowest + (1.0 - lowest) * m.norm;
             }
 
             // Stem
@@ -2702,10 +2573,10 @@ fn paint_midi_lane_canvas(
             );
             head.corner_radii = Corners::all(px(head_r));
             if m.hovered {
-                head.border_widths = Edges::all(px(1.5));
+                head.border_widths = Edges::all(px(t.stroke.thick));
                 head.border_color = hover_ring;
             } else if m.selected {
-                head.border_widths = Edges::all(px(1.5));
+                head.border_widths = Edges::all(px(t.stroke.thick));
                 head.border_color = sel_ring;
             }
             window.paint_quad(head);
@@ -2725,64 +2596,57 @@ fn paint_midi_lane_canvas(
         if let Some((sx, sy, cx_p, cy_p)) = ramp_line {
             let p0 = point(sx, sy);
             let p1 = point(cx_p, cy_p);
-            let mut pb = PathBuilder::stroke(px(1.5));
+            let mut pb = PathBuilder::stroke(px(t.stroke.thick));
             pb.move_to(p0);
             pb.line_to(p1);
             if let Ok(path) = pb.build() {
-                let ramp_col: Hsla = rgb(PALETTE.hover).into();
+                let ramp_col: Hsla = rgb(t.colors.hover).into();
                 window.paint_path(path, ramp_col);
             }
+            let dot_w = t.parts.dot;
             for pt in [p0, p1] {
                 let mut dot = fill(
                     Bounds::new(
-                        point(pt.x - px(3.0), pt.y - px(3.0)),
-                        size(px(6.0), px(6.0)),
+                        point(pt.x - px(dot_w * 0.5), pt.y - px(dot_w * 0.5)),
+                        size(px(dot_w), px(dot_w)),
                     ),
-                    rgb(PALETTE.hover),
+                    rgb(t.colors.hover),
                 );
-                dot.corner_radii = Corners::all(px(3.0));
+                dot.corner_radii = Corners::all(px(dot_w * 0.5));
                 window.paint_quad(dot);
             }
         }
 
         // 5. Live value readout pill (top-right corner)
         if let Some(label) = readout {
-            let pill_w = 58.0;
-            let pill_h = 15.0;
-            let px0 = ox + w - pill_w - 6.0;
-            let py0 = oy + 4.0;
+            let (pill_w, pill_h) = (t.piano_roll.value_w, t.control.small);
+            let px0 = ox + w - pill_w - t.space.s6;
+            let py0 = oy + t.space.s4;
             let mut pill = fill(
                 Bounds::new(point(px(px0), px(py0)), size(px(pill_w), px(pill_h))),
-                tint(PALETTE.seam, 0.85),
+                tint(t.colors.seam, t.opacity.value_pill),
             );
-            pill.corner_radii = Corners::all(px(3.0));
-            pill.border_widths = Edges::all(px(1.0));
-            pill.border_color = rgb(PALETTE.border).into();
+            pill.corner_radii = Corners::all(px(t.radius.medium));
+            pill.border_widths = Edges::all(px(t.stroke.thin));
+            pill.border_color = rgb(t.colors.border).into();
             window.paint_quad(pill);
-            let txt_hsla: Hsla = rgb(PALETTE.text_primary).into();
+            let txt_hsla: Hsla = rgb(t.colors.text_primary).into();
             paint_text_cached(
                 window,
                 cx,
                 label,
-                9.0,
-                PALETTE.text_primary,
+                t.text.caption,
+                t.colors.text_primary,
                 txt_hsla,
-                point(px(px0), px(py0 + 2.0)),
-                pill_h - 2.0,
+                point(px(px0), px(py0)),
+                pill_h,
                 TextAlign::Center,
                 Some(px(pill_w)),
             );
         }
 
         // 6. GPUI Playhead fallback (when LiveOverlay is inactive)
-        if let Some(px_pos) = playhead_x {
-            if px_pos >= 0.0 && px_pos <= w {
-                window.paint_quad(fill(
-                    Bounds::new(point(px(ox + px_pos), px(oy)), size(px(1.5), px(h))),
-                    rgb(PALETTE.accent),
-                ));
-            }
-        }
+        paint_playhead(window, bounds, playhead_x);
     });
 }
 
@@ -2800,7 +2664,8 @@ fn paint_piano_keys_canvas(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width).max(1.0);
@@ -2809,26 +2674,26 @@ fn paint_piano_keys_canvas(
         let light_pri: Hsla = rgb(p.text_primary).into();
         for row_idx in first_row..last_row {
             let pitch = MAX_PITCH.saturating_sub(row_idx as u8);
-            let ry = oy + (row_idx as f32) * PIANO_ROW_H - scroll_y;
+            let ry = oy + (row_idx as f32) * t.piano_roll.row_h - scroll_y;
             let black = is_black_key(pitch);
             let is_c = pitch % 12 == 0;
             let is_pressed = audition_pitch == Some(pitch);
             let bg = if is_pressed {
                 rgb(p.accent)
             } else if black {
-                rgb(PALETTE.key_black)
+                rgb(t.colors.key_black)
             } else {
-                rgb(PALETTE.key_white)
+                rgb(t.colors.key_white)
             };
             window.paint_quad(fill(
-                Bounds::new(point(px(ox), px(ry)), size(px(w), px(PIANO_ROW_H))),
+                Bounds::new(point(px(ox), px(ry)), size(px(w), px(t.piano_roll.row_h))),
                 bg,
             ));
-            let sep = if is_c { rgb(PALETTE.key_octave) } else { rgb(PALETTE.key_line) };
+            let sep = if is_c { rgb(t.colors.key_octave) } else { rgb(t.colors.key_line) };
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(ox), px(ry + PIANO_ROW_H - 1.0)),
-                    size(px(w), px(1.0)),
+                    point(px(ox), px(ry + t.piano_roll.row_h - t.stroke.thin)),
+                    size(px(w), px(t.stroke.thin)),
                 ),
                 sep,
             ));
@@ -2843,22 +2708,22 @@ fn paint_piano_keys_canvas(
                     window,
                     cx,
                     &label,
-                    8.5,
+                    t.text.caption,
                     hex,
                     hsla,
-                    point(px(ox), px(ry + 1.5)),
-                    PIANO_ROW_H - 2.0,
+                    point(px(ox), px(ry)),
+                    t.piano_roll.row_h,
                     TextAlign::Right,
-                    Some(px((w - 4.0).max(1.0))),
+                    Some(px((w - t.space.s4).max(1.0))),
                 );
             }
         }
         window.paint_quad(fill(
             Bounds::new(
-                point(px(ox + w - 1.0), px(oy)),
-                size(px(1.0), bounds.size.height),
+                point(px(ox + w - t.stroke.thin), px(oy)),
+                size(px(t.stroke.thin), bounds.size.height),
             ),
-            rgb(PALETTE.key_line),
+            rgb(t.colors.key_line),
         ));
     });
 }
@@ -2884,6 +2749,7 @@ fn paint_piano_roll_canvas(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let t = theme();
     let w = f32::from(bounds.size.width).max(1.0);
     let h = f32::from(bounds.size.height).max(1.0);
     let ox = f32::from(bounds.origin.x);
@@ -2893,25 +2759,25 @@ fn paint_piano_roll_canvas(
         // 1. Virtualized visible pitch row bands
         for row_idx in first_row..last_row {
             let pitch = MAX_PITCH.saturating_sub(row_idx as u8);
-            let ry = oy + (row_idx as f32) * PIANO_ROW_H - scroll_y;
+            let ry = oy + (row_idx as f32) * t.piano_roll.row_h - scroll_y;
             let row_bg = if is_black_key(pitch) {
-                rgb(PALETTE.bg_panel)
+                rgb(t.colors.bg_panel)
             } else {
-                rgb(PALETTE.bg_lane)
+                rgb(t.colors.bg_lane)
             };
             window.paint_quad(fill(
-                Bounds::new(point(px(ox), px(ry)), size(px(w), px(PIANO_ROW_H))),
+                Bounds::new(point(px(ox), px(ry)), size(px(w), px(t.piano_roll.row_h))),
                 row_bg,
             ));
             let sep_color = if pitch % 12 == 0 {
-                rgb(PALETTE.bg_selected_soft)
+                rgb(t.colors.bg_selected_soft)
             } else {
-                rgb(PALETTE.border_faint)
+                rgb(t.colors.border_faint)
             };
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(ox), px(ry + PIANO_ROW_H - 1.0)),
-                    size(px(w), px(1.0)),
+                    point(px(ox), px(ry + t.piano_roll.row_h - t.stroke.thin)),
+                    size(px(w), px(t.stroke.thin)),
                 ),
                 sep_color,
             ));
@@ -2920,45 +2786,29 @@ fn paint_piano_roll_canvas(
         // 2. Zebra bar columns + grid lines
         let (step_beats, bpb) = grid_lines;
         paint_timeline_grid(
-            window, bounds, None, px_per_beat, bpb, scroll_x, step_beats, &PALETTE,
+            window, bounds, None, px_per_beat, bpb, scroll_x, step_beats,
         );
 
         // 3. Dim outside the active Clip Region (matches Audio Clip Detail)
-        let active_left = region_x0.clamp(0.0, w);
-        let active_right = region_x1.clamp(active_left, w);
-        let outside_dim = tint(PALETTE.shade, 0.35);
-        if active_left > 0.0 {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox), px(oy)), size(px(active_left), px(h))),
-                outside_dim,
-            ));
-        }
-        if active_right < w {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(ox + active_right), px(oy)),
-                    size(px(w - active_right), px(h)),
-                ),
-                outside_dim,
-            ));
-        }
+        paint_outside_region(window, bounds, (region_x0, region_x1));
 
         // 4. MIDI notes (velocity-shaded inside Clip Region, dimmed outside, with probability dog-ear)
-        let note_h = (PIANO_ROW_H - 2.0).max(2.0);
+        let note_h = (t.piano_roll.row_h - 2.0 * t.stroke.thin).max(2.0);
         let note_bg: Hsla = track_rgb(clip_color).into();
         let mut dim_note_bg = note_bg;
-        dim_note_bg.a *= 0.38;
-        let note_border: Hsla = rgb(PALETTE.bg_inset).into();
+        dim_note_bg.a *= t.opacity.outside_note;
+        let note_border: Hsla = rgb(t.colors.bg_inset).into();
         let mut dim_note_border = note_border;
-        dim_note_border.a *= 0.55;
-        let dog_ear_col: Hsla = rgb(PALETTE.bg_inset).into();
-        let text_hsla: Hsla = rgb(PALETTE.bg_dark).into();
+        dim_note_border.a *= t.opacity.outside_note_edge;
+        let dog_ear_col: Hsla = rgb(t.colors.bg_inset).into();
+        let text_hsla: Hsla = rgb(t.colors.bg_dark).into();
         for note in primary_notes {
             let vel_norm = (note.velocity.clamp(1, 127) as f32) / 127.0;
             let mut fill_col = if note.in_region { note_bg } else { dim_note_bg };
             if note.in_region {
                 // Subtle Ableton-style velocity opacity shading (soft notes look visibly gentler)
-                fill_col.a *= 0.42 + 0.58 * vel_norm;
+                let softest = t.opacity.note_softest;
+                fill_col.a *= softest + (1.0 - softest) * vel_norm;
             }
             let mut q = fill(
                 Bounds::new(
@@ -2967,8 +2817,8 @@ fn paint_piano_roll_canvas(
                 ),
                 fill_col,
             );
-            q.corner_radii = Corners::all(px(2.0));
-            q.border_widths = Edges::all(px(1.0));
+            q.corner_radii = Corners::all(px(t.radius.small));
+            q.border_widths = Edges::all(px(t.stroke.thin));
             q.border_color = if note.in_region {
                 note_border
             } else {
@@ -2977,9 +2827,9 @@ fn paint_piano_roll_canvas(
             window.paint_quad(q);
             // Upper-left dog-ear triangle when probability < 100% (Ableton Live 12 §11.5.13)
             if note.probability < 0.999 && note_h >= 6.0 && note.w >= 6.0 {
-                let tri = 5.5_f32.min(note_h * 0.55).min(note.w * 0.45);
-                let x0 = ox + note.x + 1.0;
-                let y0 = oy + note.y + 1.0;
+                let tri = t.piano_roll.probability_corner.min(note_h * 0.55).min(note.w * 0.45);
+                let x0 = ox + note.x + t.stroke.thin;
+                let y0 = oy + note.y + t.stroke.thin;
                 let mut pb = PathBuilder::fill();
                 pb.move_to(point(px(x0), px(y0)));
                 pb.line_to(point(px(x0 + tri), px(y0)));
@@ -2991,22 +2841,22 @@ fn paint_piano_roll_canvas(
             }
             if note.in_region {
                 if let Some(ref label) = note.label {
-                    let left = (ox + note.x + 3.0).max(ox);
-                    let right = (ox + note.x + note.w - 2.0).min(ox + w);
+                    let left = (ox + note.x + t.space.s4).max(ox);
+                    let right = (ox + note.x + note.w - t.space.s2).min(ox + w);
                     if right > left + 6.0 {
                         let label_x = if note.probability < 0.999 {
-                            ox + note.x + 6.5
+                            ox + note.x + t.stroke.thin + t.piano_roll.probability_corner
                         } else {
-                            ox + note.x + 3.0
+                            ox + note.x + t.space.s4
                         };
                         paint_text_cached(
                             window,
                             cx,
                             label,
-                            8.5,
-                            PALETTE.bg_dark,
+                            t.text.caption,
+                            t.colors.bg_dark,
                             text_hsla,
-                            point(px(label_x), px(oy + note.y + 1.0)),
+                            point(px(label_x), px(oy + note.y)),
                             note_h,
                             TextAlign::Left,
                             None,
@@ -3017,17 +2867,17 @@ fn paint_piano_roll_canvas(
         }
 
         // 5. Selected note borders drawn cleanly on top in O(|selected|)
-        let sel_border: Hsla = rgb(PALETTE.bright).into();
+        let sel_border: Hsla = rgb(t.colors.bright).into();
         for &(sx, sy, sw) in selected_notes {
             let mut q = fill(
                 Bounds::new(
                     point(px(ox + sx), px(oy + sy)),
                     size(px(sw), px(note_h)),
                 ),
-                tint(PALETTE.accent, 0.0),
+                gpui_kit::transparent_black(),
             );
-            q.corner_radii = Corners::all(px(2.0));
-            q.border_widths = Edges::all(px(2.0));
+            q.corner_radii = Corners::all(px(t.radius.small));
+            q.border_widths = Edges::all(px(t.stroke.thick));
             q.border_color = sel_border;
             window.paint_quad(q);
         }
@@ -3039,39 +2889,32 @@ fn paint_piano_roll_canvas(
                     point(px(ox + hx), px(oy + hy)),
                     size(px(hw), px(note_h)),
                 ),
-                tint(PALETTE.hover, 0.13),
+                tint(t.colors.hover, t.opacity.note_hover),
             );
-            q.corner_radii = Corners::all(px(2.0));
-            q.border_widths = Edges::all(px(1.5));
-            q.border_color = rgb(PALETTE.hover).into();
+            q.corner_radii = Corners::all(px(t.radius.small));
+            q.border_widths = Edges::all(px(t.stroke.thick));
+            q.border_color = rgb(t.colors.hover).into();
             window.paint_quad(q);
         }
 
         // 7. Active thin snapped highlight line / solid time selection
         paint_time_selection_overlay(
-            ox, oy, w, h, px_per_beat, scroll_x, clip_time_sel, &PALETTE, window,
+            ox, oy, w, h, px_per_beat, scroll_x, clip_time_sel, window,
         );
 
         // 8. Active marquee selection rectangle
         if let Some((mx, my, mw, mh)) = marquee_rect {
             let mut mq = fill(
                 Bounds::new(point(px(ox + mx), px(oy + my)), size(px(mw), px(mh))),
-                tint(PALETTE.selection, 0.2),
+                tint(t.colors.selection, t.opacity.marquee),
             );
-            mq.border_widths = Edges::all(px(1.0));
-            mq.border_color = rgb(PALETTE.selection).into();
+            mq.border_widths = Edges::all(px(t.stroke.thin));
+            mq.border_color = rgb(t.colors.selection).into();
             window.paint_quad(mq);
         }
 
         // 9. GPUI Playhead fallback (when LiveOverlay is inactive)
-        if let Some(px_pos) = playhead_x {
-            if px_pos >= 0.0 && px_pos <= w {
-                window.paint_quad(fill(
-                    Bounds::new(point(px(ox + px_pos), px(oy)), size(px(1.5), px(h))),
-                    rgb(PALETTE.accent),
-                ));
-            }
-        }
+        paint_playhead(window, bounds, playhead_x);
     });
 }
 
@@ -3080,6 +2923,7 @@ fn paint_piano_roll_canvas(
 // ============================================================================
 
 /// Helper: compact vertically-draggable numeric pill (`Seg. BPM`, `Pitch`, `Gain`, mode params).
+/// A value of the clip that is dragged up and down, and reset with a double-click.
 #[allow(clippy::too_many_arguments)]
 fn render_clip_drag_param_pill<H: DawHost>(
     id: &'static str,
@@ -3091,53 +2935,51 @@ fn render_clip_drag_param_pill<H: DawHost>(
     enabled: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
-    div()
-        .id(id)
-        .flex_none()
-        .h(px(18.0))
-        .px(px(6.0))
-        .rounded(px(3.0))
-        .bg(rgb(p.bg_dark))
-        .border_1()
-        .border_color(rgb(p.border))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
+    let t = theme();
+    control_field(id, enabled)
+        .px(px(t.space.s6))
         .when(enabled, |el| {
-            el.cursor_ns_resize()
-                .hover(|s| s.border_color(rgb(p.accent)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                        this.active_panel = ActivePanel::ClipDetail;
-                        if ev.click_count >= 2 {
-                            this.reset_clip_param(track_id, clip_id, kind, cx);
-                        } else {
-                            this.start_drag_clip_param(track_id, clip_id, kind, ev.position.y, cx);
-                        }
-                    }),
-                )
+            el.cursor_ns_resize().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    this.active_panel = ActivePanel::ClipDetail;
+                    if ev.click_count >= 2 {
+                        this.reset_clip_param(track_id, clip_id, kind, cx);
+                    } else {
+                        this.start_drag_clip_param(track_id, clip_id, kind, ev.position.y, cx);
+                    }
+                }),
+            )
         })
-        .when(!enabled, |el| el.opacity(0.45))
-        .child(
-            div()
-                .text_size(px(9.0))
-                .text_color(rgb(p.text_muted))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(9.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(p.text_primary))
-                .child(value_text),
-        )
+        .child(div().text_color(rgb(t.colors.text_muted)).child(label))
+        .child(field_value(value_text))
 }
 
-/// Secondary 26 px Audio Clip controls bar:
+/// A button among the values of the clip.
+fn clip_button<H: DawHost, F: Fn(&mut DawApp<H>, &mut Context<DawApp<H>>) + 'static>(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    padding: f32,
+    enabled: bool,
+    on_press: F,
+    cx: &mut Context<DawApp<H>>,
+) -> Stateful<Div> {
+    control_field(id, enabled)
+        .px(px(padding))
+        .when(enabled, |el| {
+            el.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    on_press(this, cx);
+                }),
+            )
+        })
+        .child(label.into())
+}
+
+/// Second bar of controls, for audio clips:
 /// `Warp` toggle · `Seg. BPM` (`÷2` / `×2`) · `Warp Mode` + mode params · `Pitch` · `Gain` · Render status.
 fn render_audio_warp_controls_bar<H: DawHost>(
     track_id: TrackId,
@@ -3147,7 +2989,8 @@ fn render_audio_warp_controls_bar<H: DawHost>(
     is_rendering: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let warp_on = audio.warp.enabled;
     let mode = audio.warp.mode;
     let repitch_locks_pitch = warp_on && mode.is_repitch();
@@ -3158,35 +3001,22 @@ fn render_audio_warp_controls_bar<H: DawHost>(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(t.space.s6))
         // 1. Warp On/Off toggle
         .child(
-            div()
-                .id("clip-warp-toggle")
-                .flex_none()
-                .h(px(18.0))
-                .px(px(7.0))
-                .rounded(px(3.0))
+            control_frame("clip-warp-toggle")
+                .px(px(t.space.s8))
                 .cursor_pointer()
-                .bg(if warp_on {
-                    rgb(PALETTE.accent)
-                } else {
-                    rgb(p.bg_dark)
-                })
-                .border_1()
-                .border_color(if warp_on {
-                    rgb(PALETTE.warp)
-                } else {
-                    rgb(p.border)
-                })
-                .flex()
-                .items_center()
-                .text_size(px(9.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if warp_on {
-                    rgb(PALETTE.bg_dark)
-                } else {
-                    rgb(p.text_muted)
+                .text_size(px(t.text.label))
+                .font_weight(t.weight.strong)
+                .map(|el| {
+                    if warp_on {
+                        el.bg(rgb(p.accent))
+                            .border_color(rgb(p.warp))
+                            .text_color(rgb(p.bg_dark))
+                    } else {
+                        el.text_color(rgb(p.text_muted))
+                    }
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3209,92 +3039,38 @@ fn render_audio_warp_controls_bar<H: DawHost>(
             warp_on,
             cx,
         ))
-        .child(
-            div()
-                .id("clip-seg-bpm-half")
-                .flex_none()
-                .h(px(18.0))
-                .px(px(5.0))
-                .rounded(px(3.0))
-                .bg(rgb(p.bg_dark))
-                .border_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .items_center()
-                .text_size(px(9.0))
-                .text_color(rgb(p.text_primary))
-                .when(warp_on, |el| {
-                    el.cursor_pointer()
-                        .hover(|s| s.border_color(rgb(p.accent)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                                cx.stop_propagation();
-                                this.scale_audio_clip_seg_bpm(track_id, clip_id, 0.5, cx);
-                            }),
-                        )
-                })
-                .when(!warp_on, |el| el.opacity(0.45))
-                .child("÷2"),
-        )
-        .child(
-            div()
-                .id("clip-seg-bpm-double")
-                .flex_none()
-                .h(px(18.0))
-                .px(px(5.0))
-                .rounded(px(3.0))
-                .bg(rgb(p.bg_dark))
-                .border_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .items_center()
-                .text_size(px(9.0))
-                .text_color(rgb(p.text_primary))
-                .when(warp_on, |el| {
-                    el.cursor_pointer()
-                        .hover(|s| s.border_color(rgb(p.accent)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                                cx.stop_propagation();
-                                this.scale_audio_clip_seg_bpm(track_id, clip_id, 2.0, cx);
-                            }),
-                        )
-                })
-                .when(!warp_on, |el| el.opacity(0.45))
-                .child("×2"),
-        )
+        .child(clip_button(
+            "clip-seg-bpm-half",
+            "÷2",
+            t.space.s4,
+            warp_on,
+            move |this, cx| this.scale_audio_clip_seg_bpm(track_id, clip_id, 0.5, cx),
+            cx,
+        ))
+        .child(clip_button(
+            "clip-seg-bpm-double",
+            "×2",
+            t.space.s4,
+            warp_on,
+            move |this, cx| this.scale_audio_clip_seg_bpm(track_id, clip_id, 2.0, cx),
+            cx,
+        ))
         // 3. Warp Mode dropdown button
         .child(
-            div()
-                .id("clip-warp-mode-btn")
+            control_field("clip-warp-mode-btn", warp_on)
                 .relative()
-                .flex_none()
-                .h(px(18.0))
-                .px(px(7.0))
-                .rounded(px(3.0))
-                .bg(rgb(p.bg_dark))
-                .border_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
+                .px(px(t.space.s8))
                 .when(warp_on, |el| {
-                    el.cursor_pointer()
-                        .hover(|s| s.border_color(rgb(p.accent)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                                cx.stop_propagation();
-                                let b = mode_btn_bounds_click.get();
-                                let anchor = point(b.origin.x, b.origin.y + b.size.height + px(2.0));
-                                this.toggle_warp_mode_menu(track_id, clip_id, anchor, cx);
-                            }),
-                        )
+                    el.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                            let below = mode_btn_bounds_click.get().bottom_left();
+                            let anchor = below + point(px(0.0), px(t.space.s2));
+                            this.toggle_warp_mode_menu(track_id, clip_id, anchor, cx);
+                        }),
+                    )
                 })
-                .when(!warp_on, |el| el.opacity(0.45))
                 .child(
                     canvas(
                         move |bounds, _w, _cx| {
@@ -3305,19 +3081,8 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                     .absolute()
                     .inset_0(),
                 )
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(p.text_primary))
-                        .child(mode.label()),
-                )
-                .child(
-                    div()
-                        .text_size(px(8.5))
-                        .text_color(rgb(p.text_muted))
-                        .child("▾"),
-                ),
+                .child(field_value(mode.label()))
+                .child(menu_arrow(t.text.caption)),
         )
         // 4. Mode-specific inline parameters
         .child(match mode {
@@ -3329,65 +3094,23 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .id("clip-beats-preserve")
-                        .flex_none()
-                        .h(px(18.0))
-                        .px(px(6.0))
-                        .rounded(px(3.0))
-                        .bg(rgb(p.bg_dark))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .flex()
-                        .items_center()
-                        .text_size(px(9.0))
-                        .text_color(rgb(p.text_primary))
-                        .when(warp_on, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.border_color(rgb(p.accent)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                                        cx.stop_propagation();
-                                        this.cycle_audio_clip_beats_preserve(track_id, clip_id, cx);
-                                    }),
-                                )
-                        })
-                        .when(!warp_on, |el| el.opacity(0.45))
-                        .child(format!("Pres: {}", preserve.label())),
-                )
-                .child(
-                    div()
-                        .id("clip-beats-loop")
-                        .flex_none()
-                        .h(px(18.0))
-                        .px(px(6.0))
-                        .rounded(px(3.0))
-                        .bg(rgb(p.bg_dark))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .flex()
-                        .items_center()
-                        .text_size(px(9.0))
-                        .text_color(rgb(p.text_primary))
-                        .when(warp_on, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.border_color(rgb(p.accent)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                                        cx.stop_propagation();
-                                        this.cycle_audio_clip_beats_loop_mode(
-                                            track_id, clip_id, cx,
-                                        );
-                                    }),
-                                )
-                        })
-                        .when(!warp_on, |el| el.opacity(0.45))
-                        .child(loop_mode.label()),
-                )
+                .gap(px(t.space.s4))
+                .child(clip_button(
+                    "clip-beats-preserve",
+                    format!("Pres: {}", preserve.label()),
+                    t.space.s6,
+                    warp_on,
+                    move |this, cx| this.cycle_audio_clip_beats_preserve(track_id, clip_id, cx),
+                    cx,
+                ))
+                .child(clip_button(
+                    "clip-beats-loop",
+                    loop_mode.label(),
+                    t.space.s6,
+                    warp_on,
+                    move |this, cx| this.cycle_audio_clip_beats_loop_mode(track_id, clip_id, cx),
+                    cx,
+                ))
                 .child(render_clip_drag_param_pill(
                     "clip-beats-env",
                     "Env",
@@ -3414,7 +3137,7 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(t.space.s4))
                 .child(render_clip_drag_param_pill(
                     "clip-texture-grain",
                     "Grain",
@@ -3437,9 +3160,9 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                 ))
                 .into_any_element(),
             WarpMode::RePitch => div()
-                .text_size(px(9.0))
+                .text_size(px(t.text.caption))
                 .text_color(rgb(p.text_muted))
-                .when(!warp_on, |el| el.opacity(0.45))
+                .when(!warp_on, |el| el.opacity(t.opacity.disabled))
                 .child("Pitch linked")
                 .into_any_element(),
             WarpMode::Complex => div().into_any_element(),
@@ -3447,7 +3170,7 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(t.space.s4))
                 .child(render_clip_drag_param_pill(
                     "clip-cpro-formants",
                     "Formants",
@@ -3471,7 +3194,7 @@ fn render_audio_warp_controls_bar<H: DawHost>(
                 .into_any_element(),
         })
         // Separator
-        .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(p.border)))
+        .child(vertical_rule(t.control.small))
         // 5. Clip Pitch (Transpose)
         .child(render_clip_drag_param_pill(
             "clip-pitch-transpose",
@@ -3495,31 +3218,21 @@ fn render_audio_warp_controls_bar<H: DawHost>(
             cx,
         ));
 
-    div()
-        .flex_none()
-        .h(px(26.0))
-        .px(px(10.0))
-        .bg(rgb(p.bg_panel))
-        .border_b_1()
-        .border_color(rgb(p.border))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
+    panel_header()
+        .gap(px(t.space.s8))
         .child(left_group)
         .when(is_rendering, |el| {
             el.child(
                 div()
                     .flex_none()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .bg(tint(PALETTE.accent, 0.15))
-                    .border_1()
-                    .border_color(rgb(PALETTE.accent))
-                    .text_size(px(9.0))
-                    .text_color(rgb(PALETTE.warp))
+                    .px(px(t.space.s6))
+                    .py(px(t.space.s2))
+                    .rounded(px(t.radius.medium))
+                    .bg(tint(t.colors.accent, t.opacity.warp_status))
+                    .border(px(t.stroke.thin))
+                    .border_color(rgb(t.colors.accent))
+                    .text_size(px(t.text.caption))
+                    .text_color(rgb(t.colors.warp))
                     .child("Rendering…"),
             )
         })
@@ -3543,11 +3256,11 @@ fn hit_test_warp_marker(
     scroll_x: f32,
 ) -> Option<usize> {
     const HIT_RADIUS_PX: f32 = 8.0;
-    const HANDLE_W: f32 = 10.0;
+    let handle_w = theme().timeline.handle_w;
     let mut best: Option<(usize, f32)> = None;
     for (idx, m) in markers.iter().enumerate() {
         let mx = (m.beat as f32) * px_per_beat - scroll_x;
-        let handle_center = warp_marker_handle_left(mx, HANDLE_W) + HANDLE_W * 0.5;
+        let handle_center = warp_marker_handle_left(mx, handle_w) + handle_w * 0.5;
         let dist = (local_x - mx).abs().min((local_x - handle_center).abs());
         if dist <= HIT_RADIUS_PX && best.is_none_or(|(_, d)| dist < d) {
             best = Some((idx, dist));
@@ -3569,6 +3282,7 @@ fn render_audio_warp_marker_lane<H: DawHost>(
     hovered_marker: Option<usize>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
+    let t = theme();
     let lane_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
     let lane_bounds_down = Rc::clone(&lane_bounds);
     let lane_bounds_right = Rc::clone(&lane_bounds);
@@ -3580,11 +3294,11 @@ fn render_audio_warp_marker_lane<H: DawHost>(
     div()
         .id("clip-detail-warp-lane")
         .flex_none()
-        .h(px(WARP_LANE_H))
+        .h(px(t.timeline.lane_h))
         .w_full()
-        .bg(rgb(PALETTE.bg_ruler))
-        .border_b_1()
-        .border_color(rgb(PALETTE.border_faint))
+        .bg(rgb(t.colors.bg_ruler))
+        .border_b(px(t.stroke.thin))
+        .border_color(rgb(t.colors.border_faint))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -3697,19 +3411,19 @@ fn render_audio_warp_marker_lane<H: DawHost>(
                             let tick_h = if is_bar {
                                 h
                             } else if is_beat {
-                                6.0
+                                t.clip_detail.warp_grid_beat
                             } else {
-                                3.0
+                                t.clip_detail.warp_grid_sub
                             };
                             let tick_col = rgba(if is_bar {
-                                PALETTE.grid_beat
+                                t.colors.grid_beat
                             } else {
-                                PALETTE.grid_sub
+                                t.colors.grid_sub
                             });
                             window.paint_quad(fill(
                                 Bounds::new(
                                     point(px(ox + gx), px(oy + h - tick_h)),
-                                    size(px(1.0), px(tick_h)),
+                                    size(px(t.stroke.thin), px(tick_h)),
                                 ),
                                 tick_col,
                             ));
@@ -3724,18 +3438,18 @@ fn render_audio_warp_marker_lane<H: DawHost>(
                             window,
                             cx,
                             &hint,
-                            9.0,
-                            PALETTE.text_faint,
-                            rgb(PALETTE.text_faint).into(),
-                            point(px(ox + 16.0), px(oy + 3.0)),
-                            11.0,
+                            t.text.caption,
+                            t.colors.text_faint,
+                            rgb(t.colors.text_faint).into(),
+                            point(px(ox + t.space.s16), px(oy)),
+                            h,
                             TextAlign::Left,
                             None,
                         );
                     }
 
-                    const HANDLE_W: f32 = 10.0;
-                    const HANDLE_H: f32 = 10.0;
+                    let handle = t.timeline.handle_w;
+                    let (stem, top) = (t.stroke.thick, t.space.s2);
                     for (idx, m) in markers.iter().enumerate() {
                         let mx = (m.beat as f32) * px_per_beat - scroll_x;
                         if mx < -12.0 || mx > w + 12.0 {
@@ -3744,37 +3458,37 @@ fn render_audio_warp_marker_lane<H: DawHost>(
                         let is_sel = selected_marker == Some(idx);
                         let is_hov = hovered_marker == Some(idx);
                         let fill_col = if is_sel {
-                            rgb(PALETTE.warp)
+                            rgb(t.colors.warp)
                         } else if is_hov {
-                            rgb(PALETTE.hover)
+                            rgb(t.colors.hover)
                         } else {
-                            rgb(PALETTE.accent)
+                            rgb(t.colors.accent)
                         };
-                        let handle_left = warp_marker_handle_left(mx, HANDLE_W);
+                        let handle_left = warp_marker_handle_left(mx, handle);
                         // Top rectangular handle + downward pointer tip (Ableton-style warp marker flag).
                         window.paint_quad(fill(
                             Bounds::new(
-                                point(px(ox + handle_left), px(oy + 2.0)),
-                                size(px(HANDLE_W), px(HANDLE_H)),
+                                point(px(ox + handle_left), px(oy + top)),
+                                size(px(handle), px(handle)),
                             ),
                             fill_col,
                         ));
                         // Downward stem to bottom of lane aligned strictly at `mx`
-                        let stem_left = if mx >= -1.0 && mx < 1.0 { 0.0 } else { mx - 1.0 };
+                        let stem_left = if mx >= -1.0 && mx < 1.0 { 0.0 } else { mx - stem * 0.5 };
                         window.paint_quad(fill(
                             Bounds::new(
-                                point(px(ox + stem_left), px(oy + 2.0 + HANDLE_H)),
-                                size(px(2.0), px((h - 2.0 - HANDLE_H).max(2.0))),
+                                point(px(ox + stem_left), px(oy + top + handle)),
+                                size(px(stem), px((h - top - handle).max(2.0))),
                             ),
                             fill_col,
                         ));
                         if is_sel {
                             window.paint_quad(fill(
                                 Bounds::new(
-                                    point(px(ox + handle_left), px(oy + 1.0)),
-                                    size(px(HANDLE_W), px(1.5)),
+                                    point(px(ox + handle_left), px(oy)),
+                                    size(px(handle), px(t.stroke.thick)),
                                 ),
-                                rgb(PALETTE.bright),
+                                rgb(t.colors.bright),
                             ));
                         }
                     }
@@ -3798,7 +3512,7 @@ pub fn render_warp_mode_menu<H: DawHost>(
     let choices = WarpMode::KIND_LABELS.iter().enumerate().map(|(kind, &label)| {
         Choice::new(label, WarpMode::default_for_kind(kind)).selected(current == Some(kind))
     });
-    ChoiceMenu::new("warp-mode-menu", anchor, 136.0)
+    ChoiceMenu::new("warp-mode-menu", anchor, theme().menu.narrow_w)
         .group(choices)
         .on_pick(cx.listener(move |this, mode: &WarpMode, _w, cx| {
             this.set_audio_clip_warp_mode(track_id, clip_id, *mode, cx);
@@ -3812,14 +3526,14 @@ pub fn render_warp_mode_menu<H: DawHost>(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_PITCH, PIANO_ROW_H, PianoNoteHoverZone, hit_test_piano_roll_note,
-        piano_roll_grid_cursor,
+        MAX_PITCH, PianoNoteHoverZone, hit_test_piano_roll_note, piano_roll_grid_cursor,
     };
     use daw_core::{MidiClip, MidiNote};
+    use daw_ui::theme;
     use gpui_kit::CursorStyle;
 
     fn row_center_y(pitch: u8) -> f32 {
-        ((MAX_PITCH - pitch) as f32) * PIANO_ROW_H + PIANO_ROW_H * 0.5
+        ((MAX_PITCH - pitch) as f32) * theme().piano_roll.row_h + theme().piano_roll.row_h * 0.5
     }
 
     #[test]

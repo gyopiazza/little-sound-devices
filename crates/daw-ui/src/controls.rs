@@ -4,7 +4,7 @@
 
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use crate::theme::StudioPalette;
+use crate::theme::theme;
 
 type CloseHandler = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 
@@ -13,7 +13,6 @@ type CloseHandler = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 pub struct SectionHeader {
     title: SharedString,
     trailing: Option<AnyElement>,
-    palette: StudioPalette,
 }
 
 impl SectionHeader {
@@ -21,7 +20,6 @@ impl SectionHeader {
         Self {
             title: title.into(),
             trailing: None,
-            palette: StudioPalette::DARK,
         }
     }
 
@@ -29,16 +27,12 @@ impl SectionHeader {
         self.trailing = Some(element.into_any_element());
         self
     }
-
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
-        self
-    }
 }
 
 impl RenderOnce for SectionHeader {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
+        let t = theme();
+        let p = &t.colors;
         div()
             .w_full()
             .min_w_0()
@@ -46,13 +40,13 @@ impl RenderOnce for SectionHeader {
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(t.space.s8))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(t.text.body))
+                    .font_weight(t.weight.strong)
                     .text_color(rgb(p.text_primary))
                     .child(self.title),
             )
@@ -70,7 +64,6 @@ pub struct StatusBanner {
     subtitle: Option<SharedString>,
     subtitle_warning: bool,
     trailing: Option<AnyElement>,
-    palette: StudioPalette,
 }
 
 impl StatusBanner {
@@ -81,7 +74,6 @@ impl StatusBanner {
             subtitle: None,
             subtitle_warning: false,
             trailing: None,
-            palette: StudioPalette::DARK,
         }
     }
 
@@ -95,47 +87,43 @@ impl StatusBanner {
         self.trailing = Some(element.into_any_element());
         self
     }
-
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
-        self
-    }
 }
 
 impl RenderOnce for StatusBanner {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
+        let t = theme();
+        let p = &t.colors;
         div()
             .w_full()
             .min_w_0()
-            .p(px(12.0))
-            .rounded(px(5.0))
+            .p(px(t.space.s12))
+            .rounded(px(t.radius.medium))
             .bg(rgb(p.bg_dark))
-            .border_1()
+            .border(px(t.stroke.thin))
             .border_color(rgb(p.border))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(t.space.s12))
             .child(
                 div()
                     .flex_auto()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(t.space.s2))
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(t.text.label))
                             .text_color(rgb(p.text_muted))
                             .child(self.kicker),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(t.text.title))
+                            .font_weight(t.weight.strong)
                             .text_color(rgb(p.accent))
                             .child(self.title),
                     )
@@ -143,7 +131,7 @@ impl RenderOnce for StatusBanner {
                         el.child(
                             div()
                                 .truncate()
-                                .text_size(px(10.5))
+                                .text_size(px(t.text.body))
                                 .text_color(if self.subtitle_warning {
                                     rgb(p.warning)
                                 } else {
@@ -167,7 +155,6 @@ pub struct SettingRow {
     description: Option<SharedString>,
     muted_title: bool,
     control: Option<AnyElement>,
-    palette: StudioPalette,
 }
 
 impl SettingRow {
@@ -177,7 +164,6 @@ impl SettingRow {
             description: None,
             muted_title: false,
             control: None,
-            palette: StudioPalette::DARK,
         }
     }
 
@@ -195,44 +181,40 @@ impl SettingRow {
         self.control = Some(element.into_any_element());
         self
     }
-
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
-        self
-    }
 }
 
 impl RenderOnce for SettingRow {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
+        let t = theme();
+        let p = &t.colors;
         div()
             .w_full()
             .min_w_0()
-            .px(px(12.0))
-            .py(px(9.0))
-            .rounded(px(4.0))
+            .px(px(t.space.s12))
+            .py(px(t.space.s8))
+            .rounded(px(t.radius.medium))
             .bg(rgb(p.bg_panel))
-            .border_1()
+            .border(px(t.stroke.thin))
             .border_color(rgb(p.border))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(t.space.s12))
             .child(
                 div()
                     .flex_auto()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(t.space.s2))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(t.text.body))
+                            .font_weight(t.weight.medium)
                             .text_color(if self.muted_title {
                                 rgb(p.text_muted)
                             } else {
@@ -246,7 +228,7 @@ impl RenderOnce for SettingRow {
                                 .w_full()
                                 .min_w_0()
                                 .whitespace_normal()
-                                .text_size(px(10.0))
+                                .text_size(px(t.text.label))
                                 .text_color(rgb(p.text_muted))
                                 .child(desc),
                         )
@@ -262,36 +244,30 @@ impl RenderOnce for SettingRow {
 #[derive(IntoElement)]
 pub struct EmptyStateCard {
     message: SharedString,
-    palette: StudioPalette,
 }
 
 impl EmptyStateCard {
     pub fn new(message: impl Into<SharedString>) -> Self {
         Self {
             message: message.into(),
-            palette: StudioPalette::DARK,
         }
-    }
-
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
-        self
     }
 }
 
 impl RenderOnce for EmptyStateCard {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
+        let t = theme();
+        let p = &t.colors;
         div()
             .w_full()
             .min_w_0()
-            .p(px(10.0))
-            .rounded(px(4.0))
+            .p(px(t.space.s12))
+            .rounded(px(t.radius.medium))
             .bg(rgb(p.bg_panel))
-            .border_1()
+            .border(px(t.stroke.thin))
             .border_color(rgb(p.border))
             .whitespace_normal()
-            .text_size(px(11.0))
+            .text_size(px(t.text.body))
             .text_color(rgb(p.text_muted))
             .child(self.message)
     }
@@ -299,12 +275,13 @@ impl RenderOnce for EmptyStateCard {
 
 /// The look of a dialog, to go in a [`ModalBackdrop`].
 pub fn dialog_card(id: impl Into<ElementId>) -> Stateful<Div> {
-    let p = StudioPalette::DARK;
+    let t = theme();
+    let p = &t.colors;
     div()
         .id(id)
-        .rounded(px(8.0))
+        .rounded(px(t.radius.large))
         .bg(rgb(p.bg_elevated))
-        .border_1()
+        .border(px(t.stroke.thin))
         .border_color(rgb(p.border_strong))
         .shadow_lg()
         .overflow_hidden()
@@ -337,12 +314,13 @@ impl ModalBackdrop {
 
 impl RenderOnce for ModalBackdrop {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = theme();
         let on_dismiss = self.on_dismiss;
         div()
             .id(self.id)
             .absolute()
             .inset_0()
-            .bg(rgba(StudioPalette::DARK.backdrop))
+            .bg(rgba(t.colors.backdrop))
             .flex()
             .items_center()
             .justify_center()

@@ -11,7 +11,7 @@ use daw_core::{
     ClipId, ClipKind, DawHost, DeviceId, MonitorMode, PluginDescriptor, PluginKind, TrackColor,
     TrackId, TrackKind,
 };
-use daw_ui::{ModalBackdrop, dialog_card, track_rgb};
+use daw_ui::{ModalBackdrop, dialog_card, panel_title, swatch, theme, track_rgb};
 use gpui_kit::{
     component::{
         Disableable as _,
@@ -29,7 +29,6 @@ use crate::actions::{
     ToggleFollow, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
 };
 use crate::app::{ActivePanel, DawApp, MidiLaneKind, SettingsTab, TransportEditField};
-use crate::ui::widgets::PALETTE;
 
 /// Executable payload for a Command Palette row.
 ///
@@ -933,7 +932,8 @@ pub fn render_command_palette<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let model = build_palette_model(app);
     let track_name = model.track_name.clone();
     let track_badge = model.track_kind_badge;
@@ -954,14 +954,14 @@ pub fn render_command_palette<H: DawHost>(
     let mut palette = Command::new(&app.palette.state)
         .bordered(false)
         .highlight_matches(true)
-        .max_h(px(380.0))
+        .max_h(px(t.dialogs.palette_list_h))
         .placeholder(placeholder)
         .header(move |_, _, _| {
             div()
-                .px(px(12.0))
-                .py(px(7.0))
+                .px(px(t.space.s12))
+                .py(px(t.space.s8))
                 .bg(rgb(p.bg_dark))
-                .border_b_1()
+                .border_b(px(t.stroke.thin))
                 .border_color(rgb(p.border))
                 .flex()
                 .flex_row()
@@ -972,58 +972,46 @@ pub fn render_command_palette<H: DawHost>(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(t.space.s8))
+                        .child(swatch(track_rgb(track_color)))
+                        .child(panel_title(track_name.clone()))
                         .child(
                             div()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .rounded(px(2.0))
-                                .bg(track_rgb(track_color)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(p.text_primary))
-                                .child(track_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
+                                .px(px(t.space.s4))
+                                .py(px(t.space.s2))
+                                .rounded(px(t.radius.medium))
                                 .bg(rgb(p.bg_surface))
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(t.text.label))
+                                .font_weight(t.weight.medium)
                                 .text_color(rgb(p.text_muted))
                                 .child(track_badge),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(t.text.body))
                                 .text_color(rgb(p.accent))
                                 .child(context_summary.clone()),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(t.text.body))
                         .text_color(rgb(p.text_muted))
                         .child(plugin_status.clone()),
                 )
         })
         .footer(move |_, _, _| {
             div()
-                .px(px(12.0))
-                .py(px(6.0))
+                .px(px(t.space.s12))
+                .py(px(t.space.s6))
                 .bg(rgb(p.bg_dark))
-                .border_t_1()
+                .border_t(px(t.stroke.thin))
                 .border_color(rgb(p.border))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .text_size(px(10.5))
+                .text_size(px(t.text.body))
                 .text_color(rgb(p.text_muted))
                 .child("↑↓ Navigate   ↵ Execute   Esc Clear / Close")
                 .child("Plugins insert onto selected track")
@@ -1054,8 +1042,7 @@ pub fn render_command_palette<H: DawHost>(
     }
 
     let card = dialog_card("command-palette-card")
-        .w(px(580.0))
-        .max_w(px(640.0))
+        .w(px(t.dialogs.palette_w))
         .on_action(|_: &CommandCancel, _, _| {
             // Consume propagated Cancel from Command::on_cancel so Escape does
             // not fall through to DawApp::on_key_down and clear active

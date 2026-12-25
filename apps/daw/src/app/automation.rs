@@ -8,10 +8,10 @@ use daw_core::{
     FocusTarget, MixerParam, PluginInstance as _, PluginParamInfo, Project, Track, TrackId,
     TrackKind,
 };
-use daw_ui::{automation_value_to_y, automation_y_to_value, hit_test_automation_point};
+use daw_ui::{automation_value_to_y, automation_y_to_value, hit_test_automation_point, theme};
 use gpui_kit::*;
 
-use crate::ui::arrangement::{AUTOMATION_LANE_H, arrangement_track_y_range};
+use crate::ui::arrangement::arrangement_track_y_range;
 
 use super::{ActivePanel, AutomationSection, DawApp, DawClipboard, DragState, TimeSelection};
 use super::gestures::DRAG_THRESHOLD_PX;
@@ -677,7 +677,7 @@ impl<H: DawHost> DawApp<H> {
         }
         let (top, main_h, _) = arrangement_track_y_range(&self.project, track_id, view_h)?;
         let rel = content_y - top - main_h;
-        let idx = (rel / AUTOMATION_LANE_H)
+        let idx = (rel / theme().arrangement.automation_lane_h)
             .floor()
             .clamp(0.0, (track.automation.len() - 1) as f32) as usize;
         Some(track.automation[idx].target)

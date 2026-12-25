@@ -9,12 +9,11 @@ use daw_core::{
     TrackId,
 };
 use daw_ui::{
-    AutomationLaneStyle, Choice, ChoiceMenu, TogglePill, format_db, format_pan, is_pan_mod,
-    paint_automation_lane, paint_timeline_grid, tint, track_rgb,
+    AutomationLaneStyle, Choice, ChoiceMenu, TogglePill, chooser, format_db,
+    format_pan, is_pan_mod, paint_automation_lane, paint_timeline_grid, theme, tint, track_rgb,
 };
 use gpui_kit::{
     component::menu::{ContextMenuExt as _, PopupMenuItem},
-    prelude::FluentBuilder,
     *,
 };
 
@@ -23,20 +22,20 @@ use crate::app::{
     DawApp, DragState, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 use crate::ui::arrangement::{
-    AUTOMATION_LANE_H, collect_visible_paint_clips, paint_track_clips_in_canvas,
+    collect_visible_paint_clips, paint_track_clips_in_canvas,
 };
-use crate::ui::widgets::{HEADER_WIDTH, PALETTE};
 
 
 fn automation_lane_style() -> AutomationLaneStyle {
-    let line: Hsla = rgb(PALETTE.automation).into();
+    let t = theme();
+    let line: Hsla = rgb(t.colors.automation).into();
     let mut inactive = line;
-    inactive.a = 0.45;
+    inactive.a = t.opacity.automation_off;
     AutomationLaneStyle {
         line,
-        point_center: rgb(PALETTE.bg_lane).into(),
+        point_center: rgb(t.colors.bg_lane).into(),
         inactive_line: inactive,
-        guide: tint(PALETTE.bright, 0.13).into(),
+        guide: tint(t.colors.bright, t.opacity.automation_guide).into(),
     }
 }
 
@@ -79,55 +78,15 @@ fn automation_chooser<H: DawHost>(
     kind: AutomationMenuKind,
     cx: &mut Context<DawApp<H>>,
 ) -> Stateful<Div> {
-    let p = PALETTE;
-    div()
-        .id(id)
-        .min_w_0()
-        .h(px(18.0))
-        .px(px(5.0))
-        .rounded(px(3.0))
-        .bg(rgb(p.bg_elevated))
-        .hover(|s| s.bg(rgb(p.bg_selected)))
-        .border_1()
-        .border_color(rgb(p.border_strong))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                cx.stop_propagation();
-                this.active_panel = ActivePanel::Arrangement;
-                this.open_automation_chooser(track_id, kind, ev.position, cx);
-            }),
-        )
-        .when(automated, |el| {
-            el.child(
-                div()
-                    .flex_none()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .bg(rgb(PALETTE.automation)),
-            )
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(10.0))
-                .text_color(rgb(p.text_primary))
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(8.0))
-                .text_color(rgb(p.text_muted))
-                .child("▾"),
-        )
+    let dot = automated.then_some(theme().colors.automation);
+    chooser(id, label, dot).on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+            cx.stop_propagation();
+            this.active_panel = ActivePanel::Arrangement;
+            this.open_automation_chooser(track_id, kind, ev.position, cx);
+        }),
+    )
 }
 
 /// Device + parameter choosers and the "add lane" button shown in an unfolded track header.
@@ -136,6 +95,7 @@ pub fn render_track_automation_choosers<H: DawHost>(
     track: &Track,
     cx: &mut Context<DawApp<H>>,
 ) -> AnyElement {
+    let t = theme();
     let track_id = track.id;
     let pick = app.automation_pick(track);
     let device_label = match pick.device {
@@ -169,7 +129,7 @@ pub fn render_track_automation_choosers<H: DawHost>(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(3.0))
+        .gap(px(t.space.s4))
         .child(
             automation_chooser(
                 ("auto-device-chooser", track_id.0),
@@ -187,7 +147,7 @@ pub fn render_track_automation_choosers<H: DawHost>(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(t.space.s4))
                 .child(
                     automation_chooser(
                         ("auto-param-chooser", track_id.0),
@@ -200,9 +160,8 @@ pub fn render_track_automation_choosers<H: DawHost>(
                     .flex_1(),
                 )
                 .child(
-                    TogglePill::new(("auto-add-lane", track_id.0), "+", false)
-                        .width(18.0)
-                        .height(18.0)
+                    TogglePill::new(("auto-add-lane", track_id.0), t.glyph.add, false)
+                        .width(t.parts.toggle_w)
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             cx.stop_propagation();
                             this.add_automation_lane_from_pick(track_id, cx);
@@ -221,7 +180,8 @@ pub fn render_automation_lane<H: DawHost>(
     view: LaneView,
     cx: &mut Context<DawApp<H>>,
 ) -> AnyElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let track_id = track.id;
     let target = lane.target;
     let (device_name, param_name) = automation_lane_labels(&app.project, track, lane);
@@ -290,11 +250,11 @@ pub fn render_automation_lane<H: DawHost>(
                 .top_0()
                 .bottom_0()
                 .left(px(x0))
-                .w(px((x1 - x0).max(2.0)))
-                .bg(tint(PALETTE.selection, 0.2))
-                .border_l_1()
-                .border_r_1()
-                .border_color(rgb(PALETTE.selection_edge))
+                .w(px((x1 - x0).max(t.stroke.thick)))
+                .bg(tint(t.colors.selection, t.opacity.lane_selection))
+                .border_l(px(t.stroke.thin))
+                .border_r(px(t.stroke.thin))
+                .border_color(rgb(t.colors.selection_edge))
         } else {
             let hx = (sel.start() as f32) * px_per_beat - scroll_x;
             div()
@@ -302,8 +262,8 @@ pub fn render_automation_lane<H: DawHost>(
                 .top_0()
                 .bottom_0()
                 .left(px(hx))
-                .w(px(1.5))
-                .bg(rgb(PALETTE.bright))
+                .w(px(t.stroke.thick))
+                .bg(rgb(t.colors.bright))
         }
     });
     let lane_paint = lane.clone();
@@ -313,9 +273,9 @@ pub fn render_automation_lane<H: DawHost>(
     div()
         .id(("auto-lane-row", track_id.0 ^ lane_hash(target)))
         .flex_none()
-        .h(px(AUTOMATION_LANE_H))
+        .h(px(t.arrangement.automation_lane_h))
         .w_full()
-        .border_b_1()
+        .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .flex()
         .flex_row()
@@ -382,7 +342,6 @@ pub fn render_automation_lane<H: DawHost>(
                                 beats_per_bar,
                                 scroll_x,
                                 grid_line_step,
-                                &p,
                             );
                             paint_track_clips_in_canvas(
                                 &waveform_tiles,
@@ -424,41 +383,41 @@ pub fn render_automation_lane<H: DawHost>(
         .child(
             div()
                 .flex_none()
-                .w(px(HEADER_WIDTH))
+                .w(px(t.timeline.header_w))
                 .h_full()
                 .bg(rgb(p.bg_panel))
-                .border_l_1()
+                .border_l(px(t.stroke.thin))
                 .border_color(rgb(p.border_strong))
                 .flex()
                 .flex_row()
                 .overflow_hidden()
-                .child(div().flex_none().w(px(5.0)).h_full().bg({
+                .child(div().flex_none().w(px(t.parts.color_strip)).h_full().bg({
                     let mut c: Hsla = track_rgb(track.color).into();
-                    c.a = 0.45;
+                    c.a = t.opacity.lane_strip;
                     c
                 }))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(px(7.0))
-                        .py(px(5.0))
+                        .px(px(t.space.s8))
+                        .py(px(t.space.s4))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(t.space.s2))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(4.0))
+                                .gap(px(t.space.s4))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(9.5))
+                                        .text_size(px(t.text.label))
                                         .text_color(rgb(p.text_muted))
                                         .child(device_name),
                                 )
@@ -466,9 +425,9 @@ pub fn render_automation_lane<H: DawHost>(
                                     div()
                                         .id(("auto-lane-remove", track_id.0 ^ lane_hash(target)))
                                         .flex_none()
-                                        .size(px(15.0))
+                                        .size(px(t.control.small))
                                         .rounded_full()
-                                        .border_1()
+                                        .border(px(t.stroke.thin))
                                         .border_color(rgb(p.border_strong))
                                         .bg(rgb(p.bg_surface))
                                         .hover(|s| s.bg(rgb(p.bg_selected)))
@@ -476,10 +435,10 @@ pub fn render_automation_lane<H: DawHost>(
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .line_height(px(11.0))
+                                        .text_size(px(t.text.body))
+                                        .line_height(px(t.text.body))
                                         .text_color(rgb(p.text_primary))
-                                        .child("−")
+                                        .child(t.glyph.less)
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _w, cx| {
@@ -492,16 +451,16 @@ pub fn render_automation_lane<H: DawHost>(
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(t.text.body))
+                                .font_weight(t.weight.medium)
                                 .text_color(rgb(p.text_primary))
                                 .child(param_name),
                         )
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(t.text.label))
                                 .text_color(if lane.is_active() {
-                                    rgb(PALETTE.automation)
+                                    rgb(t.colors.automation)
                                 } else {
                                     rgb(p.text_muted)
                                 })
@@ -570,7 +529,7 @@ pub fn render_automation_menu<H: DawHost>(
             }
         }
     };
-    let menu = ChoiceMenu::new("automation-menu", anchor, 210.0)
+    let menu = ChoiceMenu::new("automation-menu", anchor, theme().menu.wide_w)
         .group(choices)
         .on_pick(cx.listener(move |this, pick: &Pick, _w, cx| match *pick {
             Pick::Device(device) => this.set_automation_pick_device(track_id, device, cx),

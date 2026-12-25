@@ -2,17 +2,7 @@
 
 use gpui_kit::{base::TestSupportExt, prelude::FluentBuilder, *};
 
-use crate::theme::StudioPalette;
-
-const ROW_H: f32 = 23.0;
-const ROW_GAP: f32 = 1.0;
-const SEPARATOR_H: f32 = 5.0;
-const PADDING: f32 = 4.0;
-const MAX_H: f32 = 320.0;
-/// Between the menu and the point it was opened at.
-const OFFSET: f32 = 8.0;
-/// Between the menu and the edge of the window.
-const MARGIN: f32 = 8.0;
+use crate::theme::theme;
 
 /// One row of a [`ChoiceMenu`].
 pub struct Choice<T> {
@@ -55,7 +45,6 @@ pub struct ChoiceMenu<T: 'static> {
     width: f32,
     /// With a line between one group and the next.
     groups: Vec<Vec<Choice<T>>>,
-    palette: StudioPalette,
     on_pick: Option<PickHandler<T>>,
     on_dismiss: Option<DismissHandler>,
 }
@@ -67,7 +56,6 @@ impl<T: 'static> ChoiceMenu<T> {
             anchor,
             width,
             groups: Vec::new(),
-            palette: StudioPalette::DARK,
             on_pick: None,
             on_dismiss: None,
         }
@@ -94,30 +82,34 @@ impl<T: 'static> ChoiceMenu<T> {
     }
 
     fn height(&self) -> f32 {
+        let t = theme();
         let rows: usize = self.groups.iter().map(Vec::len).sum();
         let separators = self.groups.len().saturating_sub(1);
-        let h = rows as f32 * (ROW_H + ROW_GAP)
-            + separators as f32 * (SEPARATOR_H + ROW_GAP)
-            + 2.0 * PADDING;
-        h.min(MAX_H)
+        let h = rows as f32 * t.control.large
+            + separators as f32 * (t.stroke.thin + 2.0 * t.space.s4)
+            + 2.0 * (t.space.s4 + t.stroke.thin);
+        h.min(t.menu.max_h)
     }
 }
 
 /// Below `anchor`, or above it if there is no room, and inside of `window`.
 fn place(anchor: (f32, f32), menu: (f32, f32), window: (f32, f32)) -> (f32, f32) {
-    let left = anchor.0.min(window.0 - menu.0 - MARGIN).max(MARGIN);
-    let below = anchor.1 + OFFSET;
-    let top = if below + menu.1 > window.1 - MARGIN {
-        anchor.1 - OFFSET - menu.1
+    // To the point the menu was opened at, and to the edge of the window.
+    let (offset, margin) = (theme().space.s8, theme().space.s8);
+    let left = anchor.0.min(window.0 - menu.0 - margin).max(margin);
+    let below = anchor.1 + offset;
+    let top = if below + menu.1 > window.1 - margin {
+        anchor.1 - offset - menu.1
     } else {
         below
     };
-    (left, top.max(MARGIN))
+    (left, top.max(margin))
 }
 
 impl<T: 'static> RenderOnce for ChoiceMenu<T> {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
+        let t = theme();
+        let p = &t.colors;
         let view = window.viewport_size();
         let (left, top) = place(
             (self.anchor.x.into(), self.anchor.y.into()),
@@ -136,7 +128,7 @@ impl<T: 'static> RenderOnce for ChoiceMenu<T> {
         let mut rows: Vec<AnyElement> = Vec::new();
         for (group, choices) in self.groups.into_iter().enumerate() {
             if group > 0 {
-                let line = div().w_full().h(px(1.0)).my(px(2.0)).bg(rgb(p.border));
+                let line = div().flex_none().w_full().h(px(t.stroke.thin)).my(px(t.space.s4)).bg(rgb(p.border));
                 rows.push(line.into_any_element());
             }
             for choice in choices {
@@ -150,16 +142,16 @@ impl<T: 'static> RenderOnce for ChoiceMenu<T> {
                     .id(rows.len())
                     .flex_none()
                     .w_full()
-                    .h(px(ROW_H))
-                    .px(px(8.0))
-                    .rounded(px(3.0))
+                    .h(px(t.control.large))
+                    .px(px(t.space.s8))
+                    .rounded(px(t.radius.medium))
                     .when(selected, |el| el.bg(rgb(p.bg_selected)))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(t.space.s6))
                     .when_some(marked, |el, marked| {
-                        let dot = div().flex_none().size(px(6.0)).rounded_full();
+                        let dot = div().flex_none().size(px(t.parts.dot)).rounded_full();
                         el.child(dot.when(marked, |dot| dot.bg(rgb(p.automation))))
                     })
                     .child(
@@ -167,13 +159,13 @@ impl<T: 'static> RenderOnce for ChoiceMenu<T> {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(10.5))
+                            .text_size(px(t.text.body))
                             .text_color(rgb(text))
                             .child(label),
                     )
                     .when(selected, |el| {
-                        let check = div().flex_none().text_size(px(10.0));
-                        el.child(check.text_color(rgb(p.accent)).child("✓"))
+                        let check = div().flex_none().text_size(px(t.text.label));
+                        el.child(check.text_color(rgb(p.accent)).child(t.glyph.check))
                     })
                     .when_some(value.zip(on_pick.clone()), |el, (value, pick)| {
                         el.cursor_pointer()
@@ -200,17 +192,16 @@ impl<T: 'static> RenderOnce for ChoiceMenu<T> {
                     .left(px(left))
                     .top(px(top))
                     .w(px(self.width))
-                    .max_h(px(MAX_H))
+                    .max_h(px(t.menu.max_h))
                     .overflow_y_scroll()
-                    .p(px(PADDING))
-                    .rounded(px(5.0))
+                    .p(px(t.space.s4))
+                    .rounded(px(t.radius.medium))
                     .bg(rgb(p.bg_elevated))
-                    .border_1()
+                    .border(px(t.stroke.thin))
                     .border_color(rgb(p.border_strong))
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .gap(px(ROW_GAP))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(rows)
                     .test_support(),

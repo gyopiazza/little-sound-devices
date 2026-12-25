@@ -5,7 +5,7 @@ use daw_core::{
     MidiInputSource, MidiOutputDest, TrackId, TrackKind, TrackRouting, TrackTapPoint,
 };
 use daw_engine::MAX_HW_CHANNELS;
-use daw_ui::{Choice, ChoiceMenu};
+use daw_ui::{Choice, ChoiceMenu, theme};
 use gpui_kit::*;
 
 use crate::app::{DawApp, RoutingMenuKind, RoutingMenuState, SettingsTab};
@@ -41,7 +41,7 @@ pub fn render_routing_menu<H: DawHost>(
     let hardware = &app.settings_window.hardware;
     let midi = &app.settings.midi;
 
-    let choices = ChoiceMenu::new("routing-menu", anchor, 164.0);
+    let choices = ChoiceMenu::new("routing-menu", anchor, theme().menu.narrow_w);
     let (undo_label, choices) = match kind {
         RoutingMenuKind::AudioInType => {
             let source = |label: String, source: AudioInputSource| {
@@ -80,14 +80,15 @@ pub fn render_routing_menu<H: DawHost>(
         RoutingMenuKind::AudioInChannel => {
             let channels =
                 engine.map_or(2, |engine| engine.input_channels_for_source(&routing.audio_in));
+            let glyph = &theme().glyph;
             let channel = |sign: &str, channel: AudioChannel| {
                 route(format!("{sign} {}", channel.label()), &|r| r.audio_in_channel = channel)
             };
             let choices = choices
-                .group(stereo_pairs(channels).map(|pair| channel("‖", pair)))
+                .group(stereo_pairs(channels).map(|pair| channel(glyph.stereo, pair)))
                 .group(
                     (1..=channels.clamp(1, MAX_HW_CHANNELS) as u16)
-                        .map(|mono| channel("|", AudioChannel::Mono(mono))),
+                        .map(|mono| channel(glyph.mono, AudioChannel::Mono(mono))),
                 );
             ("Set Audio Input Channel", choices)
         }

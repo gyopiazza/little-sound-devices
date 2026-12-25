@@ -1,7 +1,7 @@
 //! Modal dialogs (Unsaved Changes confirmation on Quit / New Project / Open Project).
 
 use daw_core::DawHost;
-use daw_ui::{ModalBackdrop, dialog_card};
+use daw_ui::{ModalBackdrop, dialog_card, theme};
 use gpui_kit::{
     component::{
         Sizable as _,
@@ -11,14 +11,14 @@ use gpui_kit::{
 };
 
 use crate::app::{DawApp, PendingUnsavedAction};
-use crate::ui::widgets::PALETTE;
 
 pub fn render_unsaved_changes_dialog<H: DawHost>(
     app: &DawApp<H>,
     action: PendingUnsavedAction,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let project_name = app.project.name.clone();
     let title = match action {
         PendingUnsavedAction::Quit => "Save changes before quitting?",
@@ -31,21 +31,21 @@ pub fn render_unsaved_changes_dialog<H: DawHost>(
     };
 
     let card = dialog_card("unsaved-modal-card")
-        .w(px(420.0))
-        .p(px(20.0))
+        .w(px(t.dialogs.confirm_w))
+        .p(px(t.space.s16))
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(t.space.s12))
         .child(
             div()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(t.text.heading))
+                .font_weight(t.weight.strong)
                 .text_color(rgb(p.text_primary))
                 .child(title),
         )
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(t.text.title))
                 .text_color(rgb(p.text_muted))
                 .child(format!(
                     "\"{project_name}\" has unsaved changes. Your changes will be lost if you don't save them."
@@ -53,12 +53,12 @@ pub fn render_unsaved_changes_dialog<H: DawHost>(
         )
         .child(
             div()
-                .pt(px(6.0))
+                .pt(px(t.space.s6))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_end()
-                .gap(px(8.0))
+                .gap(px(t.space.s8))
                 .child(
                     Button::new("btn-unsaved-cancel")
                         .secondary()

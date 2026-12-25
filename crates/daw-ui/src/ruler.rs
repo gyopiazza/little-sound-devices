@@ -6,7 +6,10 @@ use std::rc::Rc;
 use daw_core::format_mm_ss_mmm;
 use gpui_kit::*;
 
-use crate::theme::{StudioPalette, paint_text_cached, shape_line_cached};
+use crate::{
+    text::{paint_text_cached, shape_line_cached},
+    theme::theme,
+};
 
 /// Never lay out more than this many ticks.
 const MAX_TICKS: usize = 128;
@@ -41,7 +44,7 @@ pub fn bar_ticks(
     view_w: f32,
 ) -> Vec<RulerTick> {
     let px_per_bar = (px_per_beat * beats_per_bar as f32).max(0.001);
-    let step = bars_between_labels(px_per_bar, 95.0);
+    let step = bars_between_labels(px_per_bar, theme().timeline.bar_label_w);
     let first = ((scroll_x / px_per_bar).max(0.0) as usize / step) * step;
     let last = first + ((view_w + OVERSCAN) / px_per_bar).ceil() as usize + step;
     (first..=last)
@@ -84,7 +87,8 @@ pub fn fine_ticks(
         const STEPS: [f64; 13] = [
             0.5, 0.25, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001, 0.0005, 0.0002, 0.0001, 0.00005,
         ];
-        let fits = STEPS.iter().take_while(|&&secs| secs * px_per_sec >= 72.0);
+        let label_w = f64::from(theme().timeline.time_label_w);
+        let fits = STEPS.iter().take_while(|&&secs| secs * px_per_sec >= label_w);
         let step = *fits.last().unwrap_or(&STEPS[0]);
         return in_view(step * px_per_sec)
             .map(|i| {
@@ -114,7 +118,7 @@ pub fn fine_ticks(
             .collect();
     }
 
-    let step = bars_between_labels(px_per_beat.max(0.001), 36.0);
+    let step = bars_between_labels(px_per_beat.max(0.001), theme().timeline.beat_label_w);
     let step_px = step as f64 * px_per_beat.max(0.001) as f64;
     in_view(step_px)
         .map(|i| {
@@ -135,7 +139,6 @@ pub struct TimeRuler {
     playhead_x: Option<f32>,
     cursor: CursorStyle,
     bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
-    palette: StudioPalette,
     on_press: Option<PressHandler>,
 }
 
@@ -144,11 +147,10 @@ impl TimeRuler {
         Self {
             id: id.into(),
             ticks,
-            label_size: 9.0,
+            label_size: theme().text.caption,
             playhead_x: None,
             cursor: CursorStyle::PointingHand,
             bounds: None,
-            palette: StudioPalette::DARK,
             on_press: None,
         }
     }
@@ -185,7 +187,6 @@ impl TimeRuler {
 
 impl RenderOnce for TimeRuler {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
         let Self { ticks, label_size, playhead_x, bounds: cell, on_press, .. } = self;
         div()
             .id(self.id)
@@ -207,7 +208,7 @@ impl RenderOnce for TimeRuler {
                     },
                     move |bounds, _, window, cx| {
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            paint(bounds, &ticks, label_size, playhead_x, &p, window, cx);
+                            paint(bounds, &ticks, label_size, playhead_x, window, cx);
                         });
                     },
                 )
@@ -222,16 +223,17 @@ fn paint(
     ticks: &[RulerTick],
     label_size: f32,
     playhead_x: Option<f32>,
-    p: &StudioPalette,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let t = theme();
+    let p = &t.colors;
     let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let line = |x: f32, w: f32, color: u32| {
         fill(Bounds::new(point(px(ox + x), px(oy)), size(px(w), px(h))), rgb(color))
     };
-    let line_h = label_size + 2.0;
+    let line_h = label_size + t.space.s2;
     let text_y = oy + (h - line_h) * 0.5;
     let visible = |tick: &&RulerTick| (-OVERSCAN..=w).contains(&tick.x);
     for tick in ticks.iter().filter(visible) {
@@ -240,9 +242,9 @@ fn paint(
         } else {
             (p.border_faint, p.text_muted)
         };
-        window.paint_quad(line(tick.x, 1.0, line_color));
+        window.paint_quad(line(tick.x, t.stroke.thin, line_color));
         let label = shape_line_cached(window, &tick.label, label_size, color, rgb(color).into());
-        let label_x = ox + tick.x + 3.0;
+        let label_x = ox + tick.x + t.space.s4;
         let origin = point(px(label_x), px(text_y));
         let _ = label.paint(origin, px(line_h), TextAlign::Left, None, window, cx);
         if let Some(ref detail) = tick.detail {
@@ -250,10 +252,10 @@ fn paint(
                 window,
                 cx,
                 detail,
-                label_size - 0.5,
+                t.text.caption,
                 p.text_muted,
                 rgb(p.text_muted).into(),
-                point(px(label_x + f32::from(label.width) + 5.0), px(text_y + 0.5)),
+                point(px(label_x + f32::from(label.width) + t.space.s4), px(text_y)),
                 line_h,
                 TextAlign::Left,
                 None,
@@ -261,7 +263,7 @@ fn paint(
         }
     }
     if let Some(x) = playhead_x.filter(|x| (-4.0..=w + 4.0).contains(x)) {
-        window.paint_quad(line(x, 2.0, p.accent));
+        window.paint_quad(line(x, t.stroke.thick, p.accent));
     }
 }
 

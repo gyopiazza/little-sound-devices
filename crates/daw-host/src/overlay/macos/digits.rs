@@ -14,14 +14,28 @@ pub(super) struct DigitAtlas {
     pub(super) glyphs: [Option<CFRetained<CGImage>>; 12],
 }
 
+/// The weight of the system font nearest to a weight from 100 to 900.
+fn system_weight(weight: f32) -> NSFontWeight {
+    unsafe {
+        match weight {
+            ..350.0 => NSFontWeightLight,
+            ..450.0 => NSFontWeightRegular,
+            ..550.0 => NSFontWeightMedium,
+            ..650.0 => NSFontWeightSemibold,
+            _ => NSFontWeightBold,
+        }
+    }
+}
+
 impl DigitAtlas {
-    pub(super) fn new(scale: f64, font_size: f64, weight: NSFontWeight, color_hex: u32) -> Self {
+    pub(super) fn new(scale: f64, style: &DigitStyle) -> Self {
+        let font_size = f64::from(style.size);
         const GLYPH_STRS: [&str; 12] =
             ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", "."];
 
-        let font = NSFont::monospacedDigitSystemFontOfSize_weight(font_size, weight);
+        let font = NSFont::monospacedDigitSystemFontOfSize_weight(font_size, system_weight(style.weight));
         let font_cf: &CFType = unsafe { &*(&*font as *const NSFont as *const CFType) };
-        let color = cg_color(color_hex);
+        let color = cg_color(style.color);
 
         let snap_up = |v: f64| (v * scale).ceil() / scale;
         let measure_str = |probe: &CATextLayer, text: &str| -> CGSize {
@@ -382,9 +396,9 @@ mod tests {
         assert_eq!(&bars_codes[..used], &[3, 11, 2, 11, 3]); // 3.2.3
 
         let time_atlas =
-            DigitAtlas::new(2.0, 13.0, unsafe { NSFontWeightSemibold }, 0xE2E5EA);
+            DigitAtlas::new(2.0, &DigitStyle { color: 0xE2E5EA, size: 13.0, weight: 600.0 });
         let bars_atlas =
-            DigitAtlas::new(2.0, 12.0, unsafe { NSFontWeightMedium }, 0xE8A85A);
+            DigitAtlas::new(2.0, &DigitStyle { color: 0xE8A85A, size: 12.0, weight: 500.0 });
 
         check_atlas(&time_atlas, (0xE2, 0xE5, 0xEA), "time_atlas");
         check_atlas(&bars_atlas, (0xE8, 0xA8, 0x5A), "bars_atlas");

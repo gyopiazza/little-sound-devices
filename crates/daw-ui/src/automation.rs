@@ -5,11 +5,8 @@
 use daw_core::{AutomationLane, AutomationPoint, AutomationValueKind};
 use gpui_kit::{Bounds, Hsla, PathBuilder, Pixels, Window, fill, point, px, size};
 
-/// Vertical inset (px) keeping the automation line and points off the lane edges.
-pub const AUTOMATION_LANE_PAD: f32 = 5.0;
-/// Hit radius (px) for grabbing an automation point.
-pub const AUTOMATION_POINT_HIT_RADIUS: f32 = 6.0;
-const POINT_SIZE: f32 = 7.0;
+use crate::theme::theme;
+
 /// Horizontal sampling step (px) for curved segments.
 const CURVE_SAMPLE_PX: f32 = 3.0;
 
@@ -29,18 +26,20 @@ pub struct AutomationLaneStyle {
 /// Map a normalized value to a lane Y coordinate (window space).
 #[inline]
 pub fn automation_value_to_y(value: f32, top: f32, height: f32) -> f32 {
-    let usable = (height - 2.0 * AUTOMATION_LANE_PAD).max(1.0);
-    top + AUTOMATION_LANE_PAD + (1.0 - value.clamp(0.0, 1.0)) * usable
+    let pad = theme().automation.padding;
+    let usable = (height - 2.0 * pad).max(1.0);
+    top + pad + (1.0 - value.clamp(0.0, 1.0)) * usable
 }
 
 /// Map a lane Y coordinate (window space) back to a normalized value.
 #[inline]
 pub fn automation_y_to_value(y: f32, top: f32, height: f32) -> f32 {
-    let usable = (height - 2.0 * AUTOMATION_LANE_PAD).max(1.0);
-    (1.0 - (y - top - AUTOMATION_LANE_PAD) / usable).clamp(0.0, 1.0)
+    let pad = theme().automation.padding;
+    let usable = (height - 2.0 * pad).max(1.0);
+    (1.0 - (y - top - pad) / usable).clamp(0.0, 1.0)
 }
 
-/// Index of the automation point within [`AUTOMATION_POINT_HIT_RADIUS`] of window position
+/// Index of the automation point close enough to window position
 /// `(x, y)`, preferring the closest one.
 #[allow(clippy::too_many_arguments)]
 pub fn hit_test_automation_point(
@@ -56,10 +55,11 @@ pub fn hit_test_automation_point(
     if px_per_beat <= 0.0 || lane.points.is_empty() {
         return None;
     }
-    let r2 = AUTOMATION_POINT_HIT_RADIUS * AUTOMATION_POINT_HIT_RADIUS;
-    let min_beat = (((x - AUTOMATION_POINT_HIT_RADIUS - origin_x) + scroll_x) / px_per_beat)
+    let radius = theme().automation.hit_radius;
+    let r2 = radius * radius;
+    let min_beat = (((x - radius - origin_x) + scroll_x) / px_per_beat)
         .max(0.0) as f64;
-    let max_x = x + AUTOMATION_POINT_HIT_RADIUS;
+    let max_x = x + radius;
     let start = lane.points.partition_point(|p| p.beat < min_beat);
     let mut best: Option<(usize, f32)> = None;
     for (offset, p) in lane.points[start..].iter().enumerate() {
@@ -94,7 +94,9 @@ pub fn paint_automation_lane(
     let top = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
-    if w <= 1.0 || h <= 2.0 * AUTOMATION_LANE_PAD || px_per_beat <= 0.0 {
+    let t = theme();
+    let m = &t.automation;
+    if w <= 1.0 || h <= 2.0 * m.padding || px_per_beat <= 0.0 {
         return;
     }
     let right = left + w;
@@ -104,7 +106,7 @@ pub fn paint_automation_lane(
 
     if lane.kind == AutomationValueKind::Bipolar {
         window.paint_quad(fill(
-            Bounds::new(point(px(left), px(y_of(0.5))), size(px(w), px(1.0))),
+            Bounds::new(point(px(left), px(y_of(0.5))), size(px(w), px(t.stroke.thin))),
             style.guide,
         ));
     }
@@ -113,7 +115,7 @@ pub fn paint_automation_lane(
     if points.is_empty() {
         let y = y_of(fallback_value);
         window.paint_quad(fill(
-            Bounds::new(point(px(left), px(y - 0.75)), size(px(w), px(1.5))),
+            Bounds::new(point(px(left), px(y - t.stroke.thick * 0.5)), size(px(w), px(t.stroke.thick))),
             style.inactive_line,
         ));
         return;
@@ -123,7 +125,7 @@ pub fn paint_automation_lane(
     let b_right = beat_of(right);
     let discrete = lane.kind.is_discrete();
 
-    let mut builder = PathBuilder::stroke(px(1.5));
+    let mut builder = PathBuilder::stroke(px(t.stroke.thick));
     let mut cur_x = left;
     let mut cur_v = lane.value_at(b_left).unwrap_or(points[0].value);
     builder.move_to(point(px(cur_x), px(y_of(cur_v))));
@@ -179,23 +181,24 @@ pub fn paint_automation_lane(
         window.paint_path(path, style.line);
     }
 
-    let half = POINT_SIZE * 0.5;
+    let half = m.point * 0.5;
+    let center = m.point_center * 0.5;
     for p in &points[start..idx] {
         let x = x_of(p.beat).clamp(left, right);
         let y = y_of(p.value);
         window.paint_quad(
             fill(
-                Bounds::new(point(px(x - half), px(y - half)), size(px(POINT_SIZE), px(POINT_SIZE))),
+                Bounds::new(point(px(x - half), px(y - half)), size(px(m.point), px(m.point))),
                 style.line,
             )
             .corner_radii(px(half)),
         );
         window.paint_quad(
             fill(
-                Bounds::new(point(px(x - 1.5), px(y - 1.5)), size(px(3.0), px(3.0))),
+                Bounds::new(point(px(x - center), px(y - center)), size(px(m.point_center), px(m.point_center))),
                 style.point_center,
             )
-            .corner_radii(px(1.5)),
+            .corner_radii(px(center)),
         );
     }
 }

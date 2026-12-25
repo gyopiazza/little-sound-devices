@@ -325,6 +325,125 @@ fn no_allocating_sort_by_key_in_daw_ui_paint() {
     );
 }
 
+/// The first literal colour, size, weight or icon in a line of code.
+fn literal_style(line: &str) -> Option<&str> {
+    let code = line.split("//").next().unwrap_or("");
+    let number = |s: &str| {
+        let s = s.trim_start().trim_start_matches('-');
+        let end = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+        s[..end].parse::<f32>().ok()
+    };
+    // Zero is not a choice, and neither is the fraction or the whole of something.
+    let sized = [
+        "px(", ".opacity(", ".width(", ".height(", ".label_size(", ".font_size(",
+        ".line_height(", ".channel_width(",
+    ];
+    for call in sized {
+        for (at, _) in code.match_indices(call) {
+            let is_whole_name = call.starts_with('.')
+                || !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
+            // How far a line of the mouse wheel scrolls is not a matter of looks.
+            let is_scrolling = code[..at].ends_with("pixel_delta(");
+            if is_whole_name
+                && !is_scrolling
+                && number(&code[at + call.len()..]).is_some_and(|n| n != 0.0)
+            {
+                return Some(&code[at..]);
+            }
+        }
+    }
+    for (at, _) in code.match_indices("tint(") {
+        if let Some((_, alpha)) = code[at..].rsplit_once(", ") {
+            if alpha.starts_with(|c: char| c.is_ascii_digit()) {
+                return Some(&code[at..]);
+            }
+        }
+    }
+    for (at, _) in code.match_indices("0x") {
+        let digits = code[at + 2..].chars().take_while(char::is_ascii_hexdigit).count();
+        if digits == 6 || digits == 8 {
+            return Some(&code[at..]);
+        }
+    }
+    // Sizes of the kit, which do not follow the theme: `.gap_2()`, `.border_1()`, `.text_sm()`.
+    let kit = [
+        ".gap_", ".p_", ".px_", ".py_", ".pt_", ".pb_", ".pl_", ".pr_", ".m_", ".mx_", ".my_",
+        ".mt_", ".mb_", ".ml_", ".mr_", ".w_", ".h_", ".size_", ".rounded_", ".text_", ".border_",
+    ];
+    for helper in kit {
+        for (at, _) in code.match_indices(helper) {
+            let Some((size, _)) = code[at + helper.len()..].split_once("()") else { continue };
+            let size = size.trim_start_matches(|c| "xytblr".contains(c)).trim_start_matches('_');
+            if size.starts_with(|c| ('1'..='9').contains(&c))
+                || ["xs", "sm", "md", "lg", "xl"].contains(&size)
+            {
+                return Some(&code[at..]);
+            }
+        }
+    }
+    if let Some(at) = code.find("FontWeight::") {
+        return Some(&code[at..]);
+    }
+    // Within other text, `×`, `−` and the like are ordinary characters.
+    code.split('"').skip(1).step_by(2).find(|text| {
+        text.contains(|c| "▶◀▼▲▾▸■●○✓".contains(c))
+            || !text.is_empty() && text.chars().all(|c| "×−‖→┄".contains(c))
+    })
+}
+
+#[test]
+fn literal_styles_are_found() {
+    for line in [
+        ".w(px(12.0))", ".top(px(-2.0))", "rgb(0xFF8800)", ".border_1()", ".gap_x_2()",
+        ".rounded_md()", ".rounded_t_lg()", ".opacity(0.4)", "tint(p.accent, 0.2)",
+        ".font_weight(FontWeight::BOLD)", ".child(\"▶\")", ".height(18.0)",
+        "format!(\"● {name} Rec\")", ".child(\"×\")",
+    ] {
+        assert!(literal_style(line).is_some(), "{line}");
+    }
+    for line in [
+        ".w(px(t.space.s4))", ".left(px(0.0))", ".top_0()", ".size_full()", ".border_color(c)",
+        ".text_color(rgb(p.accent))", "tint(p.accent, t.opacity.marquee)", "// px(4.0)",
+        "ev.delta.pixel_delta(px(20.0))", "let max_px(8.0)", "\"×2\"", "\"Transpose −1 Octave\"",
+    ] {
+        assert_eq!(literal_style(line), None, "{line}");
+    }
+}
+
+#[test]
+fn daw_views_have_no_literal_styles() {
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates/daw-ui/src"), &mut rs_files);
+    collect_rs_files(&root.join("apps/daw/src"), &mut rs_files);
+
+    let mut hits = Vec::new();
+    for file in rs_files {
+        let rel = file.strip_prefix(&root).unwrap();
+        let is_test = ["tests.rs", "test_support.rs"].iter().any(|name| rel.ends_with(name));
+        if is_test || rel.starts_with("crates/daw-ui/src/theme") {
+            continue;
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        let mut lines = text.lines().enumerate().peekable();
+        while let Some((idx, line)) = lines.next() {
+            // Tests are in a module at the end.
+            let next = lines.peek().map_or("", |(_, next)| next);
+            if line == "#[cfg(test)]" && next.starts_with("mod ") && next.ends_with('{') {
+                break;
+            }
+            if let Some(found) = literal_style(line) {
+                hits.push(format!("{}:{}: {}", rel.display(), idx + 1, found.trim()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "Take colours, sizes and icons from `daw_ui::theme()`, and add what is missing there:\n{}",
+        hits.join("\n")
+    );
+}
+
 #[test]
 fn ui_shell_disables_always_redraw() {
     let shell = read_workspace_file("crates/ui/src/core/shell.rs");

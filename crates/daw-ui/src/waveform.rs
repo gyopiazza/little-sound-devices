@@ -26,7 +26,7 @@ use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
 
 use crate::ruler::bars_between_labels;
-use crate::theme::{StudioPalette, tint};
+use crate::theme::{theme, tint};
 
 /// Zoom threshold (frames per pixel) below which we render a vector sample curve.
 const SAMPLE_CURVE_MAX_FPP: f64 = 1.5;
@@ -472,10 +472,11 @@ fn paint_waveform_vector_envelope(
 fn paint_columns(cols: &[(f32, f32, f32)], color: Hsla, window: &mut Window) {
     if cols.len() < 2 {
         if let Some(&(cx, top_y, bot_y)) = cols.first() {
+            let line = theme().stroke.thin;
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(cx - 0.5), px(top_y)),
-                    size(px(1.0), px(bot_y - top_y)),
+                    point(px(cx - line * 0.5), px(top_y)),
+                    size(px(line), px(bot_y - top_y)),
                 ),
                 color,
             ));
@@ -593,7 +594,7 @@ fn paint_waveform_samples(
     let first_int = (f_start_exact.ceil() as usize).min(total_frames - 1);
     let last_int = (f_end_exact.floor() as usize).min(total_frames - 1);
 
-    let mut builder = PathBuilder::stroke(px(1.5));
+    let mut builder = PathBuilder::stroke(px(theme().stroke.thick));
     let x_start = ((clamped_t0 - start_secs) * px_per_sec) as f32;
     let y_start = mid_y - sample_mono_interp(buffer, f_start_exact, total_frames) * half_h;
     builder.move_to(point(px(ox + x_start), px(y_start)));
@@ -601,6 +602,7 @@ fn paint_waveform_samples(
     let px_per_sample = px_per_sec / sr;
     let start_px = start_secs * px_per_sec;
     let draw_dots = px_per_sample >= 8.0;
+    let dot = theme().clip.sample_dot;
 
     if first_int <= last_int {
         for frame in first_int..=last_int {
@@ -612,8 +614,8 @@ fn paint_waveform_samples(
             if draw_dots && lx >= draw_x0 && lx <= draw_x1 {
                 window.paint_quad(fill(
                     Bounds::new(
-                        point(px(ox + lx - 1.5), px(sy - 1.5)),
-                        size(px(3.0), px(3.0)),
+                        point(px(ox + lx - dot * 0.5), px(sy - dot * 0.5)),
+                        size(px(dot), px(dot)),
                     ),
                     color,
                 ));
@@ -695,9 +697,11 @@ pub fn paint_time_selection_overlay(
     px_per_beat: f32,
     scroll_x: f32,
     selection: Option<(f64, f64, bool)>,
-    palette: &StudioPalette,
     window: &mut Window,
 ) {
+    let t = theme();
+    let p = &t.colors;
+    let edge = t.stroke.thick;
     let Some((s0, s1, is_range)) = selection else {
         return;
     };
@@ -709,27 +713,27 @@ pub fn paint_time_selection_overlay(
         if right > left {
             window.paint_quad(fill(
                 Bounds::new(point(px(ox + left), px(oy)), size(px(right - left), px(h))),
-                tint(palette.selection, 0.25),
+                tint(p.selection, t.opacity.time_selection),
             ));
         }
         if x0 >= 0.0 && x0 <= w {
             window.paint_quad(fill(
-                Bounds::new(point(px(ox + x0 - 0.75), px(oy)), size(px(1.5), px(h))),
-                rgb(palette.selection_edge),
+                Bounds::new(point(px(ox + x0 - edge * 0.5), px(oy)), size(px(edge), px(h))),
+                rgb(p.selection_edge),
             ));
         }
         if x1 >= 0.0 && x1 <= w {
             window.paint_quad(fill(
-                Bounds::new(point(px(ox + x1 - 0.75), px(oy)), size(px(1.5), px(h))),
-                rgb(palette.selection_edge),
+                Bounds::new(point(px(ox + x1 - edge * 0.5), px(oy)), size(px(edge), px(h))),
+                rgb(p.selection_edge),
             ));
         }
     } else {
         let hx = (s0 as f32) * px_per_beat - scroll_x;
         if hx >= 0.0 && hx <= w {
             window.paint_quad(fill(
-                Bounds::new(point(px(ox + hx - 0.75), px(oy)), size(px(1.5), px(h))),
-                rgb(palette.bright),
+                Bounds::new(point(px(ox + hx - edge * 0.5), px(oy)), size(px(edge), px(h))),
+                rgb(p.bright),
             ));
         }
     }
@@ -743,14 +747,13 @@ pub fn paint_scrub_selection_markers(
     oy: f32,
     bw: f32,
     bh: f32,
-    tri_w: f32,
-    tri_h: f32,
     range_x: Option<(f32, f32)>,
     point_x: Option<f32>,
-    palette: &StudioPalette,
     window: &mut Window,
 ) {
-    let marker_color: Hsla = rgb(palette.insert_marker).into();
+    let t = theme();
+    let (tri_w, tri_h) = t.timeline.marker;
+    let marker_color: Hsla = rgb(t.colors.insert_marker).into();
     let tri_y = oy + (bh - tri_h - 1.0).max(1.0);
     if let Some((sx0, sx1)) = range_x {
         let left = sx0.min(sx1);
@@ -778,9 +781,9 @@ pub fn paint_scrub_area_canvas(
     scroll_x: f32,
     range_x: Option<(f32, f32)>,
     point_x: Option<f32>,
-    palette: &StudioPalette,
     window: &mut Window,
 ) {
+    let t = theme();
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
     let bw = f32::from(bounds.size.width);
@@ -790,13 +793,13 @@ pub fn paint_scrub_area_canvas(
     }
     let bpb = beats_per_bar.max(1) as f32;
     let px_per_bar = (px_per_beat * bpb).max(1.0);
-    let bar_step = bars_between_labels(px_per_bar, 40.0);
+    let bar_step = bars_between_labels(px_per_bar, t.timeline.scrub_tick_w);
     let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
     let visible_bars = ((bw + 160.0) / px_per_bar).ceil() as usize + bar_step;
     let end_bar = first_bar + visible_bars;
 
     window.with_content_mask(Some(gpui_kit::ContentMask { bounds }), |window| {
-        let tick_color = rgb(palette.border_faint);
+        let tick_color = rgb(t.colors.border_faint);
         let mut bar = first_bar;
         while bar <= end_bar {
             let beat = (bar * beats_per_bar.max(1) as usize) as f32;
@@ -806,15 +809,13 @@ pub fn paint_scrub_area_canvas(
             }
             if tx >= -1.0 {
                 window.paint_quad(fill(
-                    Bounds::new(point(px(ox + tx), px(oy)), size(px(1.0), px(bh))),
+                    Bounds::new(point(px(ox + tx), px(oy)), size(px(t.stroke.thin), px(bh))),
                     tick_color,
                 ));
             }
             bar += bar_step;
         }
-        paint_scrub_selection_markers(
-            ox, oy, bw, bh, 9.0, 6.0, range_x, point_x, palette, window,
-        );
+        paint_scrub_selection_markers(ox, oy, bw, bh, range_x, point_x, window);
     });
 }
 

@@ -6,6 +6,8 @@ use gpui_kit::{
     *,
 };
 
+use crate::theme::theme;
+
 /// Append `"Add Plugin"` submenus grouped by format (`VST3`, `CLAP`, `AU`, `NATIVE`)
 /// to any `gpui-kit` `PopupMenu`, invoking `on_select` with the chosen descriptor.
 pub fn append_plugin_submenus<F>(
@@ -39,7 +41,7 @@ where
         any_added = true;
         let on_select = on_select.clone();
         out = out.submenu(label, window, cx, move |mut sub, _w, _cx| {
-            sub = sub.max_h(px(360.0)).scrollable(true);
+            sub = sub.max_h(px(theme().menu.max_h)).scrollable(true);
             for desc in matching.iter().take(120) {
                 let desc_clone = desc.clone();
                 let on_select = on_select.clone();

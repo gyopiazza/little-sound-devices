@@ -18,8 +18,8 @@ use daw_core::{
 use daw_engine::{AudioEngine, AudioRenderService};
 use daw_host::{LiveOverlay, OverlayLayout, PluginWindowMonitor};
 use daw_ui::{
-    PANEL_GUTTER, PlayheadClock, StudioPalette, TimelineViewport, is_primary_mod,
-    panel_divider_appearance,
+    PlayheadClock, TimelineViewport, is_primary_mod, panel_divider_appearance,
+    theme::{PanelHeight, theme},
 };
 use gpui_kit::{
     component::{
@@ -95,30 +95,15 @@ use crate::ui::{
     routing_menu::render_routing_menu, settings::render_settings_panel,
 };
 
-/// Height of the transport bar.
-pub const TRANSPORT_H: f32 = 38.0;
-const BROWSER_MIN_W: f32 = 200.0;
-const BROWSER_MAX_W: f32 = 560.0;
-const ARRANGEMENT_MIN_H: f32 = 140.0;
-
-/// How tall a panel below the arrangement is at first, and at least.
-struct PanelHeight {
-    initial: f32,
-    min: f32,
-}
-
-const CLIP_DETAIL_H: PanelHeight = PanelHeight { initial: 190.0, min: 110.0 };
-const MIXER_H: PanelHeight = PanelHeight { initial: 310.0, min: 120.0 };
-const DEVICES_H: PanelHeight = PanelHeight { initial: 120.0, min: 96.0 };
-
 /// A panel below the arrangement.
 fn stacked_panel<H: DawHost>(
     height: PanelHeight,
     panel: &Entity<PanelView<H>>,
 ) -> ResizablePanel {
+    let t = theme();
     resizable_panel()
-        .pt(px(PANEL_GUTTER))
-        .bg(rgb(StudioPalette::DARK.seam))
+        .pt(px(t.panels.gutter))
+        .bg(rgb(t.colors.seam))
         .size(px(height.initial))
         .size_range(px(height.min)..Pixels::MAX)
         .child(filling(panel))
@@ -420,13 +405,14 @@ impl<H: DawHost> Focusable for DawApp<H> {
 impl<H: DawHost> DawApp<H> {
     /// The arrangement, with the browser on its left while shown.
     fn render_arrangement_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme();
         let arrangement = filling(&self.panels.arrangement);
         if !self.settings.browser.visible {
             return arrangement.into_any_element();
         }
         let app = cx.entity().downgrade();
         h_resizable("daw-h-split")
-            .with_handle_appearance(panel_divider_appearance(StudioPalette::DARK))
+            .with_handle_appearance(panel_divider_appearance())
             .on_resize(move |state, _w, cx| {
                 if let Some(width) = state.read(cx).sizes().first().copied() {
                     let _ = app.update(cx, |app, _| app.set_browser_width(width));
@@ -435,15 +421,15 @@ impl<H: DawHost> DawApp<H> {
             .child(
                 resizable_panel()
                     .size(px(self.settings.browser.width))
-                    .size_range(px(BROWSER_MIN_W)..px(BROWSER_MAX_W))
+                    .size_range(px(t.panels.browser_min_w)..px(t.panels.browser_max_w))
                     .fixed()
                     .child(filling(&self.panels.browser)),
             )
             .child(
                 resizable_panel()
-                    .pl(px(PANEL_GUTTER))
-                    .bg(rgb(StudioPalette::DARK.seam))
-                    .size_range(px(480.0)..Pixels::MAX)
+                    .pl(px(t.panels.gutter))
+                    .bg(rgb(t.colors.seam))
+                    .size_range(px(t.panels.beside_browser_min_w)..Pixels::MAX)
                     .child(arrangement),
             )
             .into_any_element()
@@ -452,6 +438,7 @@ impl<H: DawHost> DawApp<H> {
 
 impl<H: DawHost> Render for DawApp<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
         self.profile_begin_render(true, window, cx);
         self.sync_window_title(window);
         self.attach_overlay_if_needed(window, cx);
@@ -550,7 +537,7 @@ impl<H: DawHost> Render for DawApp<H> {
             .relative()
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(rgb(StudioPalette::DARK.bg_dark))
+            .bg(rgb(t.colors.bg_dark))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -735,7 +722,7 @@ impl<H: DawHost> Render for DawApp<H> {
             // Transport bar
             .child(
                 self.panels.transport.clone().cached(
-                    StyleRefinement::default().w_full().h(px(TRANSPORT_H)).flex_none(),
+                    StyleRefinement::default().w_full().h(px(t.transport.height)).flex_none(),
                 ),
             )
             // 4 Vertically Resizable Panels: Arrangement (beside the browser), Clip Detail,
@@ -743,15 +730,15 @@ impl<H: DawHost> Render for DawApp<H> {
             .child(
                 div().flex_1().w_full().overflow_hidden().child(
                     v_resizable("daw-v-split")
-                        .with_handle_appearance(panel_divider_appearance(StudioPalette::DARK))
+                        .with_handle_appearance(panel_divider_appearance())
                         .child(
                             resizable_panel()
-                                .size_range(px(ARRANGEMENT_MIN_H)..Pixels::MAX)
+                                .size_range(px(t.panels.arrangement_min_h)..Pixels::MAX)
                                 .child(self.render_arrangement_area(cx)),
                         )
-                        .child(stacked_panel(CLIP_DETAIL_H, &self.panels.clip_detail))
-                        .child(stacked_panel(MIXER_H, &self.panels.mixer))
-                        .child(stacked_panel(DEVICES_H, &self.panels.devices)),
+                        .child(stacked_panel(t.panels.clip_detail, &self.panels.clip_detail))
+                        .child(stacked_panel(t.panels.mixer, &self.panels.mixer))
+                        .child(stacked_panel(t.panels.devices, &self.panels.devices)),
                 ),
             )
             // Menus are drawn above the panels, which would cut them off.

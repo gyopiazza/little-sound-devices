@@ -16,13 +16,10 @@ use gpui_kit::{
     *,
 };
 
-use crate::theme::StudioPalette;
+use crate::theme::theme;
 
 /// Finest musical division the grid ever resolves to (`1/64` note).
 pub const MIN_GRID_BEATS: f64 = daw_core::MIN_LENGTH_BEATS;
-/// Minimum on-screen spacing between drawn grid lines; denser fixed grids
-/// are drawn coarser (snapping still uses the exact fixed value).
-pub const MIN_GRID_LINE_PX: f32 = 6.0;
 
 /// Adaptive grid density (target minimum pixel spacing between grid lines).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,13 +173,14 @@ impl GridSettings {
     }
 
     /// Spacing between drawn grid lines: the effective division, coarsened
-    /// only when a fixed grid would be denser than [`MIN_GRID_LINE_PX`].
+    /// only when a fixed grid would be denser than `timeline.min_grid_line`.
     pub fn line_step_beats(&self, px_per_beat: f32, beats_per_bar: u32) -> f64 {
         let step = self.step_beats(px_per_beat, beats_per_bar);
-        if (step as f32) * px_per_beat >= MIN_GRID_LINE_PX {
+        let closest = theme().timeline.min_grid_line;
+        if (step as f32) * px_per_beat >= closest {
             return step;
         }
-        adaptive_step(px_per_beat, beats_per_bar, MIN_GRID_LINE_PX, step)
+        adaptive_step(px_per_beat, beats_per_bar, closest, step)
     }
 
     /// Narrow the grid (finer density / smaller fixed division).
@@ -274,13 +272,9 @@ pub fn grid_label(step_beats: f64, beats_per_bar: u32) -> String {
     format!("{step_beats:.3}b")
 }
 
-/// Minimum on-screen width of one zebra band; at tighter zooms bands span
-/// 2, 4, 8… bars so the alternation never turns into flicker.
-const MIN_ZEBRA_BAND_PX: f32 = 24.0;
-
 /// Visible shaded (odd) bands of an alternating "zebra" bar background, as
 /// `(x, width)` in view-local pixels. A band is one bar, widened to a
-/// power-of-two number of bars when bars are narrower than 24px.
+/// power-of-two number of bars where bars are narrow, so that the alternation never flickers.
 pub fn zebra_bar_bands(
     px_per_beat: f32,
     beats_per_bar: u32,
@@ -289,7 +283,7 @@ pub fn zebra_bar_bands(
 ) -> impl Iterator<Item = (f32, f32)> {
     let bar_px = px_per_beat.max(1e-3) * beats_per_bar.max(1) as f32;
     let mut band_px = bar_px;
-    while band_px < MIN_ZEBRA_BAND_PX {
+    while band_px < theme().timeline.min_bar_shade {
         band_px *= 2.0;
     }
     let first = (scroll_x.max(0.0) / band_px).floor() as usize;
@@ -301,7 +295,7 @@ pub fn zebra_bar_bands(
 }
 
 /// Shared timeline background painter: optional base fill, zebra bar columns
-/// ([`zebra_bar_bands`] + `palette.bar_shade`), then bar/beat/sub grid lines.
+/// ([`zebra_bar_bands`] + `colors.bar_shade`), then bar/beat/sub grid lines.
 ///
 /// Every timeline (arrangement lanes, audio detail, piano roll) paints through
 /// this so the columns and lines look identical everywhere. `bounds` is the
@@ -316,8 +310,9 @@ pub fn paint_timeline_grid(
     beats_per_bar: u32,
     scroll_x: f32,
     line_step_beats: f64,
-    palette: &StudioPalette,
 ) {
+    let t = theme();
+    let p = &t.colors;
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width);
@@ -328,7 +323,7 @@ pub fn paint_timeline_grid(
     if let Some(base) = base {
         window.paint_quad(fill(bounds, base));
     }
-    let shade = rgba(palette.bar_shade);
+    let shade = rgba(p.bar_shade);
     for (bx, bw) in zebra_bar_bands(px_per_beat, beats_per_bar, scroll_x, w) {
         let l = bx.max(0.0);
         let r = (bx + bw).min(w);
@@ -348,8 +343,8 @@ pub fn paint_timeline_grid(
             continue;
         }
         window.paint_quad(fill(
-            Bounds::new(point(px(ox + gx), px(oy)), size(px(1.0), px(h))),
-            palette.grid_line(grid_line_kind(beat, beats_per_bar)),
+            Bounds::new(point(px(ox + gx), px(oy)), size(px(t.stroke.thin), px(h))),
+            p.grid_line(grid_line_kind(beat, beats_per_bar)),
         ));
     }
 }
@@ -424,7 +419,6 @@ pub struct GridSelect {
     step_beats: f64,
     beats_per_bar: u32,
     snap_shortcut: Option<SharedString>,
-    palette: StudioPalette,
     on_change: Option<GridChangeHandler>,
 }
 
@@ -442,7 +436,6 @@ impl GridSelect {
             step_beats,
             beats_per_bar,
             snap_shortcut: None,
-            palette: StudioPalette::DARK,
             on_change: None,
         }
     }
@@ -450,11 +443,6 @@ impl GridSelect {
     /// Shortcut hint displayed next to "Snap to Grid" (e.g. `⌘4`).
     pub fn snap_shortcut(mut self, hint: impl Into<SharedString>) -> Self {
         self.snap_shortcut = Some(hint.into());
-        self
-    }
-
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
         self
     }
 
@@ -469,10 +457,11 @@ impl GridSelect {
 
 impl RenderOnce for GridSelect {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = theme();
         let settings = self.settings;
         let on_change = self.on_change;
         let shortcut = self.snap_shortcut;
-        let p = self.palette;
+        let p = &t.colors;
         let value = grid_label(self.step_beats, self.beats_per_bar);
         let label = if settings.snap {
             format!("Grid {value}")
@@ -496,7 +485,7 @@ impl RenderOnce for GridSelect {
                 };
 
                 let snap_hint = shortcut.clone();
-                let mut menu = menu.min_w(px(170.0)).item(
+                let mut menu = menu.min_w(px(t.menu.wide_w)).item(
                     PopupMenuItem::element(move |_w, _cx| {
                         div()
                             .w_full()
@@ -504,7 +493,7 @@ impl RenderOnce for GridSelect {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap(px(16.0))
+                            .gap(px(t.space.s16))
                             .child("Snap to Grid")
                             .when_some(snap_hint.clone(), |el, hint| {
                                 el.child(div().text_color(rgb(p.text_muted)).child(hint))

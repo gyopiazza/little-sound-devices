@@ -2,7 +2,7 @@
 //! - Time Ruler (`MM:SS.mmm` + bar ticks, click-to-seek)
 //! - Vertically scrollable Audio & MIDI track rows with Left Arrangement Lanes
 //!   (clips, waveform peaks, MIDI notes, drag-to-move, right-click menus)
-//!   and 220px Right-Anchored Track Headers (drag-and-drop reorder, M/S, volume slider)
+//!   and Right-Anchored Track Headers (drag-and-drop reorder, M/S, volume slider)
 //! - Bottom-anchored Return tracks + Master track pinned at the bottom.
 
 use std::cell::Cell;
@@ -17,10 +17,11 @@ use daw_core::{
 use daw_host::OverlayRect;
 use daw_ui::{
     GridSelect, GridSettings, KindLabel, OverlayScrollbar, PeakColumns, RegionHandle, RegionHandles,
-    RegionPress, TimeRuler, TogglePill, WaveformTiles, bar_ticks, is_pan_mod, is_primary_mod,
-    paint_midi_clip_preview, paint_region_marker_triangle, paint_scrub_area_canvas,
-    paint_text_cached, paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment,
-    tint, track_rgb,
+    RegionPress, TimeRuler, TogglePill, WaveformTiles, bar_ticks, drag_preview, fold_arrow,
+    is_pan_mod, is_primary_mod, paint_midi_clip_preview, paint_region_edges,
+    paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
+    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, panel_header,
+    panel_title, theme, tint, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -37,56 +38,32 @@ use crate::app::{
 };
 use crate::ui::automation::{LaneView, render_automation_lane, render_track_automation_choosers};
 use crate::ui::widgets::{
-    HEADER_WIDTH, PALETTE, UNMEASURED_H, append_track_plugin_submenus, inline_rename_input,
+    UNMEASURED_H, append_track_plugin_submenus, arm_pill, mute_pill, solo_pill, track_name,
     measured_or, volume_h_slider,
 };
 
-pub const TRACK_ROW_H: f32 = 58.0;
-/// Main row height of an unfolded track (room for the automation choosers in the header).
-pub const EXPANDED_TRACK_ROW_H: f32 = 108.0;
-/// Space between the name row (18px) and the controls row (16px) inside the 58px header,
-/// placing the controls at the bottom of a collapsed row and keeping them fixed when unfolded.
-const HEADER_CONTROLS_GAP: f32 = TRACK_ROW_H - 10.0 - 18.0 - 16.0;
-/// Main row height of a collapsed track (name only, clips drawn as a thin strip).
-pub const COLLAPSED_TRACK_ROW_H: f32 = 24.0;
-/// Upper bound for a user-resized track row.
-pub const MAX_TRACK_ROW_H: f32 = 360.0;
-/// Grab height of the resize handle on a track header's bottom border.
-const TRACK_RESIZE_HANDLE_H: f32 = 5.0;
-/// Height of one automation lane below an unfolded track.
-pub const AUTOMATION_LANE_H: f32 = 64.0;
-
-pub const RETURN_ROW_H: f32 = 40.0;
-pub const EXPANDED_RETURN_ROW_H: f32 = 92.0;
-pub const MASTER_ROW_H: f32 = 44.0;
-pub const EXPANDED_MASTER_ROW_H: f32 = 96.0;
-pub const RETURN_DIVIDER_H: f32 = 2.0;
+/// What unfolding a track adds below its controls: the two choosers and the space around them.
+#[inline]
+fn automation_choosers_h() -> f32 {
+    let t = theme();
+    t.space.s8 + 2.0 * t.control.small + t.space.s4
+}
 
 /// Height of a track's main row (User, Return, or Master).
 #[inline]
 pub fn track_main_height(track: &Track) -> f32 {
     match track.kind {
-        TrackKind::Return => {
-            if track.automation_expanded {
-                EXPANDED_RETURN_ROW_H
-            } else {
-                RETURN_ROW_H
-            }
-        }
-        TrackKind::Master => {
-            if track.automation_expanded {
-                EXPANDED_MASTER_ROW_H
-            } else {
-                MASTER_ROW_H
-            }
+        TrackKind::Return | TrackKind::Master => {
+            let h = theme().arrangement.return_or_master_h;
+            if track.automation_expanded { h + automation_choosers_h() } else { h }
         }
         TrackKind::Audio | TrackKind::Midi => {
             if track.collapsed {
-                return COLLAPSED_TRACK_ROW_H;
+                return theme().arrangement.track_collapsed_h;
             }
-            let h = clamp_track_row_height(track.height.unwrap_or(TRACK_ROW_H));
+            let h = clamp_track_row_height(track.height.unwrap_or(theme().arrangement.track_h));
             if track.automation_expanded {
-                h.max(EXPANDED_TRACK_ROW_H)
+                h.max(theme().arrangement.track_h + automation_choosers_h())
             } else {
                 h
             }
@@ -97,7 +74,7 @@ pub fn track_main_height(track: &Track) -> f32 {
 /// Clamp a user-resized (uncollapsed) Audio / MIDI row height to its allowed range.
 #[inline]
 pub fn clamp_track_row_height(h: f32) -> f32 {
-    h.clamp(TRACK_ROW_H, MAX_TRACK_ROW_H)
+    h.clamp(theme().arrangement.track_h, theme().arrangement.track_max_h)
 }
 
 /// Resize an Audio / MIDI track's main row to `target_h`. With `allow_collapse`, a target
@@ -105,7 +82,7 @@ pub fn clamp_track_row_height(h: f32) -> f32 {
 /// otherwise it uncollapses and takes the clamped height. Returns whether anything changed.
 pub fn apply_track_row_height(track: &mut Track, target_h: f32, allow_collapse: bool) -> bool {
     let (collapsed, height) =
-        if allow_collapse && target_h < (COLLAPSED_TRACK_ROW_H + TRACK_ROW_H) * 0.5 {
+        if allow_collapse && target_h < (theme().arrangement.track_collapsed_h + theme().arrangement.track_h) * 0.5 {
             (true, track.height)
         } else {
             (false, Some(clamp_track_row_height(target_h)))
@@ -114,6 +91,17 @@ pub fn apply_track_row_height(track: &mut Track, target_h: f32, allow_collapse: 
     track.collapsed = collapsed;
     track.height = height;
     changed
+}
+
+/// Total vertical space of a track: main row plus visible automation lanes.
+#[inline]
+pub fn track_total_height(track: &Track) -> f32 {
+    let main = track_main_height(track);
+    if track.automation_lanes_visible() {
+        main + track.automation.len() as f32 * theme().arrangement.automation_lane_h
+    } else {
+        main
+    }
 }
 
 /// Uniform Audio / MIDI row height that fits every user track (uncollapsed, with their
@@ -126,31 +114,15 @@ pub fn optimized_track_row_height(project: &Project, view_h: f32) -> Option<f32>
         .tracks
         .iter()
         .filter(|t| t.automation_expanded)
-        .map(|t| t.automation.len() as f32 * AUTOMATION_LANE_H)
+        .map(|t| t.automation.len() as f32 * theme().arrangement.automation_lane_h)
         .sum();
     let buses_h: f32 = project.returns.iter().map(track_total_height).sum::<f32>()
         + track_total_height(&project.master);
-    let free_h = view_h - RETURN_DIVIDER_H - buses_h - lanes_h;
+    let free_h = view_h - theme().stroke.thick - buses_h - lanes_h;
     Some(clamp_track_row_height(
         (free_h / project.tracks.len() as f32).floor(),
     ))
 }
-
-/// Total vertical space of a track: main row plus visible automation lanes.
-#[inline]
-pub fn track_total_height(track: &Track) -> f32 {
-    let main = track_main_height(track);
-    if track.automation_lanes_visible() {
-        main + track.automation.len() as f32 * AUTOMATION_LANE_H
-    } else {
-        main
-    }
-}
-const RULER_H: f32 = 24.0;
-const SCRUB_AREA_H: f32 = 16.0;
-const LOOP_LANE_H: f32 = 18.0;
-/// Corner radius of clips.
-const CLIP_RADIUS: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrHoverZone {
@@ -212,7 +184,7 @@ pub fn collect_visible_paint_clips(
     let mut out = Vec::new();
     for clip in &track.clips {
         let clip_x = (clip.start_beat as f32) * px_per_beat - scroll_x;
-        let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(4.0);
+        let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(theme().clip.min_w);
         if clip_x + clip_w < -24.0 || clip_x > eff_w + 24.0 {
             continue;
         }
@@ -238,7 +210,7 @@ pub fn collect_visible_paint_clips(
                 offset_beats: midi.offset_beats,
             },
         };
-        let name = if include_names && clip_w > 18.0 {
+        let name = if include_names && clip_w > theme().clip.named_w {
             clip.name.clone().into()
         } else {
             SharedString::default()
@@ -269,7 +241,7 @@ struct ClipShapes {
 impl ClipShapes {
     fn new(clip_w: f32, loop_w: f32, repeat_count: usize) -> Self {
         // Repeats without room for their corners are drawn as one shape.
-        if loop_w < CLIP_RADIUS * 2.0 {
+        if loop_w < theme().radius.medium * 2.0 {
             return Self { clip_w, loop_w: clip_w, count: 1 };
         }
         // So is a last repeat that is just a sliver, together with the one before it.
@@ -306,6 +278,7 @@ pub fn paint_track_clips_in_canvas(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let t = theme();
     if clips.is_empty() || px_per_beat <= 0.0 {
         return;
     }
@@ -316,10 +289,10 @@ pub fn paint_track_clips_in_canvas(
     if bw <= 1.0 || bh <= 4.0 {
         return;
     }
-    let p = PALETTE;
-    let top_pad = 2.0f32;
+    let p = &t.colors;
+    let top_pad = t.clip.gap;
     let clip_h = (bh - top_pad * 2.0).max(4.0);
-    let hdr_h = if dimmed { 0.0 } else { 15.0f32.min(clip_h * 0.5) };
+    let hdr_h = if dimmed { 0.0 } else { t.control.small.min(clip_h * 0.5) };
     let body_top = oy + top_pad + hdr_h;
     let body_h = (clip_h - hdr_h).max(2.0);
     let lane_vis_start_beat = (scroll_x / px_per_beat).max(0.0) as f64;
@@ -328,7 +301,7 @@ pub fn paint_track_clips_in_canvas(
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         for clip in clips {
             let clip_x_local = (clip.start_beat as f32) * px_per_beat - scroll_x;
-            let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(4.0);
+            let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(t.clip.min_w);
             let vis_x0 = (-clip_x_local).max(0.0);
             let vis_x1 = (bw - clip_x_local).min(clip_w);
             if vis_x1 <= vis_x0 {
@@ -337,18 +310,18 @@ pub fn paint_track_clips_in_canvas(
 
             let (bg, border): (Hsla, Hsla) = if dimmed {
                 let mut b: Hsla = track_rgb(clip.color).into();
-                b.a = 0.10;
+                b.a = t.opacity.mirror_fill;
                 let mut bd: Hsla = track_rgb(clip.color).into();
-                bd.a = 0.35;
+                bd.a = t.opacity.mirror_edge;
                 (b, bd)
             } else {
                 let b = if clip.is_selected {
-                    rgb(PALETTE.bg_selected_soft).into()
+                    rgb(t.colors.bg_selected_soft).into()
                 } else {
-                    rgb(PALETTE.bg_surface).into()
+                    rgb(t.colors.bg_surface).into()
                 };
                 let bd = if clip.is_hovered {
-                    rgb(PALETTE.hover_outline).into()
+                    rgb(t.colors.hover_outline).into()
                 } else {
                     track_rgb(clip.color).into()
                 };
@@ -375,7 +348,7 @@ pub fn paint_track_clips_in_canvas(
                     let x1 = if is_last { clip_x + right } else { snap(clip_x + right) };
                     let w = (x1 - x0).max(0.0);
                     // Very narrow or low shapes have no room for the whole radius.
-                    let radius = if dimmed { 2.0 } else { CLIP_RADIUS };
+                    let radius = if dimmed { t.radius.small } else { t.radius.medium };
                     let borders = Edges {
                         top: px(border_w),
                         bottom: px(border_w),
@@ -391,7 +364,7 @@ pub fn paint_track_clips_in_canvas(
             };
 
             let has_header = !dimmed && hdr_h > 2.0;
-            for (shape, radius, borders) in shape_quads(1.0) {
+            for (shape, radius, borders) in shape_quads(t.stroke.thin) {
                 let mut q = fill(shape, bg);
                 q.corner_radii = Corners::all(radius);
                 q.border_widths = borders;
@@ -407,9 +380,10 @@ pub fn paint_track_clips_in_canvas(
             }
 
             if has_header {
-                if !clip.name.is_empty() && clip_w > 18.0 {
-                    let mask_left = (ox + clip_x_local + 4.0).max(ox);
-                    let mask_right = (ox + clip_x_local + clip_w - 4.0).min(ox + bw);
+                if !clip.name.is_empty() && clip_w > t.clip.named_w {
+                    let pad = t.space.s4;
+                    let mask_left = (ox + clip_x_local + pad).max(ox);
+                    let mask_right = (ox + clip_x_local + clip_w - pad).min(ox + bw);
                     let mask_w = (mask_right - mask_left).max(0.0);
                     if mask_w > 4.0 {
                         let title_mask = Bounds::new(
@@ -421,10 +395,10 @@ pub fn paint_track_clips_in_canvas(
                                 window,
                                 cx,
                                 &clip.name,
-                                9.5,
+                                t.text.label,
                                 p.bg_dark,
                                 rgb(p.bg_dark).into(),
-                                point(px(ox + clip_x_local + 4.0), px(oy + top_pad + 1.5)),
+                                point(px(ox + clip_x_local + pad), px(oy + top_pad)),
                                 hdr_h,
                                 TextAlign::Left,
                                 None,
@@ -437,7 +411,7 @@ pub fn paint_track_clips_in_canvas(
             let first_tile = (vis_x0 / loop_w).floor().max(0.0) as usize;
             let last_tile = ((vis_x1 / loop_w).ceil().max(1.0) as usize).min(repeat_count);
 
-            let alpha = if dimmed { 0.38 } else { 1.0 };
+            let alpha = if dimmed { t.opacity.mirror_content } else { 1.0 };
             let mut wave_color: Hsla = track_rgb(clip.color).into();
             wave_color.a *= alpha;
 
@@ -484,8 +458,8 @@ pub fn paint_track_clips_in_canvas(
                     let vis_e = lane_vis_end_beat.min(clip_end);
                     if vis_e > vis_s && body_h > 4.0 {
                         let midi_bounds = Bounds::new(
-                            point(px(ox + clip_x_local), px(body_top + 2.0)),
-                            size(px(clip_w), px((body_h - 4.0).max(2.0))),
+                            point(px(ox + clip_x_local), px(body_top + t.space.s2)),
+                            size(px(clip_w), px((body_h - 2.0 * t.space.s2).max(2.0))),
                         );
                         paint_midi_clip_preview(
                             notes,
@@ -506,11 +480,11 @@ pub fn paint_track_clips_in_canvas(
 
             // On top of the title bar and the content, which reach the edges of the clip.
             if clip.is_outlined && !dimmed {
-                for (shape, radius, borders) in shape_quads(1.5) {
+                for (shape, radius, borders) in shape_quads(t.stroke.thick) {
                     let mut outline = fill(shape, gpui_kit::transparent_black());
                     outline.corner_radii = Corners::all(radius);
                     outline.border_widths = borders;
-                    outline.border_color = rgb(PALETTE.bright).into();
+                    outline.border_color = rgb(t.colors.bright).into();
                     window.paint_quad(outline);
                 }
             }
@@ -526,12 +500,13 @@ fn hit_test_track_lane(
     px_per_beat: f32,
     scroll_x: f32,
 ) -> Option<ClipLaneHit> {
-    if local_y < 2.0 || local_y > row_h - 2.0 {
+    let sizes = &theme().clip;
+    if local_y < sizes.gap || local_y > row_h - sizes.gap {
         return None;
     }
     for clip in track.clips.iter().rev() {
         let clip_x = (clip.start_beat as f32) * px_per_beat - scroll_x;
-        let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(4.0);
+        let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(sizes.min_w);
         if local_x < clip_x || local_x > clip_x + clip_w {
             continue;
         }
@@ -541,7 +516,7 @@ fn hit_test_track_lane(
             ArrHoverZone::ResizeRight
         } else if clip_w >= 8.0 && local_x <= left_thresh {
             ArrHoverZone::ResizeLeft
-        } else if local_y <= 17.0 {
+        } else if local_y <= sizes.gap + theme().control.small {
             ArrHoverZone::Title
         } else {
             ArrHoverZone::Body
@@ -579,7 +554,7 @@ pub struct ArrRowSpec {
 pub fn arrangement_natural_content_height(project: &Project) -> f32 {
     let tracks_h: f32 = project.tracks.iter().map(track_total_height).sum();
     let returns_h: f32 = project.returns.iter().map(track_total_height).sum();
-    tracks_h + RETURN_DIVIDER_H + returns_h + track_total_height(&project.master)
+    tracks_h + theme().stroke.thick + returns_h + track_total_height(&project.master)
 }
 
 fn push_track_and_lanes(
@@ -599,13 +574,13 @@ fn push_track_and_lanes(
         for lane_idx in 0..track.automation.len() {
             rows.push(ArrRowSpec {
                 top: *y,
-                height: AUTOMATION_LANE_H,
+                height: theme().arrangement.automation_lane_h,
                 kind: ArrRowKind::Automation {
                     track_id: track.id,
                     lane_idx,
                 },
             });
-            *y += AUTOMATION_LANE_H;
+            *y += theme().arrangement.automation_lane_h;
         }
     }
 }
@@ -640,10 +615,10 @@ pub fn build_arrangement_rows(project: &Project, view_h: f32) -> (Vec<ArrRowSpec
 
     row_specs.push(ArrRowSpec {
         top: y,
-        height: RETURN_DIVIDER_H,
+        height: theme().stroke.thick,
         kind: ArrRowKind::ReturnDivider,
     });
-    y += RETURN_DIVIDER_H;
+    y += theme().stroke.thick;
 
     for (ret_idx, ret) in project.returns.iter().enumerate() {
         push_track_and_lanes(&mut row_specs, &mut y, ArrRowKind::Return(ret_idx), ret);
@@ -679,7 +654,7 @@ pub fn arrangement_track_y_range(
     if gap_h > 0.5 {
         y += gap_h;
     }
-    y += RETURN_DIVIDER_H;
+    y += theme().stroke.thick;
 
     for ret in &project.returns {
         let mh = track_main_height(ret);
@@ -716,31 +691,26 @@ pub struct DraggedTrackPreview {
 
 impl Render for DraggedTrackPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let p = PALETTE;
-        div()
-            .w(px(HEADER_WIDTH))
-            .h(px(30.0))
-            .px(px(8.0))
-            .rounded(px(4.0))
-            .bg(rgb(p.bg_elevated))
-            .border_1()
-            .border_color(rgb(p.accent))
+        let t = theme();
+        drag_preview()
+            .w(px(t.timeline.header_w))
+            .h(px(t.arrangement.track_collapsed_h))
+            .px(px(t.space.s8))
+            .rounded(px(t.radius.medium))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(t.space.s6))
             .child(
                 div()
-                    .w(px(6.0))
-                    .h(px(16.0))
-                    .rounded(px(2.0))
+                    .w(px(t.parts.color_strip))
+                    .h(px(t.control.small))
+                    .rounded(px(t.radius.small))
                     .bg(track_rgb(self.color)),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(p.text_primary))
+                    .font_weight(t.weight.medium)
                     .child(self.name.clone()),
             )
     }
@@ -750,7 +720,8 @@ pub fn render_arrangement_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let bpm = app.project.bpm.max(1.0);
     let bpb = app.project.beats_per_bar.max(1);
     let px_per_beat = app.arrangement.view.px_per_beat;
@@ -883,7 +854,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                         .w_full()
                         .h(px(spec.height))
                         .drag_over::<BrowserItem>(move |style, _, _, _| {
-                            style.border_2().border_color(rgb(p.accent))
+                            style.border(px(t.stroke.thick)).border_color(rgb(p.accent))
                         })
                         .on_drop(cx.listener(|this, item: &BrowserItem, window, cx| {
                             let beat = drop_beat(this, window);
@@ -898,7 +869,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                     div()
                         .flex_none()
                         .w_full()
-                        .h(px(RETURN_DIVIDER_H))
+                        .h(px(t.stroke.thick))
                         .bg(rgb(p.border_strong))
                         .into_any_element(),
                 );
@@ -1055,7 +1026,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                 .child(
                     canvas(
                         move |bounds, _w, _cx| {
-                            let w = (f32::from(bounds.size.width) - HEADER_WIDTH).max(0.0);
+                            let w = (f32::from(bounds.size.width) - t.timeline.header_w).max(0.0);
                             arr_overlay_clip.borrow_mut().arr_clip = OverlayRect {
                                 x: f32::from(bounds.origin.x),
                                 y: f32::from(bounds.origin.y),
@@ -1183,7 +1154,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                                 natural_content_h,
                                 scroll_y,
                             )
-                            .inset(px(HEADER_WIDTH + 1.0))
+                            .inset(px(t.timeline.header_w + t.stroke.thin))
                             .on_drag_start(cx.processor(|this, drag, _, _| {
                                 this.drag.state = Some(DragState::Scroll {
                                     bar: Scrollbar::Arrangement,
@@ -1199,9 +1170,9 @@ pub fn render_arrangement_panel<H: DawHost>(
                                     .top(px(my))
                                     .w(px(mw))
                                     .h(px(mh))
-                                    .bg(tint(PALETTE.selection, 0.2))
-                                    .border_1()
-                                    .border_color(rgb(PALETTE.selection)),
+                                    .bg(tint(t.colors.selection, t.opacity.marquee))
+                                    .border(px(t.stroke.thin))
+                                    .border_color(rgb(t.colors.selection)),
                             )
                         }),
                 )
@@ -1210,10 +1181,10 @@ pub fn render_arrangement_panel<H: DawHost>(
                     el.child(
                         div()
                             .absolute()
-                            .top(px(RULER_H + LOOP_LANE_H))
+                            .top(px(t.timeline.ruler_h + t.timeline.lane_h))
                             .bottom_0()
                             .left_0()
-                            .right(px(HEADER_WIDTH))
+                            .right(px(t.timeline.header_w))
                             .overflow_hidden()
                             .child(
                                 canvas(
@@ -1227,42 +1198,26 @@ pub fn render_arrangement_panel<H: DawHost>(
                                             return;
                                         }
                                         let line_color = if loop_enabled {
-                                            tint(PALETTE.region_edge, 0.53)
+                                            tint(t.colors.region_edge, t.opacity.loop_edge)
                                         } else {
-                                            tint(PALETTE.text_muted, 0.27)
+                                            tint(t.colors.text_muted, t.opacity.loop_edge_off)
                                         };
                                         if loop_enabled {
                                             let vis_l = loop_x0.clamp(0.0, bw);
                                             let vis_r = loop_x1.clamp(vis_l, bw);
-                                            let tint_h = (bh - SCRUB_AREA_H).max(0.0);
+                                            let tint_h = (bh - t.timeline.lane_h).max(0.0);
                                             if vis_r > vis_l && tint_h > 0.0 {
                                                 window.paint_quad(fill(
                                                     Bounds::new(
-                                                        point(px(ox + vis_l), px(oy + SCRUB_AREA_H)),
+                                                        point(px(ox + vis_l), px(oy + t.timeline.lane_h)),
                                                         size(px(vis_r - vis_l), px(tint_h)),
                                                     ),
-                                                    tint(PALETTE.selection, 0.05),
+                                                    tint(t.colors.selection, t.opacity.loop_fill),
                                                 ));
                                             }
                                         }
-                                        if loop_x0 >= 0.0 && loop_x0 <= bw {
-                                            window.paint_quad(fill(
-                                                Bounds::new(
-                                                    point(px(ox + loop_x0), px(oy)),
-                                                    size(px(1.5), px(bh)),
-                                                ),
-                                                line_color,
-                                            ));
-                                        }
-                                        if loop_x1 >= 0.0 && loop_x1 <= bw {
-                                            window.paint_quad(fill(
-                                                Bounds::new(
-                                                    point(px(ox + loop_x1 - 1.5), px(oy)),
-                                                    size(px(1.5), px(bh)),
-                                                ),
-                                                line_color,
-                                            ));
-                                        }
+                                        let loop_x = (loop_x0, loop_x1);
+                                        paint_region_edges(window, bounds, loop_x, line_color);
                                     },
                                 )
                                 .size_full(),
@@ -1277,7 +1232,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                             .top_0()
                             .bottom_0()
                             .left_0()
-                            .right(px(HEADER_WIDTH))
+                            .right(px(t.timeline.header_w))
                             .overflow_hidden()
                             .child(
                                 div()
@@ -1285,7 +1240,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                                     .top_0()
                                     .bottom_0()
                                     .left(px(playhead_x))
-                                    .w(px(1.5))
+                                    .w(px(t.stroke.thick))
                                     .bg(rgb(p.accent)),
                             ),
                     )
@@ -1309,27 +1264,9 @@ fn render_arrangement_toolbar<H: DawHost>(
     beats_per_bar: u32,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
     let app_snap = cx.entity().downgrade();
-    div()
-        .flex_none()
-        .h(px(24.0))
-        .w_full()
-        .px(px(10.0))
-        .bg(rgb(p.bg_panel))
-        .border_b_1()
-        .border_color(rgb(p.border))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(p.text_primary))
-                .child("Arrangement"),
-        )
+    panel_header()
+        .child(panel_title("Arrangement"))
         .child(
             GridSelect::new("arr-grid", grid, grid_step, beats_per_bar).on_change(
                 move |next, _w, cx| {
@@ -1356,11 +1293,12 @@ fn render_loop_region_row<H: DawHost>(
     is_sliding: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let bpb = beats_per_bar.max(1) as f32;
     let px_per_bar = (px_per_beat * bpb).max(1.0);
     let mut bar_step = 1usize;
-    while (bar_step as f32) * px_per_bar < 40.0 {
+    while (bar_step as f32) * px_per_bar < t.timeline.scrub_tick_w {
         bar_step *= 2;
     }
     let first_bar = ((scroll_x / px_per_bar).floor().max(0.0) as usize / bar_step) * bar_step;
@@ -1372,10 +1310,10 @@ fn render_loop_region_row<H: DawHost>(
     div()
         .id("arrangement-loop-row")
         .flex_none()
-        .h(px(LOOP_LANE_H))
+        .h(px(t.timeline.lane_h))
         .w_full()
         .bg(rgb(p.bg_dark))
-        .border_b_1()
+        .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .flex()
         .flex_row()
@@ -1411,7 +1349,7 @@ fn render_loop_region_row<H: DawHost>(
                                 return;
                             }
                             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                                let tick_color = rgb(PALETTE.border_faint);
+                                let tick_color = rgb(t.colors.border_faint);
                                 let mut bar = first_bar;
                                 while bar <= end_bar {
                                     let tx = ((bar * bpb_usize) as f32) * px_per_beat - scroll_x;
@@ -1422,7 +1360,7 @@ fn render_loop_region_row<H: DawHost>(
                                         window.paint_quad(fill(
                                             Bounds::new(
                                                 point(px(ox + tx), px(oy)),
-                                                size(px(1.0), px(bh)),
+                                                size(px(t.stroke.thin), px(bh)),
                                             ),
                                             tick_color,
                                         ));
@@ -1436,38 +1374,38 @@ fn render_loop_region_row<H: DawHost>(
                                     let bar_bg = if loop_enabled {
                                         rgb(p.bg_selected)
                                     } else {
-                                        rgb(PALETTE.bg_lane)
+                                        rgb(t.colors.bg_lane)
                                     };
                                     let border_col = if loop_selected {
-                                        rgb(PALETTE.region_edge)
+                                        rgb(t.colors.region_edge)
                                     } else if loop_enabled {
-                                        rgb(PALETTE.text_muted)
+                                        rgb(t.colors.text_muted)
                                     } else {
                                         rgb(p.border_strong)
                                     };
                                     let mut q = fill(
                                         Bounds::new(
-                                            point(px(ox + vis_l), px(oy + 1.0)),
-                                            size(px(vis_r - vis_l), px((bh - 2.0).max(2.0))),
+                                            point(px(ox + vis_l), px(oy + t.stroke.thin)),
+                                            size(px(vis_r - vis_l), px((bh - 2.0 * t.stroke.thin).max(2.0))),
                                         ),
                                         bar_bg,
                                     );
-                                    q.border_widths = Edges::all(px(1.0));
+                                    q.border_widths = Edges::all(px(t.stroke.thin));
                                     q.border_color = border_col.into();
                                     window.paint_quad(q);
                                 }
 
                                 let marker_color: Hsla = if loop_enabled || loop_selected {
-                                    rgb(PALETTE.region_edge).into()
+                                    rgb(t.colors.region_edge).into()
                                 } else {
-                                    rgb(PALETTE.text_muted).into()
+                                    rgb(t.colors.text_muted).into()
                                 };
                                 if loop_x0 >= -12.0 && loop_x0 <= bw + 12.0 {
                                     paint_region_marker_triangle(
-                                        ox + loop_x0 + 1.0,
-                                        oy + 3.0,
-                                        9.0,
-                                        (bh - 6.0).max(4.0),
+                                        ox + loop_x0 + t.stroke.thin,
+                                        oy + t.space.s2,
+                                        t.timeline.handle_w,
+                                        (bh - 2.0 * t.space.s2).max(4.0),
                                         true,
                                         marker_color,
                                         window,
@@ -1475,10 +1413,10 @@ fn render_loop_region_row<H: DawHost>(
                                 }
                                 if loop_x1 >= -12.0 && loop_x1 <= bw + 12.0 {
                                     paint_region_marker_triangle(
-                                        ox + loop_x1 - 1.0,
-                                        oy + 3.0,
-                                        9.0,
-                                        (bh - 6.0).max(4.0),
+                                        ox + loop_x1 - t.stroke.thin,
+                                        oy + t.space.s2,
+                                        t.timeline.handle_w,
+                                        (bh - 2.0 * t.space.s2).max(4.0),
                                         false,
                                         marker_color,
                                         window,
@@ -1512,20 +1450,9 @@ fn render_loop_region_row<H: DawHost>(
         )
         // Right header-column cap aligned with Track Headers
         .child(
-            div()
+            header_cap(p.border)
                 .id("arrangement-loop-header-cap")
-                .flex_none()
-                .w(px(HEADER_WIDTH))
-                .h_full()
-                .px(px(8.0))
-                .bg(rgb(p.bg_dark))
-                .border_l_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
+                                .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
@@ -1534,18 +1461,33 @@ fn render_loop_region_row<H: DawHost>(
                         this.toggle_loop(cx);
                     }),
                 )
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if loop_enabled {
-                            rgb(p.text_primary)
-                        } else {
-                            rgb(p.text_muted)
-                        })
-                        .child("LOOP"),
-                ),
+                .child(cap_title("LOOP", t.text.label, if loop_enabled { p.text_primary } else { p.text_muted })),
         )
+}
+
+/// The part of a row above the tracks that is over their headers.
+fn header_cap(border: u32) -> Div {
+    let t = theme();
+    div()
+        .flex_none()
+        .w(px(t.timeline.header_w))
+        .h_full()
+        .px(px(t.space.s8))
+        .bg(rgb(t.colors.bg_dark))
+        .border_l(px(t.stroke.thin))
+        .border_color(rgb(border))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+}
+
+fn cap_title(title: &'static str, size: f32, color: u32) -> impl IntoElement {
+    div()
+        .text_size(px(size))
+        .font_weight(theme().weight.strong)
+        .text_color(rgb(color))
+        .child(title)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1559,15 +1501,16 @@ fn render_scrub_area_row<H: DawHost>(
     is_scrubbing: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
 
     div()
         .id("arrangement-scrub-row")
         .flex_none()
-        .h(px(SCRUB_AREA_H))
+        .h(px(t.timeline.lane_h))
         .w_full()
-        .bg(rgb(PALETTE.bg_ruler))
-        .border_b_1()
+        .bg(rgb(t.colors.bg_ruler))
+        .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .flex()
         .flex_row()
@@ -1580,7 +1523,7 @@ fn render_scrub_area_row<H: DawHost>(
                 .h_full()
                 .overflow_hidden()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(PALETTE.bg_ruler_hover)))
+                .hover(|s| s.bg(rgb(t.colors.bg_ruler_hover)))
                 .when(is_scrubbing, |el| el.cursor_ew_resize())
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1606,7 +1549,6 @@ fn render_scrub_area_row<H: DawHost>(
                                 scroll_x,
                                 selection_range_x,
                                 Some(insert_marker_x),
-                                &PALETTE,
                                 window,
                             );
                         },
@@ -1616,25 +1558,9 @@ fn render_scrub_area_row<H: DawHost>(
         )
         // Right header-column cap aligned with Track Headers
         .child(
-            div()
+            header_cap(p.border)
                 .id("arrangement-scrub-header-cap")
-                .flex_none()
-                .w(px(HEADER_WIDTH))
-                .h_full()
-                .px(px(8.0))
-                .bg(rgb(p.bg_dark))
-                .border_l_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .flex_row()
-                .items_center()
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.text_muted))
-                        .child("SCRUB"),
-                ),
+                                .child(cap_title("SCRUB", t.text.label, p.text_muted)),
         )
 }
 
@@ -1649,14 +1575,15 @@ fn render_time_ruler<H: DawHost>(
     lane_bounds_cell: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let ticks = bar_ticks(bpm, beats_per_bar, px_per_beat, scroll_x, view_w);
     div()
         .flex_none()
-        .h(px(RULER_H))
+        .h(px(t.timeline.ruler_h))
         .w_full()
         .bg(rgb(p.bg_dark))
-        .border_b_1()
+        .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .flex()
         .flex_row()
@@ -1664,7 +1591,7 @@ fn render_time_ruler<H: DawHost>(
         .child(
             div().flex_1().h_full().overflow_hidden().child(
                 TimeRuler::new("arrangement-time-ruler", ticks)
-                    .label_size(10.0)
+                    .label_size(t.text.label)
                     .cursor(if is_scrubbing {
                         CursorStyle::ResizeLeftRight
                     } else {
@@ -1676,44 +1603,25 @@ fn render_time_ruler<H: DawHost>(
                     })),
             ),
         )
-        // Right 220px header column cap
+        // Right header-column cap
         .child(
-            div()
-                .flex_none()
-                .w(px(HEADER_WIDTH))
-                .h_full()
-                .px(px(8.0))
-                .bg(rgb(p.bg_dark))
-                .border_l_1()
-                .border_color(rgb(p.border_strong))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.text_muted))
-                        .child("TRACKS"),
-                )
+            header_cap(p.border_strong)
+                                .child(cap_title("TRACKS", t.text.label, p.text_muted))
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(4.0))
+                        .gap(px(t.space.s4))
                         .child(
                             TogglePill::new("btn-quick-add-audio", "+Audio", false)
-                                .inactive_bg(p.bg_surface)
-                                .height(16.0)
+                                .quiet()
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.add_track(TrackKind::Audio, cx);
                                 })),
                         )
                         .child(
                             TogglePill::new("btn-quick-add-midi", "+MIDI", false)
-                                .inactive_bg(p.bg_surface)
-                                .height(16.0)
+                                .quiet()
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.add_track(TrackKind::Midi, cx);
                                 })),
@@ -1747,12 +1655,16 @@ fn render_user_track_row<H: DawHost>(
     waveform_tiles: WaveformTiles,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let track_id = track.id;
     let track_kind = track.kind;
     let row_h = track_main_height(track);
     let expanded = track.automation_lanes_visible();
     let collapsed = track.collapsed;
+    // Puts the controls at the bottom of a track that is as low as it can be, and keeps them in
+    // place when it unfolds.
+    let controls_gap = t.arrangement.track_h - 2.0 * (t.space.s4 + t.control.small);
     let has_lanes = !track.automation.is_empty();
     let is_selected = track_id == selected_id;
     let plugins_hdr = Arc::clone(plugins);
@@ -1801,7 +1713,7 @@ fn render_user_track_row<H: DawHost>(
         .flex_none()
         .h(px(row_h))
         .w_full()
-        .border_b_1()
+        .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .flex()
         .flex_row()
@@ -1990,9 +1902,9 @@ fn render_user_track_row<H: DawHost>(
                 // Cross-platform OS file drag-and-drop (macOS, Windows, Linux)
                 .drag_over::<ExternalPaths>(move |style, _, _, _| {
                     style
-                        .border_2()
+                        .border(px(t.stroke.thick))
                         .border_color(rgb(p.accent))
-                        .bg(rgb(PALETTE.bg_drop))
+                        .bg(rgb(t.colors.bg_drop))
                 })
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                     let snapped_beat = drop_beat(this, window);
@@ -2000,9 +1912,9 @@ fn render_user_track_row<H: DawHost>(
                 }))
                 .drag_over::<BrowserItem>(move |style, _, _, _| {
                     style
-                        .border_2()
+                        .border(px(t.stroke.thick))
                         .border_color(rgb(p.accent))
-                        .bg(rgb(PALETTE.bg_drop))
+                        .bg(rgb(t.colors.bg_drop))
                 })
                 .on_drop(cx.listener(move |this, item: &BrowserItem, window, cx| {
                     let beat = drop_beat(this, window);
@@ -2233,7 +2145,6 @@ fn render_user_track_row<H: DawHost>(
                                 beats_per_bar,
                                 scroll_x,
                                 grid_line_step,
-                                &p,
                             );
                             paint_track_clips_in_canvas(
                                 &waveform_tiles,
@@ -2254,7 +2165,6 @@ fn render_user_track_row<H: DawHost>(
                                 px_per_beat,
                                 scroll_x,
                                 track_time_sel.map(|sel| (sel.start(), sel.end(), sel.is_range())),
-                                &PALETTE,
                                 window,
                             );
                         },
@@ -2265,20 +2175,20 @@ fn render_user_track_row<H: DawHost>(
                 // Live red recording clip overlay (Ableton Live style)
                 .when_some(live_rec_el, |el, rec_el| el.child(rec_el)),
         )
-        // Right-Anchored Track Header (220px, draggable to reorder!)
+        // Right-Anchored Track Header (draggable to reorder)
         .child(
             div()
                 .id(("arr-header", track_id.0))
                 .relative()
                 .flex_none()
-                .w(px(HEADER_WIDTH))
+                .w(px(t.timeline.header_w))
                 .h_full()
                 .bg(if is_selected {
                     rgb(p.bg_selected)
                 } else {
                     rgb(p.bg_surface)
                 })
-                .border_l_1()
+                .border_l(px(t.stroke.thin))
                 .border_color(rgb(p.border_strong))
                 .flex()
                 .flex_row()
@@ -2311,19 +2221,19 @@ fn render_user_track_row<H: DawHost>(
                     },
                 )
                 .drag_over::<DraggedTrack>(move |style, _, _, _| {
-                    style.border_t_2().border_color(rgb(p.accent))
+                    style.border_t(px(t.stroke.thick)).border_color(rgb(p.accent))
                 })
                 .on_drop(cx.listener(move |this, dragged: &DraggedTrack, _w, cx| {
                     this.reorder_track_by_id(dragged.track_id, track_id, cx);
                 }))
                 .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    style.border_2().border_color(rgb(p.accent))
+                    style.border(px(t.stroke.thick)).border_color(rgb(p.accent))
                 })
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, _w, cx| {
                     this.import_files(Some(track_id), paths.paths().to_vec(), 0.0, cx);
                 }))
                 .drag_over::<BrowserItem>(move |style, _, _, _| {
-                    style.border_2().border_color(rgb(p.accent))
+                    style.border(px(t.stroke.thick)).border_color(rgb(p.accent))
                 })
                 .on_drop(cx.listener(move |this, item: &BrowserItem, _w, cx| {
                     this.add_browser_item(item, Some(track_id), 0.0, cx);
@@ -2393,7 +2303,7 @@ fn render_user_track_row<H: DawHost>(
                 .child(
                     div()
                         .flex_none()
-                        .w(px(5.0))
+                        .w(px(t.parts.color_strip))
                         .h_full()
                         .bg(track_rgb(track.color)),
                 )
@@ -2402,8 +2312,8 @@ fn render_user_track_row<H: DawHost>(
                 .child(
                     div()
                         .flex_1()
-                        .px(px(7.0))
-                        .py(px(if collapsed { 3.0 } else { 5.0 }))
+                        .px(px(t.space.s8))
+                        .py(px(t.space.s4))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -2413,78 +2323,23 @@ fn render_user_track_row<H: DawHost>(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(4.0))
+                                .gap(px(t.space.s4))
                                 // Fold arrow: unfold to reveal automation choosers + lanes
                                 .child(
-                                    div()
-                                        .id(("arr-fold", track_id.0))
-                                        .flex_none()
-                                        .size(px(14.0))
-                                        .rounded(px(2.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(p.bg_elevated)))
-                                        .text_size(px(9.0))
-                                        .text_color(if has_lanes {
-                                            rgb(PALETTE.automation)
-                                        } else {
-                                            rgb(p.text_muted)
-                                        })
-                                        .child(if expanded { "▼" } else { "▶" })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _w, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_track_automation_expanded(
-                                                    track_id, cx,
-                                                );
-                                            }),
-                                        ),
-                                )
-                                .child(if let Some(input) = rename_input {
-                                    inline_rename_input(
-                                        ("arr-rename-input", track_id.0),
-                                        input,
-                                        18.0,
-                                        11.5,
-                                        14.0,
-                                        false,
-                                        cx,
+                                    fold_arrow(
+                                        ("arr-fold", track_id.0),
+                                        expanded,
+                                        if has_lanes { p.automation } else { p.text_muted },
                                     )
-                                    .into_any_element()
-                                } else {
-                                    div()
-                                        .id(("arr-track-name", track_id.0))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(18.0))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.5))
-                                        .line_height(px(14.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(p.text_primary))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(
-                                                move |this, ev: &MouseDownEvent, window, cx| {
-                                                    if ev.click_count >= 2 {
-                                                        cx.stop_propagation();
-                                                        this.begin_rename_track(
-                                                            track_id,
-                                                            RenameLocation::Arrangement,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
-                                                },
-                                            ),
-                                        )
-                                        .child(div().w_full().truncate().child(track.name.clone()))
-                                        .into_any_element()
-                                })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_track_automation_expanded(track_id, cx);
+                                        }),
+                                    ),
+                                )
+                                .child(track_name(track, rename_input, cx))
                                 .child(KindLabel::new(match track.kind {
                                     TrackKind::Audio => "AUDIO",
                                     TrackKind::Midi => "MIDI",
@@ -2497,92 +2352,44 @@ fn render_user_track_row<H: DawHost>(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(5.0))
+                                .gap(px(t.space.s8))
                                 // Fixed offset: controls stay put when the track unfolds.
-                                .mt(px(HEADER_CONTROLS_GAP))
+                                .mt(px(controls_gap))
                                 .child(
                                     div()
                                         .flex_none()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(3.0))
-                                        .child(
-                                            TogglePill::new(
-                                                ("arr-mute", track_id.0),
-                                                track_number.to_string(),
-                                                !track.muted,
-                                            )
-                                            .active_bg(p.mute_active)
-                                            .inactive_bg(p.mute_off)
-                                            .width(22.0)
-                                            .height(16.0)
-                                            .on_click(
-                                                cx.listener(move |this, _, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_mute(track_id, cx);
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            TogglePill::new(
-                                                ("arr-solo", track_id.0),
-                                                "S",
-                                                track.soloed,
-                                            )
-                                            .active_bg(p.solo_active)
-                                            .inactive_bg(p.mute_off)
-                                            .width(18.0)
-                                            .height(16.0)
-                                            .on_click(
-                                                cx.listener(
-                                                    move |this, ev: &ClickEvent, _w, cx| {
-                                                        cx.stop_propagation();
-                                                        this.toggle_solo(
-                                                            track_id,
-                                                            ev.modifiers().shift,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ),
-                                            ),
-                                        )
-                                        .child(
-                                            TogglePill::new(
-                                                ("arr-arm", track_id.0),
-                                                "●",
-                                                track.armed,
-                                            )
-                                            .active_bg(p.meter_red)
-                                            .inactive_bg(p.mute_off)
-                                            .width(18.0)
-                                            .height(16.0)
-                                            .on_click(
-                                                cx.listener(
-                                                    move |this, ev: &ClickEvent, _w, cx| {
-                                                        cx.stop_propagation();
-                                                        this.toggle_armed(
-                                                            track_id,
-                                                            ev.modifiers().shift,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ),
-                                            ),
-                                        ),
+                                        .gap(px(t.space.s4))
+                                        .child(mute_pill(
+                                            "arr-mute",
+                                            track_number.to_string(),
+                                            track,
+                                            cx,
+                                        ))
+                                        .child(solo_pill(
+                                            "arr-solo",
+                                            track,
+                                            cx,
+                                        ))
+                                        .child(arm_pill(
+                                            "arr-arm",
+                                            track,
+                                            cx,
+                                        )),
                                 )
                                 // Horizontal volume slider
                                 .child(volume_h_slider(
                                     ("arr-vol", track_id.0),
                                     track_id,
                                     track.volume,
-                                    124.0,
                                     cx,
                                 )),
                         ))
                         // Unfolded: automation device / parameter choosers + add-lane button
                         .when_some(automation_choosers, |el, choosers| {
-                            el.child(div().mt(px(8.0)).child(choosers))
+                            el.child(div().mt(px(t.space.s8)).child(choosers))
                         }),
                 )
                 // Bottom-border handle: drag to resize the row (drag up past the minimum to collapse)
@@ -2593,7 +2400,7 @@ fn render_user_track_row<H: DawHost>(
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .h(px(TRACK_RESIZE_HANDLE_H))
+                        .h(px(t.arrangement.resize_handle_h))
                         .cursor(CursorStyle::ResizeUpDown)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -2617,7 +2424,8 @@ fn render_fixed_track_row<H: DawHost>(
     automation_choosers: Option<AnyElement>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let track_id = track.id;
     let row_height = track_main_height(track);
     let expanded = track.automation_expanded;
@@ -2636,12 +2444,12 @@ fn render_fixed_track_row<H: DawHost>(
         // Master is the panel's last row when collapsed: no bottom rule unless unfolded with lanes
         // beneath it, so its bottom edge isn't mistaken for the resize divider.
         .when(!is_master || (expanded && has_lanes), |el| {
-            el.border_b_1().border_color(rgb(p.border))
+            el.border_b(px(t.stroke.thin)).border_color(rgb(p.border))
         })
         .flex()
         .flex_row()
         .drag_over::<BrowserItem>(move |style, _, _, _| {
-            style.border_2().border_color(rgb(p.accent))
+            style.border(px(t.stroke.thick)).border_color(rgb(p.accent))
         })
         .on_drop(cx.listener(move |this, item: &BrowserItem, window, cx| {
             let beat = drop_beat(this, window);
@@ -2657,9 +2465,9 @@ fn render_fixed_track_row<H: DawHost>(
                 .h_full()
                 .overflow_hidden()
                 .bg(if is_master {
-                    rgb(PALETTE.bg_inset)
+                    rgb(t.colors.bg_inset)
                 } else {
-                    rgb(PALETTE.bg_dark)
+                    rgb(t.colors.bg_dark)
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2713,21 +2521,21 @@ fn render_fixed_track_row<H: DawHost>(
                 bus_lane.into_any_element()
             }
         })
-        // Right-Anchored 220px Header
+        // Right-Anchored Header
         .child(
             div()
                 .id(("arr-bus-header", track_id.0))
                 .flex_none()
-                .w(px(HEADER_WIDTH))
+                .w(px(t.timeline.header_w))
                 .h_full()
                 .bg(if is_selected {
                     rgb(p.bg_selected)
                 } else if is_master {
-                    rgb(PALETTE.bg_panel)
+                    rgb(t.colors.bg_panel)
                 } else {
                     rgb(p.bg_surface)
                 })
-                .border_l_1()
+                .border_l(px(t.stroke.thin))
                 .border_color(rgb(p.border_strong))
                 .flex()
                 .flex_row()
@@ -2798,15 +2606,15 @@ fn render_fixed_track_row<H: DawHost>(
                 .child(
                     div()
                         .flex_none()
-                        .w(px(5.0))
+                        .w(px(t.parts.color_strip))
                         .h_full()
                         .bg(track_rgb(track.color)),
                 )
                 .child(
                     div()
                         .flex_1()
-                        .px(px(7.0))
-                        .py(px(3.0))
+                        .px(px(t.space.s8))
+                        .py(px(t.space.s4))
                         .flex()
                         .flex_col()
                         .justify_start()
@@ -2817,83 +2625,22 @@ fn render_fixed_track_row<H: DawHost>(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(4.0))
+                                .gap(px(t.space.s4))
                                 .child(
-                                    div()
-                                        .id(("arr-fold", track_id.0))
-                                        .flex_none()
-                                        .size(px(14.0))
-                                        .rounded(px(2.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(p.bg_elevated)))
-                                        .text_size(px(9.0))
-                                        .text_color(if has_lanes {
-                                            rgb(PALETTE.automation)
-                                        } else {
-                                            rgb(p.text_muted)
-                                        })
-                                        .child(if expanded { "▼" } else { "▶" })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _w, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_track_automation_expanded(
-                                                    track_id, cx,
-                                                );
-                                            }),
-                                        ),
-                                )
-                                .child(if let Some(input) = rename_input {
-                                    inline_rename_input(
-                                        ("arr-bus-rename-input", track_id.0),
-                                        input,
-                                        16.0,
-                                        11.0,
-                                        13.0,
-                                        false,
-                                        cx,
+                                    fold_arrow(
+                                        ("arr-fold", track_id.0),
+                                        expanded,
+                                        if has_lanes { p.automation } else { p.text_muted },
                                     )
-                                    .into_any_element()
-                                } else {
-                                    div()
-                                        .id(("arr-bus-name", track_id.0))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(16.0))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .line_height(px(13.0))
-                                        .font_weight(if is_master {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(rgb(p.text_primary))
-                                        .when(!is_master, |el| {
-                                            el.on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    move |this, ev: &MouseDownEvent, window, cx| {
-                                                        if ev.click_count >= 2 {
-                                                            cx.stop_propagation();
-                                                            this.begin_rename_track(
-                                                                track_id,
-                                                                RenameLocation::Arrangement,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    },
-                                                ),
-                                            )
-                                        })
-                                        .child(div().w_full().truncate().child(track.name.clone()))
-                                        .into_any_element()
-                                })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_track_automation_expanded(track_id, cx);
+                                        }),
+                                    ),
+                                )
+                                .child(track_name(track, rename_input, cx))
                                 .when(!is_master, |el| {
                                     let ret_label = return_index
                                         .map(return_track_letter)
@@ -2903,60 +2650,34 @@ fn render_fixed_track_row<H: DawHost>(
                                             .flex_none()
                                             .flex()
                                             .flex_row()
-                                            .gap(px(3.0))
-                                            .child(
-                                                TogglePill::new(
-                                                    ("arr-ret-mute", track_id.0),
-                                                    ret_label,
-                                                    !track.muted,
-                                                )
-                                                .active_bg(p.mute_active)
-                                                .inactive_bg(p.mute_off)
-                                                .width(20.0)
-                                                .height(14.0)
-                                                .on_click(cx.listener(move |this, _, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_mute(track_id, cx);
-                                                })),
-                                            )
-                                            .child(
-                                                TogglePill::new(
-                                                    ("arr-ret-solo", track_id.0),
-                                                    "S",
-                                                    track.soloed,
-                                                )
-                                                .active_bg(p.solo_active)
-                                                .inactive_bg(p.mute_off)
-                                                .width(18.0)
-                                                .height(14.0)
-                                                .on_click(cx.listener(
-                                                    move |this, ev: &ClickEvent, _w, cx| {
-                                                        cx.stop_propagation();
-                                                        this.toggle_solo(
-                                                            track_id,
-                                                            ev.modifiers().shift,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                            ),
+                                            .gap(px(t.space.s4))
+                                            .child(mute_pill(
+                                                "arr-ret-mute",
+                                                ret_label,
+                                                track,
+                                                cx,
+                                            ))
+                                            .child(solo_pill(
+                                                "arr-ret-solo",
+                                                track,
+                                                cx,
+                                            )),
                                     )
                                 }),
                         )
                         .child(
                             div()
                                 .flex_none()
-                                .mt(px(if is_master { 6.0 } else { 2.0 }))
+                                .mt(px(t.space.s4))
                                 .child(volume_h_slider(
                                     ("arr-bus-vol", track_id.0),
                                     track_id,
                                     track.volume,
-                                    196.0,
                                     cx,
                                 )),
                         )
                         .when_some(automation_choosers, |el, choosers| {
-                            el.child(div().mt(px(6.0)).child(choosers))
+                            el.child(div().mt(px(t.space.s8)).child(choosers))
                         }),
                 ),
         )
@@ -2973,10 +2694,11 @@ fn render_live_recording_clip(
     scroll_x: f32,
     view_w: f32,
 ) -> Option<AnyElement> {
+    let t = theme();
     let start_beat = rec.start_beat();
     let len_beats = (current_beat - start_beat).max(0.0);
     let x = (start_beat as f32) * px_per_beat - scroll_x;
-    let w = (len_beats as f32 * px_per_beat).max(4.0);
+    let w = (len_beats as f32 * px_per_beat).max(t.clip.min_w);
     if x + w < -20.0 || x > view_w + 40.0 {
         return None;
     }
@@ -2990,7 +2712,7 @@ fn render_live_recording_clip(
             canvas(
                 |_bounds, _w, _cx| {},
                 move |bounds, _, window, _cx| {
-                    columns.paint(bounds, tint(PALETTE.record_text, 0.9).into(), window);
+                    columns.paint(bounds, tint(t.colors.record_text, t.opacity.record_wave).into(), window);
                 },
             )
             .size_full()
@@ -3019,8 +2741,8 @@ fn render_live_recording_clip(
                 |_bounds, _w, _cx| {},
                 move |bounds, _, window, _cx| {
                     let bh = f32::from(bounds.size.height);
-                    let note_h = (bh / (span + 2.0)).clamp(2.0, 5.0);
-                    let color = tint(PALETTE.record_text, 0.95);
+                    let note_h = (bh / (span + 2.0)).clamp(t.clip.note_min_h, t.clip.note_max_h);
+                    let color = tint(t.colors.record_text, t.opacity.record_note);
                     for n in &notes {
                         let nx = (n.start_beat as f32) * px_per_beat;
                         let nw = ((n.duration_beats as f32) * px_per_beat).max(2.0);
@@ -3044,32 +2766,32 @@ fn render_live_recording_clip(
     Some(
         div()
             .absolute()
-            .top(px(3.0))
-            .bottom(px(3.0))
+            .top(px(t.clip.gap))
+            .bottom(px(t.clip.gap))
             .left(px(x))
             .w(px(w))
-            .rounded(px(CLIP_RADIUS))
+            .rounded(px(t.radius.medium))
             .overflow_hidden()
-            .bg(tint(PALETTE.record_dim, 0.8))
-            .border_1()
-            .border_color(rgb(PALETTE.record_edge))
+            .bg(tint(t.colors.record_dim, t.opacity.record_fill))
+            .border(px(t.stroke.thin))
+            .border_color(rgb(t.colors.record_edge))
             .flex()
             .flex_col()
             .child(
                 div()
                     .flex_none()
-                    .h(px(14.0))
-                    .px(px(5.0))
+                    .h(px(t.control.small))
+                    .px(px(t.space.s4))
                     // Inside the border of the clip.
-                    .rounded_t(px(CLIP_RADIUS - 1.0))
-                    .bg(rgb(PALETTE.record))
+                    .rounded_t(px(t.radius.medium - t.stroke.thin))
+                    .bg(rgb(t.colors.record))
                     .flex()
                     .items_center()
                     .truncate()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(PALETTE.bright))
-                    .child(format!("● {track_name} Rec")),
+                    .text_size(px(t.text.label))
+                    .font_weight(t.weight.strong)
+                    .text_color(rgb(t.colors.bright))
+                    .child(format!("{} {track_name} Rec", t.glyph.record)),
             )
             .child(div().flex_1().w_full().overflow_hidden().child(body))
             .into_any_element(),
@@ -3081,11 +2803,9 @@ mod tests {
     use daw_core::{AutomationLane, AutomationTarget, MixerParam, Project};
 
     use super::{
-        AUTOMATION_LANE_H, ArrRowKind, COLLAPSED_TRACK_ROW_H, ClipShapes, EXPANDED_MASTER_ROW_H,
-        EXPANDED_RETURN_ROW_H, EXPANDED_TRACK_ROW_H, MASTER_ROW_H, MAX_TRACK_ROW_H,
-        RETURN_DIVIDER_H, RETURN_ROW_H, TRACK_ROW_H, apply_track_row_height,
-        arrangement_natural_content_height, arrangement_track_y_range, build_arrangement_rows,
-        optimized_track_row_height, track_main_height, track_total_height,
+        ArrRowKind, ClipShapes, apply_track_row_height, arrangement_natural_content_height,
+        arrangement_track_y_range, automation_choosers_h, build_arrangement_rows,
+        optimized_track_row_height, theme, track_main_height, track_total_height,
     };
 
     #[test]
@@ -3111,23 +2831,23 @@ mod tests {
     fn track_row_height_resizes_clamps_and_collapses() {
         let mut project = Project::new_default(48_000);
         let track = &mut project.tracks[0];
-        assert_eq!(track_main_height(track), TRACK_ROW_H);
+        assert_eq!(track_main_height(track), theme().arrangement.track_h);
 
         assert!(apply_track_row_height(track, 150.0, false));
         assert_eq!(track_main_height(track), 150.0);
         assert!(apply_track_row_height(track, 10_000.0, false));
-        assert_eq!(track_main_height(track), MAX_TRACK_ROW_H);
+        assert_eq!(track_main_height(track), theme().arrangement.track_max_h);
 
         // Scrolling never collapses; it stops at the default minimum.
         assert!(apply_track_row_height(track, 0.0, false));
-        assert_eq!(track_main_height(track), TRACK_ROW_H);
+        assert_eq!(track_main_height(track), theme().arrangement.track_h);
         assert!(!track.collapsed);
 
         // Dragging well below the minimum collapses, keeping the resized height for later.
         track.height = Some(120.0);
         assert!(apply_track_row_height(track, 30.0, true));
         assert!(track.collapsed);
-        assert_eq!(track_main_height(track), COLLAPSED_TRACK_ROW_H);
+        assert_eq!(track_main_height(track), theme().arrangement.track_collapsed_h);
         assert!(!apply_track_row_height(track, 25.0, true));
         assert!(apply_track_row_height(track, 90.0, true));
         assert!(!track.collapsed);
@@ -3142,19 +2862,19 @@ mod tests {
             0.5,
         ));
         track.automation_expanded = true;
-        assert_eq!(track_main_height(track), EXPANDED_TRACK_ROW_H);
+        assert_eq!(track_main_height(track), theme().arrangement.track_h + automation_choosers_h());
         assert_eq!(
             track_total_height(track),
-            EXPANDED_TRACK_ROW_H + AUTOMATION_LANE_H
+            theme().arrangement.track_h + automation_choosers_h() + theme().arrangement.automation_lane_h
         );
         track.collapsed = true;
-        assert_eq!(track_total_height(track), COLLAPSED_TRACK_ROW_H);
+        assert_eq!(track_total_height(track), theme().arrangement.track_collapsed_h);
     }
 
     #[::core::prelude::v1::test]
     fn optimized_track_row_height_fills_view_within_bounds() {
         let mut project = Project::new_default(48_000);
-        let buses = project.returns.len() as f32 * RETURN_ROW_H + MASTER_ROW_H + RETURN_DIVIDER_H;
+        let buses = project.returns.len() as f32 * theme().arrangement.return_or_master_h + theme().arrangement.return_or_master_h + theme().stroke.thick;
         let view_h = buses + 2.0 * 200.0;
         let fit = optimized_track_row_height(&project, view_h).unwrap();
         assert_eq!(fit, 200.0);
@@ -3164,10 +2884,10 @@ mod tests {
         let (_, total, _) = build_arrangement_rows(&project, view_h);
         assert!((total - view_h).abs() < 1e-3);
 
-        assert_eq!(optimized_track_row_height(&project, 100.0), Some(TRACK_ROW_H));
+        assert_eq!(optimized_track_row_height(&project, 100.0), Some(theme().arrangement.track_h));
         assert_eq!(
             optimized_track_row_height(&project, 100_000.0),
-            Some(MAX_TRACK_ROW_H)
+            Some(theme().arrangement.track_max_h)
         );
         project.tracks.clear();
         assert_eq!(optimized_track_row_height(&project, view_h), None);
@@ -3176,10 +2896,10 @@ mod tests {
     #[::core::prelude::v1::test]
     fn build_arrangement_rows_inserts_bus_gap_when_short_and_omits_when_overflowing() {
         let project = Project::new_default(48_000);
-        let natural = project.tracks.len() as f32 * TRACK_ROW_H
-            + RETURN_DIVIDER_H
-            + project.returns.len() as f32 * RETURN_ROW_H
-            + MASTER_ROW_H;
+        let natural = project.tracks.len() as f32 * theme().arrangement.track_h
+            + theme().stroke.thick
+            + project.returns.len() as f32 * theme().arrangement.return_or_master_h
+            + theme().arrangement.return_or_master_h;
         assert!((arrangement_natural_content_height(&project) - natural).abs() < 1e-4);
 
         let view_h = natural + 140.0;
@@ -3213,22 +2933,22 @@ mod tests {
         let natural_collapsed = arrangement_natural_content_height(&project);
         let gap = view_h - natural_collapsed;
         let expected_ret_top =
-            project.tracks.len() as f32 * TRACK_ROW_H + gap + RETURN_DIVIDER_H;
+            project.tracks.len() as f32 * theme().arrangement.track_h + gap + theme().stroke.thick;
 
         assert_eq!(
             arrangement_track_y_range(&project, user_id, view_h),
-            Some((0.0, TRACK_ROW_H, TRACK_ROW_H))
+            Some((0.0, theme().arrangement.track_h, theme().arrangement.track_h))
         );
         assert_eq!(
             arrangement_track_y_range(&project, ret_id, view_h),
-            Some((expected_ret_top, RETURN_ROW_H, RETURN_ROW_H))
+            Some((expected_ret_top, theme().arrangement.return_or_master_h, theme().arrangement.return_or_master_h))
         );
         assert_eq!(
             arrangement_track_y_range(&project, master_id, view_h),
             Some((
-                expected_ret_top + project.returns.len() as f32 * RETURN_ROW_H,
-                MASTER_ROW_H,
-                MASTER_ROW_H
+                expected_ret_top + project.returns.len() as f32 * theme().arrangement.return_or_master_h,
+                theme().arrangement.return_or_master_h,
+                theme().arrangement.return_or_master_h
             ))
         );
 
@@ -3257,21 +2977,21 @@ mod tests {
 
         let natural_expanded = arrangement_natural_content_height(&project);
         let gap_expanded = (view_h - natural_expanded).max(0.0);
-        let tracks_h = project.tracks.len() as f32 * TRACK_ROW_H;
-        let ret_top = tracks_h + gap_expanded + RETURN_DIVIDER_H;
-        let ret_total = EXPANDED_RETURN_ROW_H + AUTOMATION_LANE_H;
-        let other_returns_h = (project.returns.len() - 1) as f32 * RETURN_ROW_H;
-        let master_total = EXPANDED_MASTER_ROW_H + AUTOMATION_LANE_H;
+        let tracks_h = project.tracks.len() as f32 * theme().arrangement.track_h;
+        let ret_top = tracks_h + gap_expanded + theme().stroke.thick;
+        let ret_total = theme().arrangement.return_or_master_h + automation_choosers_h() + theme().arrangement.automation_lane_h;
+        let other_returns_h = (project.returns.len() - 1) as f32 * theme().arrangement.return_or_master_h;
+        let master_total = theme().arrangement.return_or_master_h + automation_choosers_h() + theme().arrangement.automation_lane_h;
 
         assert_eq!(
             arrangement_track_y_range(&project, ret_id, view_h),
-            Some((ret_top, EXPANDED_RETURN_ROW_H, ret_total))
+            Some((ret_top, theme().arrangement.return_or_master_h + automation_choosers_h(), ret_total))
         );
         assert_eq!(
             arrangement_track_y_range(&project, master_id, view_h),
             Some((
                 ret_top + ret_total + other_returns_h,
-                EXPANDED_MASTER_ROW_H,
+                theme().arrangement.return_or_master_h + automation_choosers_h(),
                 master_total
             ))
         );

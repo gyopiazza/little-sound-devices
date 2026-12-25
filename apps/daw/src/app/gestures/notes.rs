@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 
 use daw_core::{ClipId, ClipKind, DawHost, MidiEventKind, TrackId};
-use daw_ui::{min_length, snap_to_grid, snap_to_grid_ceil};
+use daw_ui::{min_length, snap_to_grid, snap_to_grid_ceil, theme};
 use gpui_kit::*;
 
-use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H};
+use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH};
 use super::{DRAG_THRESHOLD_PX, DragState};
 use super::super::{
     DawApp, MidiLaneKind, MidiNoteResizeEdge, TimeSelection, resize_midi_note_start,
@@ -50,7 +50,7 @@ impl<H: DawHost> DawApp<H> {
         let delta_beats = (dx / self.detail.view.px_per_beat.max(1.0)) as f64;
         let snapped_anchor = snap_to_grid(orig_start_beat + delta_beats, snap).max(0.0);
         let beat_shift = snapped_anchor - orig_start_beat;
-        let delta_rows = (dy / PIANO_ROW_H).round() as i32;
+        let delta_rows = (dy / theme().piano_roll.row_h).round() as i32;
 
         let mut updated = false;
         if self.drag.notes.is_empty() {
@@ -275,8 +275,8 @@ impl<H: DawHost> DawApp<H> {
             } else {
                 (raw_start.min(raw_cur), raw_start.max(raw_cur))
             };
-            let row_min = (ly0.min(ly1) / PIANO_ROW_H).floor() as i32;
-            let row_max = (ly0.max(ly1) / PIANO_ROW_H).floor() as i32;
+            let row_min = (ly0.min(ly1) / theme().piano_roll.row_h).floor() as i32;
+            let row_max = (ly0.max(ly1) / theme().piano_roll.row_h).floor() as i32;
             let pitch_hi = (MAX_PITCH as i32 - row_min)
                 .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
                 as u8;
@@ -331,7 +331,7 @@ impl<H: DawHost> DawApp<H> {
             return;
         };
         let ly = self.detail_content_y(ev.position.y);
-        let row_idx = (ly / PIANO_ROW_H).floor() as i32;
+        let row_idx = (ly / theme().piano_roll.row_h).floor() as i32;
         let new_pitch =
             (MAX_PITCH as i32 - row_idx).clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
         if new_pitch != active_pitch {

@@ -11,16 +11,8 @@ use app::{DawApp, DawShell};
 use daw_control::bridge;
 use daw_core::APP_NAME;
 use daw_host::{RackPluginHost, SCAN_FLAG, install_ctrl_c_handler, run_scanner_cli};
-use gpui_kit::{
-    component::{Theme, ThemeMode},
-    *,
-};
-use ui::widgets::PALETTE;
-use daw_ui::tint;
-
-/// Width and height of the window at first, and the least it can have.
-const DEFAULT_WINDOW: (f32, f32) = (1360.0, 840.0);
-const MIN_WINDOW: (f32, f32) = (900.0, 560.0);
+use daw_ui::{apply_theme, theme};
+use gpui_kit::*;
 
 #[cfg(target_os = "macos")]
 #[global_allocator]
@@ -49,14 +41,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
-            // Boost input selection contrast against the dark studio background (`#181A1F`)
-            // so selected text in inline editors (track rename, BPM, time, bars) is clearly visible.
-            {
-                let theme = Theme::global_mut(cx);
-                theme.colors.selection = tint(PALETTE.text_selection, 0.55).into();
-                theme.colors.caret = rgb(PALETTE.text_primary).into();
-            }
+            apply_theme(cx);
             setup_menus_and_keybindings(cx);
 
             let host = Arc::new(RackPluginHost::with_current_exe());
@@ -68,11 +53,12 @@ fn main() {
                     let (w, h) = s.split_once('x')?;
                     Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
                 })
-                .unwrap_or(DEFAULT_WINDOW);
+                .unwrap_or(theme().window.initial);
+            let (min_w, min_h) = theme().window.min;
             let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(MIN_WINDOW.0), px(MIN_WINDOW.1))),
+                window_min_size: Some(size(px(min_w), px(min_h))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(APP_NAME.into()),
                     ..Default::default()

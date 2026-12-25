@@ -2,10 +2,7 @@
 
 use gpui_kit::{*, prelude::FluentBuilder};
 
-use crate::theme::StudioPalette;
-
-const THICKNESS: f32 = 7.0;
-const MIN_THUMB: f32 = 24.0;
+use crate::theme::theme;
 
 /// A scrollbar being dragged. The thumb stays under the pointer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,7 +32,6 @@ pub struct OverlayScrollbar {
     content: f32,
     scroll: f32,
     inset: Pixels,
-    palette: StudioPalette,
     on_drag_start: Option<DragStartHandler>,
 }
 
@@ -48,7 +44,6 @@ impl OverlayScrollbar {
             content,
             scroll,
             inset: px(0.0),
-            palette: StudioPalette::DARK,
             on_drag_start: None,
         }
     }
@@ -74,7 +69,7 @@ impl OverlayScrollbar {
         }
         let max_scroll = self.content - self.viewport;
         let length = (self.viewport * self.viewport / self.content)
-            .max(MIN_THUMB)
+            .max(theme().scrollbar.min_thumb)
             .min(self.viewport);
         let travel = self.viewport - length;
         let offset = (self.scroll / max_scroll).clamp(0.0, 1.0) * travel;
@@ -86,25 +81,26 @@ impl OverlayScrollbar {
 
 impl RenderOnce for OverlayScrollbar {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let t = theme();
         let Some((length, offset, scroll_per_px)) = self.thumb() else {
             return Empty.into_any_element();
         };
         let (axis, start_scroll) = (self.axis, self.scroll);
         let thumb = div()
             .absolute()
-            .rounded(px(3.0))
-            .bg(rgba(self.palette.scroll_thumb))
+            .rounded(px(t.radius.medium))
+            .bg(rgba(t.colors.scroll_thumb))
             .map(|el| match axis {
-                Axis::Vertical => el.left(px(1.0)).right(px(1.0)).top(px(offset)).h(px(length)),
-                Axis::Horizontal => el.top(px(1.0)).bottom(px(1.0)).left(px(offset)).w(px(length)),
+                Axis::Vertical => el.left(px(t.stroke.thin)).right(px(t.stroke.thin)).top(px(offset)).h(px(length)),
+                Axis::Horizontal => el.top(px(t.stroke.thin)).bottom(px(t.stroke.thin)).left(px(offset)).w(px(length)),
             });
         div()
             .id(self.id)
             .absolute()
-            .bg(rgba(self.palette.scroll_rail))
+            .bg(rgba(t.colors.scroll_rail))
             .map(|el| match axis {
-                Axis::Vertical => el.top_0().bottom_0().right(self.inset).w(px(THICKNESS)),
-                Axis::Horizontal => el.left_0().right_0().bottom(self.inset).h(px(THICKNESS)),
+                Axis::Vertical => el.top_0().bottom_0().right(self.inset).w(px(t.scrollbar.thickness)),
+                Axis::Horizontal => el.left_0().right_0().bottom(self.inset).h(px(t.scrollbar.thickness)),
             })
             .when_some(self.on_drag_start, |el, start| {
                 el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
@@ -127,7 +123,8 @@ impl RenderOnce for OverlayScrollbar {
 mod tests {
     use gpui_kit::{Axis, point, px};
 
-    use super::{MIN_THUMB, OverlayScrollbar, ScrollbarDrag};
+    use super::{OverlayScrollbar, ScrollbarDrag};
+    use crate::theme::theme;
 
     fn bar(content: f32, scroll: f32) -> OverlayScrollbar {
         OverlayScrollbar::new("bar", Axis::Vertical, 100.0, content, scroll)
@@ -143,7 +140,7 @@ mod tests {
     fn dragging_the_thumb_to_the_end_reaches_the_end() {
         for content in [150.0, 400.0, 10_000.0] {
             let (length, offset, scroll_per_px) = bar(content, 0.0).thumb().unwrap();
-            assert!(length >= MIN_THUMB && offset == 0.0);
+            assert!(length >= theme().scrollbar.min_thumb && offset == 0.0);
             let drag = ScrollbarDrag {
                 axis: Axis::Vertical,
                 start: point(px(0.0), px(5.0)),

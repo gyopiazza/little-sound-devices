@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use daw_core::{CountIn, DawHost, MetronomeConfig};
 use daw_host::OverlayRect;
-use daw_ui::{HorizontalSlider, TogglePill, format_db};
+use daw_ui::{HorizontalSlider, TogglePill, format_db, theme};
 use gpui_kit::{
     component::{
         Sizable as _,
@@ -16,7 +16,6 @@ use gpui_kit::{
 };
 
 use crate::app::{DawApp, DragState};
-use crate::ui::widgets::PALETTE;
 
 type Measured = Rc<Cell<Bounds<Pixels>>>;
 
@@ -25,7 +24,8 @@ pub fn render_metronome_button<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let enabled = app.settings.metronome.enabled;
     let (bg, fg) = if enabled {
         (p.accent, p.bg_dark)
@@ -46,11 +46,10 @@ pub fn render_metronome_button<H: DawHost>(
         .flex()
         .flex_row()
         .child(
-            TogglePill::new("btn-metronome", "○●", enabled)
-                .active_bg(p.accent)
-                .inactive_bg(p.bg_surface)
-                .width(30.0)
-                .height(24.0)
+            TogglePill::new("btn-metronome", t.glyph.metronome, enabled)
+                .quiet()
+                .width(t.transport.button_w)
+                .height(t.control.large)
                 .join_right()
                 .on_click(cx.listener(|this, _, _w, cx| {
                     this.update_metronome(|m| m.enabled = !m.enabled, cx);
@@ -65,10 +64,10 @@ pub fn render_metronome_button<H: DawHost>(
                     .bg(rgb(bg))
                     .dropdown_caret(true)
                     .accessibility_label("Metronome options")
-                    .w(px(16.0))
-                    .h(px(24.0))
+                    .w(px(t.transport.metronome_menu_w))
+                    .h(px(t.control.large))
                     .p_0()
-                    .rounded(px(2.0))
+                    .rounded(px(t.radius.medium))
                     .rounded_l(px(0.0))
                     .cursor_pointer()
                     .dropdown_menu(move |menu, _w, cx| {
@@ -140,8 +139,6 @@ fn volume_slider<H: DawHost>(
     let volume = app.read(cx).settings.metronome.volume;
     let (dragged, reset) = (app.clone(), app.clone());
     HorizontalSlider::new("metronome-volume", volume, 0.0, 1.0)
-        .fill_width()
-        .height(16.0)
         .label(format!("{} dB", format_db(volume)))
         .on_double_click(move |_, _w, cx| {
             reset.update(cx, |app, cx| {

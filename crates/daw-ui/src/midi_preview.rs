@@ -16,6 +16,8 @@ use std::cell::RefCell;
 use daw_core::{MidiNote, SharedNotes};
 use gpui_kit::{Bounds, Hsla, Pixels, Window, fill, point, px, size};
 
+use crate::theme::theme;
+
 /// Minimum painted note width (logical px).
 const MIN_NOTE_PX: f32 = 1.5;
 /// Gaps narrower than this (logical px) between same-pitch notes merge into one bar.
@@ -167,7 +169,8 @@ pub fn paint_midi_clip_preview(
     let pitch_offset = (eff_span - raw_span) * 0.5;
     let pad_y = 2.0f32.min((clip_h - 1.0) * 0.25);
     let inner_h = (clip_h - pad_y * 2.0).max(1.0);
-    let note_h = (inner_h / (eff_span + 1.0)).clamp(1.5, 4.0);
+    let m = &theme().clip;
+    let note_h = (inner_h / (eff_span + 1.0)).clamp(m.note_min_h, m.note_max_h);
     let y_travel = (inner_h - note_h).max(0.0);
 
     let clip_ox = f32::from(clip_bounds.origin.x);

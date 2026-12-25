@@ -6,10 +6,15 @@ use gpui_kit::{
     *,
 };
 
-use crate::theme::StudioPalette;
+use crate::theme::theme;
 
 type EscapeHandler = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+
+/// Of the text in a field `height` tall, with room for its border and padding.
+pub(crate) fn field_line_height(height: f32) -> f32 {
+    height - 2.0 * theme().stroke.thin
+}
 
 /// Compact inline text input (`RenderOnce`) styled for studio controls and in-place renaming.
 ///
@@ -27,25 +32,24 @@ pub struct InlineTextInput {
     centered: bool,
     flush_left: bool,
     text_color: u32,
-    palette: StudioPalette,
     on_escape: Option<EscapeHandler>,
 }
 
 impl InlineTextInput {
     pub fn new(id: impl Into<ElementId>, input: Entity<InputState>, height: f32) -> Self {
-        let palette = StudioPalette::DARK;
+        let t = theme();
+        let p = &t.colors;
         Self {
             id: id.into(),
             input,
             width: None,
             height,
-            font_size: 11.5,
-            font_weight: FontWeight::MEDIUM,
-            line_height: (height - 4.0).max(11.0),
+            font_size: t.text.body,
+            font_weight: t.weight.medium,
+            line_height: field_line_height(height),
             centered: false,
             flush_left: false,
-            text_color: palette.text_primary,
-            palette,
+            text_color: p.text_primary,
             on_escape: None,
         }
     }
@@ -86,11 +90,6 @@ impl InlineTextInput {
         self
     }
 
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
-        self
-    }
-
     pub fn on_escape(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_escape = Some(Box::new(handler));
         self
@@ -99,8 +98,9 @@ impl InlineTextInput {
 
 impl RenderOnce for InlineTextInput {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
-        let pad_x = 2.0;
+        let t = theme();
+        let p = &t.colors;
+        let pad_x = t.space.s2;
         let mut field = Input::new(&self.input)
             .appearance(false)
             .w_full()
@@ -111,9 +111,9 @@ impl RenderOnce for InlineTextInput {
             .font_weight(self.font_weight)
             .text_color(rgb(self.text_color))
             .bg(rgb(p.bg_dark))
-            .border_1()
+            .border(px(t.stroke.thin))
             .border_color(rgb(p.accent))
-            .rounded(px(2.0));
+            .rounded(px(t.radius.medium));
         if self.centered {
             field = field.text_center();
         }
@@ -123,7 +123,7 @@ impl RenderOnce for InlineTextInput {
         let mut container = div()
             .id(self.id)
             .when_some(self.width, |el, w| el.flex_none().w(px(w)))
-            .when(self.width.is_none(), |el| el.flex_1().min_w(px(24.0)))
+            .when(self.width.is_none(), |el| el.flex_1().min_w(px(t.parts.field_min_w)))
             .h(px(self.height))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -136,7 +136,7 @@ impl RenderOnce for InlineTextInput {
             .child(field);
 
         if self.flush_left && !self.centered {
-            container = container.ml(px(-(pad_x + 1.0)));
+            container = container.ml(px(-(pad_x + t.stroke.thin)));
         }
         container
     }
@@ -157,7 +157,6 @@ pub struct EditableReadout {
     border_color: Option<u32>,
     draggable_vertical: bool,
     editing_input: Option<Entity<InputState>>,
-    palette: StudioPalette,
     on_mouse_down: Option<MouseDownHandler>,
     on_double_click: Option<MouseDownHandler>,
     on_escape: Option<EscapeHandler>,
@@ -170,20 +169,20 @@ impl EditableReadout {
         width: f32,
         height: f32,
     ) -> Self {
-        let palette = StudioPalette::DARK;
+        let t = theme();
+        let p = &t.colors;
         Self {
             id: id.into(),
             display_text: display_text.into(),
             width,
             height,
-            font_size: 12.0,
-            font_weight: FontWeight::MEDIUM,
-            text_color: palette.text_primary,
+            font_size: t.text.title,
+            font_weight: t.weight.medium,
+            text_color: p.text_primary,
             bg_color: None,
             border_color: None,
             draggable_vertical: false,
             editing_input: None,
-            palette,
             on_mouse_down: None,
             on_double_click: None,
             on_escape: None,
@@ -221,11 +220,6 @@ impl EditableReadout {
         self
     }
 
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
-        self
-    }
-
     pub fn on_mouse_down(
         mut self,
         handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
@@ -250,15 +244,15 @@ impl EditableReadout {
 
 impl RenderOnce for EditableReadout {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = theme();
         if let Some(input) = self.editing_input {
             let mut inline = InlineTextInput::new(self.id, input, self.height)
                 .width(self.width)
                 .font_size(self.font_size)
                 .font_weight(self.font_weight)
-                .line_height((self.height - 4.0).max(11.0))
+                .line_height(field_line_height(self.height))
                 .centered(true)
-                .text_color(self.text_color)
-                .palette(self.palette);
+                .text_color(self.text_color);
             if let Some(esc) = self.on_escape {
                 inline = inline.on_escape(esc);
             }
@@ -274,10 +268,10 @@ impl RenderOnce for EditableReadout {
             .flex_none()
             .w(px(self.width))
             .h(px(self.height))
-            .rounded(px(3.0))
+            .rounded(px(t.radius.medium))
             .when_some(self.bg_color, |el, bg| el.bg(rgb(bg)))
             .when_some(self.border_color, |el, b| {
-                el.border_1().border_color(rgb(b))
+                el.border(px(t.stroke.thin)).border_color(rgb(b))
             })
             .flex()
             .items_center()

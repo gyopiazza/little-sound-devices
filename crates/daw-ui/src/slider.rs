@@ -3,15 +3,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::{prelude::FluentBuilder as _, *};
+use gpui_kit::*;
 
-use crate::theme::{StudioPalette, paint_text_cached};
+use crate::{text::paint_text_cached, theme::theme};
 
 type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 type DragStartHandler = Box<dyn Fn(SliderDrag, &mut Window, &mut App) + 'static>;
-
-/// Height of the cap of a [`VerticalFader`].
-const THUMB_H: f32 = 10.0;
 
 /// A slider being dragged. The value moves as far as the pointer does, whatever size the slider
 /// is drawn at.
@@ -70,19 +67,18 @@ pub struct HorizontalSlider {
     max: f32,
     unity: Option<f32>,
     bipolar: bool,
-    width: Option<f32>,
     height: f32,
     label: Option<SharedString>,
     fill_color: u32,
     thumb_color: u32,
-    palette: StudioPalette,
     on_drag_start: Option<DragStartHandler>,
     on_double_click: Option<MouseDownHandler>,
 }
 
 impl HorizontalSlider {
     pub fn new(id: impl Into<ElementId>, value: f32, min: f32, max: f32) -> Self {
-        let palette = StudioPalette::DARK;
+        let t = theme();
+        let p = &t.colors;
         Self {
             id: id.into(),
             value,
@@ -90,12 +86,10 @@ impl HorizontalSlider {
             max,
             unity: None,
             bipolar: false,
-            width: Some(100.0),
-            height: 16.0,
+            height: t.control.small,
             label: None,
-            fill_color: palette.accent_dim,
-            thumb_color: palette.accent,
-            palette,
+            fill_color: p.accent_dim,
+            thumb_color: p.accent,
             on_drag_start: None,
             on_double_click: None,
         }
@@ -108,17 +102,6 @@ impl HorizontalSlider {
 
     pub fn bipolar(mut self) -> Self {
         self.bipolar = true;
-        self
-    }
-
-    pub fn width(mut self, width: f32) -> Self {
-        self.width = Some(width);
-        self
-    }
-
-    /// Stretch to fill the parent's full width (`w_full()`).
-    pub fn fill_width(mut self) -> Self {
-        self.width = None;
         self
     }
 
@@ -142,11 +125,6 @@ impl HorizontalSlider {
         self
     }
 
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
-        self
-    }
-
     pub fn on_drag_start(
         mut self,
         handler: impl Fn(SliderDrag, &mut Window, &mut App) + 'static,
@@ -166,9 +144,10 @@ impl HorizontalSlider {
 
 impl RenderOnce for HorizontalSlider {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = theme();
         let span = (self.max - self.min).max(f32::EPSILON);
         let norm = ((self.value - self.min) / span).clamp(0.0, 1.0);
-        let p = self.palette;
+        let p = &t.colors;
 
         let (fill_left_rel, fill_w_rel) = if self.bipolar {
             if norm >= 0.5 {
@@ -183,7 +162,7 @@ impl RenderOnce for HorizontalSlider {
         let unity_rel = self.unity.map(|u| ((u - self.min) / span).clamp(0.0, 1.0));
         let marker_rel = unity_rel.or(if self.bipolar { Some(0.5) } else { None });
 
-        let rendered_w = Rc::new(Cell::new(self.width.unwrap_or(100.0)));
+        let rendered_w = Rc::new(Cell::new(0.0f32));
         let measured_w = Rc::clone(&rendered_w);
         let (start_value, min, max) = (self.value, self.min, self.max);
         let drag = move |start| SliderDrag {
@@ -191,7 +170,7 @@ impl RenderOnce for HorizontalSlider {
             min,
             max,
             start,
-            travel: rendered_w.get() - 2.0,
+            travel: rendered_w.get() - 2.0 * t.stroke.thin,
             vertical: false,
         };
         let fill_color = self.fill_color;
@@ -201,8 +180,7 @@ impl RenderOnce for HorizontalSlider {
         let track = div()
             .id(self.id)
             .relative()
-            .when_some(self.width, |el, w| el.w(px(w)))
-            .when(self.width.is_none(), |el| el.w_full())
+            .w_full()
             .h(px(self.height))
             .cursor_ew_resize();
         on_pointer(track, drag, self.on_drag_start, self.on_double_click)
@@ -218,15 +196,16 @@ impl RenderOnce for HorizontalSlider {
                             return;
                         }
                         let mut track = fill(bounds, rgb(p.bg_dark));
-                        track.corner_radii = Corners::all(px(2.0));
-                        track.border_widths = Edges::all(px(1.0));
+                        track.corner_radii = Corners::all(px(t.radius.medium));
+                        track.border_widths = Edges::all(px(t.stroke.thin));
                         track.border_color = rgb(p.border).into();
                         window.paint_quad(track);
 
-                        let inner_x = ox + 1.0;
-                        let inner_y = oy + 1.0;
-                        let inner_w = (w - 2.0).max(0.0);
-                        let inner_h = (h - 2.0).max(0.0);
+                        let edge = t.stroke.thin;
+                        let inner_x = ox + edge;
+                        let inner_y = oy + edge;
+                        let inner_w = (w - 2.0 * edge).max(0.0);
+                        let inner_h = (h - 2.0 * edge).max(0.0);
 
                         window.with_content_mask(
                             Some(ContentMask {
@@ -237,41 +216,53 @@ impl RenderOnce for HorizontalSlider {
                             }),
                             |window| {
                                 if fill_w_rel > 0.001 && inner_w > 0.0 {
-                                    window.paint_quad(fill(
+                                    let mut bar = fill(
                                         Bounds::new(
                                             point(px(inner_x + inner_w * fill_left_rel), px(inner_y)),
                                             size(px(inner_w * fill_w_rel), px(inner_h)),
                                         ),
                                         rgb(fill_color),
-                                    ));
+                                    );
+                                    // Round where it meets an end of the track.
+                                    let round = |meets: bool| {
+                                        px(if meets { t.radius.medium - edge } else { 0.0 })
+                                    };
+                                    let left = round(fill_left_rel <= 0.0);
+                                    let right = round(fill_left_rel + fill_w_rel >= 1.0);
+                                    bar.corner_radii = Corners {
+                                        top_left: left,
+                                        bottom_left: left,
+                                        top_right: right,
+                                        bottom_right: right,
+                                    };
+                                    window.paint_quad(bar);
                                 }
                                 if let Some(mr) = marker_rel {
                                     window.paint_quad(fill(
                                         Bounds::new(
                                             point(px(inner_x + inner_w * mr), px(inner_y)),
-                                            size(px(1.0), px(inner_h)),
+                                            size(px(t.stroke.thin), px(inner_h)),
                                         ),
                                         rgb(p.border_strong),
                                     ));
                                 }
-                                let tx = (inner_x + inner_w * norm - 1.0)
-                                    .clamp(inner_x, (inner_x + inner_w - 2.0).max(inner_x));
+                                let thumb = t.stroke.thick;
+                                let tx = (inner_x + inner_w * norm - thumb * 0.5)
+                                    .clamp(inner_x, (inner_x + inner_w - thumb).max(inner_x));
                                 window.paint_quad(fill(
-                                    Bounds::new(point(px(tx), px(inner_y)), size(px(2.0), px(inner_h))),
+                                    Bounds::new(point(px(tx), px(inner_y)), size(px(thumb), px(inner_h))),
                                     rgb(thumb_color),
                                 ));
                                 if let Some(ref label) = label {
-                                    let text_h = 12.0;
-                                    let text_y = oy + ((h - text_h) * 0.5).max(0.0);
                                     paint_text_cached(
                                         window,
                                         cx,
                                         label,
-                                        10.0,
+                                        t.text.label,
                                         p.text_primary,
                                         rgb(p.text_primary).into(),
-                                        point(px(ox), px(text_y)),
-                                        text_h,
+                                        point(px(ox), px(oy)),
+                                        h,
                                         TextAlign::Center,
                                         Some(px(w)),
                                     );
@@ -295,23 +286,20 @@ pub struct VerticalFader {
     max: f32,
     unity: Option<f32>,
     width: f32,
-    height: Option<f32>,
-    palette: StudioPalette,
     on_drag_start: Option<DragStartHandler>,
     on_double_click: Option<MouseDownHandler>,
 }
 
 impl VerticalFader {
     pub fn new(id: impl Into<ElementId>, value: f32, min: f32, max: f32) -> Self {
+        let t = theme();
         Self {
             id: id.into(),
             value,
             min,
             max,
             unity: None,
-            width: 22.0,
-            height: Some(92.0),
-            palette: StudioPalette::DARK,
+            width: t.slider.fader_w,
             on_drag_start: None,
             on_double_click: None,
         }
@@ -324,22 +312,6 @@ impl VerticalFader {
 
     pub fn width(mut self, width: f32) -> Self {
         self.width = width;
-        self
-    }
-
-    pub fn height(mut self, height: f32) -> Self {
-        self.height = Some(height);
-        self
-    }
-
-    /// Stretch to fill all available vertical space (`h_full()`).
-    pub fn fill_height(mut self) -> Self {
-        self.height = None;
-        self
-    }
-
-    pub fn palette(mut self, palette: StudioPalette) -> Self {
-        self.palette = palette;
         self
     }
 
@@ -362,13 +334,15 @@ impl VerticalFader {
 
 impl RenderOnce for VerticalFader {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = theme();
         let span = (self.max - self.min).max(f32::EPSILON);
         let norm = ((self.value - self.min) / span).clamp(0.0, 1.0);
         let unity_rel = self
             .unity
             .map(|u| 1.0 - ((u - self.min) / span).clamp(0.0, 1.0));
-        let p = self.palette;
-        let measured_h = Rc::new(Cell::new(self.height.unwrap_or(92.0)));
+        let p = &t.colors;
+        let cap_h = t.slider.fader_cap;
+        let measured_h = Rc::new(Cell::new(cap_h));
         let measured_h_paint = Rc::clone(&measured_h);
         let (start_value, min, max) = (self.value, self.min, self.max);
         let drag = move |start| SliderDrag {
@@ -376,7 +350,7 @@ impl RenderOnce for VerticalFader {
             min,
             max,
             start,
-            travel: measured_h.get() - THUMB_H,
+            travel: measured_h.get() - cap_h,
             vertical: true,
         };
 
@@ -384,8 +358,7 @@ impl RenderOnce for VerticalFader {
             .id(self.id)
             .relative()
             .w(px(self.width))
-            .when_some(self.height, |el, h| el.h(px(h)))
-            .when(self.height.is_none(), |el| el.h_full())
+            .h_full()
             .cursor_ns_resize();
         on_pointer(rail, drag, self.on_drag_start, self.on_double_click)
             .child(
@@ -398,30 +371,30 @@ impl RenderOnce for VerticalFader {
                         let oy = f32::from(bounds.origin.y);
                         let w = f32::from(bounds.size.width);
                         let h = f32::from(bounds.size.height);
-                        if w <= 2.0 || h <= THUMB_H {
+                        if w <= 2.0 || h <= cap_h {
                             return;
                         }
-                        let travel = (h - THUMB_H).max(1.0);
+                        let travel = (h - cap_h).max(1.0);
 
-                        // Center rail (3px wide, full height)
-                        let rail_w = 3.0;
+                        // Center rail (full height)
+                        let rail_w = t.slider.fader_rail;
                         let rail_x = ox + (w - rail_w) * 0.5;
                         let mut rail = fill(
                             Bounds::new(point(px(rail_x), px(oy)), size(px(rail_w), px(h))),
                             rgb(p.bg_dark),
                         );
-                        rail.corner_radii = Corners::all(px(1.5));
-                        rail.border_widths = Edges::all(px(1.0));
+                        rail.corner_radii = Corners::all(px(t.radius.small));
+                        rail.border_widths = Edges::all(px(t.stroke.thin));
                         rail.border_color = rgb(p.border).into();
                         window.paint_quad(rail);
 
                         // Unity tick centered vertically on thumb travel
                         if let Some(ur) = unity_rel {
-                            let uy = oy + ur * travel + THUMB_H * 0.5;
+                            let uy = oy + ur * travel + cap_h * 0.5;
                             window.paint_quad(fill(
                                 Bounds::new(
-                                    point(px(ox + 2.0), px(uy)),
-                                    size(px((w - 4.0).max(0.0)), px(1.0)),
+                                    point(px(ox + t.space.s2), px(uy)),
+                                    size(px((w - 2.0 * t.space.s2).max(0.0)), px(t.stroke.thin)),
                                 ),
                                 rgb(p.border_strong),
                             ));
@@ -429,21 +402,21 @@ impl RenderOnce for VerticalFader {
 
                         // Fader cap with dark border and center grip line
                         let cap_y = oy + (1.0 - norm) * travel;
-                        let cap_w = (w - 2.0).max(2.0);
+                        let cap_w = (w - 2.0 * t.stroke.thin).max(2.0);
                         let mut cap = fill(
-                            Bounds::new(point(px(ox + 1.0), px(cap_y)), size(px(cap_w), px(THUMB_H))),
+                            Bounds::new(point(px(ox + t.stroke.thin), px(cap_y)), size(px(cap_w), px(cap_h))),
                             rgb(p.text_primary),
                         );
-                        cap.corner_radii = Corners::all(px(2.0));
-                        cap.border_widths = Edges::all(px(1.0));
+                        cap.corner_radii = Corners::all(px(t.radius.small));
+                        cap.border_widths = Edges::all(px(t.stroke.thin));
                         cap.border_color = rgb(p.bg_dark).into();
                         window.paint_quad(cap);
 
-                        let grip_w = 12.0f32.min((cap_w - 4.0).max(2.0));
+                        let grip_w = t.slider.fader_grip.min((cap_w - 4.0).max(2.0));
                         let grip_x = ox + (w - grip_w) * 0.5;
-                        let grip_y = cap_y + (THUMB_H - 1.5) * 0.5;
+                        let grip_y = cap_y + (cap_h - t.stroke.thick) * 0.5;
                         window.paint_quad(fill(
-                            Bounds::new(point(px(grip_x), px(grip_y)), size(px(grip_w), px(1.5))),
+                            Bounds::new(point(px(grip_x), px(grip_y)), size(px(grip_w), px(t.stroke.thick))),
                             rgb(p.bg_dark),
                         ));
                     },

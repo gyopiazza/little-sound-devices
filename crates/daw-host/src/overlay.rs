@@ -25,19 +25,33 @@ pub use macos::LiveOverlay;
 #[cfg(not(target_os = "macos"))]
 pub use stub::LiveOverlay;
 
-/// Colours (`0xRRGGBB`) of what the overlay draws.
+/// How what the overlay draws looks. Colours are `0xRRGGBB` and sizes are in points.
 #[derive(Debug, Clone, Copy)]
-pub struct OverlayColors {
+pub struct OverlayStyle {
     pub playhead: u32,
     pub preview_playhead: u32,
-    pub time: u32,
-    pub bars: u32,
+    pub playhead_w: f32,
+    /// Width and height of what is on top of the playhead in the arrangement.
+    pub playhead_cap: (f32, f32),
+    pub time: DigitStyle,
+    pub bars: DigitStyle,
     /// Meters below, near and at the point of clipping.
     pub meter_low: u32,
     pub meter_mid: u32,
     pub meter_high: u32,
     /// Of the bars for the peaks, which are behind those for the average power.
     pub meter_peak_opacity: f32,
+    /// Between the bars of the left and right channel.
+    pub meter_gap: f32,
+    pub meter_held_h: f32,
+}
+
+/// Digits are always in the system font. `weight` is from 100 to 900, as in CSS.
+#[derive(Debug, Clone, Copy)]
+pub struct DigitStyle {
+    pub color: u32,
+    pub size: f32,
+    pub weight: f32,
 }
 
 /// Where the playhead is drawn, out of sight, while it is outside the clip in Clip Detail.

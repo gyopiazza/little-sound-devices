@@ -17,7 +17,7 @@ mod vst3_backend;
 
 pub use host::{HostError, RackPluginHost};
 pub use overlay::{
-    LiveOverlay, MeterSlot, MeterSlotKind, OverlayColors, OverlayLayout, OverlayRect,
+    DigitStyle, LiveOverlay, MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect, OverlayStyle,
     PreviewPlayhead,
 };
 pub use platform::{

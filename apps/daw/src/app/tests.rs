@@ -6,7 +6,6 @@ use crate::actions::{run_commands_on, setup_menus_and_keybindings};
 use daw_core::{ClipKind, MidiChannelFilter, MidiClip, Project, SharedNotes, TrackKind};
 use gpui_kit::{
     AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions,
-    component::{Theme, ThemeMode},
     px, size,
     test::TestWindowExt as _,
 };
@@ -19,7 +18,7 @@ pub(super) fn open_test_daw(
     gpui_kit::Entity<DawApp<TestPluginHost>>,
 ) {
     cx.update(gpui_kit::init);
-    cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
+    cx.update(|cx| daw_ui::apply_theme(cx));
     cx.update(setup_menus_and_keybindings);
 
     let options = WindowOptions {
@@ -600,8 +599,8 @@ fn marquee_time_frame_piano_roll_preserves_offsets_and_enter_toggles_notes_only(
 
         // Pitch 60 row Y in piano roll.
         let row_60 = (crate::ui::clip_detail::MAX_PITCH - 60) as f32;
-        let y0 = px(row_60 * crate::ui::clip_detail::PIANO_ROW_H - 4.0);
-        let y1 = px((row_60 + 1.0) * crate::ui::clip_detail::PIANO_ROW_H + 4.0);
+        let y0 = px(row_60 * daw_ui::theme().piano_roll.row_h - 4.0);
+        let y1 = px((row_60 + 1.0) * daw_ui::theme().piano_roll.row_h + 4.0);
 
         // Marquee drag from raw 0.1 beats (4px) to 3.9 beats (156px) -> snaps to [0.0, 4.0].
         a.start_marquee_select_notes(tid, cid, point(px(4.0), y0), false, cx);
@@ -710,7 +709,7 @@ fn notes_keep_their_place_in_a_clip_without_its_beginning(cx: &mut TestAppContex
 
         // A marquee over content beats 2 to 4 selects beats 4 to 6 of the arrangement.
         let row = (crate::ui::clip_detail::MAX_PITCH - 60) as f32;
-        let y = |rows: f32| px((row + rows) * crate::ui::clip_detail::PIANO_ROW_H);
+        let y = |rows: f32| px((row + rows) * daw_ui::theme().piano_roll.row_h);
         a.start_marquee_select_notes(tid, cid, point(px(80.0), y(0.1)), false, cx);
         a.handle_mouse_move(
             &MouseMoveEvent {
@@ -1110,8 +1109,8 @@ fn mixer_device_slots_visibility_and_direct_actions(cx: &mut gpui_kit::TestAppCo
         assert_eq!(a.max_track_devices(), 0);
         assert!(!a.mixer_devices_visible());
         a.mixer.show_io = false;
-        assert_eq!(a.mixer_strip_w(false), 82.0);
-        assert_eq!(a.mixer_strip_step_w(), 83.0);
+        assert_eq!(a.mixer_strip_w(false), daw_ui::theme().mixer.strip_w);
+        assert_eq!(a.mixer_strip_step_w(), daw_ui::theme().mixer.strip_w + 1.0);
 
         // Adding a device on an unselected track surfaces device slots and widens strips.
         let desc = PluginDescriptor {
@@ -1125,8 +1124,8 @@ fn mixer_device_slots_visibility_and_direct_actions(cx: &mut gpui_kit::TestAppCo
         let dev_id = a.project.add_device(t1, desc).expect("add device slot");
         assert_eq!(a.max_track_devices(), 1);
         assert!(a.mixer_devices_visible());
-        assert_eq!(a.mixer_strip_w(false), 108.0);
-        assert_eq!(a.mixer_strip_step_w(), 109.0);
+        assert_eq!(a.mixer_strip_w(false), daw_ui::theme().mixer.strip_io_w);
+        assert_eq!(a.mixer_strip_step_w(), daw_ui::theme().mixer.strip_io_w + 1.0);
 
         assert!(!a.project.track(t1).unwrap().devices[0].bypassed);
 
@@ -1142,7 +1141,7 @@ fn mixer_device_slots_visibility_and_direct_actions(cx: &mut gpui_kit::TestAppCo
         a.toggle_mixer_devices(cx);
         assert!(!a.mixer.show_devices);
         assert!(!a.mixer_devices_visible());
-        assert_eq!(a.mixer_strip_w(false), 82.0);
+        assert_eq!(a.mixer_strip_w(false), daw_ui::theme().mixer.strip_w);
     });
 }
 

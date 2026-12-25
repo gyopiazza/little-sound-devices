@@ -6,20 +6,23 @@ use std::rc::Rc;
 use daw_core::{
     AutomationTarget, ClipId, ClipKind, DawHost, MIN_LENGTH_BEATS, TrackId, samples_to_beats,
 };
-use daw_ui::{GridSettings, ScrollResult, TimelineViewport, is_primary_mod};
+use daw_ui::{GridSettings, ScrollResult, TimelineViewport, is_primary_mod, theme};
 use gpui_kit::*;
 
 use crate::ui::arrangement::{
-    ArrHoverZone, TRACK_ROW_H, arrangement_natural_content_height, arrangement_track_y_range,
+    ArrHoverZone, arrangement_natural_content_height, arrangement_track_y_range,
 };
-use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH, PIANO_ROW_H, PianoNoteHoverZone};
+use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH, PianoNoteHoverZone};
 use super::{DawApp, DragState, LaneHover, MidiLaneKind};
 
 pub const AUDIO_DETAIL_MAX_PX_PER_BEAT: f32 = 120_000.0;
 
 pub const MIDI_DETAIL_MAX_PX_PER_BEAT: f32 = 480.0;
 
-pub(super) const PIANO_CONTENT_H: f32 = (MAX_PITCH as usize - MIN_PITCH as usize + 1) as f32 * PIANO_ROW_H;
+/// Height of all the keys of the piano roll.
+pub(super) fn piano_content_h() -> f32 {
+    f32::from(MAX_PITCH - MIN_PITCH + 1) * theme().piano_roll.row_h
+}
 
 /// Which timeline view receives `+` / `-` keyboard zoom commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +87,7 @@ impl Default for MixerPanel {
 impl<H: DawHost> DawApp<H> {
     pub fn max_arrangement_scroll_y(&self) -> f32 {
         let view_h =
-            f32::from(self.arrangement.bounds.get().size.height).max(TRACK_ROW_H * 2.0);
+            f32::from(self.arrangement.bounds.get().size.height).max(theme().arrangement.track_h * 2.0);
         let content_h = arrangement_natural_content_height(&self.project);
         (content_h - view_h).max(0.0)
     }
@@ -118,18 +121,18 @@ impl<H: DawHost> DawApp<H> {
 
     #[inline]
     pub fn mixer_strip_w(&self, is_master: bool) -> f32 {
-        if self.mixer.show_io || self.mixer_devices_visible() {
-            if is_master { 110.0 } else { 108.0 }
-        } else if is_master {
-            88.0
-        } else {
-            82.0
+        let sizes = &theme().mixer;
+        match (self.mixer.show_io || self.mixer_devices_visible(), is_master) {
+            (true, true) => sizes.strip_io_w,
+            (true, false) => sizes.strip_io_w,
+            (false, true) => sizes.strip_w,
+            (false, false) => sizes.strip_w,
         }
     }
 
     #[inline]
     pub fn mixer_strip_step_w(&self) -> f32 {
-        self.mixer_strip_w(false) + 1.0
+        self.mixer_strip_w(false) + theme().stroke.thin
     }
 
     pub fn max_mixer_scroll_x(&self) -> f32 {
@@ -169,8 +172,8 @@ impl<H: DawHost> DawApp<H> {
 
     pub fn max_piano_roll_scroll_y(&self) -> f32 {
         let view_h =
-            f32::from(self.detail_vscroll_bounds.get().size.height).max(PIANO_ROW_H * 6.0);
-        (PIANO_CONTENT_H - view_h).max(0.0)
+            f32::from(self.detail_vscroll_bounds.get().size.height).max(theme().piano_roll.row_h * 6.0);
+        (piano_content_h() - view_h).max(0.0)
     }
 
     pub fn set_piano_roll_scroll_y(&mut self, y: f32) -> bool {
@@ -200,7 +203,7 @@ impl<H: DawHost> DawApp<H> {
         else {
             return;
         };
-        let view_h = raw_view_h.max(TRACK_ROW_H * 2.0);
+        let view_h = raw_view_h.max(theme().arrangement.track_h * 2.0);
         let block_h = if include_lanes { total_h } else { main_h };
         let row_bottom = row_top + block_h;
         let current_top = self.arrangement.scroll_y;
@@ -239,18 +242,18 @@ impl<H: DawHost> DawApp<H> {
 
     pub(super) fn scroll_detail_to_note_if_needed(&mut self, pitch: u8, start_beat: f64, force_center: bool) {
         let row = (MAX_PITCH.saturating_sub(pitch.clamp(MIN_PITCH, MAX_PITCH))) as f32;
-        let row_top = row * PIANO_ROW_H;
-        let row_bottom = row_top + PIANO_ROW_H;
+        let row_top = row * theme().piano_roll.row_h;
+        let row_bottom = row_top + theme().piano_roll.row_h;
         let view_h =
-            f32::from(self.detail_vscroll_bounds.get().size.height).max(PIANO_ROW_H * 6.0);
+            f32::from(self.detail_vscroll_bounds.get().size.height).max(theme().piano_roll.row_h * 6.0);
         let current_top = self.detail.scroll_y;
         let current_bottom = current_top + view_h;
 
         if force_center
-            || row_top < current_top + PIANO_ROW_H
-            || row_bottom > current_bottom - PIANO_ROW_H
+            || row_top < current_top + theme().piano_roll.row_h
+            || row_bottom > current_bottom - theme().piano_roll.row_h
         {
-            let target_y = (row_top - (view_h - PIANO_ROW_H) * 0.5).max(0.0);
+            let target_y = (row_top - (view_h - theme().piano_roll.row_h) * 0.5).max(0.0);
             let _ = self.set_piano_roll_scroll_y(target_y);
         }
 
@@ -575,7 +578,7 @@ impl<H: DawHost> DawApp<H> {
             ((lo as u16 + hi as u16) / 2) as u8
         };
         let row = (MAX_PITCH.saturating_sub(center_pitch)) as f32;
-        let target_y = (row * PIANO_ROW_H - 65.0).max(0.0);
+        let target_y = (row * theme().piano_roll.row_h - 65.0).max(0.0);
         let _ = self.set_piano_roll_scroll_y(target_y);
     }
 

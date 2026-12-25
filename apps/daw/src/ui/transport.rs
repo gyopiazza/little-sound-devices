@@ -5,18 +5,18 @@ use std::rc::Rc;
 
 use daw_core::{DawHost, format_bars_beats, format_mm_ss_mmm};
 use daw_host::OverlayRect;
-use daw_ui::{EditableReadout, TogglePill};
+use daw_ui::{EditableReadout, TogglePill, theme, vertical_rule};
 use gpui_kit::{*, component::tooltip::Tooltip, prelude::FluentBuilder};
 
-use crate::app::{DawApp, DragState, SettingsTab, TRANSPORT_H, TransportEditField};
+use crate::app::{DawApp, DragState, SettingsTab, TransportEditField};
 use crate::ui::metronome::render_metronome_button;
-use crate::ui::widgets::PALETTE;
 
 pub fn render_transport_bar<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let sr = app.transport.sample_rate.max(1) as f64;
     let secs = app.playhead_samples / sr;
     let beats = app.current_playhead_beat();
@@ -64,63 +64,62 @@ pub fn render_transport_bar<H: DawHost>(
     div()
         .id("daw-transport-bar")
         .flex_none()
-        .h(px(TRANSPORT_H))
+        .h(px(t.transport.height))
         .w_full()
-        .px(px(10.0))
+        .px(px(t.space.s12))
         .bg(rgb(p.bg_dark))
-        .border_b_1()
+        .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(t.space.s12))
         // Left cluster: Transport controls + BPM + Time Sig
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(t.space.s8))
                 .child(
                     TogglePill::new("btn-browser", "Browser", app.settings.browser.visible)
                         .active_bg(p.bg_selected)
-                        .inactive_bg(p.bg_surface)
+                        .quiet()
                         .active_fg(p.text_primary)
-                        .width(54.0)
-                        .height(24.0)
+                        .width(t.transport.text_button_w)
+                        .height(t.control.large)
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.toggle_browser(cx);
                         })),
                 )
                 // Play button (▶) — starts or restarts playback from the Insert Marker
                 .child(
-                    TogglePill::new("btn-play", "▶", is_playing)
-                        .active_bg(p.accent)
-                        .inactive_bg(p.bg_surface)
-                        .width(30.0)
-                        .height(24.0)
+                    TogglePill::new("btn-play", t.glyph.play, is_playing)
+                        .quiet()
+                        .width(t.transport.button_w)
+                        .height(t.control.large)
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.play_from_insert_marker(cx);
                         })),
                 )
                 // Stop button (■) — stops playback; 2nd click when stopped rewinds to 1.1.1
                 .child(
-                    TogglePill::new("btn-stop", "■", false)
-                        .inactive_bg(p.bg_surface)
-                        .width(30.0)
-                        .height(24.0)
+                    TogglePill::new("btn-stop", t.glyph.stop, false)
+                        .quiet()
+                        .width(t.transport.button_w)
+                        .height(t.control.large)
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.stop_transport(cx);
                         })),
                 )
                 // Arrangement Record button (●, F9) — Ableton Live style
                 .child(
-                    TogglePill::new("btn-record", "●", is_recording)
-                        .active_bg(PALETTE.record)
-                        .inactive_bg(p.bg_surface)
-                        .width(28.0)
-                        .height(24.0)
+                    TogglePill::new("btn-record", t.glyph.record, is_recording)
+                        .active_bg(t.colors.record)
+                        .quiet()
+                        .width(t.transport.button_w)
+                        .height(t.control.large)
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.toggle_record(cx);
                         })),
@@ -128,21 +127,25 @@ pub fn render_transport_bar<H: DawHost>(
                 // Arrangement Loop toggle button (Cmd/Ctrl+L)
                 .child(
                     TogglePill::new("btn-loop", "Loop", is_looping)
-                        .active_bg(p.accent)
-                        .inactive_bg(p.bg_surface)
-                        .width(44.0)
-                        .height(24.0)
+                        .quiet()
+                        .width(t.transport.text_button_w)
+                        .height(t.control.large)
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.toggle_loop(cx);
                         })),
                 )
                 // Separator
-                .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(p.border)))
+                .child(vertical_rule(t.control.small))
                 // BPM control (drag vertically or double-click to edit)
                 .child(
-                    EditableReadout::new("bpm-readout", format!("{bpm:.1} BPM"), 82.0, 24.0)
-                        .font_size(11.5)
-                        .font_weight(FontWeight::MEDIUM)
+                    EditableReadout::new(
+                        "bpm-readout",
+                        format!("{bpm:.1} BPM"),
+                        t.transport.readout_w,
+                        t.control.large,
+                    )
+                        .font_size(t.text.body)
+                        .font_weight(t.weight.medium)
                         .text_color(p.accent)
                         .boxed(p.bg_panel, p.border)
                         .draggable_vertical()
@@ -167,16 +170,16 @@ pub fn render_transport_bar<H: DawHost>(
                 // Time signature badge
                 .child(
                     div()
-                        .px(px(7.0))
-                        .h(px(24.0))
-                        .rounded(px(3.0))
+                        .px(px(t.space.s8))
+                        .h(px(t.control.large))
+                        .rounded(px(t.radius.medium))
                         .bg(rgb(p.bg_panel))
-                        .border_1()
+                        .border(px(t.stroke.thin))
                         .border_color(rgb(p.border))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(11.0))
+                        .text_size(px(t.text.body))
                         .text_color(rgb(p.text_muted))
                         .child(format!("{}/4", app.project.beats_per_bar)),
                 )
@@ -188,19 +191,19 @@ pub fn render_transport_bar<H: DawHost>(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
-                .px(px(12.0))
-                .h(px(26.0))
-                .rounded(px(3.0))
-                .bg(rgb(PALETTE.bg_inset))
-                .border_1()
+                .gap(px(t.space.s12))
+                .px(px(t.space.s12))
+                .h(px(t.control.large))
+                .rounded(px(t.radius.medium))
+                .bg(rgb(t.colors.bg_inset))
+                .border(px(t.stroke.thin))
                 .border_color(rgb(p.border))
                 .child(render_follow_button(app, cx))
                 .child(
                     div()
                         .relative()
-                        .w(px(78.0))
-                        .h(px(20.0))
+                        .w(px(t.transport.readout_w))
+                        .h(px(t.control.medium))
                         .flex_none()
                         .child(
                             canvas(
@@ -226,9 +229,14 @@ pub fn render_transport_bar<H: DawHost>(
                             .inset_0(),
                         )
                         .child(
-                            EditableReadout::new("transport-time-readout", time_display, 78.0, 20.0)
-                                .font_size(13.0)
-                                .font_weight(FontWeight::SEMIBOLD)
+                            EditableReadout::new(
+                                "transport-time-readout",
+                                time_display,
+                                t.transport.readout_w,
+                                t.control.medium,
+                            )
+                                .font_size(t.text.title)
+                                .font_weight(t.weight.strong)
                                 .text_color(p.text_primary)
                                 .editing(time_input)
                                 .on_double_click(cx.listener(
@@ -247,12 +255,12 @@ pub fn render_transport_bar<H: DawHost>(
                                 }),
                         ),
                 )
-                .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(p.border)))
+                .child(vertical_rule(t.control.small))
                 .child(
                     div()
                         .relative()
-                        .w(px(62.0))
-                        .h(px(20.0))
+                        .w(px(t.transport.bars_w))
+                        .h(px(t.control.medium))
                         .flex_none()
                         .child(
                             canvas(
@@ -278,9 +286,14 @@ pub fn render_transport_bar<H: DawHost>(
                             .inset_0(),
                         )
                         .child(
-                            EditableReadout::new("transport-bars-readout", bars_display, 62.0, 20.0)
-                                .font_size(12.0)
-                                .font_weight(FontWeight::MEDIUM)
+                            EditableReadout::new(
+                                "transport-bars-readout",
+                                bars_display,
+                                t.transport.bars_w,
+                                t.control.medium,
+                            )
+                                .font_size(t.text.title)
+                                .font_weight(t.weight.medium)
                                 .text_color(p.accent)
                                 .editing(bars_input)
                                 .on_double_click(cx.listener(
@@ -306,16 +319,16 @@ pub fn render_transport_bar<H: DawHost>(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(t.space.s8))
                 .when_some(app.status_message.clone(), |el, msg| {
                     let full = msg.clone();
                     el.child(
                         div()
                             .id("transport-status")
                             .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                            .max_w(px(220.0))
+                            .max_w(px(t.transport.info_max_w))
                             .truncate()
-                            .text_size(px(10.5))
+                            .text_size(px(t.text.body))
                             .text_color(rgb(p.accent))
                             .child(msg),
                     )
@@ -324,19 +337,19 @@ pub fn render_transport_bar<H: DawHost>(
                 .child(
                     div()
                         .id("btn-transport-audio-settings")
-                        .px(px(8.0))
-                        .h(px(22.0))
-                        .max_w(px(180.0))
-                        .rounded(px(3.0))
+                        .px(px(t.space.s8))
+                        .h(px(t.control.large))
+                        .max_w(px(t.transport.info_max_w))
+                        .rounded(px(t.radius.medium))
                         .bg(rgb(p.bg_panel))
                         .hover(|s| s.bg(rgb(p.bg_surface)))
-                        .border_1()
+                        .border(px(t.stroke.thin))
                         .border_color(rgb(p.border))
                         .flex()
                         .items_center()
                         .cursor_pointer()
                         .truncate()
-                        .text_size(px(10.5))
+                        .text_size(px(t.text.body))
                         .text_color(rgb(p.text_muted))
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.open_settings_tab(SettingsTab::Audio, cx);
@@ -352,18 +365,18 @@ fn render_follow_button<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement {
-    let p = PALETTE;
+    let t = theme();
+    let p = &t.colors;
     let (bg, fg) = if app.follow_is_paused() {
         (p.bg_surface, p.accent)
     } else {
         (p.accent, p.bg_dark)
     };
-    TogglePill::new("btn-follow", "→┄", app.settings.follow_playback)
+    TogglePill::new("btn-follow", t.glyph.follow, app.settings.follow_playback)
         .active_bg(bg)
         .active_fg(fg)
-        .inactive_bg(p.bg_surface)
-        .width(30.0)
-        .height(18.0)
+        .quiet()
+        .width(t.transport.button_w)
         .on_click(cx.listener(|this, _, _w, cx| {
             this.toggle_follow(cx);
         }))

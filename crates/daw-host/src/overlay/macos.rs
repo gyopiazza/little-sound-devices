@@ -19,7 +19,8 @@ use daw_core::{MeterLevel, MeterSnapshot, SharedTransport, TrackId, TransportSna
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightSemibold, NSView, NSWindow,
+    NSFont, NSFontWeight, NSFontWeightBold, NSFontWeightLight, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSView, NSWindow,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -40,8 +41,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::playhead::{GlideStep, PlayheadTarget, compute_playhead_target, samples_ahead};
 use super::{
-    LaneGeometry, LanePath, LIVE_TICK_SECS, MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS,
-    OverlayColors, OverlayLayout, OverlayRect, PreviewPlayhead,
+    DigitStyle, LaneGeometry, LanePath, LIVE_TICK_SECS, MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS,
+    OverlayLayout, OverlayRect, OverlayStyle, PreviewPlayhead,
 };
 use digits::*;
 use layers::*;
@@ -119,7 +120,7 @@ impl LiveOverlay {
         window: &W,
         transport: Arc<SharedTransport>,
         meters: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
-        colors: &OverlayColors,
+        style: &OverlayStyle,
         ticks: Arc<AtomicU64>,
         commits: Arc<AtomicU64>,
         ui_tick_tx: Option<async_channel::Sender<()>>,
@@ -139,10 +140,8 @@ impl LiveOverlay {
 
         let linear =
             CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionLinear });
-        let time_atlas =
-            DigitAtlas::new(scale, 13.0, unsafe { NSFontWeightSemibold }, colors.time);
-        let bars_atlas =
-            DigitAtlas::new(scale, 12.0, unsafe { NSFontWeightMedium }, colors.bars);
+        let time_atlas = DigitAtlas::new(scale, &style.time);
+        let bars_atlas = DigitAtlas::new(scale, &style.bars);
         let geom_flipped = !parent_layer.isGeometryFlipped();
 
         let root = CALayer::new();
@@ -156,13 +155,13 @@ impl LiveOverlay {
 
         // What is added to `root` inherits its coordinates, so that y stays top-down without
         // being flipped twice. What comes later is drawn above.
-        let playhead = cg_color(colors.playhead);
-        let arrangement = PlayheadLane::new(&root, &playhead, true);
-        let detail = PlayheadLane::new(&root, &playhead, false);
+        let playhead = cg_color(style.playhead);
+        let arrangement = PlayheadLane::new(&root, &playhead, style.playhead_w, Some(style.playhead_cap));
+        let detail = PlayheadLane::new(&root, &playhead, style.playhead_w, None);
         let time = Readout::new(&root, TIME_SLOTS, time_atlas);
         let bars = Readout::new(&root, BARS_SLOTS, bars_atlas);
-        let live = LiveViews(vec![Box::new(MixerMeters::new(&root, colors, meters))]);
-        let preview = PreviewLane::new(&root, &cg_color(colors.preview_playhead));
+        let live = LiveViews(vec![Box::new(MixerMeters::new(&root, style, meters))]);
+        let preview = PreviewLane::new(&root, &cg_color(style.preview_playhead), style.playhead_w);
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let inner = Rc::new_cyclic(|weak| {

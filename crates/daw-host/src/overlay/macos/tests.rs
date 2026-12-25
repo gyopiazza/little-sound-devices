@@ -78,7 +78,7 @@ fn target(moving: bool) -> PlayheadTarget {
 fn a_playhead_shows_glides_and_stops() {
     let _turn = one_at_a_time();
     let root = CALayer::new();
-    let mut playhead = PlayheadLane::new(&root, &cg_color(0xFFFFFF), true);
+    let mut playhead = PlayheadLane::new(&root, &cg_color(0xFFFFFF), 1.5, Some((8.0, 6.0)));
     let clip = &sublayers(&root)[0];
     let marks = sublayers(clip);
     let (line, cap) = (&marks[0], &marks[1]);
@@ -108,7 +108,7 @@ fn a_playhead_shows_glides_and_stops() {
 fn a_playhead_out_of_view_is_hidden_and_starts_again_when_back() {
     let _turn = one_at_a_time();
     let root = CALayer::new();
-    let mut playhead = PlayheadLane::new(&root, &cg_color(0xFFFFFF), false);
+    let mut playhead = PlayheadLane::new(&root, &cg_color(0xFFFFFF), 1.5, None);
     let clip = &sublayers(&root)[0];
     let line = &sublayers(clip)[0];
     let moving = target(true);
@@ -132,7 +132,7 @@ fn a_playhead_out_of_view_is_hidden_and_starts_again_when_back() {
 fn a_readout_centres_its_digits_and_changes_only_with_them() {
     let _turn = one_at_a_time();
     let root = CALayer::new();
-    let atlas = DigitAtlas::new(SCALE, 12.0, unsafe { NSFontWeightMedium }, 0xFFFFFF);
+    let atlas = DigitAtlas::new(SCALE, &DigitStyle { color: 0xFFFFFF, size: 12.0, weight: 500.0 });
     let mut readout = Readout::new(&root, 4, atlas);
     let place = rect(5.0, 5.0, 80.0, 20.0);
     assert!(commit(|c| readout.update(place, &[1, 11, 2], c)));
@@ -154,15 +154,20 @@ fn meters_show_the_level_at_once_and_spare_ones_are_hidden() {
     let _turn = one_at_a_time();
     let root = CALayer::new();
     let (low, high) = (0x00FF00, 0xFF0000);
-    let colors = MeterColors::new(&OverlayColors {
+    let digits = DigitStyle { color: 0, size: 12.0, weight: 400.0 };
+    let style = MeterStyle::new(&OverlayStyle {
         playhead: 0,
         preview_playhead: 0,
-        time: 0,
-        bars: 0,
+        playhead_w: 1.5,
+        playhead_cap: (8.0, 6.0),
+        time: digits,
+        bars: digits,
         meter_low: low,
         meter_mid: 0xFFFF00,
         meter_high: high,
         meter_peak_opacity: 0.5,
+        meter_gap: 1.5,
+        meter_held_h: 1.0,
     });
     let mut strip = MeterStrip::new(&root);
     // 0 dB is 100 above the bottom, -20 dB is 50.
@@ -180,7 +185,7 @@ fn meters_show_the_level_at_once_and_spare_ones_are_hidden() {
     let place = rect(0.0, 10.0, 200.0, 115.0);
     let both = [slot(1, 20.0), slot(2, 40.0)];
     let played = levels(level(0.1, 1.0, 0.01), level(1.0, 1.0, 0.1));
-    commit(|c| strip.update(place, both.iter(), &played, &colors, false, c));
+    commit(|c| strip.update(place, both.iter(), &played, &style, false, c));
     let clip = &sublayers(&root)[0];
     let meters = sublayers(clip);
     assert_eq!(meters.len(), 2);
@@ -199,13 +204,13 @@ fn meters_show_the_level_at_once_and_spare_ones_are_hidden() {
     assert!(is(&parts[0], low) && is(&parts[2], high) && is(&parts[3], high));
 
     let quiet = levels(ChannelLevel::default(), ChannelLevel::default());
-    assert!(!commit(|c| strip.update(place, both.iter(), &quiet, &colors, true, c)));
-    commit(|c| strip.update(place, both[..1].iter(), &quiet, &colors, false, c));
+    assert!(!commit(|c| strip.update(place, both.iter(), &quiet, &style, true, c)));
+    commit(|c| strip.update(place, both[..1].iter(), &quiet, &style, false, c));
     assert_eq!(tops(), [115.0; 6], "below what the meter shows");
-    assert!(!commit(|c| strip.update(place, both[..1].iter(), &quiet, &colors, false, c)));
+    assert!(!commit(|c| strip.update(place, both[..1].iter(), &quiet, &style, false, c)));
     assert!(!meters[0].isHidden() && meters[1].isHidden());
 
-    commit(|c| strip.update(place, [].iter(), &quiet, &colors, false, c));
+    commit(|c| strip.update(place, [].iter(), &quiet, &style, false, c));
     assert!(clip.isHidden());
 }
 

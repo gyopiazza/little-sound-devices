@@ -101,13 +101,13 @@ pub(super) struct PlayheadLane {
 }
 
 impl PlayheadLane {
-    /// A line, with a cap at its top if `capped`.
-    pub(super) fn new(root: &CALayer, color: &CGColor, capped: bool) -> Self {
+    /// A line `w` wide, and what is on top of it.
+    pub(super) fn new(root: &CALayer, color: &CGColor, w: f32, cap: Option<(f32, f32)>) -> Self {
         let clip = Layer::clip(root);
         let mark = |w, h| Mark { layer: Layer::solid(&clip.layer, color), w, h };
-        let mut marks = vec![mark(1.5, None)];
-        if capped {
-            marks.push(mark(8.0, Some(6.0)));
+        let mut marks = vec![mark(w, None)];
+        if let Some((w, h)) = cap {
+            marks.push(mark(w, Some(h)));
         }
         Self { clip, marks, geometry: LaneGeometry::default() }
     }
@@ -172,15 +172,16 @@ impl PlayheadLane {
 pub(super) struct PreviewLane {
     clip: Layer,
     line: Layer,
+    line_w: f32,
     /// What `line` was last animated for.
     shown: (OverlayRect, Option<PreviewPlayhead>),
 }
 
 impl PreviewLane {
-    pub(super) fn new(root: &CALayer, color: &CGColor) -> Self {
+    pub(super) fn new(root: &CALayer, color: &CGColor, line_w: f32) -> Self {
         let clip = Layer::clip(root);
         let line = Layer::solid(&clip.layer, color);
-        Self { clip, line, shown: (OverlayRect::default(), None) }
+        Self { clip, line, line_w, shown: (OverlayRect::default(), None) }
     }
 
     pub(super) fn update(
@@ -200,7 +201,8 @@ impl PreviewLane {
         };
         self.clip.show_in(rect, commit);
         self.line.set_hidden(false, commit);
-        let line_at = |x: f32| snap_rect(x - 0.75, 0.0, 1.5, rect.h, commit.scale);
+        let w = self.line_w;
+        let line_at = |x: f32| snap_rect(x - w * 0.5, 0.0, w, rect.h, commit.scale);
         let (from, to) = (line_at(playhead.position(now) * rect.w), line_at(rect.w));
         let (secs, linear) = (playhead.remaining(now).as_secs_f64(), commit.linear);
         self.line

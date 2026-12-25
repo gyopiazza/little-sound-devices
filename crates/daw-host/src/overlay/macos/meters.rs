@@ -7,24 +7,25 @@ use daw_core::{ChannelLevel, MeterZone, meter_position};
 
 use super::*;
 
-/// Space between the bars of the left and right channel.
-const GAP: f32 = 1.5;
-const HELD_LINE_H: f32 = 1.0;
-
-pub(super) struct MeterColors {
+pub(super) struct MeterStyle {
     low: CFRetained<CGColor>,
     mid: CFRetained<CGColor>,
     high: CFRetained<CGColor>,
     peak_opacity: f32,
+    /// Between the bars of the left and right channel.
+    gap: f32,
+    held_h: f32,
 }
 
-impl MeterColors {
-    pub(super) fn new(colors: &OverlayColors) -> Self {
+impl MeterStyle {
+    pub(super) fn new(style: &OverlayStyle) -> Self {
         Self {
-            low: cg_color(colors.meter_low),
-            mid: cg_color(colors.meter_mid),
-            high: cg_color(colors.meter_high),
-            peak_opacity: colors.meter_peak_opacity,
+            low: cg_color(style.meter_low),
+            mid: cg_color(style.meter_mid),
+            high: cg_color(style.meter_high),
+            peak_opacity: style.meter_peak_opacity,
+            gap: style.meter_gap,
+            held_h: style.meter_held_h,
         }
     }
 
@@ -45,16 +46,16 @@ struct Slider {
 }
 
 impl Slider {
-    fn new(parent: &CALayer, colors: &MeterColors, opacity: f32, commit: &mut Commit) -> Self {
-        let mut layer = Layer::solid(parent, colors.of(MeterZone::Low));
+    fn new(parent: &CALayer, style: &MeterStyle, opacity: f32, commit: &mut Commit) -> Self {
+        let mut layer = Layer::solid(parent, style.of(MeterZone::Low));
         layer.layer.setOpacity(opacity);
         layer.set_hidden(false, commit);
         Self { layer, zone: MeterZone::Low }
     }
 
-    fn update(&mut self, rect: OverlayRect, zone: MeterZone, colors: &MeterColors, commit: &mut Commit) {
+    fn update(&mut self, rect: OverlayRect, zone: MeterZone, style: &MeterStyle, commit: &mut Commit) {
         if self.zone != zone {
-            commit.at_once(|| self.layer.layer.setBackgroundColor(Some(colors.of(zone))));
+            commit.at_once(|| self.layer.layer.setBackgroundColor(Some(style.of(zone))));
             self.zone = zone;
         }
         self.layer.set_frame(commit.rect(rect.x, rect.y, rect.w, rect.h), commit);
@@ -69,11 +70,11 @@ struct Channel {
 }
 
 impl Channel {
-    fn new(parent: &CALayer, colors: &MeterColors, commit: &mut Commit) -> Self {
+    fn new(parent: &CALayer, style: &MeterStyle, commit: &mut Commit) -> Self {
         Self {
-            peak: Slider::new(parent, colors, colors.peak_opacity, commit),
-            rms: Slider::new(parent, colors, 1.0, commit),
-            held: Slider::new(parent, colors, 1.0, commit),
+            peak: Slider::new(parent, style, style.peak_opacity, commit),
+            rms: Slider::new(parent, style, 1.0, commit),
+            held: Slider::new(parent, style, 1.0, commit),
         }
     }
 
@@ -82,15 +83,15 @@ impl Channel {
         &mut self,
         rect: OverlayRect,
         level: ChannelLevel,
-        colors: &MeterColors,
+        style: &MeterStyle,
         commit: &mut Commit,
     ) {
         let at = |level| OverlayRect { y: rect.h * (1.0 - meter_position(level)), ..rect };
         let zone = MeterZone::of(level.peak);
-        self.peak.update(at(level.peak), zone, colors, commit);
-        self.rms.update(at(level.rms), zone, colors, commit);
-        let line = OverlayRect { h: HELD_LINE_H, ..at(level.held) };
-        self.held.update(line, MeterZone::of(level.held), colors, commit);
+        self.peak.update(at(level.peak), zone, style, commit);
+        self.rms.update(at(level.rms), zone, style, commit);
+        let line = OverlayRect { h: style.held_h, ..at(level.held) };
+        self.held.update(line, MeterZone::of(level.held), style, commit);
     }
 }
 
@@ -120,7 +121,7 @@ impl MeterStrip {
         rect: OverlayRect,
         slots: impl Iterator<Item = &'a MeterSlot>,
         levels: &MeterSnapshot,
-        colors: &MeterColors,
+        style: &MeterStyle,
         layout_only: bool,
         commit: &mut Commit,
     ) {
@@ -136,8 +137,8 @@ impl MeterStrip {
         for slot in slots {
             if used == self.meters.len() {
                 let clip = Layer::clip(&self.clip.layer);
-                let left = Channel::new(&clip.layer, colors, commit);
-                let right = Channel::new(&clip.layer, colors, commit);
+                let left = Channel::new(&clip.layer, style, commit);
+                let right = Channel::new(&clip.layer, style, commit);
                 self.meters.push(Meter { shown: None, clip, left, right });
             }
             let meter = &mut self.meters[used];
@@ -158,11 +159,11 @@ impl MeterStrip {
             }
 
             let level = lookup_meter(levels, slot.kind, slot.id);
-            let w = ((place.w - GAP) * 0.5).max(1.0);
+            let w = ((place.w - style.gap) * 0.5).max(1.0);
             let left = OverlayRect { x: 0.0, y: 0.0, w, h: place.h };
             let right = OverlayRect { x: place.w - w, ..left };
-            meter.left.update(left, level.left, colors, commit);
-            meter.right.update(right, level.right, colors, commit);
+            meter.left.update(left, level.left, style, commit);
+            meter.right.update(right, level.right, style, commit);
         }
         for spare in &mut self.meters[used..] {
             spare.shown = None;
@@ -177,7 +178,7 @@ pub(super) struct MixerMeters {
     scrolling: MeterStrip,
     /// Returns and the master.
     pinned: MeterStrip,
-    colors: MeterColors,
+    style: MeterStyle,
     source: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
     levels: MeterSnapshot,
 }
@@ -185,13 +186,13 @@ pub(super) struct MixerMeters {
 impl MixerMeters {
     pub(super) fn new(
         root: &CALayer,
-        colors: &OverlayColors,
+        style: &OverlayStyle,
         source: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
     ) -> Self {
         Self {
             scrolling: MeterStrip::new(root),
             pinned: MeterStrip::new(root),
-            colors: MeterColors::new(colors),
+            style: MeterStyle::new(style),
             source,
             levels: MeterSnapshot::default(),
         }
@@ -219,7 +220,7 @@ impl LiveView for MixerMeters {
             (&mut self.pinned, layout.mixer_pinned_clip, false),
         ] {
             let slots = layout.meter_slots.iter().filter(|s| s.clipped_to_scroll == scrolls);
-            strip.update(rect, slots, &self.levels, &self.colors, layout_only, commit);
+            strip.update(rect, slots, &self.levels, &self.style, layout_only, commit);
         }
     }
 }
