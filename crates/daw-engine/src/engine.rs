@@ -1,12 +1,14 @@
 //! High-level UI-thread facade over the lock-free real-time [`AudioGraph`] and [`CpalBackend`].
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use daw_core::{SharedTransport, 
     AudioConfig, AudioDeviceInfo, AudioInputSource, AudioProcessor, AutomationLane, Clip, ClipKind,
     DeviceId,
-    EngineCommand, MeterSnapshot, MidiConfig, MidiInputSource, MidiOutputDest, MonitorMode,
-    Project, RecordedAudioChunk, RecordedMidiEvent, RtTrackRouting, SyncTracksPayload, Track,
+    EngineCommand, MeterSnapshot, MidiBuffer, MidiConfig, MidiEvent, MidiInputSource,
+    MidiOutputDest, MonitorMode,
+    ProcessContext, Project, RecordedAudioChunk, RecordedMidiEvent, RtTrackRouting, SyncTracksPayload, Track,
     TrackId, TrackKind, TrackRuntimeState, TransportSnapshot,
     beats_to_samples, DEFAULT_BPM, DEFAULT_SAMPLE_RATE,
 };
@@ -17,6 +19,7 @@ use crate::backend::CpalBackend;
 use crate::graph::{
     create_meter_triple_buffer, AudioGraph, MAX_AUDIO_IN_SLOTS,
 };
+use crate::load::{AudioLoad, LoadSnapshot};
 use crate::midi::{list_midi_input_ports, list_midi_output_ports, MidiRuntime};
 
 const CMD_QUEUE_CAPACITY: usize = 512;
@@ -38,6 +41,8 @@ pub struct AudioBenchResult {
     pub audio_secs: f64,
     pub wall_secs: f64,
     pub cpu_percent: f64,
+    /// Share of the available time that single blocks took.
+    pub load: LoadSnapshot,
     pub blocks: usize,
     pub peak: f32,
 }
@@ -48,6 +53,42 @@ pub struct OfflineDevice {
     pub device_id: DeviceId,
     pub bypassed: bool,
     pub processor: Box<dyn AudioProcessor>,
+}
+
+/// Stands in for a plugin in benchmarks: costs time, and leaves the audio as it is.
+struct BusyDevice {
+    filters: Vec<f32>,
+}
+
+impl BusyDevice {
+    fn new(filters: usize) -> Self {
+        Self { filters: vec![0.0; filters] }
+    }
+}
+
+impl AudioProcessor for BusyDevice {
+    fn prepare(&mut self, _sample_rate: f64, _max_block_size: usize) {}
+
+    fn process(
+        &mut self,
+        left: &mut [f32],
+        _right: &mut [f32],
+        _midi_in: &[MidiEvent],
+        _midi_out: &mut MidiBuffer,
+        _context: &ProcessContext,
+    ) {
+        for state in &mut self.filters {
+            for &s in left.iter() {
+                *state += 0.1 * (s - *state);
+            }
+            // Dying away, it would end in numbers that take the processor far longer.
+            *state = std::hint::black_box(if state.abs() < 1e-15 { 0.0 } else { *state });
+        }
+    }
+}
+
+fn play_time(frames: usize, sample_rate: u32) -> Duration {
+    Duration::from_secs_f64(frames as f64 / sample_rate.max(1) as f64)
 }
 
 /// UI-thread handle to the running audio engine.
@@ -65,6 +106,7 @@ pub struct AudioEngine {
     rec_midi_rx: rtrb::Consumer<RecordedMidiEvent>,
     meter_rx: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
     meter_cache: MeterSnapshot,
+    load: Arc<AudioLoad>,
     transport: Arc<SharedTransport>,
     desired_audio_config: AudioConfig,
     sample_rate: u32,
@@ -160,7 +202,16 @@ impl AudioEngine {
                 ),
             };
 
-        let stream = output.start(move |data, channels| graph.process_block(data, channels))?;
+        let load = Arc::new(AudioLoad::default());
+        let stream = output.start({
+            let load = Arc::clone(&load);
+            move |data, channels| {
+                let started = Instant::now();
+                graph.process_block(data, channels);
+                let frames = data.len() / channels.max(1);
+                load.record(started.elapsed(), play_time(frames, sample_rate));
+            }
+        })?;
 
         let input_slots: Vec<Option<ActiveAudioInput>> =
             (0..MAX_AUDIO_IN_SLOTS).map(|_| None).collect();
@@ -177,6 +228,7 @@ impl AudioEngine {
             rec_midi_rx,
             meter_rx: Arc::new(Mutex::new(meter_rx)),
             meter_cache: MeterSnapshot::default(),
+            load,
             transport,
             desired_audio_config: audio_cfg.clone(),
             sample_rate,
@@ -216,6 +268,7 @@ impl AudioEngine {
             rec_midi_rx,
             meter_rx: Arc::new(Mutex::new(meter_rx)),
             meter_cache: MeterSnapshot::default(),
+            load: Arc::default(),
             transport,
             desired_audio_config: AudioConfig::default(),
             sample_rate: sr,
@@ -281,6 +334,12 @@ impl AudioEngine {
     #[inline]
     pub fn shared_meters(&self) -> Arc<Mutex<triple_buffer::Output<MeterSnapshot>>> {
         Arc::clone(&self.meter_rx)
+    }
+
+    /// Share handle to the time that rendering takes.
+    #[inline]
+    pub fn shared_load(&self) -> Arc<AudioLoad> {
+        Arc::clone(&self.load)
     }
 
     /// Return `true` if any external MIDI output port is currently enabled and open.
@@ -710,29 +769,45 @@ impl AudioEngine {
     }
 
     /// Run a deterministic offline audio render benchmark for `seconds` of audio
-    /// at `block_size` frames per block.
+    /// at `block_size` frames per block. Plugins are not loaded; with a `device_work` above 0,
+    /// every track gets a device that keeps the processor as busy as that many filters.
     pub fn bench_project_offline(
         project: &Project,
         seconds: f64,
         block_size: usize,
+        device_work: usize,
     ) -> AudioBenchResult {
         let sr = project.sample_rate.max(44_100);
         let block = block_size.max(64);
         let mut engine = Self::start_offline(sr, block);
         engine.sync_project(project);
+        let mut out = vec![0.0f32; block * 2];
+        if device_work > 0 {
+            for track in &project.tracks {
+                engine.send(EngineCommand::InsertDevice {
+                    track_id: track.id,
+                    device_id: DeviceId(track.id.0),
+                    processor: Box::new(BusyDevice::new(device_work)),
+                });
+                // Nothing else empties the command queue here, however many tracks there are.
+                engine.process_offline(&mut out, 2);
+            }
+        }
         engine.send(EngineCommand::Play);
 
         let total_frames = ((seconds.max(0.1) * sr as f64).round() as usize).max(block);
         let blocks = total_frames.div_ceil(block);
-        let mut out = vec![0.0f32; block * 2];
         let mut peak = 0.0f32;
 
         // Warm up command queue & routing plan on one block before timing.
         engine.process_offline(&mut out, 2);
 
-        let t0 = std::time::Instant::now();
+        let load = AudioLoad::default();
+        let t0 = Instant::now();
         for _ in 0..blocks {
+            let started = Instant::now();
             engine.process_offline(&mut out, 2);
+            load.record(started.elapsed(), play_time(block, sr));
             for &s in &out {
                 let a = s.abs();
                 if a > peak {
@@ -747,6 +822,7 @@ impl AudioEngine {
             audio_secs,
             wall_secs,
             cpu_percent,
+            load: load.take(),
             blocks,
             peak,
         }

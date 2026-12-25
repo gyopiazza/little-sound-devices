@@ -104,11 +104,12 @@ fn main() {
 
 fn run_bench_audio_cli(args: &[String]) -> i32 {
     let Some(path) = args.first() else {
-        eprintln!("Usage: daw --bench-audio <project.daw> [--seconds 10] [--block-size 512]");
+        eprintln!("Usage: daw --bench-audio <project.daw> [--seconds 10] [--block-size 512] [--device-work 0]");
         return 2;
     };
     let mut seconds = 10.0f64;
     let mut block_size = 512usize;
+    let mut device_work = 0usize;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -122,6 +123,13 @@ fn run_bench_audio_cli(args: &[String]) -> i32 {
             "--block-size" => {
                 if let Some(val) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
                     block_size = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--device-work" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    device_work = val;
                     i += 2;
                     continue;
                 }
@@ -142,15 +150,21 @@ fn run_bench_audio_cli(args: &[String]) -> i32 {
     let loaded = pf.into_project(daw_engine::load_audio_file);
     let tracks = loaded.project.tracks.len();
     let clips: usize = loaded.project.tracks.iter().map(|t| t.clips.len()).sum();
-    let res = daw_engine::AudioEngine::bench_project_offline(&loaded.project, seconds, block_size);
+    let res = daw_engine::AudioEngine::bench_project_offline(
+        &loaded.project,
+        seconds,
+        block_size,
+        device_work,
+    );
     println!(
-        "AUDIO_BENCH song={} tracks={} clips={} audio_secs={:.2} wall_secs={:.4} cpu_percent={:.4} blocks={} peak={:.4}",
+        "AUDIO_BENCH song={} tracks={} clips={} audio_secs={:.2} wall_secs={:.4} cpu_percent={:.4} peak_block_percent={:.2} blocks={} peak={:.4}",
         path_ref.display(),
         tracks,
         clips,
         res.audio_secs,
         res.wall_secs,
         res.cpu_percent,
+        res.load.peak * 100.0,
         res.blocks,
         res.peak
     );

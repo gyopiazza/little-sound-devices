@@ -121,6 +121,8 @@ def main():
     parser.add_argument("--force-display", action="store_true", help="Enable DAW_FORCE_DISPLAY=1")
     parser.add_argument("--bench-audio", action="store_true", help="Run offline audio benchmark and exit")
     parser.add_argument("--bench-seconds", type=float, default=10.0)
+    parser.add_argument("--block-size", type=int, default=512, help="Frames per block of --bench-audio")
+    parser.add_argument("--device-work", type=int, default=0, help="Give every track of --bench-audio a busy device, e.g. 200")
     parser.add_argument("--bench-interaction", choices=["scroll_arr", "zoom_arr", "drag_clip", "scroll_mixer", "piano_roll"], default=None)
     parser.add_argument("--no-stats", action="store_true")
     parser.add_argument("--window-size", default=None, help="Window size WxH in points, e.g. 2560x1400")
@@ -134,7 +136,10 @@ def main():
             print("--bench-audio requires --song", file=sys.stderr)
             return 2
         res = subprocess.run(
-            [args.bin, "--bench-audio", song, "--seconds", str(args.bench_seconds)],
+            [
+                args.bin, "--bench-audio", song, "--seconds", str(args.bench_seconds),
+                "--block-size", str(args.block_size), "--device-work", str(args.device_work),
+            ],
             check=False,
         )
         return res.returncode

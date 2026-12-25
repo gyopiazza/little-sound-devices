@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use daw_core::{ClipKind, DawHost};
+use daw_engine::AudioLoad;
 use daw_host::DisplayDriver;
 use gpui_kit::*;
 
@@ -113,7 +114,8 @@ impl Drop for ProfileState {
 }
 
 impl ProfileState {
-    pub fn from_env() -> Option<Box<Self>> {
+    /// `audio_load` is that of the engine now running, and is not followed to the next one.
+    pub fn from_env(audio_load: Option<Arc<AudioLoad>>) -> Option<Box<Self>> {
         let ready_path = std::env::var_os("DAW_READY").map(PathBuf::from);
         let stats_path = std::env::var_os("DAW_STATS").map(PathBuf::from);
         let autoplay_pending = std::env::var("DAW_PLAY").is_ok_and(|v| v == "1");
@@ -176,8 +178,11 @@ impl ProfileState {
                             let overlay_hz = d_ticks as f64 / dt;
                             let overlay_commits_hz = d_commits as f64 / dt;
 
+                            let load = audio_load.as_ref().map(|l| l.take()).unwrap_or_default();
+                            let (audio_avg, audio_peak) = (load.average * 100.0, load.peak * 100.0);
+
                             let text = format!(
-                                "present_hz={present_hz:.2} full_render_hz={full_hz:.2} panel_render_hz={panel_hz:.2} overlay_hz={overlay_hz:.2} overlay_commits_hz={overlay_commits_hz:.2} full_renders={cur_full} panel_renders={cur_panel} overlay_ticks={cur_ticks} last_render_ms={render_ms:.3}\n"
+                                "present_hz={present_hz:.2} full_render_hz={full_hz:.2} panel_render_hz={panel_hz:.2} overlay_hz={overlay_hz:.2} overlay_commits_hz={overlay_commits_hz:.2} full_renders={cur_full} panel_renders={cur_panel} overlay_ticks={cur_ticks} last_render_ms={render_ms:.3} audio_load_pct={audio_avg:.2} audio_peak_pct={audio_peak:.2}\n"
                             );
                             let _ = std::fs::write(&path, text);
 

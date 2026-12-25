@@ -271,6 +271,8 @@ impl<H: DawHost> DawApp<H> {
             (None, DEFAULT_SAMPLE_RATE, "Headless Test".to_string(), None)
         };
 
+        let audio_load = engine.as_ref().map(AudioEngine::shared_load);
+
         let project = Project::new_default(sample_rate);
         if let Some(ref mut eng) = engine {
             eng.sync_project(&project);
@@ -386,7 +388,7 @@ impl<H: DawHost> DawApp<H> {
             last_window_title: String::new(),
             _plugin_window_monitor: plugin_window_monitor,
             control_server: None,
-            profile: ProfileState::from_env(),
+            profile: ProfileState::from_env(audio_load),
         };
 
         if enable_hardware {
