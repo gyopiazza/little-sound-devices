@@ -52,6 +52,7 @@ pub(super) struct TrackNode {
     pub(super) produces_signal: bool,
     /// What the current block rendered.
     pub(super) output: TrackOutput,
+    pub(super) cost: Cost,
     /// Click-free smoothed output gain for Master/ExtOut/Sends (`0.0..=1.0`).
     pub(super) mute_gain: f32,
     /// Click-free smoothed routing gain for inter-track feeds (`0.0..=1.0`).
@@ -96,6 +97,7 @@ impl TrackNode {
             audible: false,
             produces_signal: false,
             output: TrackOutput::default(),
+            cost: Cost::default(),
             mute_gain: initial_gain,
             route_gain: initial_gain,
             active_notes: [0, 0],

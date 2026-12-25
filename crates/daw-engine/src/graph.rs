@@ -1,11 +1,13 @@
 //! Lock-free, zero-allocation real-time audio graph and mixer.
 
 mod buses;
+mod cells;
 mod clips;
 mod commands;
 mod devices;
 mod mix;
 mod render;
+mod schedule;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
@@ -27,10 +29,13 @@ use crate::metronome::Metronome;
 use crate::midi::{IncomingMidiEvent, OutgoingMidiEvent};
 use crate::preview::PreviewPlayer;
 use crate::retired::{RetireQueue, RetiredResource};
+use crate::workers::{MAX_TASKS, Workers};
 use buses::*;
+use cells::*;
 use clips::*;
 use devices::*;
 use render::*;
+use schedule::*;
 use track::*;
 
 pub use track::MAX_HW_CHANNELS;
@@ -97,6 +102,7 @@ pub struct AudioGraph {
     /// Cached topological processing order of `tracks` (recomputed only on `SyncTracks`/`SetTrackRouting`).
     track_order: [usize; MAX_TRACKS],
     track_order_len: usize,
+    schedule: Schedule,
     idle_zero_meter_publishes: u8,
     last_decay_frames: usize,
     last_meter_decay: f32,
@@ -180,6 +186,7 @@ impl AudioGraph {
             saved_devices: Vec::with_capacity(MAX_TRACKS),
             track_order: [0; MAX_TRACKS],
             track_order_len: 0,
+            schedule: Schedule::new(),
             idle_zero_meter_publishes: 0,
             last_decay_frames: 0,
             last_meter_decay: 0.0,
@@ -263,6 +270,12 @@ impl AudioGraph {
     ) {
         self.midi_in_rx = Some(midi_in_rx);
         self.midi_out_tx = Some(midi_out_tx);
+    }
+
+    /// Threads to render tracks with that do not depend on each other. Without, the thread that
+    /// calls [`Self::process_block`] renders all. The output is the same.
+    pub(crate) fn set_workers(&mut self, workers: Option<Workers>) {
+        self.schedule.set_workers(workers);
     }
 
     /// Resize pre-allocated scratch buffers and prepare all loaded devices.
@@ -404,6 +417,8 @@ impl AudioGraph {
         }
 
         let total_frames = out_interleaved.len() / channels;
+        self.schedule
+            .set_block_time(total_frames as u64 * 1_000_000_000 / self.sample_rate as u64);
         let mut frame_offset = 0;
 
         let loop_bounds = self.loop_samples();
@@ -557,13 +572,7 @@ impl AudioGraph {
         };
 
         self.update_audibility();
-        for order_pos in 0..self.track_order_len {
-            self.render_track(self.track_order[order_pos], &block);
-        }
-        let any_return_soloed = self.returns.iter().any(|r| r.state.soloed);
-        for ret_idx in 0..self.returns.len().min(MAX_RETURNS) {
-            self.render_return(ret_idx, any_return_soloed, &block);
-        }
+        self.render_tracks_and_returns(block);
 
         // Always in the same order: the sum of many signals depends on it, if only by a bit.
         self.deliver_tracks(out_interleaved, channels, &block);
@@ -580,6 +589,36 @@ impl AudioGraph {
         if is_playing {
             self.sample_position = block_end;
         }
+    }
+
+    fn render_tracks_and_returns(&mut self, block: Block) {
+        let track_order = &self.track_order[..self.track_order_len];
+        let tracks = track_order.iter().map(|&idx| &self.tracks[idx]);
+        let mut costs = [0.0; MAX_TASKS];
+        for (cost, strip) in costs.iter_mut().zip(tracks.chain(&self.returns)) {
+            *cost = strip.cost.of_block(block.frames);
+        }
+        let block_ns = block.frames as f32 * 1e9 / block.sample_rate as f32;
+
+        let senders = self.schedule.senders;
+        let renderer = Renderer {
+            block,
+            any_return_soloed: self.returns.iter().any(|r| r.state.soloed),
+            track_order,
+            senders: &senders,
+            tracks: Cells::new(&mut self.tracks),
+            buses: self.track_buses.cells(),
+            midi: Cells::new(&mut self.track_midi),
+            returns: Cells::new(&mut self.returns),
+            return_buses: StereoCells::new(&mut self.return_buses),
+            return_midi: Cells::new(&mut self.return_midi),
+            audio_in: std::array::from_fn(|idx| HardwareInput {
+                samples: &self.ext_in_slots[idx].buf,
+                channels: self.ext_in_slots[idx].channels,
+            }),
+            midi_in: &self.midi_in_frame,
+        };
+        self.schedule.run(&renderer, &costs, block_ns);
     }
 
     fn publish_zero_meters(&mut self) {

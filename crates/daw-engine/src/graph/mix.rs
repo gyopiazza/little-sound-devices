@@ -68,44 +68,17 @@ impl AudioGraph {
             let resolved = &track.resolved;
             let midi_dest = resolved.midi_out_track_idx.filter(|_| resolved.midi_out_is_late);
             if let Some(dest) = resolved.audio_out_track_idx.filter(|_| resolved.audio_out_is_late) {
-                self.track_buses.pass_audio_on(track, idx, dest, frames);
+                if output.to_track {
+                    let buses = &mut self.track_buses;
+                    buses.in_bus.of(dest, frames).add(buses.post_mixer.get(idx, frames));
+                }
             }
             if let Some(dest) = midi_dest {
-                self.pass_midi_on(idx, dest);
+                if let Ok([track, dest]) = self.tracks.get_disjoint_mut([idx, dest]) {
+                    track.pass_midi_on(dest);
+                }
             }
         }
-    }
-
-    pub(super) fn render_return(&mut self, ret_idx: usize, any_soloed: bool, block: &Block) {
-        let frames = block.frames;
-        let mut signal = self.return_buses.of(ret_idx, frames);
-
-        let mut has_audio = false;
-        for &track_idx in &self.track_order[..self.track_order_len] {
-            let track = &self.tracks[track_idx];
-            if !track.output.to_returns {
-                continue;
-            }
-            for send_idx in 0..track.state.sends.len().min(MAX_RETURNS) {
-                if track.resolved.send_return_idx[send_idx] != Some(ret_idx as u8) {
-                    continue;
-                }
-                let amount = track.eff_send(send_idx);
-                if amount <= 0.0 {
-                    continue;
-                }
-                if !has_audio {
-                    signal.clear();
-                    has_audio = true;
-                }
-                let (left, right) = self.track_buses.signal.get(track_idx, frames);
-                add_scaled(signal.left, left, amount);
-                add_scaled(signal.right, right, amount);
-            }
-        }
-
-        let midi = &mut self.return_midi[ret_idx];
-        self.returns[ret_idx].render_return(signal, midi, has_audio, any_soloed, block);
     }
 
     pub(super) fn deliver_returns(&mut self, out: &mut [f32], channels: usize, block: &Block) {
@@ -258,7 +231,7 @@ impl AudioGraph {
 
 impl TrackNode {
     /// `signal` has the sum of the sends if `has_audio`, or else what the previous block left.
-    fn render_return(
+    pub(super) fn render_return(
         &mut self,
         mut signal: StereoMut<'_>,
         midi: &mut TrackMidi,

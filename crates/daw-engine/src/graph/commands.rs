@@ -82,7 +82,8 @@ impl AudioGraph {
         }
     }
 
-    /// Precompute resolved per-track routing indices and topological processing order.
+    /// Precompute resolved per-track routing indices, topological processing order, and which
+    /// tracks have to wait for each other.
     /// Called only on topology changes (`SyncTracks` / `SetTrackRouting`), zero heap allocations.
     pub(super) fn rebuild_routing_plan(&mut self) {
         let track_count = self.tracks.len().min(MAX_TRACKS);
@@ -234,6 +235,30 @@ impl AudioGraph {
                 } else {
                     self.tracks[u].resolved.midi_out_is_late = true;
                 }
+            }
+        }
+
+        // 4. Have tracks and returns wait for those they need. In a routing loop, the order above
+        //    counts: a track reads what one after it left from the last block, so that one has to
+        //    wait before it writes something new.
+        self.schedule.tasks.reset(order_len + active_returns);
+        self.schedule.senders = Default::default();
+        for (pos, &u) in self.track_order[..order_len].iter().enumerate() {
+            let resolved = &self.tracks[u].resolved;
+            for linked in [
+                resolved.audio_in_track_idx,
+                resolved.audio_out_track_idx,
+                resolved.midi_in_track_idx,
+                resolved.midi_out_track_idx,
+            ] {
+                if let Some(other) = linked.map(|idx| position[idx]) {
+                    self.schedule.tasks.add(pos.min(other), pos.max(other));
+                }
+            }
+            for ret_idx in resolved.send_return_idx.into_iter().flatten() {
+                let ret_idx = ret_idx as usize;
+                self.schedule.senders[ret_idx].insert(pos);
+                self.schedule.tasks.add(pos, order_len + ret_idx);
             }
         }
     }

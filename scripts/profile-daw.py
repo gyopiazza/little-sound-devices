@@ -122,6 +122,8 @@ def main():
     parser.add_argument("--bench-audio", action="store_true", help="Run offline audio benchmark and exit")
     parser.add_argument("--bench-seconds", type=float, default=10.0)
     parser.add_argument("--block-size", type=int, default=512, help="Frames per block of --bench-audio")
+    parser.add_argument("--threads", type=int, default=1, help="Threads that render in --bench-audio")
+    parser.add_argument("--live", action="store_true", help="Play --bench-audio on the output device")
     parser.add_argument("--device-work", type=int, default=0, help="Give every track of --bench-audio a busy device, e.g. 200")
     parser.add_argument("--bench-interaction", choices=["scroll_arr", "zoom_arr", "drag_clip", "scroll_mixer", "piano_roll"], default=None)
     parser.add_argument("--no-stats", action="store_true")
@@ -139,8 +141,11 @@ def main():
             [
                 args.bin, "--bench-audio", song, "--seconds", str(args.bench_seconds),
                 "--block-size", str(args.block_size), "--device-work", str(args.device_work),
+                "--threads", str(args.threads),
+                *(["--live"] if args.live else []),
             ],
             check=False,
+            env={"DAW_SILENT_OUTPUT": "1", **os.environ},
         )
         return res.returncode
 

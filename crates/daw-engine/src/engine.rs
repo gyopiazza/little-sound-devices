@@ -14,7 +14,9 @@ use daw_core::{SharedTransport,
 };
 use parking_lot::Mutex;
 
+use crate::realtime::{Workgroup, recommended_threads};
 use crate::retired::RetiredResource;
+use crate::workers::Workers;
 use crate::backend::CpalBackend;
 use crate::graph::{
     create_meter_triple_buffer, AudioGraph, MAX_AUDIO_IN_SLOTS,
@@ -33,6 +35,21 @@ struct ActiveAudioInput {
     _stream: cpal::Stream,
     device_name: String,
     channels: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AudioBenchOptions {
+    /// Of audio.
+    pub seconds: f64,
+    /// Frames per block.
+    pub block_size: usize,
+    /// Above 0, every track gets a device that keeps the processor as busy as that many filters.
+    pub device_work: usize,
+    /// How many threads may render.
+    pub threads: usize,
+    /// Play on the output device instead of rendering one block right after the other: threads
+    /// sleep in between, and macOS decides how fast they run.
+    pub is_live: bool,
 }
 
 /// Result of [`AudioEngine::bench_project_offline`].
@@ -83,6 +100,29 @@ impl AudioProcessor for BusyDevice {
             }
             // Dying away, it would end in numbers that take the processor far longer.
             *state = std::hint::black_box(if state.abs() < 1e-15 { 0.0 } else { *state });
+        }
+    }
+}
+
+/// Threads that render tracks besides the audio callback, as many as are of use on this computer.
+/// `DAW_AUDIO_THREADS` sets another number, with 1 for just the callback.
+fn start_workers(workgroup: Option<Workgroup>, threads: Option<usize>) -> Option<Workers> {
+    let threads = threads
+        .or_else(|| std::env::var("DAW_AUDIO_THREADS").ok()?.parse().ok())
+        .unwrap_or_else(|| recommended_threads(workgroup.as_ref()));
+    if threads <= 1 {
+        return None;
+    }
+    match Workers::start(threads, true) {
+        Ok(workers) => {
+            if let Some(workgroup) = workgroup {
+                workers.handle().set_workgroup(workgroup);
+            }
+            Some(workers)
+        }
+        Err(e) => {
+            eprintln!("[daw-engine] rendering on one thread: {e}");
+            None
         }
     }
 }
@@ -161,6 +201,15 @@ impl AudioEngine {
         audio_cfg: &AudioConfig,
         midi_cfg: &MidiConfig,
     ) -> Result<Self, String> {
+        Self::start_with_threads(audio_cfg, midi_cfg, None)
+    }
+
+    /// `threads` render, or as many as are of use on this computer.
+    fn start_with_threads(
+        audio_cfg: &AudioConfig,
+        midi_cfg: &MidiConfig,
+        threads: Option<usize>,
+    ) -> Result<Self, String> {
         let backend = CpalBackend::new();
         let output = backend.open_output(audio_cfg)?;
         let sample_rate = output.sample_rate;
@@ -187,6 +236,9 @@ impl AudioEngine {
         let (midi_in_tx, midi_in_rx) = rtrb::RingBuffer::new(MIDI_QUEUE_CAPACITY);
         let (midi_out_tx, midi_out_rx) = rtrb::RingBuffer::new(MIDI_QUEUE_CAPACITY);
         graph.set_midi_io(midi_in_rx, midi_out_tx);
+        let workers = start_workers(output.workgroup(), threads);
+        let workers_handle = workers.as_ref().map(Workers::handle);
+        graph.set_workers(workers);
         let midi_runtime = MidiRuntime::open(midi_cfg, midi_in_tx, midi_out_rx);
 
         // Probe default input metadata without opening a CoreAudio capture stream at startup;
@@ -203,13 +255,18 @@ impl AudioEngine {
             };
 
         let load = Arc::new(AudioLoad::default());
-        let stream = output.start({
+        let render = {
             let load = Arc::clone(&load);
-            move |data, channels| {
+            move |data: &mut [f32], channels: usize| {
                 let started = Instant::now();
                 graph.process_block(data, channels);
                 let frames = data.len() / channels.max(1);
                 load.record(started.elapsed(), play_time(frames, sample_rate));
+            }
+        };
+        let stream = output.start(render, move |workgroup| {
+            if let Some(workers) = &workers_handle {
+                workers.set_workgroup(workgroup);
             }
         })?;
 
@@ -768,31 +825,74 @@ impl AudioEngine {
         rendered
     }
 
-    /// Run a deterministic offline audio render benchmark for `seconds` of audio
-    /// at `block_size` frames per block. Plugins are not loaded; with a `device_work` above 0,
-    /// every track gets a device that keeps the processor as busy as that many filters.
-    pub fn bench_project_offline(
+    /// Measure how long rendering `project` takes. Plugins are not loaded.
+    pub fn bench_project(
         project: &Project,
-        seconds: f64,
-        block_size: usize,
-        device_work: usize,
-    ) -> AudioBenchResult {
+        options: AudioBenchOptions,
+    ) -> Result<AudioBenchResult, String> {
+        let AudioBenchOptions {
+            seconds,
+            block_size,
+            device_work,
+            threads,
+            is_live,
+        } = options;
         let sr = project.sample_rate.max(44_100);
         let block = block_size.max(64);
-        let mut engine = Self::start_offline(sr, block);
-        engine.sync_project(project);
-        let mut out = vec![0.0f32; block * 2];
-        if device_work > 0 {
-            for track in &project.tracks {
+        let busy_devices = |engine: &mut Self, mut after_each: Box<dyn FnMut(&mut Self)>| {
+            for track in project.tracks.iter().filter(|_| device_work > 0) {
+                let mut processor = Box::new(BusyDevice::new(device_work));
+                processor.prepare(engine.sample_rate as f64, engine.max_block_size);
                 engine.send(EngineCommand::InsertDevice {
                     track_id: track.id,
                     device_id: DeviceId(track.id.0),
-                    processor: Box::new(BusyDevice::new(device_work)),
+                    processor,
                 });
-                // Nothing else empties the command queue here, however many tracks there are.
-                engine.process_offline(&mut out, 2);
+                after_each(engine);
+            }
+        };
+
+        if is_live {
+            let audio_cfg = AudioConfig {
+                buffer_size: Some(block as u32),
+                ..Default::default()
+            };
+            let mut engine =
+                Self::start_with_threads(&audio_cfg, &MidiConfig::default(), Some(threads))?;
+            let wait = |time| std::thread::sleep(Duration::from_secs_f64(time));
+            engine.sync_project(project);
+            busy_devices(&mut engine, Box::new(move |_| wait(0.01)));
+            engine.send(EngineCommand::Play);
+            wait(0.5);
+            engine.load.take();
+            let t0 = Instant::now();
+            wait(seconds);
+            let wall_secs = t0.elapsed().as_secs_f64();
+            let load = engine.load.take();
+            return Ok(AudioBenchResult {
+                audio_secs: wall_secs,
+                wall_secs,
+                cpu_percent: load.average as f64 * 100.0,
+                load,
+                blocks: (wall_secs * engine.sample_rate as f64) as usize / block,
+                peak: 0.0,
+            });
+        }
+
+        let mut engine = Self::start_offline(sr, block);
+        if threads > 1 {
+            let workers = Workers::start(threads, true)?;
+            if let Some(graph) = &mut engine.offline_graph {
+                graph.set_workers(Some(workers));
             }
         }
+        engine.sync_project(project);
+        let mut out = vec![0.0f32; block * 2];
+        // Nothing else empties the command queue here, however many tracks there are.
+        busy_devices(
+            &mut engine,
+            Box::new(move |engine| engine.process_offline(&mut vec![0.0; block * 2], 2)),
+        );
         engine.send(EngineCommand::Play);
 
         let total_frames = ((seconds.max(0.1) * sr as f64).round() as usize).max(block);
@@ -816,16 +916,15 @@ impl AudioEngine {
             }
         }
         let wall_secs = t0.elapsed().as_secs_f64();
-        let audio_secs = (blocks * block) as f64 / sr as f64;
-        let cpu_percent = (wall_secs / audio_secs.max(1e-9)) * 100.0;
-        AudioBenchResult {
-            audio_secs,
+        let load = load.take();
+        Ok(AudioBenchResult {
+            audio_secs: (blocks * block) as f64 / sr as f64,
             wall_secs,
-            cpu_percent,
-            load: load.take(),
+            cpu_percent: load.average as f64 * 100.0,
+            load,
             blocks,
             peak,
-        }
+        })
     }
 
     fn track_to_runtime_state(&self, track: &Track) -> TrackRuntimeState {

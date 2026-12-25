@@ -16,7 +16,7 @@ mod workers;
 
 pub use analysis::{AudioAnalysis, BANDS, analyze};
 pub use backend::{CpalBackend, DEFAULT_MAX_BLOCK_SIZE};
-pub use engine::{AudioBenchResult, AudioEngine, OfflineDevice};
+pub use engine::{AudioBenchOptions, AudioBenchResult, AudioEngine, OfflineDevice};
 pub use graph::{
     create_meter_triple_buffer, AudioGraph, MAX_AUDIO_IN_SLOTS,
     MAX_DEVICES_PER_TRACK, MAX_HW_CHANNELS, MAX_MIDI_EVENTS, MAX_RETURNS, MAX_TRACKS,

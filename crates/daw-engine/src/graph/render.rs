@@ -1,11 +1,13 @@
 //! Renders a track for one block.
 //!
-//! First [`AudioGraph::collect_inputs`] reads what the track takes from others, which are done by
+//! First [`Renderer::collect_inputs`] reads what the track takes from others, which are done by
 //! then. [`TrackNode::render`] does the rest with nothing but what belongs to the track. What
 //! leaves it is noted in [`TrackOutput`]: tracks and returns after it read that, and `mix.rs`
-//! passes the rest on in the order of the tracks. So no track ever writes to another.
+//! passes the rest on in the order of the tracks. So no track ever writes to another, and those
+//! that do not need each other render at the same time.
 
 use super::*;
+use crate::workers::{TaskSet, Tasks};
 
 /// What is the same for all tracks during a block.
 #[derive(Clone, Copy)]
@@ -75,55 +77,120 @@ impl AudioGraph {
             track.produces_signal |= needed && !track.eff_muted();
         }
     }
+}
 
-    pub(super) fn render_track(&mut self, track_idx: usize, block: &Block) {
-        self.collect_inputs(track_idx, block);
-        self.tracks[track_idx].render(
-            self.track_buses.of(track_idx, block.frames),
-            &mut self.track_midi[track_idx],
-            block,
-        );
+/// Renders tracks and returns, on several threads if need be.
+pub(super) struct Renderer<'a> {
+    pub(super) block: Block,
+    pub(super) any_return_soloed: bool,
+    /// The track of each task. The tasks after those are the returns.
+    pub(super) track_order: &'a [usize],
+    pub(super) senders: &'a [TaskSet; MAX_RETURNS],
+    pub(super) tracks: Cells<'a, TrackNode>,
+    pub(super) buses: TrackBusCells<'a>,
+    pub(super) midi: Cells<'a, TrackMidi>,
+    pub(super) returns: Cells<'a, TrackNode>,
+    pub(super) return_buses: StereoCells<'a>,
+    pub(super) return_midi: Cells<'a, TrackMidi>,
+    /// What came in from the hardware during this block.
+    pub(super) audio_in: [HardwareInput<'a>; MAX_AUDIO_IN_SLOTS],
+    pub(super) midi_in: &'a [IncomingMidiEvent],
+}
+
+/// Interleaved samples of an audio input.
+#[derive(Clone, Copy)]
+pub(super) struct HardwareInput<'a> {
+    pub(super) samples: &'a [f32],
+    pub(super) channels: usize,
+}
+
+impl Tasks for Renderer<'_> {
+    unsafe fn run(&self, index: usize) {
+        let frames = self.block.frames;
+        // SAFETY: only this task uses this track or return, except for tasks that wait for this
+        // one or that this one waited for.
+        unsafe {
+            if let Some(&track_idx) = self.track_order.get(index) {
+                let mut cost = self.tracks.get(track_idx).cost;
+                cost.measure(frames, || self.render_track(track_idx));
+                self.tracks.get_mut(track_idx).cost = cost;
+            } else {
+                let ret_idx = index - self.track_order.len();
+                let mut cost = self.returns.get(ret_idx).cost;
+                cost.measure(frames, || self.render_return(ret_idx));
+                self.returns.get_mut(ret_idx).cost = cost;
+            }
+        }
+    }
+}
+
+impl Renderer<'_> {
+    /// # Safety
+    /// See [`Tasks::run`].
+    unsafe fn render_track(&self, track_idx: usize) {
+        let frames = self.block.frames;
+        // SAFETY: these belong to the track.
+        let (track, mut audio, midi) = unsafe {
+            (
+                self.tracks.get_mut(track_idx),
+                self.buses.get_mut(track_idx, frames),
+                self.midi.get_mut(track_idx),
+            )
+        };
+        // SAFETY: passed on.
+        unsafe { self.collect_inputs(track, &mut audio, midi) };
+        track.render(audio, midi, &self.block);
     }
 
-    /// Copy what other tracks and the hardware have for this track into its own buffers.
-    fn collect_inputs(&mut self, track_idx: usize, block: &Block) {
-        let frames = block.frames;
-        let mut feed = self.tracks[track_idx].resolved.first_midi_feed;
+    /// Copy what other tracks and the hardware have for `track` into its own buffers.
+    ///
+    /// # Safety
+    /// See [`Tasks::run`]. Reads only from tracks that `track` takes a signal from, all of which
+    /// are done, or in a routing loop wait for this one.
+    unsafe fn collect_inputs(
+        &self,
+        track: &mut TrackNode,
+        audio: &mut TrackAudio<'_>,
+        midi: &mut TrackMidi,
+    ) {
+        let frames = self.block.frames;
+        let mut feed = track.resolved.first_midi_feed;
         while let Some(src) = feed {
-            self.pass_midi_on(src, track_idx);
-            feed = self.tracks[src].resolved.next_midi_feed;
+            let src = unsafe { self.tracks.get(src) };
+            src.pass_midi_on(track);
+            feed = src.resolved.next_midi_feed;
         }
 
-        let track = &self.tracks[track_idx];
-        if !track.has_work(block) {
+        if !track.has_work(&self.block) {
             return;
         }
 
         let mut feed = track.resolved.first_audio_feed;
-        while let Some(src) = feed {
-            self.track_buses.pass_audio_on(&self.tracks[src], src, track_idx, frames);
-            feed = self.tracks[src].resolved.next_audio_feed;
+        while let Some(src_idx) = feed {
+            let src = unsafe { self.tracks.get(src_idx) };
+            if src.output.to_track {
+                audio.in_bus.add(unsafe { self.buses.post_mixer.get(src_idx, frames) });
+            }
+            feed = src.resolved.next_audio_feed;
         }
 
-        if !(track.is_monitoring() || track.is_recorded(block)) {
+        if !(track.is_monitoring() || track.is_recorded(&self.block)) {
             return;
         }
         let routing = &track.state.routing;
         match track.state.kind {
             TrackKind::Audio => {
-                let buses = &mut self.track_buses;
-                let mut input = buses.input.of(track_idx, frames);
-                input.clear();
+                audio.input.clear();
                 match routing.audio_in {
                     RtAudioInputSource::ExtIn | RtAudioInputSource::Device => {
                         let slot = track.resolved.audio_in_slot;
-                        if let Some(slot) = slot.and_then(|idx| self.ext_in_slots.get(idx)) {
+                        if let Some(input) = slot.and_then(|idx| self.audio_in.get(idx)) {
                             mix_ext_audio_in(
-                                &slot.buf,
-                                slot.channels,
+                                input.samples,
+                                input.channels,
                                 routing.audio_in_channel,
-                                input.left,
-                                input.right,
+                                audio.input.left,
+                                audio.input.right,
                                 frames,
                             );
                         }
@@ -131,27 +198,25 @@ impl AudioGraph {
                     RtAudioInputSource::Track(_) => {
                         if let Some(src) = track.resolved.audio_in_track_idx {
                             let tap = match routing.audio_in_tap {
-                                TrackTapPoint::PreFx => &buses.pre_fx,
-                                TrackTapPoint::PostFx => &buses.post_fx,
-                                TrackTapPoint::PostMixer => &buses.post_mixer,
+                                TrackTapPoint::PreFx => &self.buses.pre_fx,
+                                TrackTapPoint::PostFx => &self.buses.post_fx,
+                                TrackTapPoint::PostMixer => &self.buses.post_mixer,
                             };
-                            let (left, right) = tap.get(src, frames);
-                            add(input.left, left);
-                            add(input.right, right);
+                            audio.input.add(unsafe { tap.get(src, frames) });
                         }
                     }
                     RtAudioInputSource::NoInput => {}
                 }
             }
             TrackKind::Midi => {
-                let incoming = &mut self.track_midi[track_idx].incoming;
+                let incoming = &mut midi.incoming;
                 incoming.clear();
                 let channel = routing.midi_in_channel;
                 let port = match routing.midi_in {
                     RtMidiInputSource::NoInput => return,
                     RtMidiInputSource::Track(_) => {
                         if let Some(src) = track.resolved.midi_in_track_idx {
-                            let src = &self.tracks[src];
+                            let src = unsafe { self.tracks.get(src) };
                             for ev in src.last_midi[..src.last_midi_len].iter().flatten() {
                                 if channel.matches_zero_based(ev.kind.channel()) {
                                     push_midi(incoming, *ev);
@@ -166,7 +231,7 @@ impl AudioGraph {
                         None => return,
                     },
                 };
-                for ev in &self.midi_in_frame {
+                for ev in self.midi_in {
                     if port.is_none_or(|port| port == ev.port_idx)
                         && channel.matches_zero_based(ev.event.channel())
                     {
@@ -178,20 +243,44 @@ impl AudioGraph {
         }
     }
 
-    /// Queue the MIDI that track `src` rendered in this block for `dest`, if it goes there.
-    pub(super) fn pass_midi_on(&mut self, src: usize, dest: usize) {
-        if !self.tracks[src].output.midi_to_track {
-            return;
-        }
-        let channel = self.tracks[src].midi_out_channel();
-        for i in 0..self.tracks[src].last_midi_len {
-            if let Some(ev) = self.tracks[src].last_midi[i] {
-                self.tracks[dest].push_routed_midi(MidiEvent {
-                    sample_offset: ev.sample_offset,
-                    kind: ev.kind.with_channel(channel),
-                });
+    /// # Safety
+    /// See [`Tasks::run`]. Reads only from tracks that send to the return, which are done.
+    unsafe fn render_return(&self, ret_idx: usize) {
+        let frames = self.block.frames;
+        // SAFETY: these belong to the return.
+        let (ret, mut signal, midi) = unsafe {
+            (
+                self.returns.get_mut(ret_idx),
+                self.return_buses.get_mut(ret_idx, frames),
+                self.return_midi.get_mut(ret_idx),
+            )
+        };
+
+        let mut has_audio = false;
+        for position in self.senders[ret_idx].iter() {
+            let track_idx = self.track_order[position];
+            let track = unsafe { self.tracks.get(track_idx) };
+            if !track.output.to_returns {
+                continue;
+            }
+            for send_idx in 0..track.state.sends.len().min(MAX_RETURNS) {
+                if track.resolved.send_return_idx[send_idx] != Some(ret_idx as u8) {
+                    continue;
+                }
+                let amount = track.eff_send(send_idx);
+                if amount <= 0.0 {
+                    continue;
+                }
+                if !has_audio {
+                    signal.clear();
+                    has_audio = true;
+                }
+                let (left, right) = unsafe { self.buses.signal.get(track_idx, frames) };
+                add_scaled(signal.left, left, amount);
+                add_scaled(signal.right, right, amount);
             }
         }
+        ret.render_return(signal, midi, has_audio, self.any_return_soloed, &self.block);
     }
 }
 
@@ -226,6 +315,20 @@ impl TrackNode {
     #[inline]
     pub(super) fn midi_out_channel(&self) -> u8 {
         self.state.routing.midi_out_channel.clamp(1, 16) - 1
+    }
+
+    /// Queue the MIDI of this block for `dest`, the track set as `MIDI To`, if it goes there.
+    pub(super) fn pass_midi_on(&self, dest: &mut TrackNode) {
+        if !self.output.midi_to_track {
+            return;
+        }
+        let channel = self.midi_out_channel();
+        for ev in self.last_midi[..self.last_midi_len].iter().flatten() {
+            dest.push_routed_midi(MidiEvent {
+                sample_offset: ev.sample_offset,
+                kind: ev.kind.with_channel(channel),
+            });
+        }
     }
 
     fn render(&mut self, mut audio: TrackAudio<'_>, midi: &mut TrackMidi, block: &Block) {

@@ -4,6 +4,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, FromSample, HostId, SampleFormat, SizedSample, Stream, StreamConfig};
 use daw_core::{AudioConfig, AudioDeviceInfo, DEFAULT_SAMPLE_RATE, STANDARD_SAMPLE_RATES};
 
+use crate::realtime::Workgroup;
+
 /// Default pre-allocated scratch block size used when the host uses a dynamic buffer size.
 pub const DEFAULT_MAX_BLOCK_SIZE: usize = 4096;
 
@@ -29,10 +31,24 @@ impl OutputDevice {
             .map_or(DEFAULT_MAX_BLOCK_SIZE, |b| (b as usize).max(DEFAULT_MAX_BLOCK_SIZE))
     }
 
-    /// Start calling `render` for interleaved blocks, with the number of channels.
-    pub fn start<F>(&self, mut render: F) -> Result<Stream, String>
+    /// The threads that macOS schedules together with the one of this device.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn workgroup(&self) -> Option<Workgroup> {
+        workgroup_of(&self.device)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn workgroup(&self) -> Option<Workgroup> {
+        None
+    }
+
+    /// Start calling `render` for interleaved blocks, with the number of channels. The stream
+    /// may move to another device when the default one of the system changes; `on_moved` gets
+    /// the workgroup of that one.
+    pub(crate) fn start<F, G>(&self, mut render: F, on_moved: G) -> Result<Stream, String>
     where
         F: FnMut(&mut [f32], usize) + Send + 'static,
+        G: Fn(Workgroup) + Send + 'static,
     {
         let name = &self.name;
         let channels = self.channels as usize;
@@ -54,7 +70,18 @@ impl OutputDevice {
                         data.fill(0.0);
                     }
                 },
-                |err| eprintln!("[daw-engine] audio stream error: {err}"),
+                move |err| {
+                    eprintln!("[daw-engine] audio stream error: {err}");
+                    #[cfg(target_os = "macos")]
+                    if err.kind() == cpal::ErrorKind::DeviceChanged {
+                        let device = Direction::Output.default_device();
+                        if let Some(workgroup) = device.as_ref().and_then(workgroup_of) {
+                            on_moved(workgroup);
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = &on_moved;
+                },
                 None,
             )
             .map_err(|e| format!("failed to build output stream on '{name}': {e}"))?;
@@ -63,6 +90,11 @@ impl OutputDevice {
             .map_err(|e| format!("failed to start output stream on '{name}': {e}"))?;
         Ok(stream)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn workgroup_of(device: &cpal::Device) -> Option<Workgroup> {
+    Workgroup::of_device(device.id().ok()?.id())
 }
 
 impl CpalBackend {

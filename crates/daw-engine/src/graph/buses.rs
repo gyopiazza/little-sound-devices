@@ -95,6 +95,11 @@ impl StereoMut<'_> {
         self.right.fill(0.0);
     }
 
+    pub(super) fn add(&mut self, (left, right): (&[f32], &[f32])) {
+        add(self.left, left);
+        add(self.right, right);
+    }
+
     pub(super) fn copy_from(&mut self, other: &StereoMut<'_>) {
         self.left.copy_from_slice(other.left);
         self.right.copy_from_slice(other.right);
@@ -164,30 +169,42 @@ impl TrackBuses {
         self.signal.touch();
     }
 
-    #[inline]
-    pub(super) fn of(&mut self, idx: usize, frames: usize) -> TrackAudio<'_> {
-        TrackAudio {
-            signal: self.signal.of(idx, frames),
-            input: self.input.of(idx, frames),
-            pre_fx: self.pre_fx.of(idx, frames),
-            post_fx: self.post_fx.of(idx, frames),
-            post_mixer: self.post_mixer.of(idx, frames),
-            in_bus: self.in_bus.of(idx, frames),
+    pub(super) fn cells(&mut self) -> TrackBusCells<'_> {
+        TrackBusCells {
+            signal: StereoCells::new(&mut self.signal),
+            input: StereoCells::new(&mut self.input),
+            pre_fx: StereoCells::new(&mut self.pre_fx),
+            post_fx: StereoCells::new(&mut self.post_fx),
+            post_mixer: StereoCells::new(&mut self.post_mixer),
+            in_bus: StereoCells::new(&mut self.in_bus),
         }
     }
+}
 
-    /// Add what `track`, at `src`, rendered in this block to the bus of `dest`, if it goes there.
-    pub(super) fn pass_audio_on(
-        &mut self,
-        track: &TrackNode,
-        src: usize,
-        dest: usize,
-        frames: usize,
-    ) {
-        if track.output.to_track {
-            let (left, right) = self.post_mixer.get(src, frames);
-            add(self.in_bus.left.slice_mut(dest, frames), left);
-            add(self.in_bus.right.slice_mut(dest, frames), right);
+/// [`TrackBuses`] while several threads render.
+pub(super) struct TrackBusCells<'a> {
+    pub(super) signal: StereoCells<'a>,
+    pub(super) input: StereoCells<'a>,
+    pub(super) pre_fx: StereoCells<'a>,
+    pub(super) post_fx: StereoCells<'a>,
+    pub(super) post_mixer: StereoCells<'a>,
+    pub(super) in_bus: StereoCells<'a>,
+}
+
+impl TrackBusCells<'_> {
+    /// # Safety
+    /// No other task that may run now uses the buffers of this track.
+    #[inline]
+    pub(super) unsafe fn get_mut(&self, idx: usize, frames: usize) -> TrackAudio<'_> {
+        unsafe {
+            TrackAudio {
+                signal: self.signal.get_mut(idx, frames),
+                input: self.input.get_mut(idx, frames),
+                pre_fx: self.pre_fx.get_mut(idx, frames),
+                post_fx: self.post_fx.get_mut(idx, frames),
+                post_mixer: self.post_mixer.get_mut(idx, frames),
+                in_bus: self.in_bus.get_mut(idx, frames),
+            }
         }
     }
 }

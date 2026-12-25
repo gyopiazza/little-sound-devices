@@ -4,6 +4,7 @@
 //!
 //! To compare two versions, write the fingerprints of both and diff the files:
 //! `DAW_FINGERPRINTS=/path/to/file cargo test -p daw-engine --release fingerprints -- --ignored`
+//! With `DAW_AUDIO_THREADS=4`, that many threads render each project.
 
 use std::fmt::Write as _;
 
@@ -567,7 +568,7 @@ struct Played {
     peak: f32,
 }
 
-fn play(seed: u64) -> Played {
+fn play(seed: u64, threads: usize) -> Played {
     let mut session = Session::new(seed);
     let block = session.rng.pick(&[64, 128, 512]);
     let sample_rate = session.sample_rate;
@@ -575,6 +576,10 @@ fn play(seed: u64) -> Played {
 
     let (mut graph, mut cmd_tx, mut drop_rx, mut meter_rx, transport) =
         make_graph(sample_rate, block);
+    if threads > 1 {
+        graph.set_workers(Some(Workers::start(threads, false).unwrap()));
+        graph.schedule.always_parallel = true;
+    }
     let (rec_audio_tx, mut rec_audio_rx) = rtrb::RingBuffer::new(1024);
     let (rec_midi_tx, mut rec_midi_rx) = rtrb::RingBuffer::new(4096);
     graph.set_recording_outputs(rec_audio_tx, rec_midi_tx);
@@ -660,12 +665,13 @@ fn play(seed: u64) -> Played {
     played
 }
 
-/// Play the projects `seeds` on all cores, in the order of the seeds.
-fn play_all(seeds: std::ops::Range<u64>) -> Vec<Played> {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
+/// Play the projects `seeds` on all cores, in the order of the seeds. `threads` render each.
+fn play_all(seeds: std::ops::Range<u64>, threads: usize) -> Vec<Played> {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let at_once = cores.div_ceil(threads);
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
     let mut played: Vec<(u64, Played)> = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..threads)
+        let workers: Vec<_> = (0..at_once)
             .map(|_| {
                 s.spawn(|| {
                     let mut mine = Vec::new();
@@ -674,7 +680,7 @@ fn play_all(seeds: std::ops::Range<u64>) -> Vec<Played> {
                         if seed >= seeds.end {
                             return mine;
                         }
-                        mine.push((seed, play(seed)));
+                        mine.push((seed, play(seed, threads)));
                     }
                 })
             })
@@ -686,12 +692,14 @@ fn play_all(seeds: std::ops::Range<u64>) -> Vec<Played> {
 }
 
 #[test]
-fn random_projects_play_the_same_every_time() {
-    let (first, second) = (play_all(0..60), play_all(0..60));
-    for (seed, (a, b)) in first.iter().zip(&second).enumerate() {
-        assert_eq!(a.blocks, b.blocks, "seed {seed}");
+fn random_projects_play_the_same_on_any_number_of_threads() {
+    let alone = play_all(0..60, 1);
+    for threads in [1, 2, 8] {
+        for (seed, (a, b)) in alone.iter().zip(&play_all(0..60, threads)).enumerate() {
+            assert_eq!(a.blocks, b.blocks, "seed {seed} on {threads} threads");
+        }
     }
-    let audible = first.iter().filter(|p| p.peak > 0.01).count();
+    let audible = alone.iter().filter(|p| p.peak > 0.01).count();
     assert!(audible > 45, "only {audible} of 60 projects make a sound");
 }
 
@@ -700,8 +708,9 @@ fn random_projects_play_the_same_every_time() {
 fn fingerprints() {
     let path = std::env::var("DAW_FINGERPRINTS").expect("DAW_FINGERPRINTS is not set");
     let seeds = std::env::var("DAW_SEEDS").map_or(20_000, |n| n.parse().unwrap());
+    let threads = std::env::var("DAW_AUDIO_THREADS").map_or(1, |n| n.parse().unwrap());
     let mut text = String::new();
-    for (seed, played) in play_all(0..seeds).iter().enumerate() {
+    for (seed, played) in play_all(0..seeds, threads).iter().enumerate() {
         write!(text, "{seed}").unwrap();
         for block in &played.blocks {
             write!(text, " {block:016x}").unwrap();

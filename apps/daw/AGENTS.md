@@ -11,12 +11,13 @@ Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A cha
 - **Commands**: `actions.rs` declares each command once, with its shortcuts (`secondary` is Cmd or Ctrl) and what it does. Menu bar and command palette refer to it.
 - **Dragging**: `app/gestures.rs` passes the mouse on to one method per gesture in `app/gestures/*.rs`.
 - **Engine**: `graph.rs` runs a block, `graph/render.rs` renders one track, and `graph/mix.rs` sums tracks and returns into the output; devices, buses, clips and commands are in `graph/*.rs`. A track reads from the tracks before it and writes only to its own buffers, so that tracks can render at the same time.
-- **Engine changes must not change the sound**: compare the output with that of the previous version, bit for bit, as described in `graph/tests/random_projects.rs`.
+- **Audio threads**: `rebuild_routing_plan` stores which tracks and returns wait for which, `graph/schedule.rs` decides per block whether several threads are worth it, and `workers.rs` runs them (real-time priority and workgroup in `realtime/`). Whatever a task reads from another one needs a link in that plan. `DAW_AUDIO_THREADS=1` renders everything on the audio callback.
+- **Engine changes must not change the sound**: compare the output with that of the previous version, bit for bit, as described in `graph/tests/random_projects.rs`, also with several threads. After changes to what tracks share, run the engine tests with ThreadSanitizer: `RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=thread -Cunsafe-allow-abi-mismatch=sanitizer" cargo test -p daw-engine --release --lib --target aarch64-apple-darwin --target-dir target/tsan`.
 - **Overlay**: what it draws is in `overlay/macos/*.rs`, a type each for playheads, readouts and meters. Change layers only through `Layer` and `Commit`, so that an update that changes nothing costs nothing.
 
 ## Launching & Profiling (Mandatory)
 - Always pass `DAW_NO_ACTIVATE=1 DAW_SILENT_OUTPUT=1` when launching or profiling `daw` (`scripts/profile-daw.py` sets both). Never steal OS focus or mute/bypass tracks to silence audio (invalidates CPU measurements).
-- Verify rendering/caching/audio changes on `--release` via `scripts/profile-daw.py` at both default (`1360x840`) and 4K (`--window-size 3360x1890`) windows: `present_hz = 0`, `overlay_hz ≈ 8`, flat `full_renders`.
+- Verify rendering/caching/audio changes on `--release` via `scripts/profile-daw.py` at both default (`1360x840`) and 4K (`--window-size 3360x1890`) windows: `present_hz = 0`, `overlay_hz ≈ 8`, flat `full_renders`. `--bench-audio --live --device-work 80 --threads 6` measures just the engine, on the output device.
 
 ## Saving
 - A project refers to audio only by path. Edits may create audio in memory with `source_path: None`; `app/audio_files.rs` gives it a file when the project is saved, so never write files from an edit.
