@@ -679,6 +679,9 @@ impl AudioGraph {
                     self.track_in_bus_right.slice_mut(track_idx, frames).fill(0.0);
                 }
                 self.tracks[track_idx].last_midi_len = 0;
+                // Or they would all sound at once when the track is unmuted.
+                self.tracks[track_idx].live_midi_len = 0;
+                self.tracks[track_idx].routed_midi_len = 0;
                 self.tracks[track_idx].reset_meter();
                 if meter_buf.track_meters.len() < meter_buf.track_meters.capacity() {
                     meter_buf

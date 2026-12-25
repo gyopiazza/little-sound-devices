@@ -627,3 +627,65 @@ fn audio_from_track_respects_pre_fx_post_fx_and_post_mixer_taps() {
     graph.process_block(&mut out, 2);
     assert!((graph.track_out_left.slice(3, 256)[255] - 0.2).abs() < 1e-4);
 }
+
+#[test]
+fn midi_sent_to_a_muted_track_is_not_played_once_it_is_unmuted() {
+    let (mut graph, mut cmd_tx, _drop_rx, _meter_rx, _transport) = make_graph(48_000, 128);
+    let (_midi_in_tx, midi_in_rx) = rtrb::RingBuffer::new(64);
+    let (midi_out_tx, mut midi_out_rx) = rtrb::RingBuffer::new(64);
+    graph.set_midi_io(midi_in_rx, midi_out_tx);
+
+    let (src_id, dest_id) = (TrackId(10), TrackId(20));
+    let mut src = simple_track(src_id, TrackKind::Midi);
+    src.routing.midi_out = RtMidiOutputDest::Track(dest_id);
+    let note = |id, pitch, start_beat| Clip {
+        id: ClipId(id),
+        name: "Note".into(),
+        start_beat,
+        length_beats: 0.02,
+        loop_length_beats: 0.02,
+        color: TrackColor::PALETTE[0],
+        kind: ClipKind::Midi(MidiClip::new(vec![MidiNote::new(pitch, 100, 0.0, 0.01)])),
+    };
+    // One while the destination is muted, and one after: 1 beat is 24,000 samples.
+    src.clips = vec![note(1, 60, 0.0), note(2, 72, 1.0)];
+    let mut dest = simple_track(dest_id, TrackKind::Midi);
+    dest.muted = true;
+    dest.routing.midi_out = RtMidiOutputDest::Device;
+    dest.midi_out_port = Some(0);
+
+    cmd_tx
+        .push(EngineCommand::SyncTracks(Box::new(SyncTracksPayload {
+            tracks: vec![src, dest],
+            returns: Vec::new(),
+            master: simple_master(),
+        })))
+        .unwrap();
+    // Played on the keyboard of the piano roll.
+    cmd_tx
+        .push(EngineCommand::LiveMidiEvent {
+            track_id: dest_id,
+            event: MidiEventKind::NoteOn { channel: 0, note: 48, velocity: 100 },
+        })
+        .unwrap();
+    cmd_tx.push(EngineCommand::Play).unwrap();
+
+    let mut out = vec![0.0f32; 128 * 2];
+    for _ in 0..20 {
+        graph.process_block(&mut out, 2);
+    }
+    cmd_tx
+        .push(EngineCommand::SetMute { track_id: dest_id, muted: false })
+        .unwrap();
+    for _ in 0..200 {
+        graph.process_block(&mut out, 2);
+    }
+
+    let mut notes = Vec::new();
+    while let Ok(sent) = midi_out_rx.pop() {
+        if let MidiEventKind::NoteOn { note, .. } = sent.event {
+            notes.push(note);
+        }
+    }
+    assert_eq!(notes, [72]);
+}
