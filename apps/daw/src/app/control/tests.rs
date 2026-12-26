@@ -420,7 +420,7 @@ fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
     app.update(cx, |a, _| {
         let key = (TrackId(first), ClipId(clip));
         a.project.selected_clip = Some(key);
-        a.selection.clips = [key].into();
+        a.project.selected_clips = [key].into();
         a.selection.notes = [0, 2].into();
     });
     let selected = |cx: &mut TestAppContext| {
@@ -450,7 +450,7 @@ fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
     app.read_with(cx, |a, _| {
         let key = (TrackId(second), ClipId(clip));
         assert_eq!(a.project.selected_clip, Some(key));
-        assert!(a.selection.clips.iter().eq([&key]));
+        assert!(a.project.selected_clips.iter().eq([&key]));
     });
 }
 

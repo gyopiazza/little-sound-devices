@@ -137,28 +137,15 @@ fn hit_test_piano_roll_note(
 }
 
 fn piano_roll_grid_cursor(
-    is_panning: bool,
-    is_resizing_note: bool,
-    is_moving_note: bool,
-    is_drawing_note: bool,
     hovered_zone: Option<PianoNoteHoverZone>,
     draw_mode: bool,
 ) -> Option<CursorStyle> {
-    if is_panning || is_moving_note {
-        Some(CursorStyle::ClosedHand)
-    } else if is_resizing_note {
-        Some(CursorStyle::ResizeLeftRight)
-    } else if is_drawing_note {
-        Some(CursorStyle::Crosshair)
-    } else {
-        match hovered_zone {
-            Some(PianoNoteHoverZone::ResizeLeft | PianoNoteHoverZone::ResizeRight) => {
-                Some(CursorStyle::ResizeLeftRight)
-            }
-            Some(PianoNoteHoverZone::Body) => Some(CursorStyle::OpenHand),
-            None if draw_mode => Some(CursorStyle::Crosshair),
-            None => None,
+    match hovered_zone {
+        Some(PianoNoteHoverZone::ResizeLeft | PianoNoteHoverZone::ResizeRight) => {
+            Some(CursorStyle::ResizeLeftRight)
         }
+        Some(PianoNoteHoverZone::Body) => Some(CursorStyle::OpenHand),
+        None => draw_mode.then_some(CursorStyle::Crosshair),
     }
 }
 
@@ -265,36 +252,6 @@ pub fn render_clip_detail_panel<H: DawHost>(
         _ => None,
     };
     let audition_pitch = app.active_audition_pitch();
-    let is_panning = matches!(
-        app.drag.state,
-        Some(DragState::PanViewport {
-            panel: ActivePanel::ClipDetail,
-            ..
-        })
-    );
-    let is_scrubbing = matches!(
-        app.drag.state,
-        Some(DragState::ScrubPlayhead {
-            panel: ActivePanel::ClipDetail,
-            ..
-        })
-    );
-    let region_handle = match app.drag.state {
-        Some(DragState::ClipRegion { region, .. }) => Some(region.handle),
-        _ => None,
-    };
-    let is_dragging_marker = matches!(region_handle, Some(RegionHandle::Start | RegionHandle::End));
-    let is_sliding_region = region_handle == Some(RegionHandle::Whole);
-    let is_resizing_note = matches!(app.drag.state, Some(DragState::ResizeMidiNote { .. }));
-    let is_moving_note = matches!(app.drag.state, Some(DragState::MoveMidiNote { .. }));
-    let is_drawing_note = matches!(app.drag.state, Some(DragState::DrawMidiNote { .. }));
-    let is_editing_lane_marker = matches!(
-        app.drag.state,
-        Some(
-            DragState::EditMidiLaneMarker { .. } | DragState::AdjustMidiLaneRandomAmount { .. }
-        )
-    );
-    let is_drawing_lane = matches!(app.drag.state, Some(DragState::DrawMidiLane { .. }));
     let hovered_piano_zone = app
         .hover.note
         .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
@@ -434,14 +391,7 @@ pub fn render_clip_detail_panel<H: DawHost>(
                 app.detail.scroll_y,
                 view_w,
                 grid_lines,
-                piano_roll_grid_cursor(
-                    is_panning,
-                    is_resizing_note,
-                    is_moving_note,
-                    is_drawing_note,
-                    hovered_piano_zone,
-                    draw_mode,
-                ),
+                piano_roll_grid_cursor(hovered_piano_zone, draw_mode),
                 audition_pitch,
                 selected_note_indices,
                 hovered_piano_note_idx,
@@ -474,16 +424,6 @@ pub fn render_clip_detail_panel<H: DawHost>(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .when(
-            is_panning || is_sliding_region || is_moving_note,
-            |el| el.cursor_grabbing(),
-        )
-        .when(
-            is_scrubbing || is_dragging_marker || is_resizing_note,
-            |el| el.cursor_ew_resize(),
-        )
-        .when(is_editing_lane_marker, |el| el.cursor_ns_resize())
-        .when(is_drawing_note || is_drawing_lane, |el| el.cursor_crosshair())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -758,6 +698,7 @@ fn render_detail_scrub_area<H: DawHost>(
         .border_color(rgb(p.border))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(t.colors.bg_ruler_hover)))
+        .active(|s| s.bg(rgb(t.colors.bg_ruler_hover)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -3594,58 +3535,18 @@ mod tests {
     #[test]
     fn piano_roll_grid_cursor_shows_resize_cursor_with_and_without_draw_mode() {
         for draw_mode in [false, true] {
-            assert_eq!(
-                piano_roll_grid_cursor(
-                    false,
-                    false,
-                    false,
-                    false,
-                    Some(PianoNoteHoverZone::ResizeLeft),
-                    draw_mode,
-                ),
-                Some(CursorStyle::ResizeLeftRight)
-            );
-            assert_eq!(
-                piano_roll_grid_cursor(
-                    false,
-                    false,
-                    false,
-                    false,
-                    Some(PianoNoteHoverZone::ResizeRight),
-                    draw_mode,
-                ),
-                Some(CursorStyle::ResizeLeftRight)
-            );
-            assert_eq!(
-                piano_roll_grid_cursor(
-                    false,
-                    false,
-                    false,
-                    false,
-                    Some(PianoNoteHoverZone::Body),
-                    draw_mode,
-                ),
-                Some(CursorStyle::OpenHand)
-            );
-            assert_eq!(
-                piano_roll_grid_cursor(false, true, false, false, None, draw_mode),
-                Some(CursorStyle::ResizeLeftRight)
-            );
-            assert_eq!(
-                piano_roll_grid_cursor(false, false, true, false, None, draw_mode),
-                Some(CursorStyle::ClosedHand)
-            );
+            for (zone, cursor) in [
+                (PianoNoteHoverZone::ResizeLeft, CursorStyle::ResizeLeftRight),
+                (PianoNoteHoverZone::ResizeRight, CursorStyle::ResizeLeftRight),
+                (PianoNoteHoverZone::Body, CursorStyle::OpenHand),
+            ] {
+                assert_eq!(piano_roll_grid_cursor(Some(zone), draw_mode), Some(cursor));
+            }
         }
 
         // Empty space depends on draw mode.
-        assert_eq!(
-            piano_roll_grid_cursor(false, false, false, false, None, false),
-            None
-        );
-        assert_eq!(
-            piano_roll_grid_cursor(false, false, false, false, None, true),
-            Some(CursorStyle::Crosshair)
-        );
+        assert_eq!(piano_roll_grid_cursor(None, false), None);
+        assert_eq!(piano_roll_grid_cursor(None, true), Some(CursorStyle::Crosshair));
     }
 
     #[test]

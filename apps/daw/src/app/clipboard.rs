@@ -142,8 +142,8 @@ impl<H: DawHost> DawApp<H> {
         }
 
         // 3. Selected clip(s) in Arrangement
-        let clip_keys: Vec<(TrackId, ClipId)> = if !self.selection.clips.is_empty() {
-            self.selection.clips.iter().copied().collect()
+        let clip_keys: Vec<(TrackId, ClipId)> = if !self.project.selected_clips.is_empty() {
+            self.project.selected_clips.iter().copied().collect()
         } else if let Some(sel) = self.project.selected_clip {
             vec![sel]
         } else {
@@ -439,9 +439,9 @@ impl<H: DawHost> DawApp<H> {
                 }
 
                 if let Some(&(first_tid, first_cid, first_start)) = pasted_ids.first() {
-                    self.selection.clips.clear();
+                    self.project.selected_clips.clear();
                     for &(tid, cid, _) in &pasted_ids {
-                        self.selection.clips.insert((tid, cid));
+                        self.project.selected_clips.insert((tid, cid));
                     }
                     self.project.selected_clip = Some((first_tid, first_cid));
                     let next_beat = target_beat + length_beats;
@@ -508,8 +508,8 @@ impl<H: DawHost> DawApp<H> {
             self.duplicate_track(self.project.selected_track, cx);
             return;
         }
-        let targets: Vec<(TrackId, ClipId)> = if !self.selection.clips.is_empty() {
-            self.selection.clips.iter().copied().collect()
+        let targets: Vec<(TrackId, ClipId)> = if !self.project.selected_clips.is_empty() {
+            self.project.selected_clips.iter().copied().collect()
         } else if let Some(sel) = self.project.selected_clip {
             vec![sel]
         } else {
@@ -566,9 +566,9 @@ impl<H: DawHost> DawApp<H> {
         }
 
         self.selection.track_active = false;
-        self.selection.clips.clear();
+        self.project.selected_clips.clear();
         for &(tid, cid, _) in &created {
-            self.selection.clips.insert((tid, cid));
+            self.project.selected_clips.insert((tid, cid));
         }
         if let Some(&(first_tid, first_cid, _)) = created.first() {
             self.project.selected_clip = Some((first_tid, first_cid));
@@ -746,9 +746,9 @@ impl<H: DawHost> DawApp<H> {
 
         if let Some(&(first_tid, first_cid, first_start)) = created.first() {
             self.selection.track_active = false;
-            self.selection.clips.clear();
+            self.project.selected_clips.clear();
             for &(tid, cid, _) in &created {
-                self.selection.clips.insert((tid, cid));
+                self.project.selected_clips.insert((tid, cid));
             }
             self.project.selected_clip = Some((first_tid, first_cid));
             self.project.selected_track = first_tid;
@@ -805,8 +805,6 @@ impl<H: DawHost> DawApp<H> {
             }
             if clips_changed || automation_changed {
                 self.selection.time = Some(TimeSelection::point(sel.track_id, sel.start()));
-                self.selection.clips
-                    .retain(|&(tid, cid)| self.project.clip(tid, cid).is_some());
                 self.selection.notes.clear();
                 self.record_undo(Edit::new(
                     "Delete Selection",
@@ -820,7 +818,7 @@ impl<H: DawHost> DawApp<H> {
                 return;
             }
         }
-        if !self.selection.clips.is_empty() || self.project.selected_clip.is_some() {
+        if !self.project.selected_clips.is_empty() || self.project.selected_clip.is_some() {
             if self.selection.track_active {
                 self.delete_track(self.project.selected_track, cx);
                 return;

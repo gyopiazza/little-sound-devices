@@ -147,7 +147,7 @@ mod tests {
             cx,
         );
         app.update(cx, |a, cx| {
-            a.selection.clips = clips.iter().map(|id| (track, *id)).collect();
+            a.project.selected_clips = clips.iter().map(|id| (track, *id)).collect();
             a.join_selection(cx);
             let clips = &a.project.track(track).unwrap().clips;
             assert_eq!(clips.len(), 1);

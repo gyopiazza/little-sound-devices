@@ -149,8 +149,8 @@ pub struct PaintClipItem {
     pub loop_length_beats: f64,
     /// Selected, touched by the time selection, or shown in the Clip Detail.
     pub is_selected: bool,
-    /// Selected as a whole, so that commands apply to the clip.
-    pub is_outlined: bool,
+    /// The part that commands apply to, in beats from the start of the clip.
+    pub outline: Option<(f64, f64)>,
     pub is_hovered: bool,
     pub kind: PaintClipKind,
 }
@@ -167,13 +167,15 @@ pub enum PaintClipKind {
     },
 }
 
+/// The visible clips of a track. Commands apply to `time_range` if there is one, which is empty if
+/// it is not on this track, and otherwise to the selected clips.
 #[allow(clippy::too_many_arguments)]
 pub fn collect_visible_paint_clips(
     track: &Track,
     track_id: TrackId,
     selected_clip: Option<(TrackId, ClipId)>,
     selected_clips: &BTreeSet<(TrackId, ClipId)>,
-    outline_selected: bool,
+    time_range: Option<(f64, f64)>,
     hovered_clip: Option<(TrackId, ClipId)>,
     px_per_beat: f32,
     scroll_x: f32,
@@ -190,6 +192,14 @@ pub fn collect_visible_paint_clips(
         }
         let in_selection = selected_clips.contains(&(track_id, clip.id));
         let is_selected = in_selection || selected_clip == Some((track_id, clip.id));
+        let outline = match time_range {
+            Some((start, end)) => {
+                let start = (start - clip.start_beat).max(0.0);
+                let end = (end - clip.start_beat).min(clip.length_beats);
+                (end - start > 1e-4).then_some((start, end))
+            }
+            None => in_selection.then_some((0.0, clip.length_beats)),
+        };
         let is_hovered = hovered_clip == Some((track_id, clip.id));
         let kind = match &clip.kind {
             ClipKind::Audio(audio) => PaintClipKind::Audio {
@@ -222,7 +232,7 @@ pub fn collect_visible_paint_clips(
             length_beats: clip.length_beats,
             loop_length_beats: clip.loop_length_beats,
             is_selected,
-            is_outlined: in_selection && outline_selected,
+            outline,
             is_hovered,
             kind,
         });
@@ -263,6 +273,34 @@ impl ClipShapes {
         let right = if index + 1 == self.count { self.clip_w } else { left + self.loop_w };
         (left, right)
     }
+}
+
+/// The part of a shape's outline between the two `cuts`, with a straight line at each.
+fn cut_outline(
+    shape: Bounds<Pixels>,
+    radius: Pixels,
+    mut borders: Edges<Pixels>,
+    cuts: (Option<Pixels>, Option<Pixels>),
+    border_w: Pixels,
+) -> Option<(Bounds<Pixels>, Corners<Pixels>, Edges<Pixels>)> {
+    let (mut left, mut right) = (shape.left(), shape.right());
+    let mut corners = Corners::all(radius);
+    if let Some(cut) = cuts.0.filter(|cut| *cut >= left) {
+        borders.left = border_w;
+        if cut > left {
+            (corners.top_left, corners.bottom_left) = (px(0.0), px(0.0));
+        }
+        left = cut;
+    }
+    if let Some(cut) = cuts.1.filter(|cut| *cut <= right) {
+        borders.right = border_w;
+        if cut < right {
+            (corners.top_right, corners.bottom_right) = (px(0.0), px(0.0));
+        }
+        right = cut;
+    }
+    let part = Bounds::from_corners(point(left, shape.top()), point(right, shape.bottom()));
+    (right > left).then_some((part, corners, borders))
 }
 
 /// Paint all horizontally visible clips for a track inside a single canvas.
@@ -479,10 +517,23 @@ pub fn paint_track_clips_in_canvas(
             }
 
             // On top of the title bar and the content, which reach the edges of the clip.
-            if clip.is_outlined && !dimmed {
-                for (shape, radius, borders) in shape_quads(t.stroke.thick) {
-                    let mut outline = fill(shape, gpui_kit::transparent_black());
-                    outline.corner_radii = Corners::all(radius);
+            if let Some((from, to)) = clip.outline
+                && !dimmed
+            {
+                let border_w = t.stroke.thick;
+                // Where only a part of the clip is outlined.
+                let cut_left = (from > 0.0).then(|| px(snap(clip_x + from as f32 * px_per_beat)));
+                let cut_right = (to < clip.length_beats)
+                    .then(|| px(snap(clip_x + to as f32 * px_per_beat)));
+                for (shape, radius, borders) in shape_quads(border_w) {
+                    let cuts = (cut_left, cut_right);
+                    let Some((part, corners, borders)) =
+                        cut_outline(shape, radius, borders, cuts, px(border_w))
+                    else {
+                        continue;
+                    };
+                    let mut outline = fill(part, gpui_kit::transparent_black());
+                    outline.corner_radii = corners;
                     outline.border_widths = borders;
                     outline.border_color = rgb(t.colors.bright).into();
                     window.paint_quad(outline);
@@ -732,13 +783,11 @@ pub fn render_arrangement_panel<H: DawHost>(
 
     let selected_id = app.project.selected_track;
     let selected_clip = app.project.selected_clip;
-    let selected_clips = &app.selection.clips;
+    let selected_clips = &app.project.selected_clips;
     let hovered_clip = app
         .hover.clip
         .map(|(tid, cid, _)| (tid, cid));
     let time_selection = app.selection.time;
-    // Commands apply to a selected range of time and not to the clips it touches.
-    let outline_selected = !time_selection.is_some_and(|s| s.is_range());
     let grid = app.arrangement.grid;
     let grid_step = app.arrangement_grid_step();
     let grid_line_step = grid.line_step_beats(px_per_beat, bpb);
@@ -817,6 +866,9 @@ pub fn render_arrangement_panel<H: DawHost>(
                     .map(|(_, _, z)| z);
                 let track_time_sel =
                     time_selection.filter(|s| app.time_selection_includes_track(s, track.id));
+                let time_range = time_selection
+                    .filter(|s| s.is_range())
+                    .map(|_| track_time_sel.map_or((0.0, 0.0), |s| (s.start(), s.end())));
                 track_rows.push(
                     render_user_track_row(
                         track,
@@ -824,7 +876,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                         selected_id,
                         selected_clip,
                         selected_clips,
-                        outline_selected,
+                        time_range,
                         hovered_clip,
                         hovered_zone,
                         track_time_sel,
@@ -916,27 +968,6 @@ pub fn render_arrangement_panel<H: DawHost>(
         }
     }
 
-    let is_panning = matches!(
-        app.drag.state,
-        Some(DragState::PanViewport {
-            panel: ActivePanel::Arrangement,
-            ..
-        })
-    );
-    let is_scrubbing = matches!(
-        app.drag.state,
-        Some(DragState::ScrubPlayhead {
-            panel: ActivePanel::Arrangement,
-            ..
-        })
-    );
-    let loop_handle = match app.drag.state {
-        Some(DragState::LoopRegion(region)) => Some(region.handle),
-        _ => None,
-    };
-    let is_dragging_loop_edge = matches!(loop_handle, Some(RegionHandle::Start | RegionHandle::End));
-    let is_sliding_loop = loop_handle == Some(RegionHandle::Whole);
-    let is_resizing_track = matches!(app.drag.state, Some(DragState::ResizeTrackHeight { .. }));
     let loop_enabled = app.project.loop_enabled;
     let loop_start_beat = app.project.loop_start_beat;
     let loop_end_beat = app.project.loop_end_beat();
@@ -994,11 +1025,6 @@ pub fn render_arrangement_panel<H: DawHost>(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .when(is_panning || is_sliding_loop, |el| el.cursor_grabbing())
-        .when(is_scrubbing || is_dragging_loop_edge, |el| {
-            el.cursor_ew_resize()
-        })
-        .when(is_resizing_track, |el| el.cursor(CursorStyle::ResizeUpDown))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
@@ -1046,7 +1072,6 @@ pub fn render_arrangement_panel<H: DawHost>(
                     px_per_beat,
                     scroll_x,
                     view_w,
-                    is_scrubbing,
                     lane_bounds_cell,
                     cx,
                 ))
@@ -1060,8 +1085,6 @@ pub fn render_arrangement_panel<H: DawHost>(
                     loop_selected,
                     loop_x0,
                     loop_x1,
-                    is_dragging_loop_edge,
-                    is_sliding_loop,
                     cx,
                 ))
                 // 1.5. Arrangement Scrub Area (below Loop Region, directly above tracks)
@@ -1072,7 +1095,6 @@ pub fn render_arrangement_panel<H: DawHost>(
                     view_w,
                     insert_marker_x,
                     selection_range_x,
-                    is_scrubbing,
                     cx,
                 ))
                 // 2. Vertically Virtualized User Tracks (Audio & MIDI) + Marquee Selection + Scrollbar
@@ -1289,8 +1311,6 @@ fn render_loop_region_row<H: DawHost>(
     loop_selected: bool,
     loop_x0: f32,
     loop_x1: f32,
-    is_dragging_edge: bool,
-    is_sliding: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let t = theme();
@@ -1325,8 +1345,6 @@ fn render_loop_region_row<H: DawHost>(
                 .flex_1()
                 .h_full()
                 .overflow_hidden()
-                .when(is_dragging_edge, |el| el.cursor_ew_resize())
-                .when(is_sliding, |el| el.cursor_grabbing())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
@@ -1498,7 +1516,6 @@ fn render_scrub_area_row<H: DawHost>(
     _view_w: f32,
     insert_marker_x: f32,
     selection_range_x: Option<(f32, f32)>,
-    is_scrubbing: bool,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let t = theme();
@@ -1524,7 +1541,7 @@ fn render_scrub_area_row<H: DawHost>(
                 .overflow_hidden()
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(t.colors.bg_ruler_hover)))
-                .when(is_scrubbing, |el| el.cursor_ew_resize())
+                .active(|s| s.bg(rgb(t.colors.bg_ruler_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
@@ -1571,7 +1588,6 @@ fn render_time_ruler<H: DawHost>(
     px_per_beat: f32,
     scroll_x: f32,
     view_w: f32,
-    is_scrubbing: bool,
     lane_bounds_cell: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
@@ -1592,11 +1608,6 @@ fn render_time_ruler<H: DawHost>(
             div().flex_1().h_full().overflow_hidden().child(
                 TimeRuler::new("arrangement-time-ruler", ticks)
                     .label_size(t.text.label)
-                    .cursor(if is_scrubbing {
-                        CursorStyle::ResizeLeftRight
-                    } else {
-                        CursorStyle::PointingHand
-                    })
                     .track_bounds(lane_bounds_cell)
                     .on_press(cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
                         this.press_time_ruler(ActivePanel::Arrangement, 0.0, true, ev, cx);
@@ -1635,7 +1646,7 @@ fn render_user_track_row<H: DawHost>(
     selected_id: TrackId,
     selected_clip: Option<(TrackId, ClipId)>,
     selected_clips: &BTreeSet<(TrackId, ClipId)>,
-    outline_selected: bool,
+    time_range: Option<(f64, f64)>,
     hovered_clip: Option<(TrackId, ClipId)>,
     hovered_zone: Option<ArrHoverZone>,
     time_selection: Option<TimeSelection>,
@@ -1674,7 +1685,7 @@ fn render_user_track_row<H: DawHost>(
         track_id,
         selected_clip,
         selected_clips,
-        outline_selected,
+        time_range,
         hovered_clip,
         px_per_beat,
         scroll_x,
@@ -1844,13 +1855,13 @@ fn render_user_track_row<H: DawHost>(
                                         this.select_clip_with_shift(track_id, clip_id, true, cx);
                                         return;
                                     }
-                                    if !this.selection.clips.contains(&(track_id, clip_id)) {
+                                    if !this.project.selected_clips.contains(&(track_id, clip_id)) {
                                         this.select_clip(track_id, clip_id, cx);
                                     } else {
                                         this.clear_time_selection(cx);
                                     }
                                     this.snapshot_selected_clips_for_drag();
-                                    let label = if this.selection.clips.len() > 1 {
+                                    let label = if this.project.selected_clips.len() > 1 {
                                         "Move Clips"
                                     } else {
                                         "Move Clip"
@@ -1995,8 +2006,8 @@ fn render_user_track_row<H: DawHost>(
                             })
                             .item(PopupMenuItem::new("Duplicate").on_click(move |_, _w, cx| {
                                 let _ = a_dup.update(cx, |this, cx| {
-                                    if this.selection.clips.contains(&(track_id, clip_id))
-                                        && this.selection.clips.len() > 1
+                                    if this.project.selected_clips.contains(&(track_id, clip_id))
+                                        && this.project.selected_clips.len() > 1
                                     {
                                         this.duplicate_selection(cx);
                                     } else {
@@ -2008,8 +2019,8 @@ fn render_user_track_row<H: DawHost>(
                             .item(PopupMenuItem::new("Delete").on_click(move |_, _w, cx| {
                                 let _ = a_del_sel.update(cx, |this, cx| {
                                     if this.selection.time.is_some_and(|s| s.is_range())
-                                        || this.selection.clips.len() > 1
-                                        || this.selection.clips.contains(&(track_id, clip_id))
+                                        || this.project.selected_clips.len() > 1
+                                        || this.project.selected_clips.contains(&(track_id, clip_id))
                                     {
                                         this.delete_selection(cx);
                                     } else {
@@ -2799,12 +2810,39 @@ fn render_live_recording_clip(
 #[cfg(test)]
 mod tests {
     use daw_core::{AutomationLane, AutomationTarget, MixerParam, Project};
+    use gpui_kit::{Bounds, Edges, point, px, size};
 
     use super::{
         ArrRowKind, ClipShapes, apply_track_row_height, arrangement_natural_content_height,
         arrangement_track_y_range, automation_choosers_h, build_arrangement_rows,
-        optimized_track_row_height, theme, track_main_height, track_total_height,
+        cut_outline, optimized_track_row_height, theme, track_main_height, track_total_height,
     };
+
+    #[test]
+    fn an_outline_of_a_part_ends_in_straight_lines() {
+        let shape = Bounds::new(point(px(100.0), px(0.0)), size(px(100.0), px(20.0)));
+        let open = Edges { top: px(2.0), bottom: px(2.0), left: px(0.0), right: px(0.0) };
+        let cut = |left: Option<f32>, right: Option<f32>| {
+            cut_outline(shape, px(4.0), open, (left.map(px), right.map(px)), px(2.0))
+        };
+        // Left and right edge, radius on the left and on the right, line on the left and on the right.
+        let parts = |cuts: (Option<f32>, Option<f32>)| {
+            cut(cuts.0, cuts.1).map(|(part, corners, borders)| {
+                [
+                    part.left(), part.right(), corners.top_left, corners.top_right,
+                    borders.left, borders.right,
+                ]
+                .map(f32::from)
+            })
+        };
+        assert_eq!(parts((None, None)), Some([100.0, 200.0, 4.0, 4.0, 0.0, 0.0]));
+        assert_eq!(parts((Some(120.0), None)), Some([120.0, 200.0, 0.0, 4.0, 2.0, 0.0]));
+        assert_eq!(parts((Some(20.0), Some(150.0))), Some([100.0, 150.0, 4.0, 0.0, 0.0, 2.0]));
+        // Where one repeat ends and the next one starts.
+        assert_eq!(parts((Some(100.0), Some(200.0))), Some([100.0, 200.0, 4.0, 4.0, 2.0, 2.0]));
+        assert_eq!(parts((Some(200.0), None)), None);
+        assert_eq!(parts((None, Some(100.0))), None);
+    }
 
     #[test]
     fn a_looped_clip_has_a_shape_for_each_repeat() {

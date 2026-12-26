@@ -64,7 +64,7 @@ impl<H: DawHost> DawApp<H> {
         self.sync_engine();
         self.load_missing_devices(&new_device_states, cx);
 
-        self.selection.clips.clear();
+        self.project.selected_clips.clear();
         self.project.selected_clip = None;
         self.selection.time = None;
         self.selection.notes.clear();
@@ -224,7 +224,7 @@ impl<H: DawHost> DawApp<H> {
 
     /// Drop every other selection in favor of the track just added.
     pub(super) fn focus_new_track(&mut self, new_id: TrackId) {
-        self.selection.clips.clear();
+        self.project.selected_clips.clear();
         self.project.selected_clip = None;
         self.selection.time = None;
         self.selection.notes.clear();
@@ -257,7 +257,6 @@ impl<H: DawHost> DawApp<H> {
             dev_before.extend(self.stop_device(track_id, dev_id));
         }
         if self.project.remove_track(track_id) {
-            self.selection.clips.retain(|&(tid, _)| tid != track_id);
             if self
                 .selection.time
                 .is_some_and(|s| s.track_id == track_id || s.end_track_id == track_id)

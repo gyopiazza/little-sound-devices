@@ -557,7 +557,7 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         let beat = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
-        self.selection.clips.clear();
+        self.project.selected_clips.clear();
         self.selection.track_active = false;
         self.selection.time = Some(TimeSelection {
             track_id,

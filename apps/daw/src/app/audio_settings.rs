@@ -107,7 +107,7 @@ mod tests {
             let clip = a.project.track(track).unwrap().clips[0].id;
             a.select_clip(track, clip, cx);
             a.selection.time = Some(TimeSelection::range(track, track, 0.0, 4.0));
-            let selected = a.selection.clips.clone();
+            let selected = a.project.selected_clips.clone();
             assert!(!selected.is_empty());
             let marker = a.insert_marker_beat;
             let range = a.selection.time;
@@ -116,7 +116,7 @@ mod tests {
             a.set_audio_device(Some("no such device".into()), cx);
 
             assert!(a.engine.is_none());
-            assert_eq!(a.selection.clips, selected);
+            assert_eq!(a.project.selected_clips, selected);
             assert_eq!(a.insert_marker_beat, marker);
             assert!(range.is_some() && a.selection.time == range);
             assert!(!a.overlay_attach_attempted, "the next engine gets an overlay");

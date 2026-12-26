@@ -137,7 +137,6 @@ pub struct TimeRuler {
     ticks: Vec<RulerTick>,
     label_size: f32,
     playhead_x: Option<f32>,
-    cursor: CursorStyle,
     bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     on_press: Option<PressHandler>,
 }
@@ -149,7 +148,6 @@ impl TimeRuler {
             ticks,
             label_size: theme().text.caption,
             playhead_x: None,
-            cursor: CursorStyle::PointingHand,
             bounds: None,
             on_press: None,
         }
@@ -162,11 +160,6 @@ impl TimeRuler {
 
     pub fn playhead(mut self, x: Option<f32>) -> Self {
         self.playhead_x = x;
-        self
-    }
-
-    pub fn cursor(mut self, cursor: CursorStyle) -> Self {
-        self.cursor = cursor;
         self
     }
 
@@ -187,13 +180,13 @@ impl TimeRuler {
 
 impl RenderOnce for TimeRuler {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let Self { ticks, label_size, playhead_x, bounds: cell, on_press, .. } = self;
+        let Self { id, ticks, label_size, playhead_x, bounds: cell, on_press } = self;
         div()
-            .id(self.id)
+            .id(id)
             .relative()
             .size_full()
             .overflow_hidden()
-            .cursor(self.cursor)
+            .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                 if let Some(ref press) = on_press {
                     press(ev, window, cx);

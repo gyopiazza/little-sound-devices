@@ -11,11 +11,14 @@ use daw_ui::{PanSession, RegionDrag, ScrollbarDrag, SliderDrag};
 use gpui_kit::*;
 
 use super::warp::ClipParamDragKind;
-use super::{ActivePanel, DawApp, MidiLaneKind, MidiNoteResizeEdge};
+use super::{ActivePanel, DawApp, MidiLaneKind, MidiNoteResizeEdge, TimeSelection};
 
 mod changes;
 mod clips;
+mod cursor;
 mod notes;
+
+pub(super) use cursor::DragCursor;
 
 /// How far the pointer moves before a press becomes a drag.
 pub(super) const DRAG_THRESHOLD_PX: f32 = 3.0;
@@ -254,8 +257,9 @@ pub struct Drag {
     pub clips: Vec<(TrackId, ClipId, f64)>,
     /// Dragged notes as they were before the drag.
     pub notes: Vec<(usize, MidiNote)>,
+    /// Selected before the marquee, which extends it.
+    pub(super) marquee_base: Option<TimeSelection>,
     /// Selected before the marquee, which adds to it.
-    pub marquee_clips: BTreeSet<(TrackId, ClipId)>,
     pub marquee_notes: BTreeSet<usize>,
     pub(super) warp: Option<WarpSettings>,
     pub(super) warp_map: Option<WarpMap>,
@@ -271,7 +275,7 @@ impl Default for Drag {
             undo: None,
             clips: Vec::new(),
             notes: Vec::new(),
-            marquee_clips: BTreeSet::new(),
+            marquee_base: None,
             marquee_notes: BTreeSet::new(),
             warp: None,
             warp_map: None,
@@ -287,7 +291,7 @@ impl Drag {
         self.notes.clear();
         self.clips.clear();
         self.marquee_notes.clear();
-        self.marquee_clips.clear();
+        self.marquee_base = None;
         self.warp = None;
         self.warp_map = None;
     }
@@ -298,6 +302,7 @@ impl<H: DawHost> DawApp<H> {
         let Some(drag) = self.drag.state else {
             return;
         };
+        self.sync_drag_cursor(cx);
         self.update_snap_bypass(&ev.modifiers);
         if self.handle_automation_drag_move(drag, ev.position, cx) {
             return;
@@ -475,6 +480,7 @@ impl<H: DawHost> DawApp<H> {
             }
             self.finish_drag(drag, cx);
         }
+        self.sync_drag_cursor(cx);
         self.drag.forget_origins();
     }
 

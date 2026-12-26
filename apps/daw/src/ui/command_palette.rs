@@ -177,8 +177,8 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
     // Resolve active clip selection
     let primary_clip_ref = app.project.selected_clip;
     let primary_clip = primary_clip_ref.and_then(|(tid, cid)| app.project.clip(tid, cid));
-    let selected_clip_count = if !app.selection.clips.is_empty() {
-        app.selection.clips.len()
+    let selected_clip_count = if !app.project.selected_clips.is_empty() {
+        app.project.selected_clips.len()
     } else if primary_clip.is_some() {
         1
     } else {

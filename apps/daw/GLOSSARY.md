@@ -245,11 +245,11 @@ The live current playback position along the **Arrangement** timeline.
 _Avoid_: Cursor, Playback Position
 
 **Insert Marker**:
-The **Beat** position in the **Arrangement** where **Transport** playback starts when launched normally (set by clicking a **Track** or making a **Time Selection**, but not by selecting **Clips**; defaults to the start of the **Arrangement**).
+The **Beat** position in the **Arrangement** where **Transport** playback starts when launched normally (set by clicking a **Track**, making a **Time Selection** or dragging a marquee, but not by selecting **Clips** by their title bar; undo leaves it where it is; defaults to the start of the **Arrangement**).
 _Avoid_: Start Marker, Edit Cursor
 
 **Time Selection**:
-A range of **Beats** across one or more **Tracks** or **Automation Lanes** in the **Arrangement** that edits and playback can be limited to. It is drawn beside **Clips** or in their body; selecting **Clips** by their title bar outlines them instead.
+A range of **Beats** across one or more **Tracks** or **Automation Lanes** in the **Arrangement** that edits and playback can be limited to. It is drawn beside **Clips** or in their body with a marquee, which also selects the **Clips** it touches; with Shift, the marquee extends what is selected, including everything in between. The outline of **Clips** shows the part that edits apply to; selecting **Clips** by their title bar selects no time.
 _Avoid_: Range, Time Range
 
 **Follow**:

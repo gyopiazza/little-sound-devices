@@ -205,6 +205,8 @@ impl<H: DawHost> DawApp<H> {
         self.settings_window.selects_dirty = true;
         self.settings_window.tab = tab;
         self.settings_window.open = true;
+        // From the browser, which would keep the Escape key to itself.
+        self.restore_focus_pending = true;
         cx.notify();
     }
 

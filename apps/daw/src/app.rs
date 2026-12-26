@@ -64,6 +64,7 @@ pub(crate) mod tests;
 
 pub use clipboard::{AutomationSection, DawClipboard};
 use clipboard::notes_span;
+use gestures::DragCursor;
 pub use gestures::{Drag, DragState, Scrollbar};
 pub use notes::{MidiLaneKind, MidiLanes, MidiNoteResizeEdge};
 use notes::{resize_midi_note_start, shift_midi_note_start};
@@ -131,6 +132,7 @@ pub struct DawApp<H: DawHost> {
     pub history: UndoHistory,
     pub selection: Selection,
     pub drag: Drag,
+    drag_cursor: Entity<DragCursor>,
     pub hover: Hover,
     pub clipboard: Option<DawClipboard>,
     pub settings: DawSettings,
@@ -356,6 +358,7 @@ impl<H: DawHost> DawApp<H> {
             overlay_layout: Rc::new(RefCell::new(OverlayLayout::default())),
             overlay_attach_attempted: false,
             panels: Panels::new(cx),
+            drag_cursor: cx.new(|_| DragCursor::default()),
             waveforms: PanelWaveforms::default(),
             snap_bypass: false,
             piano_roll_draw_mode: false,
@@ -557,6 +560,9 @@ impl<H: DawHost> Render for DawApp<H> {
                 if this.browser.focus_handle.contains_focused(window, cx) {
                     window.focus(&this.focus_handle, cx);
                 }
+                // Once the press has started a drag.
+                let app = cx.entity();
+                cx.defer(move |cx| app.update(cx, |this, cx| this.sync_drag_cursor(cx)));
             }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _w, _cx| {
                 this.update_snap_bypass(&ev.modifiers);
@@ -667,7 +673,7 @@ impl<H: DawHost> Render for DawApp<H> {
                                     this.resize_loop_region_by_grid(dir, cx);
                                 } else if this.selection.loop_region {
                                     this.nudge_loop_region(dir, cx);
-                                } else if !this.selection.clips.is_empty()
+                                } else if !this.project.selected_clips.is_empty()
                                     || this.project.selected_clip.is_some()
                                 {
                                     this.nudge_selected_clips(dir, cx);
@@ -745,6 +751,12 @@ impl<H: DawHost> Render for DawApp<H> {
             .when_some(pending_unsaved, |el, action| {
                 el.child(render_unsaved_changes_dialog(self, action, cx))
             })
+            // Above everything else.
+            .child(
+                self.drag_cursor
+                    .clone()
+                    .cached(StyleRefinement::default().absolute().inset_0()),
+            )
             .child(Self::panel_sync_canvas(self, true, cx))
     }
 }

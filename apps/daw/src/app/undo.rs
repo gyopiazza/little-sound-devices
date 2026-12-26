@@ -1,6 +1,8 @@
 //! Undo, redo, and showing what they changed.
 
-use daw_core::{ClipKind, DawHost, DeviceStates, Edit, FocusTarget, HistoryRestore, Project};
+use daw_core::{
+    ClipId, ClipKind, DawHost, DeviceStates, Edit, FocusTarget, HistoryRestore, Project, TrackId,
+};
 use gpui_kit::*;
 
 use super::follow;
@@ -94,12 +96,7 @@ impl<H: DawHost> DawApp<H> {
         self.hover.warp_marker = None;
         self.transport.bpm = self.project.bpm;
         self.selection.notes.clear();
-        self.selection.clips.clear();
-        if let Some(sel) = self.project.selected_clip {
-            self.selection.clips.insert(sel);
-        }
         self.selection.time = None;
-        self.insert_marker_beat = 0.0;
         self.last_stop_sample = None;
         self.play_selection_stop_sample = None;
         self.renaming_track = None;
@@ -109,6 +106,16 @@ impl<H: DawHost> DawApp<H> {
 
         self.load_missing_devices(device_states, cx);
         removed
+    }
+
+    /// Show a clip in the Clip Detail, and select it unless undo already selected it, possibly
+    /// together with others.
+    fn show_restored_clip(&mut self, track_id: TrackId, clip_id: ClipId) {
+        let clip = (track_id, clip_id);
+        self.project.selected_clip = Some(clip);
+        if !self.project.selected_clips.contains(&clip) {
+            self.project.selected_clips = [clip].into();
+        }
     }
 
     /// Switch selection and scroll Arrangement, Clip Detail, and Mixer to reveal `target`.
@@ -138,7 +145,7 @@ impl<H: DawHost> DawApp<H> {
                     .clip(track_id, clip_id)
                     .map(|c| (c.start_beat, c.length_beats))
                 {
-                    self.project.selected_clip = Some((track_id, clip_id));
+                    self.show_restored_clip(track_id, clip_id);
                     self.scroll_arrangement_to_beat(clip_start, clip_len);
                     if switched_clip {
                         self.focus_detail_on_selected_clip(track_id, clip_id);
@@ -166,7 +173,7 @@ impl<H: DawHost> DawApp<H> {
                     self.scroll_mixer_to_track(track_id);
                 }
                 if let Some(clip) = self.project.clip(track_id, clip_id).cloned() {
-                    self.project.selected_clip = Some((track_id, clip_id));
+                    self.show_restored_clip(track_id, clip_id);
                     self.active_panel = ActivePanel::ClipDetail;
                     self.scroll_arrangement_to_beat(clip.start_beat, clip.length_beats);
 

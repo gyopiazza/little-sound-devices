@@ -127,7 +127,9 @@ pub fn control_field(id: impl Into<ElementId>, enabled: bool) -> Stateful<Div> {
     let t = theme();
     let frame = control_frame(id);
     if enabled {
-        frame.hover(|s| s.border_color(rgb(t.colors.accent)))
+        // Also while dragging, when nothing is hovered.
+        let lit = |s: StyleRefinement| s.border_color(rgb(theme().colors.accent));
+        frame.hover(lit).active(lit)
     } else {
         frame.opacity(t.opacity.disabled)
     }

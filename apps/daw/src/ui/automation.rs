@@ -19,7 +19,7 @@ use gpui_kit::{
 
 use crate::app::{
     ActivePanel, AutomationDevice, AutomationMenuKind, AutomationParamOption,
-    DawApp, DragState, LaneHover, automation_fallback_value, automation_lane_labels,
+    DawApp, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 use crate::ui::arrangement::{
     collect_visible_paint_clips, paint_track_clips_in_canvas,
@@ -203,8 +203,8 @@ pub fn render_automation_lane<H: DawHost>(
         track,
         track_id,
         None,
-        &app.selection.clips,
-        false,
+        &app.project.selected_clips,
+        None,
         None,
         px_per_beat,
         scroll_x,
@@ -218,22 +218,14 @@ pub fn render_automation_lane<H: DawHost>(
 
     // Cursor tells what a click does: add a point on the line, move a point, bend a
     // segment (Alt), or select time off the line.
-    let dragging_point = matches!(
-        app.drag.state,
-        Some(DragState::AutomationPoint { track_id: t, target: g, .. }) if t == track_id && g == target
-    );
-    let cursor = if dragging_point {
-        CursorStyle::ClosedHand
-    } else {
-        match app.hover.automation {
-            Some((t, g, hover)) if t == track_id && g == target => match hover {
-                LaneHover::Point => CursorStyle::OpenHand,
-                LaneHover::Line => CursorStyle::Crosshair,
-                LaneHover::Curve => CursorStyle::ResizeUpDown,
-                LaneHover::Select => CursorStyle::IBeam,
-            },
-            _ => CursorStyle::IBeam,
-        }
+    let cursor = match app.hover.automation {
+        Some((t, g, hover)) if t == track_id && g == target => match hover {
+            LaneHover::Point => CursorStyle::OpenHand,
+            LaneHover::Line => CursorStyle::Crosshair,
+            LaneHover::Curve => CursorStyle::ResizeUpDown,
+            LaneHover::Select => CursorStyle::IBeam,
+        },
+        _ => CursorStyle::IBeam,
     };
 
     // Time selection made inside this lane.

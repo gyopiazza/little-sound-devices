@@ -288,8 +288,8 @@ pub fn dialog_card(id: impl Into<ElementId>) -> Stateful<Div> {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-/// Full-screen translucent modal backdrop (`RenderOnce`) with scroll blocking and
-/// optional click-outside dismissal.
+/// Full-screen translucent modal backdrop (`RenderOnce`) that keeps the mouse from everything below
+/// it, including hover styles and cursors, with optional click-outside dismissal.
 #[derive(IntoElement)]
 pub struct ModalBackdrop {
     id: ElementId,
@@ -320,6 +320,7 @@ impl RenderOnce for ModalBackdrop {
             .id(self.id)
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(t.colors.backdrop))
             .flex()
             .items_center()

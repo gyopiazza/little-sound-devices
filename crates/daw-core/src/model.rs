@@ -1,5 +1,6 @@
 //! Arrangement-only DAW domain model (Tracks, Returns, Master, Clips, Devices).
 
+use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -906,6 +907,8 @@ pub struct Project {
     pub selected_track: TrackId,
     /// Currently selected clip `(track_id, clip_id)` displayed in the Clip Detail panel.
     pub selected_clip: Option<(TrackId, ClipId)>,
+    /// Clips selected in the arrangement. Part of the project so that undo selects them again.
+    pub selected_clips: BTreeSet<(TrackId, ClipId)>,
     next_id: u64,
 }
 
@@ -929,6 +932,7 @@ impl Project {
             master: Track::new(Self::MASTER_ID, "Master", TrackKind::Master, TrackColor::MASTER),
             selected_track: Self::MASTER_ID,
             selected_clip: None,
+            selected_clips: BTreeSet::new(),
             next_id: 2,
         };
 
@@ -1128,6 +1132,7 @@ impl Project {
             if self.selected_clip.is_some_and(|(tid, _)| tid == id) {
                 self.selected_clip = None;
             }
+            self.selected_clips.retain(|&(tid, _)| tid != id);
             if self.selected_track == id {
                 self.selected_track = self
                     .tracks
@@ -1414,6 +1419,7 @@ impl Project {
                 if self.selected_clip == Some((track_id, clip_id)) {
                     self.selected_clip = None;
                 }
+                self.selected_clips.remove(&(track_id, clip_id));
                 return true;
             }
         }
@@ -2006,6 +2012,9 @@ impl Project {
                 self.selected_clip = None;
             }
         }
+        let clips = &self.tracks[track_idx].clips;
+        self.selected_clips
+            .retain(|&(tid, cid)| tid != track_id || clips.iter().any(|c| c.id == cid));
         changed
     }
 

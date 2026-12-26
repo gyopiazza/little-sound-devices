@@ -273,6 +273,10 @@ impl<H: DawHost> DawApp<H> {
             .project
             .selected_clip
             .and_then(|(_, clip)| Some((project.track_of_clip(clip)?.id, clip)));
+        let selected_clips = self.project.selected_clips.iter();
+        project.selected_clips = selected_clips
+            .filter_map(|&(_, clip)| Some((project.track_of_clip(clip)?.id, clip)))
+            .collect();
 
         // Everything that can fail comes first.
         let mut copied_states = DeviceStates::new();
@@ -420,10 +424,6 @@ impl<H: DawHost> DawApp<H> {
                 }
             };
         }
-        self.selection.clips = std::mem::take(&mut self.selection.clips)
-            .into_iter()
-            .filter_map(|(_, clip)| Some((track_of(clip)?, clip)))
-            .collect();
         self.selection.time = self
             .selection.time
             .filter(|s| has_track(s.track_id) && has_track(s.end_track_id));

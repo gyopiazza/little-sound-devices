@@ -250,6 +250,7 @@ impl ProjectFile {
         project.master = master;
         project.selected_track = self.selected_track;
         project.selected_clip = self.selected_clip;
+        project.selected_clips = self.selected_clip.into_iter().collect();
         project.set_next_id(self.next_id);
 
         // Ensure selected_track is valid

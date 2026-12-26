@@ -128,7 +128,7 @@ impl<H: DawHost> DawApp<H> {
 
     pub fn snapshot_selected_clips_for_drag(&mut self) {
         self.drag.clips.clear();
-        for &(tid, cid) in &self.selection.clips {
+        for &(tid, cid) in &self.project.selected_clips {
             if let Some(clip) = self.project.clip(tid, cid) {
                 self.drag.clips.push((tid, cid, clip.start_beat));
             }
@@ -184,28 +184,27 @@ impl<H: DawHost> DawApp<H> {
         }
 
         if any_split {
-            self.selection.clips.clear();
+            self.project.selected_clips.clear();
             let mut primary: Option<(TrackId, ClipId, f64)> = None;
             if sel.is_range() {
                 let s0 = sel.start();
                 let s1 = sel.end();
-                for &tid in &track_ids {
-                    if let Some(track) = self.project.track(tid) {
-                        for clip in &track.clips {
-                            let c0 = clip.start_beat;
-                            let c1 = clip.start_beat + clip.length_beats;
-                            if c1 > s0 + 1e-4 && c0 < s1 - 1e-4 {
-                                self.selection.clips.insert((tid, clip.id));
-                                if primary.is_none() {
-                                    primary = Some((tid, clip.id, clip.start_beat));
-                                }
-                            }
+                let mut touched = Vec::new();
+                for track in track_ids.iter().filter_map(|&tid| self.project.track(tid)) {
+                    for clip in &track.clips {
+                        let c0 = clip.start_beat;
+                        let c1 = clip.start_beat + clip.length_beats;
+                        if c1 > s0 + 1e-4 && c0 < s1 - 1e-4 {
+                            touched.push((track.id, clip.id, c0));
                         }
                     }
                 }
+                primary = touched.first().copied();
+                self.project.selected_clips =
+                    touched.iter().map(|&(tid, cid, _)| (tid, cid)).collect();
             } else {
                 for &(tid, cid, beat) in &right_clips {
-                    self.selection.clips.insert((tid, cid));
+                    self.project.selected_clips.insert((tid, cid));
                     if primary.is_none() {
                         primary = Some((tid, cid, beat));
                     }
@@ -216,7 +215,7 @@ impl<H: DawHost> DawApp<H> {
                 self.project.selected_clip = Some((pt, pc));
                 self.project.selected_track = pt;
                 self.record_undo(Edit::new(
-                    if self.selection.clips.len() > 1 {
+                    if self.project.selected_clips.len() > 1 {
                         "Split Clips"
                     } else {
                         "Split Clip"
@@ -252,8 +251,8 @@ impl<H: DawHost> DawApp<H> {
         let before = self.project.clone();
         if let Some((_l, r)) = self.project.split_clip(track_id, clip_id, split_beat) {
             self.project.selected_clip = Some((track_id, r));
-            self.selection.clips.clear();
-            self.selection.clips.insert((track_id, r));
+            self.project.selected_clips.clear();
+            self.project.selected_clips.insert((track_id, r));
             self.selection.notes.clear();
             self.record_undo(Edit::new(
                 "Split Clip",
@@ -286,10 +285,10 @@ impl<H: DawHost> DawApp<H> {
                 self.project
                     .join_clips_in_range(sel.track_id, sel.start(), sel.end())
                     .map(|cid| (sel.track_id, cid, sel.start()))
-            } else if self.selection.clips.len() >= 2 {
+            } else if self.project.selected_clips.len() >= 2 {
                 // Group selected clips by track_id and join each track that has >= 2 selected clips.
                 let mut by_track: HashMap<TrackId, Vec<ClipId>> = HashMap::new();
-                for &(tid, cid) in &self.selection.clips {
+                for &(tid, cid) in &self.project.selected_clips {
                     by_track.entry(tid).or_default().push(cid);
                 }
                 let mut last = None;
@@ -307,7 +306,7 @@ impl<H: DawHost> DawApp<H> {
                 }
                 last
             } else if let (Some(&(tid, _)), Some((start, end))) =
-                (self.selection.clips.first(), self.selected_span())
+                (self.project.selected_clips.first(), self.selected_span())
             {
                 // A single clip becomes one without repeats.
                 self.project
@@ -318,8 +317,8 @@ impl<H: DawHost> DawApp<H> {
             };
 
         if let Some((track_id, new_cid, start_beat)) = joined {
-            self.selection.clips.clear();
-            self.selection.clips.insert((track_id, new_cid));
+            self.project.selected_clips.clear();
+            self.project.selected_clips.insert((track_id, new_cid));
             self.project.selected_clip = Some((track_id, new_cid));
             self.selection.time = None;
             self.selection.notes.clear();
@@ -342,8 +341,8 @@ impl<H: DawHost> DawApp<H> {
         if direction == 0 {
             return;
         }
-        let targets: Vec<(TrackId, ClipId)> = if !self.selection.clips.is_empty() {
-            self.selection.clips.iter().copied().collect()
+        let targets: Vec<(TrackId, ClipId)> = if !self.project.selected_clips.is_empty() {
+            self.project.selected_clips.iter().copied().collect()
         } else if let Some(sel) = self.project.selected_clip {
             vec![sel]
         } else {
@@ -384,6 +383,8 @@ impl<H: DawHost> DawApp<H> {
         if updated {
             let keys: Vec<(TrackId, ClipId)> =
                 origs.iter().map(|&(tid, cid, _)| (tid, cid)).collect();
+            // Whole clips move, as when dragging them.
+            self.selection.time = self.selection.time.filter(|s| !s.is_range());
             self.carry_clip_automation(&before, &keys);
             let label = if origs.len() == 1 {
                 "Move Clip"
@@ -413,8 +414,8 @@ impl<H: DawHost> DawApp<H> {
     /// Delete all currently selected clips and the automation under them in a single undoable
     /// action.
     pub fn delete_selected_clips(&mut self, cx: &mut Context<Self>) {
-        let targets: Vec<(TrackId, ClipId)> = if !self.selection.clips.is_empty() {
-            self.selection.clips.iter().copied().collect()
+        let targets: Vec<(TrackId, ClipId)> = if !self.project.selected_clips.is_empty() {
+            self.project.selected_clips.iter().copied().collect()
         } else if let Some(sel) = self.project.selected_clip {
             vec![sel]
         } else {
@@ -437,7 +438,7 @@ impl<H: DawHost> DawApp<H> {
             }
         }
         if removed > 0 {
-            self.selection.clips.clear();
+            self.project.selected_clips.clear();
             self.selection.notes.clear();
             let label = if removed == 1 {
                 "Delete Clip"
@@ -486,7 +487,7 @@ impl<H: DawHost> DawApp<H> {
             .project
             .add_clip(track_id, "MIDI Clip", start_beat, length, clip)
         {
-            self.selection.clips = BTreeSet::from([(track_id, cid)]);
+            self.project.selected_clips = BTreeSet::from([(track_id, cid)]);
             self.selection.notes.clear();
             self.center_piano_roll_on_clip(track_id, cid);
             self.record_undo(Edit::new("Add MIDI Clip", before, FocusTarget::Track { track_id })

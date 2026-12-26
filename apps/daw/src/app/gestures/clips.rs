@@ -134,7 +134,6 @@ impl<H: DawHost> DawApp<H> {
                 start_content_y,
                 current_window_x,
                 current_window_y,
-                additive,
                 ..
             } => {
                 self.apply_marquee_select_clips(
@@ -142,7 +141,6 @@ impl<H: DawHost> DawApp<H> {
                     start_content_y,
                     current_window_x,
                     current_window_y,
-                    additive,
                 );
                 self.notify_clip_detail(cx);
             }
@@ -271,7 +269,6 @@ impl<H: DawHost> DawApp<H> {
                 start_content_y,
                 ev.position.x,
                 ev.position.y,
-                additive,
             );
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
@@ -442,7 +439,7 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.selection.track_active = false;
-        self.selection.clips.clear();
+        self.project.selected_clips.clear();
         self.project.selected_clip = None;
         self.selection.notes.clear();
         if let Some(tid) = anchor_track_id {

@@ -485,7 +485,7 @@ fn marquee_time_frame_arrangement_snaps_to_grid_and_preserves_offsets_on_duplica
 
         // Marquee drag across both tracks from raw 0.1 beats (4px) to 3.9 beats (156px).
         let t0_h = crate::ui::arrangement::track_main_height(a.project.track(t0).unwrap());
-        a.apply_marquee_select_clips(4.0, 4.0, px(156.0), px(t0_h + 10.0), false);
+        a.apply_marquee_select_clips(4.0, 4.0, px(156.0), px(t0_h + 10.0));
 
         let sel = a.selection.time.expect("marquee should set time_selection");
         assert_eq!(sel.track_id, t0);
@@ -493,7 +493,7 @@ fn marquee_time_frame_arrangement_snaps_to_grid_and_preserves_offsets_on_duplica
         assert!((sel.start() - 0.0).abs() < 1e-6);
         assert!((sel.end() - 4.0).abs() < 1e-6);
         assert!((a.insert_marker_beat - 0.0).abs() < 1e-6);
-        assert_eq!(a.selection.clips.len(), 2);
+        assert_eq!(a.project.selected_clips.len(), 2);
 
         // Duplicate preserves the 4-beat grid frame across both tracks.
         a.active_panel = ActivePanel::Arrangement;
@@ -808,8 +808,8 @@ fn selected_clip_can_be_looped_and_multi_track_split_splits_all_spanned_clips(
         let t1_clips = &a.project.track(t1).unwrap().clips;
         assert_eq!(t0_clips.len(), 3, "t0 clip [2..10] should split into [2..4], [4..8], [8..10]");
         assert_eq!(t1_clips.len(), 3, "t1 clip [0..12] should split into [0..4], [4..8], [8..12]");
-        assert_eq!(a.selection.clips.len(), 2, "both split middle portions should be selected");
-        for &(tid, cid) in &a.selection.clips {
+        assert_eq!(a.project.selected_clips.len(), 2, "both split middle portions should be selected");
+        for &(tid, cid) in &a.project.selected_clips {
             let clip = a.project.clip(tid, cid).unwrap();
             assert!((clip.start_beat - 4.0).abs() < 1e-6);
             assert!((clip.length_beats - 4.0).abs() < 1e-6);
@@ -836,7 +836,7 @@ fn selected_clips_are_edited_without_a_time_selection(cx: &mut TestAppContext) {
         a.set_insert_marker_beat(16.0, cx);
         a.select_clip(track, first, cx);
         a.select_clip_with_shift(track, second, true, cx);
-        assert_eq!(a.selection.clips.len(), 2);
+        assert_eq!(a.project.selected_clips.len(), 2);
         assert!(a.selection.time.is_none());
         assert_eq!(a.selected_span(), Some((0.0, 8.0)));
 
@@ -1179,7 +1179,7 @@ fn command_palette_smart_prioritization_and_plugin_ordering(
         // 1. MIDI track without an instrument: Instruments rank ahead of Effects
         a.project.selected_track = midi_id;
         a.project.selected_clip = None;
-        a.selection.clips.clear();
+        a.project.selected_clips.clear();
         a.active_panel = ActivePanel::Arrangement;
         let model = build_palette_model(a);
         assert_eq!(model.groups[0].heading().unwrap().as_ref(), "Track — Lead");
@@ -1237,7 +1237,7 @@ fn command_palette_smart_prioritization_and_plugin_ordering(
             )
             .expect("add midi clip");
         a.project.selected_clip = Some((midi_id, clip_id));
-        a.selection.clips.insert((midi_id, clip_id));
+        a.project.selected_clips.insert((midi_id, clip_id));
         a.active_panel = ActivePanel::ClipDetail;
         a.selection.notes.insert(0);
 
@@ -1258,7 +1258,7 @@ fn command_palette_smart_prioritization_and_plugin_ordering(
         // 4. Master track selected: non-deletable/non-soloable commands omitted
         a.project.selected_track = a.project.master.id;
         a.project.selected_clip = None;
-        a.selection.clips.clear();
+        a.project.selected_clips.clear();
         a.active_panel = ActivePanel::Arrangement;
         let model = build_palette_model(a);
         assert!(
@@ -1713,4 +1713,314 @@ fn a_routing_is_picked_from_a_menu_that_stays_in_the_window(cx: &mut TestAppCont
     closes(&mut |window, cx| window.click(chooser, cx));
     closes(&mut |_, cx| app.update(cx, |a, cx| a.undo(cx)));
     closes(&mut |_, cx| app.update(cx, |a, cx| a.toggle_mixer_io(cx)));
+}
+
+/// The mouse cursor, after `events`.
+fn cursor_after(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    events: impl IntoIterator<Item = gpui_kit::PlatformInput>,
+) -> String {
+    for event in events {
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_event(event, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    }
+    let state = cx.read(|cx| cx.debug_state());
+    state["windows"][0]["cursor_style"].as_str().unwrap_or("Arrow").to_string()
+}
+
+fn move_to(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
+    gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent { position, ..Default::default() })
+}
+
+fn press_at(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
+    gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+        position,
+        button: gpui_kit::MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    })
+}
+
+fn release_at(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
+    gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+        position,
+        button: gpui_kit::MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    })
+}
+
+/// The middle of the time ruler, and of the BPM readout in the transport bar.
+fn ruler_and_bpm(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<DawApp<TestPluginHost>>,
+    handle: gpui_kit::AnyWindowHandle,
+) -> (Point<gpui_kit::Pixels>, Point<gpui_kit::Pixels>) {
+    let ruler = app.read_with(cx, |a, _| a.arrangement.view.bounds.get().center());
+    // Nothing else in the transport bar is dragged up and down.
+    let y = px(daw_ui::theme().transport.height * 0.5);
+    let bpm = (0..340)
+        .map(|i| gpui_kit::point(px(i as f32 * 4.0), y))
+        .find(|&at| cursor_after(cx, handle, [move_to(at)]) == "ResizeUpDown")
+        .expect("the BPM readout is in the transport bar");
+    (ruler, bpm)
+}
+
+#[gpui_kit::test]
+fn a_drag_keeps_its_cursor_over_other_controls(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (ruler, bpm) = ruler_and_bpm(cx, &app, handle);
+    assert_eq!(cursor_after(cx, handle, [move_to(ruler)]), "PointingHand");
+
+    assert_eq!(cursor_after(cx, handle, [move_to(bpm), press_at(bpm)]), "ResizeUpDown");
+    assert_eq!(cursor_after(cx, handle, [move_to(ruler)]), "ResizeUpDown");
+    assert_eq!(cursor_after(cx, handle, [release_at(ruler)]), "PointingHand");
+
+    assert_eq!(cursor_after(cx, handle, [press_at(ruler), move_to(bpm)]), "ResizeLeftRight");
+    assert_eq!(cursor_after(cx, handle, [release_at(bpm)]), "ResizeUpDown");
+}
+
+#[gpui_kit::test]
+fn controls_below_a_modal_do_not_change_the_cursor(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (_, bpm) = ruler_and_bpm(cx, &app, handle);
+    let cases: [(fn(&mut DawApp<TestPluginHost>, &mut gpui_kit::Context<DawApp<TestPluginHost>>), _); 2] = [
+        (|a, cx| a.open_settings(cx), "settings"),
+        (|a, cx| a.open_command_palette(cx), "command palette"),
+    ];
+    for (open, name) in cases {
+        app.update(cx, open);
+        cx.run_until_parked();
+        assert_eq!(cursor_after(cx, handle, [move_to(bpm)]), "Arrow", "{name}");
+        // Beside the dialog, which closes it.
+        cursor_after(cx, handle, [press_at(bpm), release_at(bpm)]);
+        app.read_with(cx, |a, _| assert!(!a.settings_window.open && !a.palette.open, "{name}"));
+        assert_eq!(cursor_after(cx, handle, [move_to(bpm)]), "ResizeUpDown", "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_settings_opened_from_the_browser(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| a.search_browser(cx));
+    cx.run_until_parked();
+    cursor_after(cx, handle, [move_to(Point::default())]);
+    app.update(cx, |a, cx| a.open_settings(cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    app.read_with(cx, |a, _| assert!(!a.settings_window.open));
+}
+
+#[gpui_kit::test]
+fn a_marquee_selects_and_outlines_clips_and_places_the_insert_marker(cx: &mut TestAppContext) {
+    use crate::ui::arrangement::collect_visible_paint_clips;
+
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        a.arrangement.view.px_per_beat = 40.0;
+        let bounds = Bounds::new(Point::default(), size(px(800.0), px(400.0)));
+        a.arrangement.view.bounds.set(bounds);
+        a.arrangement.bounds.set(bounds);
+        a.arrangement.grid = daw_ui::GridSettings {
+            mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+            snap: true,
+        };
+        let track = a.project.tracks[0].id;
+        a.add_midi_clip(track, 4.0, cx);
+        let clip = a.project.tracks[0].clips[0].id;
+
+        // Over beats 5 to 7, and then within one step of the grid.
+        for (from, to, range) in [(200.0, 280.0, true), (202.0, 206.0, false)] {
+            a.selection = Default::default();
+            a.project.selected_clips.clear();
+            a.insert_marker_beat = 0.0;
+            a.apply_marquee_select_clips(from, 4.0, px(to), px(20.0));
+            assert_eq!(a.selection.time.is_some_and(|s| s.is_range()), range);
+            assert_eq!(a.insert_marker_beat, 5.0);
+            assert_eq!(a.effective_insert_marker_beat(), 5.0);
+            assert!(a.project.selected_clips.iter().eq([&(track, clip)]));
+            let painted = collect_visible_paint_clips(
+                &a.project.tracks[0],
+                track,
+                a.project.selected_clip,
+                &a.project.selected_clips,
+                a.selection.time.map(|s| (s.start(), s.end())),
+                None,
+                40.0,
+                0.0,
+                800.0,
+                true,
+            );
+            // What commands apply to: that part of the clip, or all of it.
+            let length = a.project.tracks[0].clips[0].length_beats;
+            assert_eq!(painted[0].outline, Some(if range { (1.0, 3.0) } else { (0.0, length) }));
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn undo_selects_all_clips_again(cx: &mut TestAppContext) {
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        let track = a.project.tracks[0].id;
+        a.add_midi_clip(track, 0.0, cx);
+        a.add_midi_clip(track, 32.0, cx);
+        a.add_midi_clip(track, 64.0, cx);
+        let ids: Vec<_> = a.project.tracks[0].clips.iter().map(|c| (track, c.id)).collect();
+        let starts = |a: &DawApp<TestPluginHost>| {
+            a.project.tracks[0].clips.iter().map(|c| c.start_beat).collect::<Vec<_>>()
+        };
+        let both = std::collections::BTreeSet::from([ids[0], ids[1]]);
+
+        a.select_clip(track, ids[0].1, cx);
+        a.select_clip_with_shift(track, ids[1].1, true, cx);
+        a.nudge_selected_clips(1, cx);
+        assert_ne!(starts(a), [0.0, 32.0, 64.0]);
+
+        // Whatever is selected by then.
+        a.select_clip(track, ids[2].1, cx);
+        a.undo(cx);
+        assert_eq!(starts(a), [0.0, 32.0, 64.0]);
+        assert_eq!(a.project.selected_clips, both);
+        a.redo(cx);
+        assert_eq!(a.project.selected_clips, both);
+        a.undo(cx);
+
+        a.delete_selected_clips(cx);
+        assert!(a.project.selected_clips.is_empty());
+        a.undo(cx);
+        assert_eq!(a.project.selected_clips, both);
+    });
+}
+
+/// With the mouse, as undo steps of drags are recorded in another way.
+#[gpui_kit::test]
+fn undoing_a_drag_keeps_all_clips_selected(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let both = app.update(cx, |a, cx| {
+        let track = a.project.tracks[0].id;
+        a.add_midi_clip(track, 0.0, cx);
+        a.add_midi_clip(track, 16.0, cx);
+        let ids = a.project.tracks[0].clips.iter().map(|c| (track, c.id));
+        a.project.selected_clips = ids.collect();
+        a.arrangement.view.px_per_beat = 20.0;
+        a.arrangement.view.scroll_x = 0.0;
+        a.project.selected_clips.clone()
+    });
+    cx.run_until_parked();
+    cursor_after(cx, handle, [move_to(Point::default())]);
+    let title = app.read_with(cx, |a, _| {
+        let tracks = a.arrangement.bounds.get().origin.y;
+        gpui_kit::point(a.arrangement.view.bounds.get().origin.x + px(40.0), tracks + px(8.0))
+    });
+    let to = title + gpui_kit::point(px(80.0), px(0.0));
+    cursor_after(cx, handle, [move_to(title), press_at(title), move_to(to), release_at(to)]);
+    app.update(cx, |a, cx| {
+        let start = |a: &DawApp<TestPluginHost>| a.project.tracks[0].clips[0].start_beat;
+        assert_eq!(start(a), 4.0);
+        a.undo(cx);
+        assert_eq!(start(a), 0.0);
+        assert_eq!(a.project.selected_clips, both);
+    });
+}
+
+#[gpui_kit::test]
+fn a_drag_is_all_that_the_mouse_does(cx: &mut TestAppContext) {
+    use super::DragState;
+
+    let (handle, app) = open_test_daw(cx);
+    let (ruler, bpm) = ruler_and_bpm(cx, &app, handle);
+    cursor_after(cx, handle, [press_at(bpm), move_to(ruler), press_at(ruler)]);
+    app.read_with(cx, |a, _| assert!(matches!(a.drag.state, Some(DragState::Bpm { .. }))));
+    // The mouse works as usual again right after it.
+    cursor_after(cx, handle, [release_at(ruler), press_at(ruler)]);
+    app.read_with(cx, |a, _| {
+        assert!(matches!(a.drag.state, Some(DragState::ScrubPlayhead { .. })));
+    });
+}
+
+#[gpui_kit::test]
+fn a_marquee_with_shift_extends_the_selection(cx: &mut TestAppContext) {
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        a.arrangement.view.px_per_beat = 10.0;
+        let bounds = Bounds::new(Point::default(), size(px(1000.0), px(600.0)));
+        a.arrangement.view.bounds.set(bounds);
+        a.arrangement.bounds.set(bounds);
+        a.arrangement.grid = daw_ui::GridSettings {
+            mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+            snap: true,
+        };
+        a.project.tracks.clear();
+        let tracks = [(); 2].map(|_| a.project.add_track(TrackKind::Midi, None));
+        for start in [0.0, 20.0, 40.0] {
+            a.add_midi_clip(tracks[0], start, cx);
+        }
+        a.add_midi_clip(tracks[1], 40.0, cx);
+        let first = a.project.tracks[0].clips[0].id;
+        let below = crate::ui::arrangement::track_total_height(&a.project.tracks[0]) + 10.0;
+        let span = |a: &DawApp<TestPluginHost>| {
+            let time = a.selection.time.unwrap();
+            (time.track_id, time.end_track_id, time.start(), time.end())
+        };
+
+        // From a range of time that covers the first clip in part, to the clip on the other track.
+        a.selection.time = Some(TimeSelection::range(tracks[0], tracks[0], 2.0, 8.0));
+        a.start_marquee_select_clips(None, gpui_kit::point(px(450.0), px(below)), true, cx);
+        a.apply_marquee_select_clips(450.0, below, px(500.0), px(below + 5.0));
+        assert_eq!(span(a), (tracks[0], tracks[1], 2.0, 50.0));
+        assert_eq!(a.project.selected_clips.len(), 4, "also what is in between");
+        assert_eq!(a.insert_marker_beat, 2.0);
+        // Moving back takes back what it added.
+        a.apply_marquee_select_clips(450.0, 5.0, px(250.0), px(10.0));
+        assert_eq!(span(a), (tracks[0], tracks[0], 2.0, 45.0));
+        assert_eq!(a.project.selected_clips.len(), 3);
+        // Below all tracks, there is nothing to add.
+        a.apply_marquee_select_clips(450.0, 590.0, px(500.0), px(595.0));
+        assert_eq!(span(a), (tracks[0], tracks[0], 2.0, 8.0));
+        assert_eq!(a.project.selected_clips.len(), 1);
+
+        // From a selected clip.
+        a.select_clip(tracks[0], first, cx);
+        a.start_marquee_select_clips(None, gpui_kit::point(px(180.0), px(5.0)), true, cx);
+        a.apply_marquee_select_clips(180.0, 5.0, px(250.0), px(10.0));
+        assert_eq!(span(a), (tracks[0], tracks[0], 0.0, 25.0));
+        assert_eq!(a.project.selected_clips.len(), 2);
+
+        // The arrow keys move whole clips, so the range goes.
+        a.nudge_selected_clips(1, cx);
+        assert!(a.selection.time.is_none());
+        assert_eq!(a.project.selected_clips.len(), 2);
+
+        // Without Shift, a new selection.
+        a.start_marquee_select_clips(None, gpui_kit::point(px(450.0), px(5.0)), false, cx);
+        a.apply_marquee_select_clips(450.0, 5.0, px(500.0), px(10.0));
+        assert_eq!(span(a), (tracks[0], tracks[0], 45.0, 50.0));
+    });
+}
+
+#[gpui_kit::test]
+fn undo_leaves_the_insert_marker_where_it_is(cx: &mut TestAppContext) {
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        let track = a.project.tracks[0].id;
+        a.add_midi_clip(track, 8.0, cx);
+        a.set_insert_marker_beat(12.0, cx);
+        a.undo(cx);
+        assert_eq!(a.effective_insert_marker_beat(), 12.0);
+        a.redo(cx);
+        assert_eq!(a.effective_insert_marker_beat(), 12.0);
+        // Another project starts at its beginning.
+        a.reset_to_new_project_state(cx);
+        assert_eq!(a.effective_insert_marker_beat(), 0.0);
+    });
 }

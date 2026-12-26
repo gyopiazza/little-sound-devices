@@ -33,6 +33,15 @@ impl SliderDrag {
         let change = f32::from(moved) / self.travel.max(1.0) * (self.max - self.min);
         (self.start_value + change).clamp(self.min, self.max)
     }
+
+    /// The mouse cursor over the slider, to keep while dragging it.
+    pub fn cursor(&self) -> CursorStyle {
+        if self.vertical {
+            CursorStyle::ResizeUpDown
+        } else {
+            CursorStyle::ResizeLeftRight
+        }
+    }
 }
 
 /// Mouse handling shared by both sliders.
