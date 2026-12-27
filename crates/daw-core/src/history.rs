@@ -167,7 +167,18 @@ impl UndoHistory {
 
     /// Mark the current revision as saved (clears the dirty flag).
     pub fn mark_saved(&mut self) {
-        self.saved_rev = self.current_rev;
+        self.mark_saved_at(self.current_rev);
+    }
+
+    /// Mark what the project was at `revision` as saved.
+    pub fn mark_saved_at(&mut self, revision: u64) {
+        self.saved_rev = revision;
+    }
+
+    /// Changes with every edit, undo and redo.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.current_rev
     }
 
     /// Whether the project has unsaved modifications relative to the last save/open/new.

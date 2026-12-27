@@ -1,5 +1,6 @@
 //! High-level UI-thread facade over the lock-free real-time [`AudioGraph`] and [`CpalBackend`].
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,12 +9,13 @@ use daw_core::{SharedTransport,
     DeviceId,
     EngineCommand, MeterSnapshot, MidiBuffer, MidiConfig, MidiEvent, MidiInputSource,
     MidiOutputDest, MonitorMode,
-    ProcessContext, Project, RecordedAudioChunk, RecordedMidiEvent, RtTrackRouting, SyncTracksPayload, Track,
+    ProcessContext, Project, RecordedMidiEvent, RtTrackRouting, SyncTracksPayload, Track,
     TrackId, TrackKind, TrackRuntimeState, TransportSnapshot,
     beats_to_samples, DEFAULT_BPM, DEFAULT_SAMPLE_RATE,
 };
 use parking_lot::Mutex;
 
+use crate::recorder::{RecordedTake, Recorder, TakeProgress};
 use crate::realtime::{Workgroup, recommended_threads};
 use crate::retired::RetiredResource;
 use crate::workers::Workers;
@@ -28,7 +30,8 @@ const CMD_QUEUE_CAPACITY: usize = 512;
 const DROP_QUEUE_CAPACITY: usize = 1024;
 const EXT_AUDIO_IN_CAPACITY: usize = 65_536;
 const MIDI_QUEUE_CAPACITY: usize = 512;
-const REC_AUDIO_QUEUE_CAPACITY: usize = 1024;
+/// Enough for half a second of 8 tracks in the smallest blocks, 64 frames.
+const REC_AUDIO_QUEUE_CAPACITY: usize = 4096;
 const REC_MIDI_QUEUE_CAPACITY: usize = 1024;
 
 struct ActiveAudioInput {
@@ -142,7 +145,7 @@ pub struct AudioEngine {
     on_command: Option<Box<dyn Fn() + Send>>,
     cmd_tx: rtrb::Producer<EngineCommand>,
     drop_rx: rtrb::Consumer<RetiredResource>,
-    rec_audio_rx: rtrb::Consumer<RecordedAudioChunk>,
+    recorder: Recorder,
     rec_midi_rx: rtrb::Consumer<RecordedMidiEvent>,
     meter_rx: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
     meter_cache: MeterSnapshot,
@@ -281,7 +284,7 @@ impl AudioEngine {
             on_command: None,
             cmd_tx,
             drop_rx,
-            rec_audio_rx,
+            recorder: Recorder::new(rec_audio_rx),
             rec_midi_rx,
             meter_rx: Arc::new(Mutex::new(meter_rx)),
             meter_cache: MeterSnapshot::default(),
@@ -321,7 +324,7 @@ impl AudioEngine {
             on_command: None,
             cmd_tx,
             drop_rx,
-            rec_audio_rx,
+            recorder: Recorder::new(rec_audio_rx),
             rec_midi_rx,
             meter_rx: Arc::new(Mutex::new(meter_rx)),
             meter_cache: MeterSnapshot::default(),
@@ -460,11 +463,14 @@ impl AudioEngine {
         self.output_channels
     }
 
-    /// Drain all recorded stereo audio chunks produced by the RT thread since the last call.
-    pub fn drain_recorded_audio(&mut self, mut on_chunk: impl FnMut(RecordedAudioChunk)) {
-        while let Ok(chunk) = self.rec_audio_rx.pop() {
-            on_chunk(chunk);
-        }
+    /// Record the audio of a track to a new file at `path` from now on, whenever recording is on.
+    pub fn start_take(&self, track_id: TrackId, path: PathBuf) -> TakeProgress {
+        self.recorder.start(track_id, path, self.sample_rate)
+    }
+
+    /// Finish the takes of `track_ids`, but for those without any audio.
+    pub fn finish_takes(&self, track_ids: Vec<TrackId>) -> Vec<RecordedTake> {
+        self.recorder.finish(track_ids)
     }
 
     /// Drain all recorded MIDI events produced by the RT thread since the last call.
@@ -476,7 +482,7 @@ impl AudioEngine {
 
     /// Discard any unread recorded audio/MIDI items left in the capture ring buffers.
     pub fn clear_recorded_buffers(&mut self) {
-        while self.rec_audio_rx.pop().is_ok() {}
+        self.recorder.begin();
         while self.rec_midi_rx.pop().is_ok() {}
     }
 

@@ -1,6 +1,8 @@
 //! Audio (Symphonia) and Standard MIDI File (SMF) decoding.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
+use std::hash::{Hash as _, Hasher as _};
 use std::path::Path;
 
 use daw_core::{AudioBuffer, MidiClip, MidiNote};
@@ -12,6 +14,8 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use crate::wav::read_wav_f32;
+
 /// Stateless audio file loader supporting WAV, MP3, FLAC, OGG, AIFF, AAC, and ALAC.
 pub struct AudioLoader;
 
@@ -21,7 +25,7 @@ impl AudioLoader {
     /// - Mono sources are duplicated to both left and right channels.
     /// - Stereo sources map channel 0 -> left, channel 1 -> right.
     /// - Multi-channel sources (>2 channels) take the first two channels.
-    pub fn load_audio_file(path: &Path) -> Result<AudioBuffer, String> {
+    pub fn decode(path: &Path) -> Result<AudioBuffer, String> {
         let file = File::open(path)
             .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -147,9 +151,24 @@ impl AudioLoader {
     }
 }
 
-/// Convenience wrapper for [`AudioLoader::load_audio_file`].
+/// Load an audio file. Those the DAW wrote itself take a short cut.
 pub fn load_audio_file(path: &Path) -> Result<AudioBuffer, String> {
-    AudioLoader::load_audio_file(path)
+    // Looked up first: if the file changes while it is read, this is not the version it has then.
+    let version = file_version(path);
+    let audio = match read_wav_f32(path) {
+        Ok(Some(audio)) => audio,
+        _ => AudioLoader::decode(path)?,
+    };
+    Ok(audio.with_file_version(version))
+}
+
+/// Tells the present contents of the file from earlier ones.
+pub(crate) fn file_version(path: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    if let Ok(data) = std::fs::metadata(path) {
+        (data.len(), data.modified().ok()).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Supported audio file extensions (lowercase).
@@ -365,56 +384,10 @@ fn read_vlq(bytes: &[u8], cur: &mut usize) -> Option<u64> {
     Some(val)
 }
 
-/// Write a stereo 32-bit IEEE float WAV file from planar `left` and `right` buffers.
-///
-/// Creates parent directories automatically if they do not exist. The file only appears under
-/// `path` once it is complete.
-pub fn write_wav_f32(
-    path: &Path,
-    sample_rate: u32,
-    left: &[f32],
-    right: &[f32],
-) -> Result<(), String> {
-    use std::io::Write as _;
-
-    let frames = left.len().min(right.len());
-    let channels: u16 = 2;
-    let bits_per_sample: u16 = 32;
-    let block_align: u16 = channels * (bits_per_sample / 8);
-    let sr = sample_rate.max(1);
-    let byte_rate: u32 = sr.saturating_mul(block_align as u32);
-    let data_bytes: u32 = (frames as u64)
-        .saturating_mul(block_align as u64)
-        .min(u32::MAX as u64 - 36) as u32;
-    let riff_size: u32 = 36u32.saturating_add(data_bytes);
-    let writable_frames = (data_bytes / block_align as u32) as usize;
-
-    daw_core::write_atomic(path, |w| {
-        w.write_all(b"RIFF")?;
-        w.write_all(&riff_size.to_le_bytes())?;
-        w.write_all(b"WAVE")?;
-        w.write_all(b"fmt ")?;
-        w.write_all(&16u32.to_le_bytes())?;
-        w.write_all(&3u16.to_le_bytes())?; // IEEE float
-        w.write_all(&channels.to_le_bytes())?;
-        w.write_all(&sr.to_le_bytes())?;
-        w.write_all(&byte_rate.to_le_bytes())?;
-        w.write_all(&block_align.to_le_bytes())?;
-        w.write_all(&bits_per_sample.to_le_bytes())?;
-        w.write_all(b"data")?;
-        w.write_all(&data_bytes.to_le_bytes())?;
-        for (l, r) in left.iter().zip(right).take(writable_frames) {
-            w.write_all(&l.to_le_bytes())?;
-            w.write_all(&r.to_le_bytes())?;
-        }
-        Ok(())
-    })
-    .map_err(|e| format!("failed to write '{}': {e}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wav::write_wav_f32;
     use std::io::Write;
 
     fn write_test_wav(path: &Path, sample_rate: u32, channels: u16, samples_i16: &[i16]) {
@@ -448,7 +421,7 @@ mod tests {
 
         let mono_path = dir.join("daw_engine_test_mono.wav");
         write_test_wav(&mono_path, 44_100, 1, &[0, 16384, -16384, 32767]);
-        let mono = AudioLoader::load_audio_file(&mono_path).expect("load mono wav");
+        let mono = AudioLoader::decode(&mono_path).expect("load mono wav");
         let _ = std::fs::remove_file(&mono_path);
         assert_eq!(mono.sample_rate, 44_100);
         assert_eq!(mono.frame_count(), 4);
@@ -457,7 +430,7 @@ mod tests {
 
         let stereo_path = dir.join("daw_engine_test_stereo.wav");
         write_test_wav(&stereo_path, 48_000, 2, &[16384, -16384, 0, 16384]);
-        let stereo = AudioLoader::load_audio_file(&stereo_path).expect("load stereo wav");
+        let stereo = AudioLoader::decode(&stereo_path).expect("load stereo wav");
         let _ = std::fs::remove_file(&stereo_path);
         assert_eq!(stereo.sample_rate, 48_000);
         assert_eq!(stereo.frame_count(), 2);

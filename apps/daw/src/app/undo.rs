@@ -54,6 +54,7 @@ impl<H: DawHost> DawApp<H> {
         }
         let mut project = restore.project;
         self.keep_view_state(&mut project);
+        self.keep_audio_files(&mut project);
         let removed = self.replace_project(project, &restore.device_states, cx);
         self.apply_param_changes(&restore.param_changes, cx);
         self.reveal_focus_target(&restore.focus);

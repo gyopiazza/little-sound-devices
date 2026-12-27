@@ -123,6 +123,38 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
+    /// Whether all clips in `ranges` play the audio their settings ask for. Starts rendering what
+    /// is missing and not on its way yet.
+    pub(super) fn audio_is_rendered(&mut self, ranges: &[(TrackId, f64, f64)]) -> bool {
+        let mut outdated = Vec::new();
+        for &(track_id, start, end) in ranges {
+            let clips = self.project.track(track_id).map_or(&[][..], |t| &t.clips);
+            let inside = clips.iter().filter(|c| c.start_beat < end && c.end_beat() > start);
+            outdated.extend(inside.map(|c| (track_id, c.id)));
+        }
+        outdated.retain(|&(track_id, clip_id)| !self.plays_current_render(track_id, clip_id));
+        for &(track_id, clip_id) in &outdated {
+            if !self.is_audio_clip_rendering(track_id, clip_id) {
+                self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);
+            }
+        }
+        outdated.iter().all(|&(track_id, clip_id)| self.plays_current_render(track_id, clip_id))
+    }
+
+    fn plays_current_render(&self, track_id: TrackId, clip_id: ClipId) -> bool {
+        let Some(ClipKind::Audio(audio)) = self.project.clip(track_id, clip_id).map(|c| &c.kind)
+        else {
+            return true;
+        };
+        let engine_sr = self.engine_sample_rate();
+        if !audio.needs_render(engine_sr) {
+            return Arc::ptr_eq(&audio.buffer, &audio.source);
+        }
+        let key = audio.cache_key(engine_sr, self.project.bpm);
+        let current = self.audio_render.lookup_cached(key);
+        current.is_some_and(|current| Arc::ptr_eq(&current, &audio.buffer))
+    }
+
     /// Give the clips of `next`, about to replace the open project, the rendered audio that is
     /// still around: the render they need, or else the one the clip plays now, which it keeps
     /// playing until the new one is ready.
@@ -223,6 +255,7 @@ impl<H: DawHost> DawApp<H> {
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
         }
+        self.join_when_rendered(cx);
     }
 
     /// Toggle `warp.enabled` on an Audio Clip (non-destructive; zero cost when disabled).
@@ -971,10 +1004,14 @@ impl<H: DawHost> DawApp<H> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use daw_core::{AudioBuffer, AudioClip, ClipId, ClipKind, Project, TrackId, TrackKind};
+    use daw_engine::render_audio_clip;
     use gpui_kit::TestAppContext;
 
+    use crate::app::DawApp;
+    use crate::app::test_support::TestPluginHost;
     use crate::app::tests::open_test_daw;
 
     fn audio(project: &mut Project, id: (TrackId, ClipId)) -> &mut AudioClip {
@@ -982,6 +1019,67 @@ mod tests {
             ClipKind::Audio(audio) => audio,
             ClipKind::Midi(_) => panic!("not an audio clip"),
         }
+    }
+
+    /// A track with two warped clips, selected, whose audio has not been rendered yet.
+    fn two_warped_clips(app: &mut DawApp<TestPluginHost>) -> (TrackId, [ClipId; 2]) {
+        app.project.bpm = 100.0;
+        app.project.sample_rate = 48_000;
+        let track = app.project.add_track(TrackKind::Audio, None);
+        let clips = [(0.0, 0.02), (2.0, 0.05)].map(|(start, step)| {
+            let sound: Vec<f32> = (0..48_000).map(|i| (i as f32 * step).sin() * 0.5).collect();
+            let source = Arc::new(AudioBuffer::from_stereo(48_000, sound.clone(), sound));
+            let mut clip = AudioClip::new(source, "loop.wav".into(), None);
+            clip.warp.seg_bpm = 120.0;
+            clip.warp.enabled = true;
+            clip.warp.ensure_default_markers(1.0);
+            app.project.add_clip(track, "Loop", start, 2.0, ClipKind::Audio(clip)).unwrap()
+        });
+        app.project.selected_clips = clips.iter().map(|&clip| (track, clip)).collect();
+        (track, clips)
+    }
+
+    #[gpui_kit::test]
+    fn joining_waits_for_the_rendered_audio(cx: &mut TestAppContext) {
+        let (_window, app) = open_test_daw(cx);
+        let (track, expected) = app.update(cx, |app, cx| {
+            let (track, clips) = two_warped_clips(app);
+            let expected = clips.map(|clip| {
+                let audio = audio(&mut app.project, (track, clip));
+                let cancel = AtomicBool::new(false);
+                render_audio_clip(&audio.source, &audio.warp, 100.0, 0.0, 48_000, &cancel).unwrap()
+            });
+            app.join_selection(cx);
+            assert_eq!(app.project.track(track).unwrap().clips.len(), 2, "joined too early");
+            (track, expected.map(|audio| audio.left).concat())
+        });
+
+        app.update(cx, |app, cx| {
+            let started = std::time::Instant::now();
+            while app.pending_join.is_some() {
+                assert!(started.elapsed().as_secs() < 20, "never joined");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.apply_completed_audio_renders(cx);
+            }
+            let clip = app.project.track(track).unwrap().clips[0].id;
+            assert_eq!(app.project.track(track).unwrap().clips.len(), 1);
+            assert!(audio(&mut app.project, (track, clip)).source.left[..] == expected[..]);
+            app.undo(cx);
+            assert_eq!(app.project.track(track).unwrap().clips.len(), 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_waiting_join_gives_up_when_the_project_changes(cx: &mut TestAppContext) {
+        let (_window, app) = open_test_daw(cx);
+        app.update(cx, |app, cx| {
+            let (track, clips) = two_warped_clips(app);
+            app.join_selection(cx);
+            app.toggle_audio_clip_warp(track, clips[0], cx);
+            app.join_when_rendered(cx);
+            assert!(app.pending_join.is_none());
+            assert_eq!(app.project.track(track).unwrap().clips.len(), 2);
+        });
     }
 
     #[gpui_kit::test]

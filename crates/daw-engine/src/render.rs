@@ -1,6 +1,6 @@
 //! Offline / background audio clip rendering: sample-rate conversion (`rubato`),
-//! Ableton-modeled warping (all 6 Warp Modes + pitch/transpose), weak-ref in-memory
-//! caching, debounced latest-wins job queue, and chunked cancellation.
+//! Ableton-modeled warping (all 6 Warp Modes + pitch/transpose), caching in memory and on disk,
+//! debounced latest-wins job queue, and chunked cancellation.
 //!
 //! Nothing here ever runs on the real-time audio thread.
 
@@ -20,6 +20,9 @@ use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 use signalsmith_stretch::Stretch;
+
+use crate::realtime::lower_thread_priority;
+use crate::render_files::RenderFiles;
 
 /// Maximum rendered buffer duration safeguard (30 minutes at 192 kHz ≈ 345M frames)
 /// to prevent accidental OOM from extreme stretch ratios.
@@ -800,53 +803,141 @@ struct PendingJob {
     cancel: Arc<AtomicBool>,
 }
 
+struct ActiveJob {
+    clip: (TrackId, ClipId),
+    key: RenderCacheKey,
+    cancel: Arc<AtomicBool>,
+}
+
+/// A render to write to disk, if it is still in use by then.
+struct UnsavedRender {
+    key: RenderCacheKey,
+    audio: Weak<AudioBuffer>,
+    due: Instant,
+}
+
+enum Job {
+    Render(PendingJob),
+    Save(RenderCacheKey, Arc<AudioBuffer>),
+}
+
+#[derive(Default)]
 struct WorkerState {
     shutdown: bool,
     /// Pending jobs keyed by `(TrackId, ClipId)` (latest-wins per clip).
     pending: HashMap<(TrackId, ClipId), PendingJob>,
-    /// Currently running job's `(TrackId, ClipId)` + cancel token.
-    active: Option<((TrackId, ClipId), Arc<AtomicBool>)>,
+    active: Vec<ActiveJob>,
+    /// The last render of each clip that is not on disk.
+    unsaved: HashMap<(TrackId, ClipId), UnsavedRender>,
+    /// Whether a thread is writing. The others leave the disk alone.
+    is_saving: bool,
     /// Weak-ref in-memory cache shared across split/duplicated clips & undo/redo.
     cache: HashMap<RenderCacheKey, Weak<AudioBuffer>>,
 }
 
-/// Single-thread background render service with debouncing, chunked cancellation,
-/// generation counters, and weak-ref in-memory caching.
+impl WorkerState {
+    fn cached(&mut self, key: &RenderCacheKey) -> Option<Arc<AudioBuffer>> {
+        let audio = self.cache.get(key)?.upgrade();
+        if audio.is_none() {
+            self.cache.remove(key);
+        }
+        audio
+    }
+
+    /// Forget what is under way for a clip.
+    fn cancel(&mut self, clip: (TrackId, ClipId)) {
+        if let Some(old) = self.pending.remove(&clip) {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        for job in self.active.iter().filter(|job| job.clip == clip) {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.unsaved.remove(&clip);
+    }
+
+    /// The next thing to do, or when there may be one.
+    fn next_job(&mut self, now: Instant) -> Result<Job, Option<Instant>> {
+        // What another thread renders already is worth waiting for. That thread tells when it is
+        // done.
+        let active = &self.active;
+        let is_under_way = |key: &RenderCacheKey| {
+            active.iter().any(|job| job.key == *key && !job.cancel.load(Ordering::Relaxed))
+        };
+        let renders = self.pending.iter().filter(|(_, job)| !is_under_way(&job.req.key));
+        let render = renders.min_by_key(|(_, job)| job.ready_at).map(|(k, job)| (*k, job.ready_at));
+        if let Some((clip, ready_at)) = render
+            && ready_at <= now
+        {
+            let job = self.pending.remove(&clip).expect("key exists");
+            self.active.push(ActiveJob {
+                clip,
+                key: job.req.key,
+                cancel: Arc::clone(&job.cancel),
+            });
+            return Ok(Job::Render(job));
+        }
+        let mut save = None;
+        while !self.is_saving {
+            save = self.unsaved.iter().min_by_key(|(_, r)| r.due).map(|(k, r)| (*k, r.due));
+            let Some((clip, _)) = save.filter(|(_, due)| *due <= now) else {
+                break;
+            };
+            let render = self.unsaved.remove(&clip).expect("key exists");
+            if let Some(audio) = render.audio.upgrade() {
+                self.is_saving = true;
+                return Ok(Job::Save(render.key, audio));
+            }
+        }
+        let times = [render, save].into_iter().flatten().map(|(_, time)| time);
+        Err(times.min())
+    }
+}
+
+/// Renders use a lot of memory, and leave the rest of the computer to the audio threads.
+const MAX_RENDER_THREADS: usize = 4;
+
+/// Background render service on a few threads of low priority, with debouncing, chunked
+/// cancellation, generation counters, and caching in memory and on disk.
 pub struct AudioRenderService {
     state: Arc<(Mutex<WorkerState>, Condvar)>,
     completed_rx: Mutex<Receiver<AudioRenderCompleted>>,
     on_complete: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl AudioRenderService {
-    pub fn new() -> Self {
-        let state = Arc::new((
-            Mutex::new(WorkerState {
-                shutdown: false,
-                pending: HashMap::new(),
-                active: None,
-                cache: HashMap::new(),
-            }),
-            Condvar::new(),
-        ));
+    /// Without `files`, renders are only kept in memory.
+    pub fn new(files: Option<RenderFiles>) -> Self {
+        let state = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
         let (tx, rx): (Sender<AudioRenderCompleted>, Receiver<AudioRenderCompleted>) =
             mpsc::channel();
         let on_complete: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
             Arc::new(Mutex::new(None));
 
-        let state_bg = Arc::clone(&state);
-        let wake_bg = Arc::clone(&on_complete);
-        let worker = thread::Builder::new()
-            .name(format!("{APP_ID}-audio-render"))
-            .spawn(move || Self::worker_loop(state_bg, tx, wake_bg))
-            .ok();
+        let files = files.map(Arc::new);
+        let cores = thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = (0..(cores / 2).clamp(1, MAX_RENDER_THREADS)).filter_map(|i| {
+            let worker = Worker {
+                state: Arc::clone(&state),
+                completed: tx.clone(),
+                on_complete: Arc::clone(&on_complete),
+                files: files.clone(),
+            };
+            thread::Builder::new()
+                .name(format!("{APP_ID}-audio-render-{i}"))
+                .spawn(move || {
+                    lower_thread_priority();
+                    worker.run();
+                })
+                .ok()
+        });
+        let workers = workers.collect();
 
         Self {
             state,
             completed_rx: Mutex::new(rx),
             on_complete,
-            worker,
+            workers,
         }
     }
 
@@ -860,15 +951,7 @@ impl AudioRenderService {
 
     /// Look up an already-rendered buffer in the weak-ref cache.
     pub fn lookup_cached(&self, key: RenderCacheKey) -> Option<Arc<AudioBuffer>> {
-        let (lock, _) = &*self.state;
-        let mut st = lock.lock().ok()?;
-        if let Some(weak) = st.cache.get(&key) {
-            if let Some(arc) = weak.upgrade() {
-                return Some(arc);
-            }
-            st.cache.remove(&key);
-        }
-        None
+        self.state.0.lock().ok()?.cached(&key)
     }
 
     /// Queue a render request. Returns `Some(Arc<AudioBuffer>)` immediately on cache hit;
@@ -876,52 +959,31 @@ impl AudioRenderService {
     pub fn request(&self, req: AudioRenderRequest) -> Option<Arc<AudioBuffer>> {
         let (lock, cvar) = &*self.state;
         let mut st = lock.lock().ok()?;
-        let clip_key = (req.track_id, req.clip_id);
-
-        // Cancel any older pending or active render for this clip.
-        if let Some(old) = st.pending.remove(&clip_key) {
-            old.cancel.store(true, Ordering::Relaxed);
+        let clip = (req.track_id, req.clip_id);
+        st.cancel(clip);
+        // Others may have waited for what was cancelled.
+        cvar.notify_all();
+        if let Some(audio) = st.cached(&req.key) {
+            return Some(audio);
         }
-        if let Some((active_key, active_cancel)) = &st.active
-            && *active_key == clip_key
-        {
-            active_cancel.store(true, Ordering::Relaxed);
-        }
-
-        // Fast cache hit?
-        if let Some(weak) = st.cache.get(&req.key) {
-            if let Some(arc) = weak.upgrade() {
-                return Some(arc);
-            }
-            st.cache.remove(&req.key);
-        }
-
         let ready_at = Instant::now() + req.debounce;
         st.pending.insert(
-            clip_key,
+            clip,
             PendingJob {
                 req,
                 ready_at,
                 cancel: Arc::new(AtomicBool::new(false)),
             },
         );
-        cvar.notify_one();
         None
     }
 
     /// Cancel any pending or active render for `(track_id, clip_id)`.
     pub fn cancel_clip(&self, track_id: TrackId, clip_id: ClipId) {
-        let (lock, _) = &*self.state;
+        let (lock, cvar) = &*self.state;
         if let Ok(mut st) = lock.lock() {
-            let clip_key = (track_id, clip_id);
-            if let Some(old) = st.pending.remove(&clip_key) {
-                old.cancel.store(true, Ordering::Relaxed);
-            }
-            if let Some((active_key, active_cancel)) = &st.active
-                && *active_key == clip_key
-            {
-                active_cancel.store(true, Ordering::Relaxed);
-            }
+            st.cancel((track_id, clip_id));
+            cvar.notify_all();
         }
     }
 
@@ -935,8 +997,8 @@ impl AudioRenderService {
         st.pending.contains_key(&clip_key)
             || st
                 .active
-                .as_ref()
-                .is_some_and(|(k, c)| *k == clip_key && !c.load(Ordering::Relaxed))
+                .iter()
+                .any(|job| job.clip == clip_key && !job.cancel.load(Ordering::Relaxed))
     }
 
     /// Drain all completed renders on the UI thread.
@@ -949,129 +1011,125 @@ impl AudioRenderService {
         }
         out
     }
+}
 
-    fn worker_loop(
-        state: Arc<(Mutex<WorkerState>, Condvar)>,
-        tx: Sender<AudioRenderCompleted>,
-        on_complete: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
-    ) {
-        let (lock, cvar) = &*state;
-        loop {
-            let next_job = {
-                let Ok(mut st) = lock.lock() else {
-                    return;
-                };
-                loop {
-                    if st.shutdown {
-                        return;
-                    }
-                    let now = Instant::now();
-                    // Find the earliest ready job (or soonest upcoming debounce deadline).
-                    let mut earliest_key: Option<(TrackId, ClipId)> = None;
-                    let mut earliest_time: Option<Instant> = None;
-                    for (&k, job) in &st.pending {
-                        if earliest_time.is_none_or(|t| job.ready_at < t) {
-                            earliest_time = Some(job.ready_at);
-                            earliest_key = Some(k);
-                        }
-                    }
-                    match (earliest_key, earliest_time) {
-                        (Some(k), Some(ready_at)) if ready_at <= now => {
-                            let job = st.pending.remove(&k).expect("key exists");
-                            st.active = Some((k, Arc::clone(&job.cancel)));
-                            break job;
-                        }
-                        (Some(_), Some(ready_at)) => {
-                            let wait = ready_at.saturating_duration_since(now);
-                            let Ok((guard, _)) = cvar.wait_timeout(st, wait) else {
-                                return;
-                            };
-                            st = guard;
-                        }
-                        _ => {
-                            let Ok(guard) = cvar.wait(st) else {
-                                return;
-                            };
-                            st = guard;
-                        }
-                    }
-                }
+struct Worker {
+    state: Arc<(Mutex<WorkerState>, Condvar)>,
+    completed: Sender<AudioRenderCompleted>,
+    on_complete: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    files: Option<Arc<RenderFiles>>,
+}
+
+impl Worker {
+    fn run(self) {
+        while let Some(job) = self.wait_for_job() {
+            let is_ok = match job {
+                Job::Render(job) => self.render(job),
+                Job::Save(key, audio) => self.save(&key, &audio),
             };
+            if is_ok.is_none() {
+                return;
+            }
+        }
+    }
 
-            let req = next_job.req;
-            let cancel = next_job.cancel;
-
-            // Check weak cache again right before rendering (another clip may have just rendered it).
-            let cached = {
-                let Ok(mut st) = lock.lock() else {
-                    return;
-                };
-                if let Some(weak) = st.cache.get(&req.key) {
-                    if let Some(arc) = weak.upgrade() {
-                        Some(arc)
-                    } else {
-                        st.cache.remove(&req.key);
-                        None
-                    }
-                } else {
-                    None
+    /// `None` once the service is gone.
+    fn wait_for_job(&self) -> Option<Job> {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().ok()?;
+        while !st.shutdown {
+            let now = Instant::now();
+            st = match st.next_job(now) {
+                Ok(job) => return Some(job),
+                Err(Some(time)) => {
+                    let wait = time.saturating_duration_since(now);
+                    cvar.wait_timeout(st, wait).ok()?.0
                 }
+                Err(None) => cvar.wait(st).ok()?,
             };
+        }
+        None
+    }
 
-            let rendered = if let Some(arc) = cached {
-                Some(arc)
-            } else {
-                render_audio_clip(
+    fn save(&self, key: &RenderCacheKey, audio: &AudioBuffer) -> Option<()> {
+        if let Some(files) = &self.files {
+            files.write(key, audio);
+        }
+        let (lock, cvar) = &*self.state;
+        lock.lock().ok()?.is_saving = false;
+        cvar.notify_all();
+        Some(())
+    }
+
+    fn render(&self, job: PendingJob) -> Option<()> {
+        let PendingJob { req, cancel, .. } = job;
+        let (lock, cvar) = &*self.state;
+
+        // Another clip may have needed the same since the request.
+        let cached = lock.lock().ok()?.cached(&req.key);
+        let files = self.files.as_ref();
+        let mut save_at = None;
+        let rendered = cached
+            .or_else(|| files?.read(&req.key).map(Arc::new))
+            .or_else(|| {
+                let start = Instant::now();
+                let audio = render_audio_clip(
                     &req.source,
                     &req.warp,
                     req.project_bpm,
                     req.transpose_semitones,
                     req.engine_sr,
                     &cancel,
-                )
-                .map(Arc::new)
-            };
+                )?;
+                save_at = files
+                    .filter(|files| start.elapsed() >= files.min_render_time)
+                    .map(|files| Instant::now() + files.save_after);
+                Some(Arc::new(audio))
+            });
 
-            // Clear active slot and store in weak cache if completed & not cancelled.
-            {
-                let Ok(mut st) = lock.lock() else {
-                    return;
-                };
-                st.active = None;
-                if let Some(ref buf) = rendered
-                    && !cancel.load(Ordering::Relaxed)
-                {
-                    // Opportunistically prune dead weak refs when cache grows.
-                    if st.cache.len() > 256 {
-                        st.cache.retain(|_, w| w.strong_count() > 0);
-                    }
-                    st.cache.insert(req.key, Arc::downgrade(buf));
+        let clip = (req.track_id, req.clip_id);
+        let finished = {
+            let mut st = lock.lock().ok()?;
+            st.active.retain(|job| !Arc::ptr_eq(&job.cancel, &cancel));
+            // Checked while nothing can be cancelled.
+            let finished = rendered.filter(|_| !cancel.load(Ordering::Relaxed));
+            if let Some(audio) = &finished {
+                // Opportunistically prune dead weak refs when cache grows.
+                if st.cache.len() > 256 {
+                    st.cache.retain(|_, w| w.strong_count() > 0);
+                }
+                st.cache.insert(req.key, Arc::downgrade(audio));
+                if let Some(due) = save_at {
+                    let audio = Arc::downgrade(audio);
+                    st.unsaved.insert(clip, UnsavedRender { key: req.key, audio, due });
                 }
             }
+            finished
+        };
+        // Clips that need the same audio have waited.
+        cvar.notify_all();
 
-            if let Some(buffer) = rendered
-                && !cancel.load(Ordering::Relaxed)
+        if let Some(buffer) = finished {
+            let _ = self.completed.send(AudioRenderCompleted {
+                track_id: req.track_id,
+                clip_id: req.clip_id,
+                generation: req.generation,
+                key: req.key,
+                buffer,
+            });
+            if let Ok(guard) = self.on_complete.lock()
+                && let Some(cb) = guard.as_ref()
             {
-                let _ = tx.send(AudioRenderCompleted {
-                    track_id: req.track_id,
-                    clip_id: req.clip_id,
-                    generation: req.generation,
-                    key: req.key,
-                    buffer,
-                });
-                if let Ok(guard) = on_complete.lock()
-                    && let Some(cb) = guard.as_ref()
-                {
-                    cb();
-                }
+                cb();
             }
         }
+        Some(())
     }
 }
 
 impl Default for AudioRenderService {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
@@ -1083,12 +1141,12 @@ impl Drop for AudioRenderService {
             for (_, job) in st.pending.drain() {
                 job.cancel.store(true, Ordering::Relaxed);
             }
-            if let Some((_, c)) = &st.active {
-                c.store(true, Ordering::Relaxed);
+            for job in &st.active {
+                job.cancel.store(true, Ordering::Relaxed);
             }
             cvar.notify_all();
         }
-        if let Some(handle) = self.worker.take() {
+        for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
     }
@@ -1096,8 +1154,10 @@ impl Drop for AudioRenderService {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+
     use super::*;
-    use daw_core::{BeatsPreserve, WarpMarker};
+    use daw_core::{AudioFileId, BeatsPreserve, WarpMarker};
 
     fn make_sine_buffer(sr: u32, secs: f64, freq_hz: f64) -> AudioBuffer {
         let frames = (sr as f64 * secs).round() as usize;
@@ -1187,10 +1247,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn background_service_renders_and_caches() {
-        let svc = AudioRenderService::new();
-        let src = Arc::new(make_sine_buffer(48_000, 0.25, 440.0));
+    /// Asks for `source` stretched to `bpm`, for one of several clips.
+    fn request(clip: u64, source: &Arc<AudioBuffer>, bpm: f64) -> AudioRenderRequest {
         let warp = WarpSettings {
             enabled: true,
             seg_bpm: 120.0,
@@ -1198,33 +1256,131 @@ mod tests {
             mode: WarpMode::Complex,
             markers: Vec::new(),
         };
-        let key = RenderCacheKey::build(src.content_hash(), 48_000, &warp, 90.0, 0.0);
-        let immediate = svc.request(AudioRenderRequest {
+        // Each test has one source.
+        static FILE: OnceLock<AudioFileId> = OnceLock::new();
+        let file = *FILE.get_or_init(AudioFileId::random);
+        AudioRenderRequest {
             track_id: TrackId(1),
-            clip_id: ClipId(10),
+            clip_id: ClipId(clip),
             generation: 1,
-            key,
-            source: Arc::clone(&src),
-            warp: warp.clone(),
-            project_bpm: 90.0,
+            key: RenderCacheKey::build(file, source.file_version, 48_000, &warp, bpm, 0.0),
+            source: Arc::clone(source),
+            warp,
+            project_bpm: bpm,
             transpose_semitones: 0.0,
             engine_sr: 48_000,
             debounce: Duration::ZERO,
-        });
-        assert!(immediate.is_none());
+        }
+    }
 
+    fn wait_for(svc: &AudioRenderService, count: usize) -> Vec<AudioRenderCompleted> {
         let mut done = Vec::new();
-        for _ in 0..100 {
-            done = svc.drain_completed();
-            if !done.is_empty() {
+        for _ in 0..1_000 {
+            done.extend(svc.drain_completed());
+            if done.len() >= count {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(done.len(), 1);
-        let rendered = Arc::clone(&done[0].buffer);
+        assert_eq!(done.len(), count);
+        done
+    }
+
+    #[test]
+    fn background_service_renders_and_caches() {
+        let svc = AudioRenderService::default();
+        let src = Arc::new(make_sine_buffer(48_000, 0.25, 440.0));
+        let req = request(10, &src, 90.0);
+        assert!(svc.request(req.clone()).is_none());
+        let rendered = wait_for(&svc, 1).remove(0).buffer;
         // Second request with same key hits weak cache immediately!
-        let cached = svc.lookup_cached(key).expect("cache hit");
+        let cached = svc.lookup_cached(req.key).expect("cache hit");
         assert!(Arc::ptr_eq(&rendered, &cached));
+        assert!(svc.request(req).is_some());
+    }
+
+    #[test]
+    fn clips_that_need_the_same_audio_share_one_render() {
+        let svc = AudioRenderService::default();
+        let src = Arc::new(make_sine_buffer(48_000, 5.0, 440.0));
+        for clip in 0..8 {
+            assert!(svc.request(request(clip, &src, 90.0)).is_none());
+        }
+        // The others still get theirs if the clip it is rendered for changes.
+        svc.cancel_clip(TrackId(1), ClipId(0));
+        assert!(!svc.is_rendering(TrackId(1), ClipId(0)));
+        let done = wait_for(&svc, 7);
+        assert!(done.iter().all(|d| Arc::ptr_eq(&d.buffer, &done[0].buffer)));
+        assert!((1..8).all(|clip| !svc.is_rendering(TrackId(1), ClipId(clip))));
+    }
+
+    #[test]
+    fn many_different_clips_all_get_their_own_audio() {
+        let svc = AudioRenderService::default();
+        let src = Arc::new(make_sine_buffer(48_000, 0.5, 440.0));
+        let bpm = |clip: u64| 80.0 + clip as f64;
+        for clip in 0..24 {
+            // Only the last request of a clip counts.
+            svc.request(request(clip, &src, 200.0));
+            svc.request(request(clip, &src, bpm(clip)));
+        }
+        let mut done = wait_for(&svc, 24);
+        done.sort_by_key(|d| d.clip_id.0);
+        for (clip, done) in done.iter().enumerate() {
+            assert_eq!(done.key, request(clip as u64, &src, bpm(clip as u64)).key);
+            let expected = 0.5 * 120.0 / bpm(clip as u64) * 48_000.0;
+            assert!((done.buffer.frame_count() as f64 - expected).abs() < 16.0);
+        }
+    }
+
+    #[test]
+    fn renders_in_use_are_read_from_disk_the_next_time() {
+        let dir = std::env::temp_dir().join(format!("daw-renders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let service = || {
+            let mut files = RenderFiles::new(dir.clone());
+            files.save_after = Duration::from_millis(300);
+            files.min_render_time = Duration::ZERO;
+            AudioRenderService::new(Some(files))
+        };
+        let count = || std::fs::read_dir(&dir).map_or(0, |files| files.count());
+        let src = Arc::new(make_sine_buffer(48_000, 0.25, 440.0));
+
+        let svc = service();
+        // Dragged on at once, so that only the last one stays.
+        svc.request(request(1, &src, 80.0));
+        let passed = wait_for(&svc, 1);
+        svc.request(request(1, &src, 90.0));
+        let kept = wait_for(&svc, 1).remove(0).buffer;
+        // Not in use any more.
+        svc.request(request(2, &src, 100.0));
+        drop(wait_for(&svc, 1));
+        for _ in 0..500 {
+            if count() > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(count(), 1);
+        drop((svc, passed));
+
+        // Silence as the source shows that nothing is rendered.
+        let mut silence = (*src).clone();
+        silence.left.fill(0.0);
+        silence.right.fill(0.0);
+        let silence = Arc::new(silence);
+        let svc = service();
+        svc.request(request(1, &silence, 90.0));
+        let read = wait_for(&svc, 1).remove(0).buffer;
+        assert!(read.left == kept.left && read.right == kept.right);
+
+        // Another version of the file.
+        let edited = Arc::new((*silence).clone().with_file_version(7));
+        svc.request(request(1, &edited, 90.0));
+        let rendered = wait_for(&svc, 1).remove(0).buffer;
+        assert!(rendered.left.iter().all(|s| s.abs() < 1e-6));
+        drop(svc);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

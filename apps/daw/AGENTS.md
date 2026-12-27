@@ -21,7 +21,13 @@ Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A cha
 - Verify rendering/caching/audio changes on `--release` via `scripts/profile-daw.py` at both default (`1360x840`) and 4K (`--window-size 3360x1890`) windows: `present_hz = 0`, `overlay_hz ≈ 8`, flat `full_renders`. The live clock (60 Hz) only shows in `overlay_commits_hz`, and only while something moves. `--bench-audio --live --device-work 80 --threads 6` measures just the engine, on the output device.
 
 ## Saving
-- A project refers to audio only by path. Edits may create audio in memory with `source_path: None`; `app/audio_files.rs` gives it a file when the project is saved, so never write files from an edit.
+- Clips refer to audio by `AudioFileId`; `Project::audio_files` says where each file is. It is not subject to undo, and files that moved are found again by `app/missing_audio.rs`. So keep IDs, not paths, and use `audio_files.add` for a file that is new to the project. What finds or moves files is not an undo step: count it in `located_audio.changes`, so that it is saved.
+- Audio of the project itself is in `Media/` beside the project file and is copied along by Save As; all other files stay where they are. Edits may create audio in memory that `audio_files` does not list. `app/audio_files.rs` gives it a file when the project is saved, so never write files from an edit.
+- Takes go to disk while they are recorded: `daw-engine/src/recorder.rs` empties the ring buffer of the audio thread on a thread of its own. The UI only looks at the progress, so nothing it does may be needed to keep a take.
+- Making audio from clips takes their rendered audio, which may be on its way: wait as `join_selection` does. Everything else keeps `source` and the settings.
+- `app/saving.rs` saves in the background: the UI thread only collects plugin settings, one plugin at a time, and a copy of the project, which shares its audio. Whatever changes meanwhile stays unsaved. Keep file access out of the UI thread, also for new kinds of files.
+- VST3 plugins and Audio Units cannot play while they are asked for their settings. During playback a save reuses the last known settings; call `plugin_settings_may_change` wherever something can change them.
+- Warped, pitched and resampled clips play a render made in the background (`daw-engine/src/render.rs`). Renders are told apart by the ID and version of the audio file and the settings, and those that stay in use are kept in the cache folder of the system (`render_files.rs`), never in the project. After changing how a clip renders, bump `RENDER_VERSION`, or old renders are played.
 - Write user files with `daw_core::write_atomic`, never `fs::write`, so a crash cannot leave half a file.
 
 ## Real-Time Audio Thread (`crates/daw-engine`)

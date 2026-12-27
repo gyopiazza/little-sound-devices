@@ -24,3 +24,5 @@ impl RealtimeThread {
 pub(crate) fn recommended_threads(_workgroup: Option<&Workgroup>) -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2))
 }
+
+pub(crate) fn lower_thread_priority() {}

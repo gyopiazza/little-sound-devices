@@ -21,7 +21,16 @@ use gpui_kit::{
 };
 
 use crate::actions::DeleteSelection;
-use crate::app::{BrowserRow, BrowserView, DawApp, DragState, EntryKind};
+use crate::app::{AudioPlace, BrowserRow, BrowserView, DawApp, DragState, EntryKind};
+
+/// Command that shows a file where the system lists it.
+const SHOW_FILE: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(target_os = "windows") {
+    "Show in Explorer"
+} else {
+    "Show in File Manager"
+};
 
 
 /// Name of a library view, also used as the title of its results.
@@ -31,6 +40,7 @@ const fn library_view_name(view: BrowserView) -> &'static str {
         BrowserView::Plugins => "Plugins",
         BrowserView::Samples => "Samples",
         BrowserView::Midi => "MIDI",
+        BrowserView::ProjectAudio => "Audio Files",
         BrowserView::Place(_) => "",
     }
 }
@@ -42,6 +52,8 @@ pub fn render_browser_panel<H: DawHost>(
     let t = theme();
     let p = &t.colors;
     let browser = &app.browser;
+    let collects_audio = browser.view == BrowserView::ProjectAudio
+        && browser.project_audio.count(AudioPlace::External) > 0;
 
     div()
         .id("daw-browser-panel")
@@ -147,10 +159,26 @@ pub fn render_browser_panel<H: DawHost>(
                             .flex_1()
                             .w_full()
                             .into_any_element()
-                        }),
+                        })
+                        .when(collects_audio, |el| el.child(render_collect_audio(cx))),
                 ),
         )
         .child(render_preview(app, cx))
+}
+
+/// Below the files of the project, as long as some are outside of its folder.
+fn render_collect_audio<H: DawHost>(cx: &mut Context<DawApp<H>>) -> impl IntoElement + use<H> {
+    let t = theme();
+    div()
+        .flex_none()
+        .p(px(t.space.s6))
+        .flex()
+        .border_t(px(t.stroke.thin))
+        .border_color(rgb(t.colors.border))
+        .child(
+            button("browser-collect-audio", "Collect Audio Files")
+                .on_click(cx.listener(|this, _, _w, cx| this.collect_audio_files(cx))),
+        )
 }
 
 fn render_sidebar<H: DawHost>(
@@ -214,6 +242,21 @@ fn render_sidebar<H: DawHost>(
         })
         .collect();
 
+    let missing = app.browser.project_audio.count(AudioPlace::Missing);
+    let name = library_view_name(BrowserView::ProjectAudio);
+    let project_audio = sidebar_label(name, name.into(), BrowserView::ProjectAudio, view, cx)
+        .justify_between()
+        .when(missing > 0, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .text_size(px(t.text.label))
+                    .text_color(rgb(p.warning))
+                    .child(missing.to_string()),
+            )
+        })
+        .test_support();
+
     div()
         .id("browser-sidebar")
         .flex_none()
@@ -224,6 +267,8 @@ fn render_sidebar<H: DawHost>(
         .border_r(px(t.stroke.thin))
         .border_color(rgb(p.border))
         .overflow_y_scroll()
+        .child(sidebar_heading("Project"))
+        .child(project_audio)
         .child(sidebar_heading("Library"))
         .children(library)
         .child(sidebar_heading("Places"))
@@ -337,24 +382,38 @@ fn render_row<H: DawHost>(
             }
         });
 
+    let heading = |title: &'static str, count: usize| {
+        div()
+            .w_full()
+            .h(px(t.control.medium))
+            .px(px(t.space.s6))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(t.text.label))
+            .text_color(rgb(p.text_muted))
+            .child(div().font_weight(t.weight.strong).child(title))
+            .child(count.to_string())
+    };
     let content = match row {
         BrowserRow::Heading { view, count } => {
-            let heading = div()
-                .w_full()
-                .h(px(t.control.medium))
-                .px(px(t.space.s6))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(t.text.label))
-                .text_color(rgb(p.text_muted))
-                .child(
-                    div()
-                        .font_weight(t.weight.strong)
-                        .child(library_view_name(view)),
-                )
-                .child(count.to_string());
+            return Some(heading(library_view_name(view), count).into_any_element());
+        }
+        BrowserRow::AudioPlace { place, count } => {
+            let heading = match place {
+                AudioPlace::Missing => heading("Missing", count).text_color(rgb(p.warning)),
+                AudioPlace::External => heading("External", count),
+                AudioPlace::ProjectFolder => heading("Project Folder", count),
+            };
             return Some(heading.into_any_element());
+        }
+        BrowserRow::ProjectAudio(file) => {
+            let file = app.browser.project_audio.files.get(file)?;
+            let folder = file.path.parent().and_then(|dir| dir.file_name());
+            let folder = folder.unwrap_or_default().to_string_lossy().into_owned();
+            base.child(icon(IconName::File))
+                .child(div().min_w_0().truncate().child(file.name.clone()))
+                .child(row_detail(folder.into()))
         }
         BrowserRow::ShowAll { view, count } => base.text_color(rgb(p.text_muted)).child(format!(
             "Show all {count} in {}…",
@@ -412,7 +471,29 @@ fn render_row<H: DawHost>(
                 this.select_browser_row(ix, cx);
             }
         }));
-    Some(content.test_support().into_any_element())
+    let content = content.test_support();
+    let BrowserRow::ProjectAudio(file) = row else {
+        return Some(content.into_any_element());
+    };
+    let file = app.browser.project_audio.files.get(file)?;
+    let (id, place, path) = (file.id, file.place, file.path.clone());
+    let app = cx.entity().downgrade();
+    let content = content.context_menu(move |menu, _w, _cx| {
+        let app = app.clone();
+        if place == AudioPlace::Missing {
+            return menu.item(PopupMenuItem::new("Locate…").on_click(move |_, _w, cx| {
+                let _ = app.update(cx, |app, cx| app.choose_missing_audio(id, cx));
+            }));
+        }
+        let path = path.clone();
+        menu.item(PopupMenuItem::new(SHOW_FILE).on_click(move |_, _w, cx| cx.reveal_path(&path)))
+            .when(place == AudioPlace::External, |menu| {
+                menu.item(PopupMenuItem::new("Copy into Project").on_click(move |_, _w, cx| {
+                    let _ = app.update(cx, |app, cx| app.copy_into_project(vec![id], cx));
+                }))
+            })
+    });
+    Some(content.into_any_element())
 }
 
 fn row_detail(text: SharedString) -> impl IntoElement {
@@ -449,6 +530,7 @@ fn render_empty_list<H: DawHost>(
     let lists_plugins = matches!(browser.view, BrowserView::All | BrowserView::Plugins);
     let shown = match browser.view {
         BrowserView::Place(ix) => browser.places.get(ix..=ix).unwrap_or_default(),
+        BrowserView::ProjectAudio => &[],
         _ => &browser.places[..],
     };
     let lists_files = matches!(browser.view, BrowserView::Samples | BrowserView::Midi);
@@ -463,6 +545,8 @@ fn render_empty_list<H: DawHost>(
         "Nothing found."
     } else if matches!(browser.view, BrowserView::Place(_)) && shown.iter().any(|p| p.missing) {
         "This folder cannot be read. It may have been moved or disconnected."
+    } else if browser.view == BrowserView::ProjectAudio {
+        "This project uses no audio files."
     } else if lists_plugins {
         "No plugins found."
     } else {

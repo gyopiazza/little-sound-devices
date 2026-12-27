@@ -247,7 +247,8 @@ impl<H: DawHost> DawApp<H> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let devices_settled = !self.scanning_plugins && self.device_loads.are_done();
+        let devices_settled = self.opening.is_none()
+            && !self.scanning_plugins && self.device_loads.are_done();
         let is_playing = self.transport.is_playing;
 
         let should_autoplay = {

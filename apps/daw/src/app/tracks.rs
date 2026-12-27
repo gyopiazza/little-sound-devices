@@ -426,40 +426,26 @@ impl<H: DawHost> DawApp<H> {
         if self.recording.is_some() {
             let sr = self.transport.sample_rate.max(1);
             let bpm = self.project.bpm.max(1.0);
-            let now_sample = self.transport.sample_position;
-            let now_beat =
-                samples_to_beats(now_sample, sr as f64, bpm).max(self.current_playhead_beat());
+            let now_beat = samples_to_beats(self.transport.sample_position, sr as f64, bpm)
+                .max(self.current_playhead_beat());
 
             let mut punched_out = Vec::new();
-            if let Some(ref mut session) = self.recording {
-                for &(tid, armed) in &changes {
-                    if !armed {
-                        if let Some(take) = session.tracks.remove(&tid) {
-                            session.take_counter += 1;
-                            punched_out.push((take, session.take_counter));
-                        }
-                    } else if !session.tracks.contains_key(&tid) {
-                        if let Some(track) = self.project.track(tid) {
-                            if let Some(take) = Self::start_track_take(
-                                &self.project,
-                                track,
-                                now_sample,
-                                now_beat,
-                                sr,
-                            ) {
-                                session.tracks.insert(tid, take);
-                            }
-                        }
+            for &(tid, armed) in &changes {
+                let Some(ref mut session) = self.recording else {
+                    break;
+                };
+                if !armed {
+                    punched_out.extend(session.tracks.remove(&tid));
+                } else if !session.tracks.contains_key(&tid) {
+                    session.take_counter += 1;
+                    let index = session.take_counter;
+                    let take = self.start_track_take(tid, now_beat, index);
+                    if let (Some(take), Some(session)) = (take, &mut self.recording) {
+                        session.tracks.insert(tid, take);
                     }
                 }
             }
-            let mut committed_any = false;
-            for (take, idx) in punched_out {
-                if self.commit_track_take(take, now_beat, idx).is_some() {
-                    committed_any = true;
-                }
-            }
-            if committed_any {
+            if !self.commit_takes(punched_out, now_beat).is_empty() {
                 if let Some(ref mut session) = self.recording {
                     session.committed_any = true;
                 }

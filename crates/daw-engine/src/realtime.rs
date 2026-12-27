@@ -11,7 +11,9 @@ mod platform;
 #[path = "realtime/other.rs"]
 mod platform;
 
-pub(crate) use platform::{RealtimeThread, Workgroup, recommended_threads};
+pub(crate) use platform::{
+    RealtimeThread, Workgroup, lower_thread_priority, recommended_threads,
+};
 
 /// Until the first block tells how long it plays.
 const DEFAULT_BLOCK_NS: u64 = 10_000_000;

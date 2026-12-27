@@ -152,6 +152,8 @@ pub struct PaintClipItem {
     /// The part that commands apply to, in beats from the start of the clip.
     pub outline: Option<(f64, f64)>,
     pub is_hovered: bool,
+    /// The audio file could not be found.
+    pub is_missing: bool,
     pub kind: PaintClipKind,
 }
 
@@ -225,8 +227,13 @@ pub fn collect_visible_paint_clips(
                 offset_beats: midi.offset_beats,
             },
         };
+        let is_missing = matches!(&clip.kind, ClipKind::Audio(audio) if audio.is_missing());
         let name = if include_names && clip_w > theme().clip.named_w {
-            clip.name.clone().into()
+            if is_missing {
+                format!("Missing: {}", clip.name).into()
+            } else {
+                clip.name.clone().into()
+            }
         } else {
             SharedString::default()
         };
@@ -240,6 +247,7 @@ pub fn collect_visible_paint_clips(
             is_selected,
             outline,
             is_hovered,
+            is_missing,
             kind,
         });
     }
@@ -420,7 +428,13 @@ pub fn paint_track_clips_in_canvas(
                 window.paint_quad(q);
                 if has_header {
                     let hdr_bounds = Bounds::new(shape.origin, size(shape.size.width, px(hdr_h)));
-                    let mut header = fill(hdr_bounds, track_rgb(clip.color));
+                    // Takes the place of the track colour, so that it shows on any track.
+                    let color = if clip.is_missing {
+                        rgb(p.warning)
+                    } else {
+                        track_rgb(clip.color)
+                    };
+                    let mut header = fill(hdr_bounds, color);
                     header.corner_radii.top_left = radius;
                     header.corner_radii.top_right = radius;
                     window.paint_quad(header);

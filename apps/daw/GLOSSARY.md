@@ -10,6 +10,22 @@ The desktop digital audio workstation context covering musical arrangement, real
 The root saved `.daw` document containing tempo, time signature, **Loop Region**, **Tracks**, **Return Tracks**, and the **Master Track**.
 _Avoid_: Song, Set, Session, Arrangement (as a file)
 
+**Project Folder**:
+The folder holding a **Project** and, in `Media`, the audio that belongs to it: recorded takes and joined clips. Moving or copying it takes everything along except **External Audio Files**.
+_Avoid_: Bundle, Package
+
+**External Audio File**:
+An audio file a **Project** uses that is not in its **Project Folder**, such as a sample from a library. The DAW never moves or changes it.
+_Avoid_: Linked file, Reference
+
+**Collect Audio Files**:
+Copying every **External Audio File** into the **Project Folder** and using the copies from then on.
+_Avoid_: Consolidate, Import
+
+**Missing Audio File**:
+An audio file that is no longer where the **Project** expects it. Its **Audio Clips** keep their place, length and **Warp Markers**.
+_Avoid_: Offline file, Broken link
+
 **Arrangement**:
 The horizontal time-based workspace showing **Tracks**, **Clips**, **Automation Lanes**, and the **Loop Region**.
 _Avoid_: Timeline (as the panel name)

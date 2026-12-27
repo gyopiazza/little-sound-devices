@@ -90,6 +90,10 @@ fn arrangement<H: DawHost>(
     cx: &mut Context<DawApp<H>>,
 ) -> AnyElement {
     app.scroll_while_scrubbing(ActivePanel::Arrangement, window, cx);
+    // The browser lists what the clips use.
+    if app.settings.browser.visible && app.is_project_audio_outdated() {
+        cx.on_next_frame(window, |app, _, cx| app.notify_browser(cx));
+    }
     if matches!(
         app.drag.state,
         Some(
@@ -125,6 +129,7 @@ fn browser<H: DawHost>(
     cx: &mut Context<DawApp<H>>,
 ) -> AnyElement {
     app.schedule_preview_frame(window, cx);
+    app.sync_project_audio();
     div()
         .size_full()
         .child(render_browser_panel(app, cx))

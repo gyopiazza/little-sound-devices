@@ -22,10 +22,10 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    ContinuePlay, CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
+    CollectAudioFiles, ContinuePlay, CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
     NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
     PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, SaveProject,
-    SaveProjectAs, SearchBrowser, SplitClip, StopAndRewind, ToggleBrowser, ToggleCollapseAllTracks,
+    SaveProjectAs, SearchBrowser, ShowProjectFolder, SplitClip, StopAndRewind, ToggleBrowser, ToggleCollapseAllTracks,
     ToggleFollow, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
 };
 use crate::app::{ActivePanel, DawApp, MidiLaneKind, SettingsTab, TransportEditField};
@@ -832,6 +832,16 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
         );
         pg.action("Save Project", &["file", "save"], SaveProject);
         pg.action("Save Project As…", &["file", "save as"], SaveProjectAs);
+        pg.action(
+            "Collect Audio Files",
+            &["file", "copy", "consolidate", "external", "media"],
+            CollectAudioFiles,
+        );
+        pg.action(
+            "Show Project Folder",
+            &["file", "finder", "explorer", "reveal"],
+            ShowProjectFolder,
+        );
         pg.action("New Project", &["file", "new", "blank"], NewProject);
         pg.action("Open Project…", &["file", "open", "load"], OpenProject);
         pg.action("Open Settings", &["preferences", "config", "settings"], OpenSettings);

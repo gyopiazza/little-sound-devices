@@ -4,7 +4,7 @@
 //! (0% idle CPU when stopped), keyboard shortcuts, and smooth drag interactions.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use daw_core::{
     MeterSnapshot, PluginDescriptor, PluginParamInfo, Project, TrackId, TransportSnapshot,
     UndoHistory,
 };
-use daw_engine::{AudioEngine, AudioRenderService};
+use daw_engine::{AudioEngine, AudioRenderService, RenderFiles};
 use daw_host::{LiveOverlay, OverlayLayout, PluginWindowMonitor};
 use daw_ui::{
     PlayheadClock, TimelineViewport, is_copy_mod, is_primary_mod, panel_divider_appearance,
@@ -43,12 +43,15 @@ mod engine_link;
 mod follow;
 mod gestures;
 mod metronome;
+mod missing_audio;
 mod notes;
 mod panels;
 mod plugins;
 mod profile;
+mod project_audio;
 mod project_files;
 mod recording;
+mod saving;
 mod selection;
 mod settings;
 mod track_height;
@@ -86,14 +89,16 @@ pub use automation::{
     AutomationPick, LaneHover, automation_fallback_value, automation_lane_labels,
 };
 pub use browser::{BrowserItem, BrowserRow, BrowserState, BrowserView, EntryKind};
-use audio_files::WrittenAudio;
 use device_loads::DeviceLoads;
+use missing_audio::LocatedAudio;
+pub use missing_audio::{MissingAudioDialog, missing_files_title};
+pub use project_audio::{AudioPlace, ProjectAudioList};
 pub use device_loads::DeviceStatus;
 use plugins::PluginEdits;
 use profile::ProfileState;
 
 use crate::ui::{
-    command_palette::render_command_palette, dialogs::render_unsaved_changes_dialog,
+    command_palette::render_command_palette, dialogs::{render_missing_audio_dialog, render_unsaved_changes_dialog},
     settings::render_settings_panel,
 };
 
@@ -143,7 +148,14 @@ pub struct DawApp<H: DawHost> {
     pub browser: BrowserState,
     pub(crate) audio_render: AudioRenderService,
     pub(crate) audio_render_gen: HashMap<(TrackId, ClipId), u64>,
-    written_audio: WrittenAudio,
+    pending_join: Option<clips::PendingJoin>,
+    /// Why a take could not be written to disk, until the user is told.
+    recording_issue: Option<String>,
+    /// Takes recorded since the project was new. They move into its folder when it is saved.
+    unsaved_takes: HashSet<PathBuf>,
+    located_audio: LocatedAudio,
+    saving: Option<saving::Save>,
+    last_save_id: u64,
     /// Per-track automation chooser selection (device + parameter).
     pub automation_picks: HashMap<TrackId, AutomationPick>,
     /// Cached automatable parameters per hosted plugin (refreshed when choosers open).
@@ -152,6 +164,9 @@ pub struct DawApp<H: DawHost> {
     /// double-click does not add a new point.
     automation_point_just_deleted: bool,
     pub pending_unsaved_action: Option<PendingUnsavedAction>,
+    pub missing_audio_dialog: Option<MissingAudioDialog>,
+    /// The project that the app starts with, while it is read.
+    opening: Option<Task<()>>,
     force_quit: bool,
     pub engine: Option<AudioEngine>,
     pub output_device_name: String,
@@ -294,7 +309,9 @@ impl<H: DawHost> DawApp<H> {
             None
         };
 
-        let audio_render = AudioRenderService::new();
+        let audio_render = AudioRenderService::new(
+            enable_hardware.then(RenderFiles::in_system_cache).flatten(),
+        );
         {
             let (render_wake_tx, render_wake_rx) = async_channel::bounded::<()>(1);
             audio_render.set_on_complete(Arc::new(move || {
@@ -328,11 +345,18 @@ impl<H: DawHost> DawApp<H> {
             browser,
             audio_render,
             audio_render_gen: HashMap::new(),
-            written_audio: WrittenAudio::default(),
+            pending_join: None,
+            recording_issue: None,
+            unsaved_takes: HashSet::new(),
+            located_audio: LocatedAudio::default(),
+            saving: None,
+            last_save_id: 0,
             automation_picks: HashMap::new(),
             plugin_param_cache: HashMap::new(),
             automation_point_just_deleted: false,
             pending_unsaved_action: None,
+            missing_audio_dialog: None,
+            opening: None,
             force_quit: false,
             engine,
             output_device_name,
@@ -620,6 +644,8 @@ impl<H: DawHost> Render for DawApp<H> {
                             this.cancel_rename_track(window, cx);
                         } else if this.pending_unsaved_action.is_some() {
                             this.cancel_pending_unsaved_action(cx);
+                        } else if this.missing_audio_dialog.is_some() {
+                            this.close_missing_audio_dialog(cx);
                         } else if this.palette.open {
                             this.close_command_palette_with_window(window, cx);
                         } else if this.settings_window.open {
@@ -747,6 +773,10 @@ impl<H: DawHost> Render for DawApp<H> {
             // Settings Modal Overlay
             .when(settings_open, |el| {
                 el.child(render_settings_panel(self, cx))
+            })
+            // Missing Audio Files Modal Overlay
+            .when_some(self.missing_audio_dialog.as_ref(), |el, dialog| {
+                el.child(render_missing_audio_dialog(dialog, cx))
             })
             // Unsaved Changes Confirmation Modal Overlay
             .when_some(pending_unsaved, |el, action| {

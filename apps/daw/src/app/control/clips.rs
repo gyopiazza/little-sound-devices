@@ -374,7 +374,8 @@ impl<H: DawHost> DawApp<H> {
                     let start = check_start(args.start)?;
                     let length = buffer.duration_secs() * draft.project.bpm / 60.0;
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let audio = AudioClip::new(buffer, name.to_string(), Some(path.clone()));
+                    let file = draft.project.audio_files.add(path.clone(), &buffer);
+                    let audio = AudioClip::new(buffer, name.to_string(), Some(file));
                     let track_id = TrackId(args.track);
                     let id = draft
                         .project

@@ -30,8 +30,12 @@ pub(super) struct PluginEdits {
     histories: HashMap<DeviceId, DeviceHistory>,
     /// Hash of each device's settings as last saved or loaded.
     saved_hashes: HashMap<DeviceId, u64>,
+    /// Settings of plugins that have not changed since they were asked, as far as is known.
+    settings: HashMap<DeviceId, Vec<u8>>,
     /// A plugin was changed since the last save.
     unsaved: bool,
+    /// Counts those changes, also after saving.
+    changes: u64,
     /// Latest scheduled check of each kind per device; older timers see a newer number and give
     /// up. The kinds are apart so that a gesture never cancels accepting the DAW's own change.
     checks: HashMap<(DeviceId, SettledChange), u64>,
@@ -97,10 +101,15 @@ impl<H: DawHost> DawApp<H> {
         instance: &mut H::Instance,
         state: Option<&[u8]>,
     ) {
-        if let Some(bytes) = state
-            && let Err(err) = instance.load_state(bytes)
-        {
-            self.report_plugin_issue(format!("{name} could not restore its settings ({err})"));
+        self.plugin_edits.settings.remove(&device_id);
+        if let Some(bytes) = state {
+            match instance.load_state(bytes) {
+                Ok(()) => {
+                    self.plugin_edits.settings.insert(device_id, bytes.to_vec());
+                }
+                Err(err) => self
+                    .report_plugin_issue(format!("{name} could not restore its settings ({err})")),
+            }
         }
         if let Ok(bytes) = instance.save_state() {
             self.plugin_edits
@@ -172,6 +181,7 @@ impl<H: DawHost> DawApp<H> {
         self.unloaded_device_states.remove(&device_id);
         self.plugin_param_cache.remove(&device_id);
         self.plugin_edits.histories.remove(&device_id);
+        self.plugin_edits.settings.remove(&device_id);
         states
     }
 
@@ -268,20 +278,61 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn capture_all_device_states(&mut self) -> DeviceStates {
-        let ids: Vec<DeviceId> = self
-            .plugin_instances
-            .keys()
-            .chain(self.unloaded_device_states.keys())
-            .copied()
-            .collect();
+        let (ids, _) = self.devices_to_save();
         self.capture_device_states(&ids)
     }
 
-    /// Record that the project and `states` are now on disk. Plugin changes stay unsaved if a
-    /// plugin failed to hand over its settings.
-    pub(super) fn mark_project_saved(&mut self, states: &DeviceStates) {
-        self.history.mark_saved();
-        self.plugin_edits.unsaved = !self.plugin_edits.issues.is_empty();
+    /// Every device with settings, and how often plugins have been changed so far.
+    pub(super) fn devices_to_save(&self) -> (Vec<DeviceId>, u64) {
+        let live = self.plugin_instances.keys();
+        let ids = live.chain(self.unloaded_device_states.keys()).copied().collect();
+        (ids, self.plugin_edits.changes)
+    }
+
+    pub(super) fn has_plugin_issues(&self) -> bool {
+        !self.plugin_edits.issues.is_empty()
+    }
+
+    /// Settings of one device for a save. Some plugins cannot play while they are asked, so during
+    /// playback only those are that may have changed. A change that went unnoticed is found by
+    /// [`Self::check_unsaved_changes`].
+    pub(super) fn device_settings_to_save(&mut self, device_id: DeviceId) -> DeviceStates {
+        let Some(instance) = self.plugin_instances.get(&device_id) else {
+            return self.capture_device_states(&[device_id]);
+        };
+        // An open window can change anything at any time.
+        let settled = !instance.is_editor_open();
+        if self.transport.is_playing
+            && settled
+            && let Some(bytes) = self.plugin_edits.settings.get(&device_id)
+        {
+            return DeviceStates::from([(device_id, bytes.clone())]);
+        }
+        let states = self.capture_device_states(&[device_id]);
+        match states.get(&device_id) {
+            Some(bytes) if settled => {
+                self.plugin_edits.settings.insert(device_id, bytes.clone());
+            }
+            _ => self.plugin_settings_may_change(device_id),
+        }
+        states
+    }
+
+    /// Ask the plugin for its settings at the next save.
+    pub(super) fn plugin_settings_may_change(&mut self, device_id: DeviceId) {
+        self.plugin_edits.settings.remove(&device_id);
+    }
+
+    /// Note a change of a plugin that has to be saved.
+    fn plugin_was_changed(&mut self) {
+        self.plugin_edits.changes += 1;
+        self.plugin_edits.unsaved = true;
+    }
+
+    /// Record that `states` are now on disk, as they were after `changes`. Later changes stay
+    /// unsaved, and so does everything unless the plugins handed over `all` settings.
+    pub(super) fn mark_plugins_saved(&mut self, states: &DeviceStates, changes: u64, all: bool) {
+        self.plugin_edits.unsaved = !all || self.plugin_edits.changes != changes;
         for (id, bytes) in states {
             self.plugin_edits
                 .saved_hashes
@@ -291,9 +342,10 @@ impl<H: DawHost> DawApp<H> {
 
     /// Whether the project or any plugin is known to have changed since the last save.
     pub fn has_unsaved_changes(&self) -> bool {
-        self.history.is_dirty() || self.plugin_edits.unsaved
+        self.history.is_dirty() || self.plugin_edits.unsaved || self.located_audio.is_unsaved()
     }
 
+    #[cfg(test)]
     pub(super) fn plugin_edits_unsaved(&self) -> bool {
         self.plugin_edits.unsaved
     }
@@ -373,6 +425,7 @@ impl<H: DawHost> DawApp<H> {
         change: SettledChange,
         cx: &mut Context<Self>,
     ) {
+        self.plugin_settings_may_change(device_id);
         let key = (device_id, change);
         let check = self.plugin_edits.checks.entry(key).or_default();
         *check += 1;
@@ -380,6 +433,8 @@ impl<H: DawHost> DawApp<H> {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE_TIME).await;
             let _ = this.update(cx, |app, cx| {
+                // A save meanwhile may have been given what was there before the change.
+                app.plugin_settings_may_change(device_id);
                 if app.plugin_edits.checks.get(&key) != Some(&scheduled) {
                     return;
                 }
@@ -418,10 +473,13 @@ impl<H: DawHost> DawApp<H> {
             return;
         };
         let changed = history.observe(DeviceSnapshot::capture(instance));
-        if changed && !self.plugin_edits.unsaved {
-            self.plugin_edits.unsaved = true;
-            // Shows the unsaved marker in the window title.
-            cx.notify();
+        if changed {
+            let was_unsaved = self.plugin_edits.unsaved;
+            self.plugin_was_changed();
+            if !was_unsaved {
+                // Shows the unsaved marker in the window title.
+                cx.notify();
+            }
         }
     }
 
@@ -464,7 +522,7 @@ impl<H: DawHost> DawApp<H> {
         if let Err(err) = result {
             self.status_message = Some(format!("Plugin undo failed: {err}"));
         }
-        self.plugin_edits.unsaved = true;
+        self.plugin_was_changed();
         self.plugin_changed_by_daw(device_id, cx);
         cx.notify();
     }
@@ -705,6 +763,7 @@ impl<H: DawHost> DawApp<H> {
             cx.notify();
             return;
         }
+        self.plugin_edits.settings.remove(&device_id);
         let known = self.plugin_edits.histories.contains_key(&device_id);
         if !known {
             let history = DeviceHistory::new(instance);
@@ -904,26 +963,90 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("plugin-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("song.daw");
-        app.update(cx, |a, cx| {
-            assert!(a.write_project_to_path(path.clone(), cx));
-            assert!(!a.check_unsaved_changes());
-        });
+        let save = |cx: &mut TestAppContext| {
+            app.update(cx, |a, cx| a.save_to(path.clone(), None, None, cx));
+            cx.run_until_parked();
+        };
+        save(cx);
+        app.update(cx, |a, _| assert!(!a.check_unsaved_changes()));
         turn_knob(&app, device, 3, 0.9, cx);
-        app.update(cx, |a, cx| {
-            assert!(a.has_unsaved_changes());
-            assert!(a.write_project_to_path(path.clone(), cx));
+        app.update(cx, |a, _| assert!(a.has_unsaved_changes()));
+        save(cx);
+        app.update(cx, |a, _| {
             assert!(!a.check_unsaved_changes());
             // A change no window event announced is still caught before quitting.
             a.plugin_instances[&device].patch.lock().wavetable = 3;
             assert!(!a.has_unsaved_changes());
             assert!(a.check_unsaved_changes());
-
             a.plugin_instances.get_mut(&device).unwrap().fail_save = true;
-            assert!(!a.write_project_to_path(path.clone(), cx));
+        });
+        save(cx);
+        app.update(cx, |a, _| {
             assert!(a.has_unsaved_changes());
             let status = a.status_message.clone().unwrap();
             assert!(status.contains("Test Synth could not save"), "{status}");
         });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn saving_during_playback_only_asks_plugins_that_may_have_changed(cx: &mut TestAppContext) {
+        let (_, app) = open_test_daw(cx);
+        let (_, device) = add_synth(&app, cx);
+        let dir = std::env::temp_dir().join(format!("plugin-reuse-{}", std::process::id()));
+        let path = dir.join("song.daw");
+        // The wavetable that ends up in the file.
+        let save = |cx: &mut TestAppContext| {
+            app.update(cx, |a, cx| a.save_to(path.clone(), None, None, cx));
+            cx.run_until_parked();
+            let file = daw_core::ProjectFile::load_from_path(&path).unwrap();
+            let loaded = file.into_project(daw_engine::load_audio_file);
+            loaded.device_states[&device][0]
+        };
+        let set = |wavetable: u8, cx: &mut TestAppContext| {
+            app.update(cx, |a, _| {
+                a.plugin_instances[&device].patch.lock().wavetable = wavetable;
+            });
+        };
+        app.update(cx, |a, _| {
+            let instance = a.plugin_instances.get_mut(&device).unwrap();
+            assert!(instance.is_editor_open(), "opens when added");
+            instance.close_editor();
+        });
+        assert_eq!(save(cx), 0);
+        app.update(cx, |a, _| a.transport.is_playing = true);
+        set(1, cx);
+        assert_eq!(save(cx), 0, "nothing announced a change");
+        app.update(cx, |a, _| assert!(a.check_unsaved_changes(), "found before quitting"));
+
+        turn_knob(&app, device, 3, 0.9, cx);
+        assert_eq!(save(cx), 1);
+
+        // The plugin takes a moment to show a change, and the save comes first.
+        app.update(cx, |a, cx| {
+            a.plugin_changed_by_daw(device, cx);
+            a.save_to(path.clone(), None, None, cx);
+        });
+        cx.run_until_parked();
+        set(2, cx);
+        cx.executor().advance_clock(SETTLE_TIME * 2);
+        cx.run_until_parked();
+        assert_eq!(save(cx), 2);
+
+        app.update(cx, |a, _| {
+            a.plugin_instances.get_mut(&device).unwrap().open_editor().unwrap();
+        });
+        set(3, cx);
+        assert_eq!(save(cx), 3, "its window is open");
+        app.update(cx, |a, _| {
+            a.plugin_instances.get_mut(&device).unwrap().close_editor();
+        });
+        set(4, cx);
+        assert_eq!(save(cx), 4, "first save since its window was open");
+
+        app.update(cx, |a, _| a.transport.is_playing = false);
+        set(5, cx);
+        assert_eq!(save(cx), 5, "not playing");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

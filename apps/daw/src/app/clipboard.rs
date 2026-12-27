@@ -1,7 +1,7 @@
 //! Copy, paste, duplicate and delete of whatever is selected.
 
 use daw_core::{
-    AutomationLane, Clip, ClipId, ClipKind, ClipTimeline, DawHost, Edit, FocusTarget,
+    AudioFiles, AutomationLane, Clip, ClipId, ClipKind, ClipTimeline, DawHost, Edit, FocusTarget,
     MIN_LENGTH_BEATS, MidiNote, TrackId, TrackKind,
 };
 use gpui_kit::*;
@@ -54,6 +54,8 @@ pub enum DawClipboard {
     Clips {
         length_beats: f64,
         tracks: Vec<CopiedTrackSlice>,
+        /// Where the audio is, as another project may be open when pasting.
+        audio_files: AudioFiles,
     },
     /// Envelopes of one or more automation lanes over a time range (points relative to
     /// its start), in lane order.
@@ -133,6 +135,7 @@ impl<H: DawHost> DawApp<H> {
                     self.clipboard = Some(DawClipboard::Clips {
                         length_beats: len,
                         tracks,
+                        audio_files: self.project.audio_files.clone(),
                     });
                     self.status_message = Some(format!("Copied {:.2} beat selection", len));
                     cx.notify();
@@ -192,6 +195,7 @@ impl<H: DawHost> DawApp<H> {
                         self.clipboard = Some(DawClipboard::Clips {
                             length_beats: (max_end - min_start).max(MIN_LENGTH_BEATS),
                             tracks,
+                            audio_files: self.project.audio_files.clone(),
                         });
                         self.status_message = Some(format!("Copied {total_count} clip(s)"));
                         cx.notify();
@@ -352,6 +356,7 @@ impl<H: DawHost> DawApp<H> {
             DawClipboard::Clips {
                 length_beats,
                 tracks,
+                audio_files,
             } => {
                 if tracks.is_empty() {
                     return;
@@ -393,6 +398,12 @@ impl<H: DawHost> DawApp<H> {
                 let mut pasted_ids: Vec<(TrackId, ClipId, f64)> = Vec::new();
                 let mut automation_changed = false;
                 let mut any_cleared = false;
+                let new_files = audio_files
+                    .iter()
+                    .filter(|(id, _)| self.project.audio_files.get(*id).is_none())
+                    .map(|(id, file)| (id, file.clone()))
+                    .collect::<Vec<_>>();
+                self.project.audio_files.extend(new_files);
 
                 for slice in tracks {
                     let dest_idx = base_idx + slice.track_offset;
@@ -410,7 +421,10 @@ impl<H: DawHost> DawApp<H> {
                         target_beat + length_beats,
                     );
 
-                    for src in slice.clips {
+                    for mut src in slice.clips {
+                        if let ClipKind::Audio(audio) = &mut src.kind {
+                            self.located_audio.fill(audio);
+                        }
                         let start = target_beat + src.start_beat;
                         if let Some(cid) = self.project.add_clip(
                             dest_tid,
@@ -553,6 +567,7 @@ impl<H: DawHost> DawApp<H> {
                 {
                     if let Some(c) = self.project.clip_mut(tid, new_cid) {
                         c.loop_length_beats = src.loop_length_beats;
+                        c.cut_beats = src.cut_beats;
                         c.color = src.color;
                     }
                     created.push((tid, new_cid, new_start));

@@ -6,6 +6,7 @@
 
 pub mod atomic_file;
 pub mod audio;
+pub mod audio_files;
 pub mod automation;
 pub mod clip_time;
 pub mod device_history;
@@ -28,6 +29,7 @@ pub use audio::{
     MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue, ProcessContext,
     WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
 };
+pub use audio_files::{AudioFile, AudioFileId, AudioFiles};
 pub use automation::{
     AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind, MAX_TRACK_VOLUME,
     MixerParam, curve_shape, move_automation_ranges,
@@ -42,7 +44,7 @@ pub use engine::{
 pub use history::{
     DeviceParamChange, DeviceStates, Edit, FocusTarget, HistoryEntry, HistoryRestore, UndoHistory,
 };
-pub use identity::{APP_ID, APP_NAME, APP_VENDOR, APP_VERSION, app_config_dir};
+pub use identity::{APP_ID, APP_NAME, APP_VENDOR, APP_VERSION, app_cache_dir, app_config_dir};
 pub use meter::{ChannelLevel, MeterLevel, MeterZone, meter_position, meter_position_db};
 pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{

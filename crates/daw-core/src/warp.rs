@@ -8,15 +8,17 @@
 //! - [`WarpMap`] & [`WarpSegment`]: bijective piecewise-linear mapping between source seconds
 //!   and clip-local beats, producing segments for whole-clip or per-segment rendering (and
 //!   future Grooves / Quantization / Auto-Warp).
-//! - [`RenderCacheKey`]: content-addressed key for sharing rendered playback buffers.
+//! - [`RenderCacheKey`]: identifies rendered audio, in memory and on disk.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
+use crate::audio_files::AudioFileId;
 use crate::time::DEFAULT_BPM;
 
-/// Bumped whenever offline SRC / time-stretching DSP changes so stale caches are ignored.
+/// Bump this whenever a clip renders to other audio than before: renders of earlier versions of the
+/// app are still on disk.
 pub const RENDER_VERSION: u32 = 1;
 
 /// Minimum spacing between adjacent warp markers (in seconds and in beats) to avoid
@@ -999,10 +1001,12 @@ impl WarpMap {
     }
 }
 
-/// Content-addressed render cache key. Changing any render-affecting input produces a new key.
+/// Identifies rendered audio. Changing any render-affecting input produces a new key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RenderCacheKey {
-    pub source_hash: u64,
+    pub file: AudioFileId,
+    /// See [`crate::AudioBuffer::file_version`].
+    pub file_version: u64,
     pub engine_sr: u32,
     pub warp_enabled: bool,
     pub warp_hash: u64,
@@ -1015,7 +1019,8 @@ pub struct RenderCacheKey {
 
 impl RenderCacheKey {
     pub fn build(
-        source_hash: u64,
+        file: AudioFileId,
+        file_version: u64,
         engine_sr: u32,
         warp: &WarpSettings,
         project_bpm: f64,
@@ -1041,7 +1046,8 @@ impl RenderCacheKey {
             (sanitize_transpose_semitones(transpose_semitones) * 100.0).round() as i32
         };
         Self {
-            source_hash,
+            file,
+            file_version,
             engine_sr,
             warp_enabled: warp.enabled,
             warp_hash: hasher.finish(),
@@ -1053,6 +1059,13 @@ impl RenderCacheKey {
             transpose_cents: effective_transpose,
             render_version: RENDER_VERSION,
         }
+    }
+
+    /// Name of the file with this audio.
+    pub fn file_name(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        format!("{}-{:016x}.wav", self.file, hasher.finish())
     }
 }
 
@@ -1292,8 +1305,9 @@ mod tests {
     #[test]
     fn cache_key_ignores_project_bpm_when_unwarped() {
         let w = WarpSettings::default();
-        let k1 = RenderCacheKey::build(42, 48_000, &w, 120.0, 0.0);
-        let k2 = RenderCacheKey::build(42, 48_000, &w, 140.0, 0.0);
+        let file = AudioFileId::random();
+        let k1 = RenderCacheKey::build(file, 0, 48_000, &w, 120.0, 0.0);
+        let k2 = RenderCacheKey::build(file, 0, 48_000, &w, 140.0, 0.0);
         assert_eq!(k1, k2);
     }
 }

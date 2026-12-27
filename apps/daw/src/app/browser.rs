@@ -17,7 +17,7 @@ use gpui_kit::{
     *,
 };
 
-use super::DawApp;
+use super::{AudioPlace, DawApp, ProjectAudioList};
 
 mod index;
 pub use index::{EntryKind, FolderEntry, FolderIndex};
@@ -37,6 +37,8 @@ pub enum BrowserView {
     Midi,
     /// Index into [`BrowserState::places`].
     Place(usize),
+    /// The audio files that the project uses.
+    ProjectAudio,
 }
 
 /// A folder added by the user.
@@ -71,6 +73,13 @@ pub enum BrowserRow {
     Entry {
         place: usize,
         entry: usize,
+    },
+    /// Index into [`BrowserState::project_audio`].
+    ProjectAudio(usize),
+    /// Title above the `count` files of the project in one place.
+    AudioPlace {
+        place: AudioPlace,
+        count: usize,
     },
     /// Title above the first of the `count` results in `view`.
     Heading {
@@ -116,6 +125,7 @@ pub struct BrowserState {
     /// Limits the Plugins view to one kind.
     pub plugin_kind: Option<PluginKind>,
     pub places: Vec<Place>,
+    pub project_audio: ProjectAudioList,
     open_folders: HashSet<PathBuf>,
     pub rows: Vec<BrowserRow>,
     pub selected: Option<usize>,
@@ -129,6 +139,7 @@ pub struct BrowserState {
     preview_end: Option<Task<()>>,
     pub preview_bounds: Rc<Cell<Bounds<Pixels>>>,
     focus_search_pending: bool,
+    clear_search_pending: bool,
     _search_changed: Subscription,
 }
 
@@ -152,6 +163,7 @@ impl BrowserState {
             view: BrowserView::All,
             plugin_kind: None,
             places: config.folders.iter().cloned().map(Place::new).collect(),
+            project_audio: ProjectAudioList::default(),
             open_folders: HashSet::new(),
             rows: Vec::new(),
             selected: None,
@@ -162,6 +174,7 @@ impl BrowserState {
             preview_end: None,
             preview_bounds: Rc::default(),
             focus_search_pending: false,
+            clear_search_pending: false,
             _search_changed: search_changed,
         }
     }
@@ -170,6 +183,16 @@ impl BrowserState {
         match row {
             BrowserRow::Entry { place, entry } => self.places.get(place)?.index.entries.get(entry),
             _ => None,
+        }
+    }
+
+    /// Path of the file or folder in a row.
+    fn path(&self, row: BrowserRow) -> Option<&Path> {
+        match row {
+            BrowserRow::ProjectAudio(ix) => {
+                self.project_audio.files.get(ix).map(|file| file.path.as_path())
+            }
+            _ => self.entry(row).map(|entry| entry.path.as_path()),
         }
     }
 
@@ -210,6 +233,23 @@ impl BrowserState {
                     let is_open = |path: &Path| self.is_open(path);
                     folder.index.tree(is_open).map(row).collect()
                 }
+            }
+            BrowserView::ProjectAudio => {
+                let mut rows = Vec::new();
+                for place in [AudioPlace::Missing, AudioPlace::External, AudioPlace::ProjectFolder] {
+                    let files = self.project_audio.files.iter().enumerate();
+                    let files = files.filter(|(_, file)| {
+                        let name = || file.name.to_lowercase();
+                        file.place == place
+                            && (self.query.is_empty() || self.query.matches(&name()))
+                    });
+                    let files: Vec<_> = files.map(|(ix, _)| BrowserRow::ProjectAudio(ix)).collect();
+                    if !files.is_empty() {
+                        rows.push(BrowserRow::AudioPlace { place, count: files.len() });
+                        rows.extend(files);
+                    }
+                }
+                rows
             }
         }
     }
@@ -302,11 +342,23 @@ impl<H: DawHost> DawApp<H> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if std::mem::take(&mut self.browser.clear_search_pending) {
+            let search = self.browser.search.clone();
+            search.update(cx, |search, cx| search.set_value("", window, cx));
+        }
         if std::mem::take(&mut self.browser.focus_search_pending) {
             self.browser.search.update(cx, |search, cx| {
                 search.focus(window, cx);
                 search.select_all(window, cx);
             });
+        }
+    }
+
+    /// Forget the search. The field follows once the window can be reached.
+    pub(super) fn clear_browser_search(&mut self) {
+        if self.browser.is_searching() {
+            self.browser.query = SearchQuery::default();
+            self.browser.clear_search_pending = true;
         }
     }
 
@@ -346,7 +398,12 @@ impl<H: DawHost> DawApp<H> {
 
     /// List the same again after plugins, files or open folders changed.
     pub(super) fn refresh_browser_list(&mut self, cx: &mut Context<Self>) {
-        let path = |app: &Self, row| app.browser.entry(row).map(|e| e.path.clone());
+        self.relist_browser_rows();
+        self.notify_browser(cx);
+    }
+
+    pub(super) fn relist_browser_rows(&mut self) {
+        let path = |app: &Self, row| app.browser.path(row).map(Path::to_path_buf);
         let selected = self
             .browser
             .selected
@@ -355,11 +412,10 @@ impl<H: DawHost> DawApp<H> {
         self.browser.rows = self.browser.list_rows(&self.scanned_plugins);
         self.browser.selected = selected.and_then(|(old, old_path)| {
             self.browser.rows.iter().position(|row| match &old_path {
-                Some(old) => self.browser.entry(*row).is_some_and(|e| e.path == *old),
+                Some(old) => self.browser.path(*row) == Some(old),
                 None => *row == old,
             })
         });
-        self.notify_browser(cx);
     }
 
     /// Escape: first stop the preview, then clear the search, then go back to the arrangement.
@@ -394,7 +450,13 @@ impl<H: DawHost> DawApp<H> {
                 .entry(row)
                 .filter(|entry| entry.kind != EntryKind::Folder)
                 .map(|entry| BrowserItem::File(entry.path.clone())),
-            BrowserRow::Heading { .. } | BrowserRow::ShowAll { .. } => None,
+            BrowserRow::ProjectAudio(ix) => {
+                let file = self.browser.project_audio.files.get(ix)?;
+                (file.place != AudioPlace::Missing).then(|| BrowserItem::File(file.path.clone()))
+            }
+            BrowserRow::Heading { .. }
+            | BrowserRow::ShowAll { .. }
+            | BrowserRow::AudioPlace { .. } => None,
         }
     }
 
@@ -421,7 +483,9 @@ impl<H: DawHost> DawApp<H> {
     /// The row next to `from` that can be selected, or the first one in the list without it.
     fn next_browser_row(&self, from: Option<usize>, down: bool) -> Option<usize> {
         let rows = &self.browser.rows;
-        let is_selectable = |ix: &usize| !matches!(rows[*ix], BrowserRow::Heading { .. });
+        let is_selectable = |ix: &usize| {
+            !matches!(rows[*ix], BrowserRow::Heading { .. } | BrowserRow::AudioPlace { .. })
+        };
         match from {
             Some(ix) if !down => (0..ix).rev().find(is_selectable),
             _ => (from.map_or(0, |ix| ix + 1)..rows.len()).find(is_selectable),
@@ -481,6 +545,13 @@ impl<H: DawHost> DawApp<H> {
         if let Some(BrowserRow::ShowAll { view, .. }) = row {
             self.browser.plugin_kind = None;
             self.show_browser_view(view, cx);
+            return;
+        }
+        if let Some(BrowserRow::ProjectAudio(file)) = row
+            && let Some(file) = self.browser.project_audio.files.get(file)
+            && file.place == AudioPlace::Missing
+        {
+            self.choose_missing_audio(file.id, cx);
             return;
         }
         let Some(item) = row.and_then(|row| self.browser_item(row)) else {
@@ -1052,7 +1123,7 @@ mod tests {
             let ClipKind::Audio(clip) = &a.project.tracks[0].clips[1].kind else {
                 panic!("audio clip expected");
             };
-            assert!(clip.source_path.as_ref().unwrap().starts_with(&samples.0));
+            assert!(a.project.audio_files.get(clip.file).unwrap().path.starts_with(&samples.0));
         });
     }
 

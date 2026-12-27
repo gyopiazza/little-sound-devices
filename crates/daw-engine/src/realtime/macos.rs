@@ -34,6 +34,14 @@ unsafe extern "C" {
     fn os_release(object: *mut c_void);
 }
 
+/// Let everything that the user waits for go before this thread.
+pub(crate) fn lower_thread_priority() {
+    // SAFETY: only affects the calling thread. Failing leaves it as it was.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
 /// The workgroup of an audio device.
 pub(crate) struct Workgroup(NonNull<c_void>);
 

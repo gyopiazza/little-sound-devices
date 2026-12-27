@@ -1,7 +1,7 @@
 //! Adding, importing, moving, splitting and joining clips.
 
 use std::sync::Arc;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,6 +16,13 @@ use daw_ui::{RegionDrag, RegionHandle, snap_to_grid};
 use gpui_kit::*;
 
 use super::{ActivePanel, DawApp, DragState};
+
+/// A join waiting for rendered audio.
+pub(super) struct PendingJoin {
+    ranges: Vec<(TrackId, f64, f64)>,
+    /// Of the project it was asked for.
+    revision: u64,
+}
 
 impl<H: DawHost> DawApp<H> {
     /// Apply a horizontal clip drag update using content-space delta (including any auto-scroll).
@@ -261,64 +268,91 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    /// Join / consolidate clips covered by the active range selection or multi-clip selection (`Cmd/Ctrl+J`).
+    /// Join clips covered by the active range selection or multi-clip selection (`Cmd/Ctrl+J`).
+    ///
+    /// Joined audio is made from the rendered (warped, transposed) audio of the clips. While some
+    /// of it is still being rendered, the join waits.
     pub fn join_selection(&mut self, cx: &mut Context<Self>) {
         if self.settings_window.open || self.pending_unsaved_action.is_some() {
             return;
         }
-        let before = self.project.clone();
-        let joined: Option<(TrackId, ClipId, f64)> =
-            if let Some(sel) = self.selection.time.filter(|s| s.is_range()) {
-                self.project
-                    .join_clips_in_range(sel.track_id, sel.start(), sel.end())
-                    .map(|cid| (sel.track_id, cid, sel.start()))
-            } else if self.project.selected_clips.len() >= 2 {
-                // Group selected clips by track_id and join each track that has >= 2 selected clips.
-                let mut by_track: HashMap<TrackId, Vec<ClipId>> = HashMap::new();
-                for &(tid, cid) in &self.project.selected_clips {
-                    by_track.entry(tid).or_default().push(cid);
-                }
-                let mut last = None;
-                for (tid, cids) in by_track {
-                    if cids.len() >= 2 {
-                        if let Some(cid) = self.project.join_selected_clips(tid, &cids) {
-                            let start = self
-                                .project
-                                .clip(tid, cid)
-                                .map(|c| c.start_beat)
-                                .unwrap_or(0.0);
-                            last = Some((tid, cid, start));
-                        }
-                    }
-                }
-                last
-            } else if let (Some(&(tid, _)), Some((start, end))) =
-                (self.project.selected_clips.first(), self.selected_span())
-            {
-                // A single clip becomes one without repeats.
-                self.project
-                    .join_clips_in_range(tid, start, end)
-                    .map(|cid| (tid, cid, start))
-            } else {
-                None
-            };
+        self.pending_join = Some(PendingJoin {
+            ranges: self.join_ranges(),
+            revision: self.history.revision(),
+        });
+        self.join_when_rendered(cx);
+    }
 
-        if let Some((track_id, new_cid, start_beat)) = joined {
-            self.project.selected_clips.clear();
-            self.project.selected_clips.insert((track_id, new_cid));
-            self.project.selected_clip = Some((track_id, new_cid));
-            self.selection.time = None;
-            self.selection.notes.clear();
-            self.record_undo(Edit::new("Join Clips", before, FocusTarget::Track { track_id })
-            .then_focus(FocusTarget::Clip {
+    /// The beats to join, by track.
+    fn join_ranges(&self) -> Vec<(TrackId, f64, f64)> {
+        if let Some(sel) = self.selection.time.filter(|s| s.is_range()) {
+            return vec![(sel.track_id, sel.start(), sel.end())];
+        }
+        let selected = &self.project.selected_clips;
+        if selected.len() < 2 {
+            // A single clip becomes one without repeats.
+            return match (selected.first(), self.selected_span()) {
+                (Some(&(track_id, _)), Some((start, end))) => vec![(track_id, start, end)],
+                _ => Vec::new(),
+            };
+        }
+        // Each track with at least two selected clips.
+        let tracks = self.project.tracks.iter();
+        tracks
+            .filter_map(|track| {
+                let clips = || track.clips.iter().filter(|c| selected.contains(&(track.id, c.id)));
+                let start = clips().map(|c| c.start_beat).min_by(f64::total_cmp)?;
+                let end = clips().map(|c| c.end_beat()).max_by(f64::total_cmp)?;
+                (clips().count() >= 2).then_some((track.id, start, end))
+            })
+            .collect()
+    }
+
+    /// Go on with [`Self::join_selection`] if all audio it needs is there.
+    pub(super) fn join_when_rendered(&mut self, cx: &mut Context<Self>) {
+        let Some(join) = self.pending_join.take() else {
+            return;
+        };
+        if join.revision != self.history.revision() {
+            self.status_message = Some("Clips not joined: the project changed meanwhile".into());
+            cx.notify();
+            return;
+        }
+        if !self.audio_is_rendered(&join.ranges) {
+            self.status_message = Some("Joining once the audio is processed…".into());
+            self.pending_join = Some(join);
+            cx.notify();
+            return;
+        }
+
+        let before = self.project.clone();
+        let mut joined = None;
+        for (track_id, start, end) in join.ranges {
+            if let Some(clip_id) = self.project.join_clips_in_range(track_id, start, end) {
+                joined = Some((track_id, clip_id, start));
+            }
+        }
+        let Some((track_id, new_cid, start_beat)) = joined else {
+            return;
+        };
+        self.project.selected_clips.clear();
+        self.project.selected_clips.insert((track_id, new_cid));
+        self.project.selected_clip = Some((track_id, new_cid));
+        self.selection.time = None;
+        self.selection.notes.clear();
+        self.status_message = None;
+        self.record_undo(
+            Edit::new("Join Clips", before, FocusTarget::Track { track_id }).then_focus(
+                FocusTarget::Clip {
                     track_id,
                     clip_id: new_cid,
                     start_beat,
-                }));
-            self.sync_engine();
-            self.notify_arrangement(cx);
-            self.notify_clip_detail(cx);
-        }
+                },
+            ),
+        );
+        self.sync_engine();
+        self.notify_arrangement(cx);
+        self.notify_clip_detail(cx);
     }
 
     /// Nudge selected clip(s) horizontally by one arrangement snap-grid step in `direction`
@@ -623,6 +657,7 @@ impl<H: DawHost> DawApp<H> {
                                 .project
                                 .find_cached_audio_buffer(&path)
                                 .unwrap_or_else(|| Arc::new(buffer));
+                            let file = app.project.audio_files.add(path, &buffer);
                             app.project.delete_track_range(
                                 track_id,
                                 cursor_beat,
@@ -633,7 +668,7 @@ impl<H: DawHost> DawApp<H> {
                                 name.clone(),
                                 cursor_beat,
                                 len_beats,
-                                ClipKind::Audio(AudioClip::new(buffer, name, Some(path))),
+                                ClipKind::Audio(AudioClip::new(buffer, name, Some(file))),
                             ) {
                                 app.schedule_audio_clip_render(track_id, cid, Duration::ZERO);
                                 last_clip = Some((cid, cursor_beat));

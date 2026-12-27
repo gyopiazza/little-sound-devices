@@ -1,8 +1,5 @@
 //! Zero-cost audio and MIDI primitives + backend traits.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::time::{DEFAULT_BEATS_PER_BAR, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, samples_to_beats};
@@ -108,8 +105,8 @@ pub struct AudioBuffer {
     pub right: Box<[f32]>,
     /// Multi-resolution LOD peak pyramid (block sizes 64, 256, 1024, 4096, 16384).
     pub pyramid: WaveformPyramid,
-    /// Deterministic content fingerprint (lazily computed, stable across runs for render caching).
-    content_hash: OnceLock<u64>,
+    /// Differs between versions of the same file. 0 for audio that was not read from one.
+    pub file_version: u64,
 }
 
 impl AudioBuffer {
@@ -122,7 +119,7 @@ impl AudioBuffer {
             left: left.into_boxed_slice(),
             right: right.into_boxed_slice(),
             pyramid,
-            content_hash: OnceLock::new(),
+            file_version: 0,
         }
     }
 
@@ -132,28 +129,10 @@ impl AudioBuffer {
         &self.pyramid.levels[1]
     }
 
-    /// Fast, deterministic content fingerprint for [`crate::RenderCacheKey`].
-    ///
-    /// Hashes sample rate, frame count, and up to 1024 evenly spaced stereo frames.
-    pub fn content_hash(&self) -> u64 {
-        *self.content_hash.get_or_init(|| {
-            let mut h = DefaultHasher::new();
-            self.sample_rate.hash(&mut h);
-            let n = self.frame_count();
-            n.hash(&mut h);
-            if n > 0 {
-                let step = (n / 1024).max(1);
-                let mut i = 0;
-                while i < n {
-                    self.left[i].to_bits().hash(&mut h);
-                    self.right[i].to_bits().hash(&mut h);
-                    i += step;
-                }
-                self.left[n - 1].to_bits().hash(&mut h);
-                self.right[n - 1].to_bits().hash(&mut h);
-            }
-            h.finish()
-        })
+    /// Remember which version of a file this is.
+    pub fn with_file_version(mut self, version: u64) -> Self {
+        self.file_version = version;
+        self
     }
 
     #[inline]

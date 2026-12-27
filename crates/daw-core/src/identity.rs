@@ -18,3 +18,8 @@ pub const APP_ID: &str = "daw";
 pub fn app_config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join(APP_ID))
 }
+
+/// Per-user folder for what can be made again.
+pub fn app_cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|dir| dir.join(APP_ID))
+}

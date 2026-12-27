@@ -127,6 +127,7 @@ People look at this app for hours, often in a dark room, and at many tracks at o
 - **Backgrounds** go from `bg-inset` for wells over `bg-dark`, `bg-panel` and `bg-surface` to `bg-elevated` for what can be pressed. `bg-selected` is what is selected.
 - **Text** is `text-primary`, or `text-muted` for what explains or is off.
 - **States have colours of their own**: `solo-active`, `arm-active`, `record`, `automation`, `probability`, `warning`. Do not use one of them for something else.
+- **`warning`** is for what is broken until the user does something: the title bar of a clip whose audio is missing, and the count of such files in the browser.
 - **Track colours** are the user's. They are saved in projects and stay in `daw-core`.
 
 Name a colour by what it is for, not by how it looks.

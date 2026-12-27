@@ -6,7 +6,8 @@ use daw_core::{APP_NAME, DawHost, LoadedProject, PROJECT_FILE_EXTENSION, Project
 use daw_engine::load_audio_file;
 use gpui_kit::*;
 
-use super::{DawApp, Hover, Selection, SettingsTab};
+use super::missing_audio::LocatedAudio;
+use super::{DawApp, Hover, ProjectAudioList, Selection, SettingsTab};
 
 /// Action deferred while waiting for the user to respond to the Unsaved Changes dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,8 +21,28 @@ fn project_dialog(dialog: rfd::FileDialog) -> rfd::FileDialog {
     dialog.add_filter(format!("{APP_NAME} Project"), &[PROJECT_FILE_EXTENSION])
 }
 
-fn load_project(path: &Path) -> Result<LoadedProject, String> {
+pub(super) fn load_project(path: &Path) -> Result<LoadedProject, String> {
     Ok(ProjectFile::load_from_path(path)?.into_project(load_audio_file))
+}
+
+/// Where to save a project the user wants at `chosen`: in a folder of its own, unless it is the
+/// one that is there already.
+fn in_own_folder(chosen: PathBuf, current: Option<&Path>) -> Result<PathBuf, String> {
+    let (Some(name), Some(stem), Some(dir)) =
+        (chosen.file_name(), chosen.file_stem(), chosen.parent())
+    else {
+        return Err(format!("invalid path '{}'", chosen.display()));
+    };
+    // The dialog has asked whether to replace a file that exists.
+    let has_folder = dir.file_name() == Some(stem) || current.and_then(Path::parent) == Some(dir);
+    if has_folder || chosen.exists() {
+        return Ok(chosen);
+    }
+    let path = dir.join(stem).join(name);
+    if path.exists() && current != Some(&path) {
+        return Err(format!("there is already a project in '{}'", dir.join(stem).display()));
+    }
+    Ok(path)
 }
 
 fn describe_warnings(warnings: &[String]) -> Option<String> {
@@ -65,6 +86,9 @@ impl<H: DawHost> DawApp<H> {
 
     pub fn request_new_project(&mut self, cx: &mut Context<Self>) {
         self.close_command_palette(cx);
+        if self.wait_for_save(PendingUnsavedAction::NewProject) {
+            return;
+        }
         if self.check_unsaved_changes() {
             self.pending_unsaved_action = Some(PendingUnsavedAction::NewProject);
             cx.notify();
@@ -75,6 +99,9 @@ impl<H: DawHost> DawApp<H> {
 
     pub fn request_open_project(&mut self, cx: &mut Context<Self>) {
         self.close_command_palette(cx);
+        if self.wait_for_save(PendingUnsavedAction::OpenProject) {
+            return;
+        }
         if self.check_unsaved_changes() {
             self.pending_unsaved_action = Some(PendingUnsavedAction::OpenProject);
             cx.notify();
@@ -84,6 +111,9 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.force_quit && self.wait_for_save(PendingUnsavedAction::Quit) {
+            return;
+        }
         if self.force_quit || !self.check_unsaved_changes() {
             self.shutdown_and_quit(cx);
         } else {
@@ -94,6 +124,9 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.force_quit && self.wait_for_save(PendingUnsavedAction::Quit) {
+            return false;
+        }
         if self.force_quit || !self.check_unsaved_changes() {
             self.cleanup_before_exit();
             cx.quit();
@@ -137,9 +170,7 @@ impl<H: DawHost> DawApp<H> {
             return;
         };
         if let Some(path) = self.project_path.clone() {
-            if self.write_project_to_path(path, cx) {
-                self.proceed(action, cx);
-            }
+            self.save_to(path, None, Some(action), cx);
         } else {
             self.save_project_as_then(Some(action), cx);
         }
@@ -171,7 +202,7 @@ impl<H: DawHost> DawApp<H> {
     pub fn save_project(&mut self, cx: &mut Context<Self>) {
         self.commit_rename_track_without_window(cx);
         if let Some(path) = self.project_path.clone() {
-            self.write_project_to_path(path, cx);
+            self.save_to(path, None, None, cx);
         } else {
             self.save_project_as_then(None, cx);
         }
@@ -180,6 +211,16 @@ impl<H: DawHost> DawApp<H> {
     pub fn save_project_as(&mut self, cx: &mut Context<Self>) {
         self.commit_rename_track_without_window(cx);
         self.save_project_as_then(None, cx);
+    }
+
+    pub fn show_project_folder(&mut self, cx: &mut Context<Self>) {
+        match &self.project_path {
+            Some(path) => cx.reveal_path(path),
+            None => {
+                self.status_message = Some("Save the project to give it a folder".into());
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn save_project_as_then(
@@ -194,49 +235,17 @@ impl<H: DawHost> DawApp<H> {
                 if path.extension().is_none() {
                     path.set_extension(PROJECT_FILE_EXTENSION);
                 }
-                let previous_name = app.project.name.clone();
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    app.project.name = stem.to_string();
+                let name = path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
+                match in_own_folder(path, app.project_path.as_deref()) {
+                    Ok(path) => app.save_to(path, name, follow_up, cx),
+                    Err(err) => {
+                        app.status_message = Some(format!("Save failed: {err}"));
+                        cx.notify();
+                    }
                 }
-                let complete = app.write_project_to_path(path.clone(), cx);
-                if app.project_path.as_ref() != Some(&path) {
-                    app.project.name = previous_name;
-                }
-                if complete && let Some(action) = follow_up {
-                    app.proceed(action, cx);
-                }
-                cx.notify();
             },
             cx,
         );
-    }
-
-    /// Returns `false` unless the project and every plugin's settings were written.
-    pub(super) fn write_project_to_path(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        if let Err(err) = self.write_unsaved_audio(&path) {
-            self.status_message = Some(format!("Save failed: {err}"));
-            cx.notify();
-            return false;
-        }
-        let states = self.capture_all_device_states();
-        let pf = ProjectFile::from_project(&self.project, &states);
-        match pf.save_to_path(&path) {
-            Ok(()) => {
-                self.record_last_project_path(&path);
-                self.project_path = Some(path);
-                self.mark_project_saved(&states);
-                // A plugin that kept its settings to itself must not be lost silently.
-                let complete = !self.plugin_edits_unsaved();
-                self.show_plugin_issues(Some(format!("Saved {}", self.project.name)));
-                cx.notify();
-                complete
-            }
-            Err(err) => {
-                self.status_message = Some(format!("Save failed: {err}"));
-                cx.notify();
-                false
-            }
-        }
     }
 
     pub(super) fn reset_to_new_project_state(&mut self, cx: &mut Context<Self>) {
@@ -273,18 +282,31 @@ impl<H: DawHost> DawApp<H> {
         );
     }
 
-    /// Open the project that the app starts with. Only problems are worth a message, unless there
-    /// is one already.
+    /// Open the project that the app starts with, while its window comes up. Only problems are
+    /// worth a message, unless there is one already.
     pub(super) fn open_project_at_launch(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let problem = match load_project(&path) {
-            Ok(loaded) => {
-                let problems = describe_warnings(&loaded.warnings);
-                self.show_project(loaded, Some(path), cx);
-                problems
-            }
-            Err(err) => Some(format!("Open failed: {err}")),
-        };
-        self.status_message = self.status_message.take().or(problem);
+        self.opening = Some(cx.spawn(async move |this, cx| {
+            let from = path.clone();
+            let load = cx.background_executor().spawn(async move { load_project(&from) });
+            let loaded = load.await;
+            let _ = this.update(cx, |app, cx| {
+                app.opening = None;
+                let problem = match loaded {
+                    Ok(_) if app.has_unsaved_changes() => {
+                        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                        Some(format!("Did not open {name}, to keep your changes"))
+                    }
+                    Ok(loaded) => {
+                        let problems = describe_warnings(&loaded.warnings);
+                        app.show_project(loaded, Some(path), cx);
+                        problems
+                    }
+                    Err(err) => Some(format!("Open failed: {err}")),
+                };
+                app.status_message = app.status_message.take().or(problem);
+                cx.notify();
+            });
+        }));
     }
 
     /// Show `loaded` in place of the present project, of which only the clipboard stays.
@@ -297,10 +319,22 @@ impl<H: DawHost> DawApp<H> {
         self.stop_and_rewind(cx);
         self.discard_all_plugins();
         self.selection = Selection::default();
+        self.pending_join = None;
+        self.opening = None;
+        // Goes on in the background, but is not about this project.
+        self.saving = None;
+        self.unsaved_takes.clear();
+        self.located_audio = LocatedAudio::default();
+        self.missing_audio_dialog = None;
+        // The same project opened again looks unchanged, though its files may be gone.
+        self.browser.project_audio = ProjectAudioList::default();
         let mut project = loaded.project;
         // A file remembers the rate of the device it was saved with.
         project.sample_rate = self.engine_sample_rate();
         self.replace_project(project, &loaded.device_states, cx);
+        if let Some(path) = &path {
+            self.search_missing_audio(path, cx);
+        }
         self.project_path = path;
         self.history.clear();
         self.arrangement.scroll_to_start();
@@ -316,5 +350,34 @@ impl<H: DawHost> DawApp<H> {
             self.settings.general.last_project_path = Some(normalized);
             self.save_settings();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::in_own_folder;
+
+    #[test]
+    fn a_project_gets_a_folder_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("daw-own-folder-{}", std::process::id()));
+        let path = |s: &str| dir.join(s);
+        let place = |chosen: &str, current: Option<&Path>| in_own_folder(path(chosen), current);
+
+        assert_eq!(place("Song.daw", None), Ok(path("Song/Song.daw")));
+        assert_eq!(place("Song/Song.daw", None), Ok(path("Song/Song.daw")));
+        // Another version beside the present one shares its audio.
+        let current = path("Song/Song.daw");
+        assert_eq!(place("Song/Song 2.daw", Some(&current)), Ok(path("Song/Song 2.daw")));
+
+        std::fs::create_dir_all(path("Song")).unwrap();
+        std::fs::write(&current, "").unwrap();
+        // The dialog did not ask about this one.
+        assert!(place("Song.daw", None).is_err());
+        assert_eq!(place("Song.daw", Some(&current)), Ok(current.clone()));
+        std::fs::write(path("Old.daw"), "").unwrap();
+        assert_eq!(place("Old.daw", None), Ok(path("Old.daw")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

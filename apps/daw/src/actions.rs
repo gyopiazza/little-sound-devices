@@ -46,6 +46,8 @@ commands! {
     OpenProject ALWAYS ["secondary-o"] => |app, cx| app.request_open_project(cx);
     SaveProject ALWAYS ["secondary-s"] => |app, cx| app.save_project(cx);
     SaveProjectAs ALWAYS ["secondary-shift-s"] => |app, cx| app.save_project_as(cx);
+    CollectAudioFiles => |app, cx| app.collect_audio_files(cx);
+    ShowProjectFolder => |app, cx| app.show_project_folder(cx);
     OpenSettings ALWAYS ["secondary-,"] => |app, cx| app.open_settings(cx);
     ToggleCommandPalette ALWAYS ["secondary-p"] => |app, cx| app.toggle_command_palette(cx);
     ToggleBrowser ALWAYS ["secondary-alt-b"] => |app, cx| app.toggle_browser(cx);
@@ -96,6 +98,9 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
         MenuItem::separator(),
         MenuItem::action("Save", SaveProject),
         MenuItem::action("Save As...", SaveProjectAs),
+        MenuItem::separator(),
+        MenuItem::action("Collect Audio Files", CollectAudioFiles),
+        MenuItem::action("Show Project Folder", ShowProjectFolder),
     ];
 
     #[cfg(not(target_os = "macos"))]

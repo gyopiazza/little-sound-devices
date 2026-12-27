@@ -535,6 +535,20 @@ impl<H: DawHost> DawApp<H> {
                 has_dragged: false,
                 ..
             } => self.click_beside_clips(anchor_track_id, start_window_x, cx),
+            // The name of a clip whose audio is missing leads to the file.
+            DragState::MoveClip {
+                track_id,
+                clip_id,
+                has_dragged: false,
+                ..
+            } => {
+                let clip = self.project.clip(track_id, clip_id);
+                if let Some(daw_core::ClipKind::Audio(audio)) = clip.map(|clip| &clip.kind)
+                    && audio.is_missing()
+                {
+                    self.show_project_audio(audio.file, cx);
+                }
+            }
             _ => {}
         }
     }

@@ -2,13 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::ops::Deref;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioBuffer;
+use crate::audio_files::{AudioFileId, AudioFiles};
 use crate::automation::{AutomationLane, AutomationTarget, MixerParam, move_automation_ranges};
 use crate::plugin::{PluginDescriptor, PluginFormat};
 use crate::time::{DEFAULT_BEATS_PER_BAR, DEFAULT_BPM, MIN_LENGTH_BEATS};
@@ -293,8 +293,8 @@ pub struct AudioClip {
     /// Identical (`Arc::ptr_eq`) to `source` when no offline processing is needed.
     pub buffer: Arc<AudioBuffer>,
     pub file_name: String,
-    /// Original on-disk path of the audio file (used for project save/load).
-    pub source_path: Option<PathBuf>,
+    /// Identifies `source`. Its place on disk, if it has one, is in [`Project::audio_files`].
+    pub file: AudioFileId,
     /// Trim offset into `source` in seconds (authoritative when `warp.enabled == false`).
     pub offset_secs: f64,
     /// Trim offset in clip-local beats (authoritative when `warp.enabled == true`).
@@ -308,22 +308,39 @@ pub struct AudioClip {
 }
 
 impl AudioClip {
-    /// Create a new unwarped `AudioClip` at unity gain and zero pitch shift.
+    /// Create a new unwarped `AudioClip` at unity gain and zero pitch shift. Audio without a
+    /// `file` gets one when the project is saved.
     pub fn new(
         source: Arc<AudioBuffer>,
         file_name: String,
-        source_path: Option<PathBuf>,
+        file: Option<AudioFileId>,
     ) -> Self {
         Self {
             buffer: Arc::clone(&source),
             source,
             file_name,
-            source_path,
+            file: file.unwrap_or_else(AudioFileId::random),
             offset_secs: 0.0,
             offset_beats: 0.0,
             gain: default_clip_gain(),
             transpose_semitones: 0.0,
             warp: WarpSettings::default(),
+        }
+    }
+
+    /// Whether the file was missing when the project was opened.
+    pub fn is_missing(&self) -> bool {
+        self.source.frame_count() == 0
+    }
+
+    /// Give a clip whose file was missing its audio.
+    pub fn locate(&mut self, source: Arc<AudioBuffer>) {
+        self.source = source;
+        self.drop_render();
+        let duration = self.source.duration_secs();
+        self.warp.sanitize(duration);
+        if self.warp.enabled {
+            self.warp.ensure_default_markers(duration);
         }
     }
 
@@ -418,10 +435,11 @@ impl AudioClip {
         self.warp.enabled || sr_mismatch || pitched
     }
 
-    /// Content-addressed cache key for the current render settings.
+    /// Identifies the audio that the current settings ask for.
     pub fn cache_key(&self, engine_sr: u32, project_bpm: f64) -> RenderCacheKey {
         RenderCacheKey::build(
-            self.source.content_hash(),
+            self.file,
+            self.source.file_version,
             engine_sr,
             &self.warp,
             project_bpm,
@@ -912,6 +930,8 @@ pub struct Project {
     pub selected_clip: Option<(TrackId, ClipId)>,
     /// Clips selected in the arrangement. Part of the project so that undo selects them again.
     pub selected_clips: BTreeSet<(TrackId, ClipId)>,
+    /// Where the audio of the clips is.
+    pub audio_files: AudioFiles,
     next_id: u64,
 }
 
@@ -936,6 +956,7 @@ impl Project {
             selected_track: Self::MASTER_ID,
             selected_clip: None,
             selected_clips: BTreeSet::new(),
+            audio_files: AudioFiles::default(),
             next_id: 2,
         };
 
@@ -1183,6 +1204,13 @@ impl Project {
     pub fn all_tracks(&self) -> impl Iterator<Item = &Track> {
         let returns_and_master = self.returns.iter().chain(std::iter::once(&self.master));
         self.tracks.iter().chain(returns_and_master)
+    }
+
+    pub fn audio_clips(&self) -> impl Iterator<Item = &AudioClip> {
+        self.tracks.iter().flat_map(|t| &t.clips).filter_map(|clip| match &clip.kind {
+            ClipKind::Audio(audio) => Some(audio),
+            ClipKind::Midi(_) => None,
+        })
     }
 
     /// Every audio clip with the track it is on.
@@ -1468,16 +1496,18 @@ impl Project {
     /// Look up an already-loaded [`AudioBuffer`] in the project matching `path`
     /// so repeated imports share one decoded buffer and peak pyramid in memory.
     pub fn find_cached_audio_buffer(&self, path: &std::path::Path) -> Option<Arc<AudioBuffer>> {
-        for track in &self.tracks {
-            for clip in &track.clips {
-                if let ClipKind::Audio(audio) = &clip.kind {
-                    if audio.source_path.as_deref() == Some(path) {
-                        return Some(Arc::clone(&audio.source));
-                    }
-                }
-            }
-        }
-        None
+        let id = self.audio_files.id_at(path)?;
+        self.audio_clips()
+            .find(|audio| audio.file == id && !audio.is_missing())
+            .map(|audio| Arc::clone(&audio.source))
+    }
+
+    /// Files that clips use but that could not be found, in the order of their IDs.
+    pub fn missing_audio(&self) -> BTreeSet<AudioFileId> {
+        self.audio_clips()
+            .filter(|audio| audio.is_missing() && self.audio_files.get(audio.file).is_some())
+            .map(|audio| audio.file)
+            .collect()
     }
 
     /// Update an audio clip's active Clip Region `[region_start_secs, region_end_secs]`
@@ -2203,7 +2233,8 @@ fn remap_automation_devices(lanes: &mut [AutomationLane], device_map: &[(DeviceI
 }
 
 /// A clip with just what is heard in the clip-relative beat range `[rel_start, rel_end]`, without
-/// repeats. [`Clip::cut_to`] keeps the rest.
+/// repeats. [`Clip::cut_to`] keeps the rest, as does this for audio that repeats: playing its loop
+/// out would take new audio.
 fn slice_clip_segment(
     clip: &Clip,
     new_id: ClipId,
@@ -2255,65 +2286,28 @@ fn slice_clip_segment(
             ClipKind::Midi(MidiClip::new(notes))
         }
         ClipKind::Audio(audio) => {
-            let secs_per_beat = 60.0 / bpm.max(1.0);
-            let crosses_loop = p1 > loop_len + 1e-4;
-            if !crosses_loop {
-                let (new_offset_secs, new_offset_beats) = if audio.warp.enabled {
-                    let ob = audio.offset_beats + p0;
-                    (audio.warp_map().beat_to_source_sec(ob), ob)
-                } else {
-                    let pitch_factor =
-                        2.0_f64.powf(audio.effective_transpose_semitones() as f64 / 12.0);
-                    (
-                        audio.offset_secs + p0 * secs_per_beat * pitch_factor,
-                        audio.offset_beats + p0,
-                    )
-                };
-                ClipKind::Audio(AudioClip {
-                    source: Arc::clone(&audio.source),
-                    buffer: Arc::clone(&audio.buffer),
-                    file_name: audio.file_name.clone(),
-                    source_path: audio.source_path.clone(),
-                    offset_secs: new_offset_secs,
-                    offset_beats: new_offset_beats,
-                    gain: audio.gain,
-                    transpose_semitones: audio.transpose_semitones,
-                    warp: audio.warp.clone(),
-                })
-            } else {
-                // Materialize looped audio slice into a fresh buffer.
-                let sr = audio.buffer.sample_rate.max(1);
-                let sr_f = sr as f64;
-                let out_frames = ((seg_len * secs_per_beat * sr_f).round() as usize).max(1);
-                let mut left = vec![0.0f32; out_frames];
-                let mut right = vec![0.0f32; out_frames];
-                let buf = &audio.buffer;
-                let buf_frames = buf.frame_count();
-                let base_offset_secs = audio.playback_offset_secs(bpm);
-                let gain = audio.effective_gain();
-                if buf_frames > 0 {
-                    let loop_secs = loop_len * secs_per_beat;
-                    for i in 0..out_frames {
-                        let t_secs = p0 * secs_per_beat + (i as f64) / sr_f;
-                        let in_loop = if loop_secs > 1e-6 {
-                            t_secs % loop_secs
-                        } else {
-                            t_secs
-                        };
-                        let src_pos = (base_offset_secs + in_loop) * sr_f;
-                        if src_pos < 0.0 {
-                            continue;
-                        }
-                        let idx = src_pos as usize;
-                        if idx < buf_frames {
-                            left[i] = buf.left[idx] * gain;
-                            right[i] = buf.right[idx] * gain;
-                        }
-                    }
-                }
-                let mat = Arc::new(AudioBuffer::from_stereo(sr, left, right));
-                ClipKind::Audio(AudioClip::new(mat, audio.file_name.clone(), None))
+            if p1 > loop_len + 1e-4 {
+                let mut looped = clip.clone();
+                looped.id = new_id;
+                looped.cut_to(r0, r1);
+                return looped;
             }
+            let secs_per_beat = 60.0 / bpm.max(1.0);
+            let (new_offset_secs, new_offset_beats) = if audio.warp.enabled {
+                let ob = audio.offset_beats + p0;
+                (audio.warp_map().beat_to_source_sec(ob), ob)
+            } else {
+                let pitch_factor = 2.0_f64.powf(audio.effective_transpose_semitones() as f64 / 12.0);
+                (
+                    audio.offset_secs + p0 * secs_per_beat * pitch_factor,
+                    audio.offset_beats + p0,
+                )
+            };
+            ClipKind::Audio(AudioClip {
+                offset_secs: new_offset_secs,
+                offset_beats: new_offset_beats,
+                ..audio.clone()
+            })
         }
     };
 
@@ -2348,7 +2342,8 @@ fn join_audio_segments(
     let ends_at_total = segments
         .last()
         .is_some_and(|last| ((last.start_beat + last.length_beats) - total_len).abs() < 1e-3);
-    let mut contiguous_same_buf = starts_at_zero && ends_at_total;
+    let any_repeats = segments.iter().any(|seg| seg.timeline(bpm).repeats());
+    let mut contiguous_same_buf = starts_at_zero && ends_at_total && !any_repeats;
     if contiguous_same_buf {
         let mut prev_end = first.start_beat;
         for seg in segments {
@@ -2392,17 +2387,7 @@ fn join_audio_segments(
     }
 
     if contiguous_same_buf {
-        return Some(AudioClip {
-            source: Arc::clone(&first_audio.source),
-            buffer: Arc::clone(&first_audio.buffer),
-            file_name: first_audio.file_name.clone(),
-            source_path: first_audio.source_path.clone(),
-            offset_secs: first_audio.offset_secs,
-            offset_beats: first_audio.offset_beats,
-            gain: first_audio.gain,
-            transpose_semitones: first_audio.transpose_semitones,
-            warp: first_audio.warp.clone(),
-        });
+        return Some(AudioClip::clone(first_audio));
     }
 
     // General consolidation path: render all segments into a fresh stereo AudioBuffer.
@@ -2431,16 +2416,24 @@ fn join_audio_segments(
         let offset_src = audio.playback_offset_secs(bpm) * buf_sr_f;
         let gain = audio.effective_gain();
         let last_idx = buf_frames - 1;
+        // Whole frames, and the cut measured from the end, as during playback.
+        let to_frames = |beats: f64| (beats * secs_per_beat * out_sr_f).round() as usize;
+        let cut = to_frames(seg.cut_beats + seg.length_beats) - to_frames(seg.length_beats);
+        let pass = if seg.timeline(bpm).repeats() {
+            to_frames(seg.loop_length_beats).max(1)
+        } else {
+            usize::MAX
+        };
 
         for f in seg_start_frame..seg_end_frame {
-            let rel = (f - seg_start_frame) as f64;
-            let src_pos = offset_src + rel * ratio;
+            let in_pass = (cut + f - seg_start_frame) % pass;
+            let src_pos = offset_src + in_pass as f64 * ratio;
             if src_pos < 0.0 {
                 continue;
             }
             let idx0 = src_pos as usize;
             if idx0 >= buf_frames {
-                break;
+                continue;
             }
             let frac = (src_pos - idx0 as f64) as f32;
             let idx1 = (idx0 + 1).min(last_idx);
@@ -2745,6 +2738,44 @@ mod tests {
         }
     }
 
+    /// Splitting and copying a looped clip must not depend on its rendered audio, which may be
+    /// out of date while a new one is made. Joining is what turns repeats into new audio.
+    #[test]
+    fn slicing_looped_audio_keeps_its_source_and_joining_plays_the_loop_out() {
+        let mut p = Project::new_default(1_000);
+        p.bpm = 120.0; // 500 frames per beat
+        let tid = p.tracks[1].id;
+        let ramp: Vec<f32> = (0..2_000).map(|i| i as f32 / 2_000.0).collect();
+        let half = ramp.iter().map(|s| s * 0.5).collect();
+        let sound = Arc::new(AudioBuffer::from_stereo(1_000, ramp.clone(), half));
+        let file = AudioFileId::random();
+        let mut audio = AudioClip::new(Arc::clone(&sound), "a.wav".into(), Some(file));
+        audio.offset_secs = 0.25;
+        let id = p.add_clip(tid, "Loop", 1.0, 2.0, ClipKind::Audio(audio)).unwrap();
+        // The region of 2 beats plays three and a half times.
+        p.resize_clip(tid, id, 1.0, 7.0);
+        let heard = |i: usize| ramp[250 + i % 1_000];
+
+        let copy = p.extract_track_range(tid, 2.0, 7.0).remove(0);
+        assert_eq!((copy.start_beat, copy.length_beats, copy.cut_beats), (0.0, 5.0, 1.0));
+        let (left, right) = p.split_clip(tid, id, 4.0).unwrap();
+        for clip in [&copy, p.clip(tid, left).unwrap(), p.clip(tid, right).unwrap()] {
+            let ClipKind::Audio(audio) = &clip.kind else { panic!("expected audio") };
+            assert!(Arc::ptr_eq(&audio.source, &sound));
+            assert_eq!(audio.file, file);
+            assert_eq!(clip.loop_length_beats, 2.0);
+        }
+
+        let joined = p.join_selected_clips(tid, &[left, right]).unwrap();
+        let joined = p.clip(tid, joined).unwrap();
+        let ClipKind::Audio(audio) = &joined.kind else { panic!("expected audio") };
+        assert_eq!((joined.length_beats, joined.loop_length_beats), (7.0, 7.0));
+        assert_eq!(audio.source.frame_count(), 3_500);
+        for (i, (l, r)) in audio.source.left.iter().zip(&audio.source.right).enumerate() {
+            assert_eq!((*l, *r), (heard(i), heard(i) * 0.5), "frame {i}");
+        }
+    }
+
     /// The region says what a clip plays, not how much of the arrangement it takes up.
     #[test]
     fn editing_the_region_leaves_the_clip_in_place() {
@@ -2864,7 +2895,7 @@ mod tests {
                 ClipKind::Audio(AudioClip::new(
                     Arc::clone(&buf),
                     "guitar.wav".into(),
-                    Some(PathBuf::from("/tmp/guitar.wav")),
+                    None,
                 )),
             )
             .unwrap();
@@ -3184,7 +3215,7 @@ mod tests {
         let mut p = Project::new_default(48_000);
         p.bpm = 120.0;
         let tid = p.add_track(TrackKind::Audio, Some("Audio".into()));
-        let path = PathBuf::from("/tmp/test-loop.wav");
+        let path = std::path::Path::new("/tmp/test-loop.wav");
         let src = Arc::new(AudioBuffer::from_stereo(
             48_000,
             vec![0.5; 48_000 * 4],
@@ -3195,12 +3226,13 @@ mod tests {
             vec![0.25; 48_000 * 2],
             vec![0.25; 48_000 * 2],
         ));
-        let mut clip = AudioClip::new(Arc::clone(&src), "loop.wav".into(), Some(path.clone()));
+        let file = p.audio_files.add(path.into(), &src);
+        let mut clip = AudioClip::new(Arc::clone(&src), "loop.wav".into(), Some(file));
         clip.buffer = Arc::clone(&rendered);
         let cid = p.add_clip(tid, "Loop", 0.0, 8.0, ClipKind::Audio(clip)).unwrap();
 
         // C1: find_cached_audio_buffer returns immutable `source`, never rendered `buffer`.
-        let cached = p.find_cached_audio_buffer(&path).unwrap();
+        let cached = p.find_cached_audio_buffer(path).unwrap();
         assert!(Arc::ptr_eq(&cached, &src));
 
         // C3: unwarped transposed clip scales playback_offset_secs by 2^(st/12).

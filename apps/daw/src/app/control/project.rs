@@ -98,6 +98,9 @@ pub(super) fn clip_json(clip: &Clip) -> Value {
         ClipKind::Midi(midi) => out["notes"] = json!(midi.notes.len()),
         ClipKind::Audio(audio) => {
             out["file"] = json!(audio.file_name);
+            if audio.is_missing() {
+                out["missing"] = json!(true);
+            }
             if audio.gain != 1.0 {
                 out["db"] = db(audio.gain);
             }
