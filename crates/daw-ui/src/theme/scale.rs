@@ -45,9 +45,9 @@ pub struct Spacing {
 pub struct Radii {
     /// What is too small for more: notes, swatches and badges.
     pub small: f32,
-    /// Buttons, fields, clips, cards and menus.
+    /// Buttons, fields, frames in a bar, clips, cards and menus.
     pub medium: f32,
-    /// Dialogs.
+    /// Dialogs, and cards with controls in their corners.
     pub large: f32,
 }
 

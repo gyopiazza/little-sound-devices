@@ -5,7 +5,21 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{input::field_line_height, theme::theme};
 
-/// The bar at the top of a panel, or of a section in it.
+/// The space beside a control at the end of a bar: as much as there is above and below it. In a
+/// frame with a border, take off the width of the border, which padding comes on top of.
+pub fn end_inset(bar: f32, control: f32) -> f32 {
+    (bar - control) * 0.5
+}
+
+/// The corner radius of what sits in a rounded corner, `gap` away from the outer edge of what it is
+/// in, border included: with it the two curves share a centre, and the gap is as wide in the corner
+/// as along the sides.
+pub fn nested_radius(outer: f32, gap: f32) -> f32 {
+    (outer - gap).max(0.0)
+}
+
+/// The bar at the top of a panel, or of a section in it. It is padded for text: where a control is
+/// at an end of it, pad that end with [`header_end_inset`].
 pub fn panel_header() -> Div {
     let t = theme();
     div()
@@ -19,6 +33,12 @@ pub fn panel_header() -> Div {
         .flex_row()
         .items_center()
         .justify_between()
+}
+
+/// The [`end_inset`] of a control in a [`panel_header`].
+pub fn header_end_inset() -> f32 {
+    let t = theme();
+    end_inset(t.control.large, t.control.small)
 }
 
 pub fn panel_title(title: impl Into<SharedString>) -> Div {
@@ -171,4 +191,18 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, active:
         .font_weight(weight)
         .text_color(rgb(text))
         .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{end_inset, nested_radius};
+    use crate::theme::theme;
+
+    #[test]
+    fn a_control_in_a_frame_as_round_as_a_button_is_still_round() {
+        let t = theme();
+        assert!(nested_radius(t.radius.medium, t.stroke.thin + t.space.s2) > 0.0);
+        let gap = end_inset(t.control.large, t.control.small);
+        assert_eq!(nested_radius(t.radius.small, gap), 0.0);
+    }
 }

@@ -288,7 +288,7 @@ impl<H: DawHost> DawApp<H> {
             eng.send(EngineCommand::SetRecording(true));
         }
 
-        self.status_message = Some("Recording...".to_string());
+        self.status_message = Some("Recording…".to_string());
         self.wake_overlay();
         self.notify_transport(cx);
         self.notify_arrangement(cx);

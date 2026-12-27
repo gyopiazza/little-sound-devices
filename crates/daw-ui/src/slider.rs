@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 
-use crate::{text::paint_text_cached, theme::theme};
+use crate::{parts::nested_radius, text::paint_text_cached, theme::theme};
 
 type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 type DragStartHandler = Box<dyn Fn(SliderDrag, &mut Window, &mut App) + 'static>;
@@ -234,7 +234,7 @@ impl RenderOnce for HorizontalSlider {
                                     );
                                     // Round where it meets an end of the track.
                                     let round = |meets: bool| {
-                                        px(if meets { t.radius.medium - edge } else { 0.0 })
+                                        px(if meets { nested_radius(t.radius.medium, edge) } else { 0.0 })
                                     };
                                     let left = round(fill_left_rel <= 0.0);
                                     let right = round(fill_left_rel + fill_w_rel >= 1.0);

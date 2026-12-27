@@ -1426,6 +1426,15 @@ impl Project {
         false
     }
 
+    /// Put a copy of a clip in the same place, without selecting it.
+    pub fn copy_clip(&mut self, track_id: TrackId, clip_id: ClipId) -> Option<ClipId> {
+        let mut copy = self.clip(track_id, clip_id)?.clone();
+        copy.id = ClipId(self.alloc_id());
+        let id = copy.id;
+        self.tracks.iter_mut().find(|t| t.id == track_id)?.clips.push(copy);
+        Some(id)
+    }
+
     pub fn move_clip(&mut self, track_id: TrackId, clip_id: ClipId, new_start_beat: f64) -> bool {
         if let Some(clip) = self.clip_mut(track_id, clip_id) {
             clip.start_beat = new_start_beat.max(0.0);
@@ -2016,6 +2025,37 @@ impl Project {
         self.selected_clips
             .retain(|&(tid, cid)| tid != track_id || clips.iter().any(|c| c.id == cid));
         changed
+    }
+
+    /// Cut out of the other clips what lies under `clips`, so that clips never overlap. Leaves
+    /// `clips` and whether they are selected alone.
+    pub fn clear_under_clips(&mut self, clips: &[(TrackId, ClipId)]) {
+        let selected = (self.selected_clip, self.selected_clips.clone());
+        let mut on_top = Vec::with_capacity(clips.len());
+        for &(track_id, clip_id) in clips {
+            if let Some(track) = self.tracks.iter_mut().find(|t| t.id == track_id)
+                && let Some(pos) = track.clips.iter().position(|c| c.id == clip_id)
+            {
+                on_top.push((track_id, track.clips.remove(pos)));
+            }
+        }
+        for (track_id, clip) in &on_top {
+            self.delete_track_range(*track_id, clip.start_beat, clip.start_beat + clip.length_beats);
+        }
+        for (track_id, clip) in on_top {
+            if let Some(track) = self.tracks.iter_mut().find(|t| t.id == track_id) {
+                track.clips.push(clip);
+            }
+        }
+        (self.selected_clip, self.selected_clips) = selected;
+        if self.selected_clip.is_some_and(|(tid, cid)| self.clip(tid, cid).is_none()) {
+            self.selected_clip = None;
+        }
+        let tracks = &self.tracks;
+        self.selected_clips.retain(|&(track_id, clip_id)| {
+            let track = tracks.iter().find(|t| t.id == track_id);
+            track.is_some_and(|t| t.clips.iter().any(|c| c.id == clip_id))
+        });
     }
 
     /// Join/consolidate all clips on `track_id` overlapping `[range_start, range_end]`

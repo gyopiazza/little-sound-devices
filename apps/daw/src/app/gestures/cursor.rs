@@ -45,6 +45,11 @@ impl<H: DawHost> DawApp<H> {
             | DragState::ResizeClipLeft { .. }
             | DragState::ResizeMidiNote { .. }
             | DragState::ScrubPlayhead { .. } => CursorStyle::ResizeLeftRight,
+            DragState::MoveClip { .. } | DragState::MoveMidiNote { .. }
+                if self.drag.is_copying() =>
+            {
+                CursorStyle::DragCopy
+            }
             DragState::MoveClip { .. }
             | DragState::MoveMidiNote { .. }
             | DragState::PanViewport { .. }

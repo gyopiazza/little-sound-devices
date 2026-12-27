@@ -35,7 +35,7 @@ impl<H: DawHost> DawApp<H> {
         let beat_shift = snapped_anchor - start_beat;
 
         let mut updated = false;
-        if self.drag.clips.len() > 1 {
+        if !self.drag.clips.is_empty() {
             // Clamp shift so the earliest selected clip never moves below beat 0.
             let min_orig = self
                 .drag.clips
@@ -59,18 +59,7 @@ impl<H: DawHost> DawApp<H> {
             updated = true;
         }
         if updated {
-            let keys: Vec<(TrackId, ClipId)> = if self.drag.clips.is_empty() {
-                vec![(track_id, clip_id)]
-            } else {
-                self.drag.clips
-                    .iter()
-                    .map(|&(tid, cid, _)| (tid, cid))
-                    .collect()
-            };
-            if let Some(edit) = self.drag.undo.take() {
-                self.carry_clip_automation(&edit.before, &keys);
-                self.drag.undo = Some(edit);
-            }
+            self.carry_dragged_automation();
         }
         updated
     }

@@ -391,8 +391,8 @@ pub fn render_automation_lane<H: DawHost>(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(px(t.space.s8))
-                        .py(px(t.space.s4))
+                        .p(px(t.space.s4))
+                        .pl(px(t.space.s8))
                         .flex()
                         .flex_col()
                         .gap(px(t.space.s2))
@@ -413,29 +413,21 @@ pub fn render_automation_lane<H: DawHost>(
                                         .child(device_name),
                                 )
                                 .child(
+                                    // The row below would take the press for one on the track.
                                     div()
-                                        .id(("auto-lane-remove", track_id.0 ^ lane_hash(target)))
                                         .flex_none()
-                                        .size(px(t.control.small))
-                                        .rounded_full()
-                                        .border(px(t.stroke.thin))
-                                        .border_color(rgb(p.border_strong))
-                                        .bg(rgb(p.bg_surface))
-                                        .hover(|s| s.bg(rgb(p.bg_selected)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .text_size(px(t.text.body))
-                                        .line_height(px(t.text.body))
-                                        .text_color(rgb(p.text_primary))
-                                        .child(t.glyph.less)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _w, cx| {
-                                                cx.stop_propagation();
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            button(
+                                                ("auto-lane-remove", track_id.0 ^ lane_hash(target)),
+                                                t.glyph.less,
+                                            )
+                                            .w(px(t.parts.toggle_w))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
                                                 this.remove_automation_lane(track_id, target, cx);
-                                            }),
+                                            })),
                                         ),
                                 ),
                         )

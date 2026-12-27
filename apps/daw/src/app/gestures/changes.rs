@@ -6,7 +6,7 @@ use super::DragState;
 use super::super::DawApp;
 
 /// The note `index` of a clip.
-fn note_at(project: &Project, track_id: TrackId, clip_id: ClipId, index: usize) -> Option<MidiNote> {
+pub(super) fn note_at(project: &Project, track_id: TrackId, clip_id: ClipId, index: usize) -> Option<MidiNote> {
     match &project.clip(track_id, clip_id)?.kind {
         ClipKind::Midi(midi) => midi.notes.get(index).copied(),
         ClipKind::Audio(_) => None,
@@ -15,6 +15,9 @@ fn note_at(project: &Project, track_id: TrackId, clip_id: ClipId, index: usize) 
 
 impl<H: DawHost> DawApp<H> {
     pub(super) fn evaluate_drag_change(&self, drag: DragState, before: &Project) -> (bool, FocusTarget) {
+        if let Some(focus) = self.copies_focus(drag) {
+            return (true, focus);
+        }
         match drag {
             DragState::Volume { track_id, .. } => {
                 let old_v = before.track(track_id).map(|t| t.volume).unwrap_or(0.0);

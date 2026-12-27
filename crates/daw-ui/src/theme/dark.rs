@@ -270,3 +270,67 @@ pub const DARK: Theme = Theme {
         settings_select_w: 280.0,
     },
 };
+
+#[cfg(test)]
+mod tests {
+    use super::DARK;
+
+    #[test]
+    fn design_md_has_the_values_of_the_theme() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/daw/DESIGN.md");
+        let text = std::fs::read_to_string(path).unwrap();
+        let tokens = text.split("\n---\n").next().unwrap();
+        // The lines of one group, up to the next one.
+        let group = |name: &str| {
+            let (_, rest) = tokens.split_once(&format!("\n{name}:\n")).unwrap();
+            rest.lines().take_while(|line| line.starts_with(' ')).collect::<Vec<_>>()
+        };
+
+        let p = &DARK.colors;
+        let colors = [
+            ("primary", p.accent),
+            ("accent-dim", p.accent_dim),
+            ("bg-dark", p.bg_dark),
+            ("bg-panel", p.bg_panel),
+            ("bg-surface", p.bg_surface),
+            ("bg-elevated", p.bg_elevated),
+            ("bg-selected", p.bg_selected),
+            ("bg-inset", p.bg_inset),
+            ("seam", p.seam),
+            ("border", p.border),
+            ("border-strong", p.border_strong),
+            ("text-primary", p.text_primary),
+            ("text-muted", p.text_muted),
+            ("mute-off", p.mute_off),
+            ("solo-active", p.solo_active),
+            ("arm-active", p.arm_active),
+            ("record", p.record),
+            ("automation", p.automation),
+            ("probability", p.probability),
+            ("selection", p.selection),
+            ("warning", p.warning),
+        ];
+        assert_eq!(group("colors"), colors.map(|(name, hex)| format!("  {name}: \"#{hex:06X}\"")));
+
+        let (s, c, r, f) = (&DARK.space, &DARK.control, &DARK.radius, &DARK.text);
+        let spacing = [
+            ("s2", s.s2),
+            ("s4", s.s4),
+            ("s6", s.s6),
+            ("s8", s.s8),
+            ("s12", s.s12),
+            ("s16", s.s16),
+            ("control-small", c.small),
+            ("control-medium", c.medium),
+            ("control-large", c.large),
+        ];
+        assert_eq!(group("spacing"), spacing.map(|(name, size)| format!("  {name}: {size}px")));
+        let rounded = [("small", r.small), ("medium", r.medium), ("large", r.large)];
+        assert_eq!(group("rounded"), rounded.map(|(name, size)| format!("  {name}: {size}px")));
+
+        let sizes: Vec<_> =
+            group("typography").into_iter().filter(|line| line.contains("fontSize")).collect();
+        let text = [f.caption, f.label, f.body, f.title, f.heading];
+        assert_eq!(sizes, text.map(|size| format!("    fontSize: {size}px")));
+    }
+}

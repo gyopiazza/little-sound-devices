@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use daw_core::{DawHost, format_bars_beats, format_mm_ss_mmm};
 use daw_host::OverlayRect;
-use daw_ui::{EditableReadout, TogglePill, theme, vertical_rule};
-use gpui_kit::{*, component::tooltip::Tooltip, prelude::FluentBuilder};
+use daw_ui::{EditableReadout, TogglePill, button, end_inset, nested_radius, theme, vertical_rule};
+use gpui_kit::{*, base::TestSupportExt, component::tooltip::Tooltip, prelude::FluentBuilder};
 
 use crate::app::{DawApp, DragState, SettingsTab, TransportEditField};
 use crate::ui::metronome::render_metronome_button;
@@ -66,7 +66,7 @@ pub fn render_transport_bar<H: DawHost>(
         .flex_none()
         .h(px(t.transport.height))
         .w_full()
-        .px(px(t.space.s12))
+        .px(px(end_inset(t.transport.height, t.control.large)))
         .bg(rgb(p.bg_dark))
         .border_b(px(t.stroke.thin))
         .border_color(rgb(p.border))
@@ -188,11 +188,13 @@ pub fn render_transport_bar<H: DawHost>(
         // Center cluster: Follow switch + dual time display (MM:SS.mmm & Bar.Beat.16th)
         .child(
             div()
+                .id("transport-position")
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(t.space.s12))
-                .px(px(t.space.s12))
+                .pl(px(t.space.s2))
+                .pr(px(t.space.s12))
                 .h(px(t.control.large))
                 .rounded(px(t.radius.medium))
                 .bg(rgb(t.colors.bg_inset))
@@ -203,7 +205,7 @@ pub fn render_transport_bar<H: DawHost>(
                     div()
                         .relative()
                         .w(px(t.transport.readout_w))
-                        .h(px(t.control.medium))
+                        .h(px(position_h()))
                         .flex_none()
                         .child(
                             canvas(
@@ -233,7 +235,7 @@ pub fn render_transport_bar<H: DawHost>(
                                 "transport-time-readout",
                                 time_display,
                                 t.transport.readout_w,
-                                t.control.medium,
+                                position_h(),
                             )
                                 .font_size(t.text.title)
                                 .font_weight(t.weight.strong)
@@ -260,7 +262,7 @@ pub fn render_transport_bar<H: DawHost>(
                     div()
                         .relative()
                         .w(px(t.transport.bars_w))
-                        .h(px(t.control.medium))
+                        .h(px(position_h()))
                         .flex_none()
                         .child(
                             canvas(
@@ -290,7 +292,7 @@ pub fn render_transport_bar<H: DawHost>(
                                 "transport-bars-readout",
                                 bars_display,
                                 t.transport.bars_w,
-                                t.control.medium,
+                                position_h(),
                             )
                                 .font_size(t.text.title)
                                 .font_weight(t.weight.medium)
@@ -311,7 +313,8 @@ pub fn render_transport_bar<H: DawHost>(
                                     });
                                 }),
                         ),
-                ),
+                )
+                .test_support(),
         )
         // Right cluster: status + Audio device readout
         .child(
@@ -333,30 +336,23 @@ pub fn render_transport_bar<H: DawHost>(
                             .child(msg),
                     )
                 })
-                // Audio output device pill (click to open Audio Settings)
+                // Audio output device (click to open Audio Settings)
                 .child(
-                    div()
-                        .id("btn-transport-audio-settings")
-                        .px(px(t.space.s8))
+                    button("btn-transport-audio-settings", app.output_device_name.clone())
                         .h(px(t.control.large))
+                        .px(px(t.space.s8))
                         .max_w(px(t.transport.info_max_w))
-                        .rounded(px(t.radius.medium))
-                        .bg(rgb(p.bg_panel))
-                        .hover(|s| s.bg(rgb(p.bg_surface)))
-                        .border(px(t.stroke.thin))
-                        .border_color(rgb(p.border))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .truncate()
-                        .text_size(px(t.text.body))
-                        .text_color(rgb(p.text_muted))
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.open_settings_tab(SettingsTab::Audio, cx);
-                        }))
-                        .child(app.output_device_name.clone()),
+                        })),
                 ),
         )
+}
+
+/// Height of what is in the frame around the position: clear of its border on all sides.
+fn position_h() -> f32 {
+    let t = theme();
+    t.control.large - 2.0 * (t.stroke.thin + t.space.s2)
 }
 
 /// Follow switch, next to the position like in Live. Only its arrow is coloured while an
@@ -377,6 +373,8 @@ fn render_follow_button<H: DawHost>(
         .active_fg(fg)
         .quiet()
         .width(t.transport.button_w)
+        .height(position_h())
+        .radius(nested_radius(t.radius.medium, end_inset(t.control.large, position_h())))
         .on_click(cx.listener(|this, _, _w, cx| {
             this.toggle_follow(cx);
         }))

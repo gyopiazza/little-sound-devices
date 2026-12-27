@@ -11,7 +11,7 @@ use daw_core::{
     ClipId, ClipKind, DawHost, DeviceId, MonitorMode, PluginDescriptor, PluginKind, TrackColor,
     TrackId, TrackKind,
 };
-use daw_ui::{ModalBackdrop, dialog_card, panel_title, swatch, theme, track_rgb};
+use daw_ui::{ModalBackdrop, dialog_card, nested_radius, panel_title, swatch, theme, track_rgb};
 use gpui_kit::{
     component::{
         Disableable as _,
@@ -953,6 +953,7 @@ pub fn render_command_palette<H: DawHost>(
 
     let mut palette = Command::new(&app.palette.state)
         .bordered(false)
+        .rounded(px(nested_radius(t.radius.large, t.stroke.thin)))
         .highlight_matches(true)
         .max_h(px(t.dialogs.palette_list_h))
         .placeholder(placeholder)
@@ -960,6 +961,7 @@ pub fn render_command_palette<H: DawHost>(
             div()
                 .px(px(t.space.s12))
                 .py(px(t.space.s8))
+                .rounded_t(px(nested_radius(t.radius.large, t.stroke.thin)))
                 .bg(rgb(p.bg_dark))
                 .border_b(px(t.stroke.thin))
                 .border_color(rgb(p.border))
@@ -1004,6 +1006,7 @@ pub fn render_command_palette<H: DawHost>(
             div()
                 .px(px(t.space.s12))
                 .py(px(t.space.s6))
+                .rounded_b(px(nested_radius(t.radius.large, t.stroke.thin)))
                 .bg(rgb(p.bg_dark))
                 .border_t(px(t.stroke.thin))
                 .border_color(rgb(p.border))

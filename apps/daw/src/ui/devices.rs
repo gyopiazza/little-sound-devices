@@ -3,7 +3,7 @@
 
 use daw_core::{DawHost, DeviceSlot, TrackColor, TrackId};
 use daw_ui::{
-    FormatBadge, TogglePill, button, panel_header, panel_message, panel_title, swatch, theme, track_rgb,
+    FormatBadge, TogglePill, button, header_end_inset, nested_radius, panel_header, panel_message, panel_title, swatch, theme, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -40,7 +40,7 @@ pub fn render_devices_panel<H: DawHost>(
     let plugins = app.scanned_plugins.clone();
     let app_weak = cx.entity().downgrade();
     let scan_label = if app.scanning_plugins {
-        "Scanning plugins...".to_string()
+        "Scanning plugins…".to_string()
     } else {
         format!("{} plugins available", app.scanned_plugins.len())
     };
@@ -136,8 +136,7 @@ pub fn render_devices_panel<H: DawHost>(
                 .flex_1()
                 .w_full()
                 .overflow_x_scroll()
-                .px(px(t.space.s12))
-                .py(px(t.space.s8))
+                .p(px(t.space.s8))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -165,13 +164,15 @@ fn render_device_card<H: DawHost>(
     let bypassed = slot.bypassed;
     let name = slot.name.clone();
     let vendor = slot.descriptor.vendor.clone();
+    // The buttons are in the corners of the card, inside of its border.
+    let button_radius = nested_radius(t.radius.large, t.stroke.thin + t.space.s4);
 
     div()
         .id(("device-card", device_id.0))
         .flex_none()
         .w(px(t.devices.card_w))
         .h(px(t.devices.card_h))
-        .rounded(px(t.radius.medium))
+        .rounded(px(t.radius.large))
         .bg(if bypassed {
             rgb(p.bg_panel)
         } else {
@@ -191,7 +192,8 @@ fn render_device_card<H: DawHost>(
         .child(
             div()
                 .h(px(t.control.large))
-                .px(px(t.space.s6))
+                .px(px(header_end_inset()))
+                .rounded_t(px(nested_radius(t.radius.large, t.stroke.thin)))
                 .bg(rgb(p.bg_elevated))
                 .border_b(px(t.stroke.thin))
                 .border_color(rgb(p.border))
@@ -212,6 +214,7 @@ fn render_device_card<H: DawHost>(
                                 if bypassed { "Off" } else { "On" },
                                 !bypassed,
                             )
+                            .radius(button_radius)
                             .active_bg(p.accent)
                             .inactive_bg(p.mute_off)
                             .on_click(cx.listener(
@@ -225,6 +228,7 @@ fn render_device_card<H: DawHost>(
                 .child(
                     button(("dev-remove", device_id.0), t.glyph.remove)
                         .ghost()
+                        .rounded(px(button_radius))
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             this.remove_device(track_id, device_id, cx);
                         })),
@@ -260,11 +264,13 @@ fn render_device_card<H: DawHost>(
                     )
                 }),
         )
-        // Footer: Open UI button, or why there is none
-        .child(div().px(px(t.space.s8)).pb(px(t.space.s6)).map(|el| match status {
+        // Footer: Plugin Editor button, or why there is none
+        .child(div().px(px(t.space.s4)).pb(px(t.space.s4)).map(|el| match status {
             DeviceStatus::Failed(reason) => el.child(
                 div()
                     .id(("dev-failed", device_id.0))
+                    // In line with the name above.
+                    .px(px(t.space.s4))
                     .truncate()
                     .text_size(px(t.text.label))
                     .text_color(rgb(p.meter_red))
@@ -276,9 +282,10 @@ fn render_device_card<H: DawHost>(
                 el.child(
                     button(
                         ("dev-open-ui", device_id.0),
-                        if is_loading { "Loading…" } else { "Open UI" },
+                        if is_loading { "Loading…" } else { "Open Plugin Editor" },
                     )
                         .w_full()
+                        .rounded(px(button_radius))
                         .disabled(is_loading)
                         .on_click(cx.listener(move |this, _, _w, cx| {
                             this.open_device_editor(track_id, device_id, cx);

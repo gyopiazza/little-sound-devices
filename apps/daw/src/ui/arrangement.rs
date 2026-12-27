@@ -20,7 +20,7 @@ use daw_ui::{
     RegionPress, TimeRuler, WaveformTiles, bar_ticks, button, drag_preview, fold_arrow,
     is_pan_mod, is_primary_mod, paint_midi_clip_preview, paint_region_edges,
     paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
-    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, panel_header,
+    paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, end_inset, header_end_inset, nested_radius, panel_header,
     panel_title, theme, tint, track_rgb,
 };
 use gpui_kit::{
@@ -1288,6 +1288,7 @@ fn render_arrangement_toolbar<H: DawHost>(
 ) -> impl IntoElement + use<H> {
     let app_snap = cx.entity().downgrade();
     panel_header()
+        .pr(px(header_end_inset()))
         .child(panel_title("Arrangement"))
         .child(
             GridSelect::new("arr-grid", grid, grid_step, beats_per_bar).on_change(
@@ -1617,7 +1618,8 @@ fn render_time_ruler<H: DawHost>(
         // Right header-column cap
         .child(
             header_cap(p.border_strong)
-                                .child(cap_title("TRACKS", t.text.label, p.text_muted))
+                .pr(px(end_inset(t.timeline.ruler_h, t.control.small)))
+                .child(cap_title("TRACKS", t.text.label, p.text_muted))
                 .child(
                     div()
                         .flex()
@@ -2071,7 +2073,7 @@ fn render_user_track_row<H: DawHost>(
 
                     let m = match track_kind {
                         TrackKind::Audio => menu.item(
-                            PopupMenuItem::new("Add Audio Clip (Load File...)").on_click(
+                            PopupMenuItem::new("Add Audio Clip (Load File…)").on_click(
                                 move |_, _w, cx| {
                                     let _ = a_clip.update(cx, |this, cx| {
                                         let beat = this.effective_insert_marker_beat();
@@ -2089,7 +2091,7 @@ fn render_user_track_row<H: DawHost>(
                                     });
                                 },
                             ))
-                            .item(PopupMenuItem::new("Import MIDI File...").on_click(
+                            .item(PopupMenuItem::new("Import MIDI File…").on_click(
                                 move |_, _w, cx| {
                                     let _ = a_midi_file.update(cx, |this, cx| {
                                         let beat = this.effective_insert_marker_beat();
@@ -2321,8 +2323,7 @@ fn render_user_track_row<H: DawHost>(
                 .child(
                     div()
                         .flex_1()
-                        .px(px(t.space.s8))
-                        .py(px(t.space.s4))
+                        .p(px(t.space.s4))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -2622,8 +2623,7 @@ fn render_fixed_track_row<H: DawHost>(
                 .child(
                     div()
                         .flex_1()
-                        .px(px(t.space.s8))
-                        .py(px(t.space.s4))
+                        .p(px(t.space.s4))
                         .flex()
                         .flex_col()
                         .justify_start()
@@ -2792,7 +2792,7 @@ fn render_live_recording_clip(
                     .h(px(t.control.small))
                     .px(px(t.space.s4))
                     // Inside the border of the clip.
-                    .rounded_t(px(t.radius.medium - t.stroke.thin))
+                    .rounded_t(px(nested_radius(t.radius.medium, t.stroke.thin)))
                     .bg(rgb(t.colors.record))
                     .flex()
                     .items_center()

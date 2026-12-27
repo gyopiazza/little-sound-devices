@@ -47,8 +47,9 @@ pub use meter::PeakMeter;
 pub use midi_preview::paint_midi_clip_preview;
 pub use paint::{paint_outside_region, paint_playhead, paint_rect, paint_region_edges};
 pub use parts::{
-    control_field, control_frame, drag_preview, field_value, fold_arrow, name_label, panel_header,
-    panel_message, panel_title, segment, stack, swatch, vertical_rule,
+    control_field, control_frame, drag_preview, end_inset, field_value, fold_arrow,
+    header_end_inset, name_label, nested_radius, panel_header, panel_message, panel_title, segment,
+    stack, swatch, vertical_rule,
 };
 pub use region::{RegionDrag, RegionHandle, RegionHandles, RegionPress};
 pub use scrollbar::{OverlayScrollbar, ScrollbarDrag};
@@ -56,8 +57,8 @@ pub use slider::{HorizontalSlider, SliderDrag, VerticalFader};
 pub use text::{paint_text_cached, shape_line_cached};
 pub use theme::{Theme, apply_theme, theme, tint, track_rgb};
 pub use viewport::{
-    PanSession, PlayheadClock, ScrollResult, TimelineViewport, edge_autoscroll_velocity, is_pan_mod,
-    is_primary_mod, wheel_zoom_factor,
+    PanSession, PlayheadClock, ScrollResult, TimelineViewport, edge_autoscroll_velocity, is_copy_mod,
+    is_pan_mod, is_primary_mod, wheel_zoom_factor,
 };
 pub use waveform::{
     PeakColumns, WaveformTiles, paint_down_marker_triangle, paint_region_marker_triangle,

@@ -83,6 +83,7 @@ pub struct TogglePill {
     inactive_fg: u32,
     width: Option<f32>,
     height: f32,
+    radius: f32,
     join_right: bool,
     on_click: Option<ClickHandler>,
 }
@@ -101,6 +102,7 @@ impl TogglePill {
             inactive_fg: p.text_primary,
             width: None,
             height: t.control.small,
+            radius: t.radius.medium,
             join_right: false,
             on_click: None,
         }
@@ -133,6 +135,12 @@ impl TogglePill {
 
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
+        self
+    }
+
+    /// For a pill in the corner of something rounded: its [`nested_radius`](crate::nested_radius).
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
         self
     }
 
@@ -171,7 +179,7 @@ impl RenderOnce for TogglePill {
             .h(px(self.height))
             .when_some(self.width, |el, w| el.w(px(w)))
             .when(self.width.is_none(), |el| el.px(px(t.space.s6)))
-            .rounded(px(t.radius.medium))
+            .rounded(px(self.radius))
             .when(self.join_right, |el| el.rounded_r(px(0.0)))
             .bg(rgb(bg))
             .text_size(px(t.text.label))

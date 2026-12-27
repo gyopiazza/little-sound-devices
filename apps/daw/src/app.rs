@@ -18,7 +18,7 @@ use daw_core::{
 use daw_engine::{AudioEngine, AudioRenderService};
 use daw_host::{LiveOverlay, OverlayLayout, PluginWindowMonitor};
 use daw_ui::{
-    PlayheadClock, TimelineViewport, is_primary_mod, panel_divider_appearance,
+    PlayheadClock, TimelineViewport, is_copy_mod, is_primary_mod, panel_divider_appearance,
     theme::{PanelHeight, theme},
 };
 use gpui_kit::{
@@ -564,8 +564,9 @@ impl<H: DawHost> Render for DawApp<H> {
                 let app = cx.entity();
                 cx.defer(move |cx| app.update(cx, |this, cx| this.sync_drag_cursor(cx)));
             }))
-            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _w, _cx| {
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _w, cx| {
                 this.update_snap_bypass(&ev.modifiers);
+                this.set_drag_copies(is_copy_mod(&ev.modifiers), cx);
             }))
             // Window-level pointer capture while any drag is active (mounted unconditionally so
             // drags started inside cached panel sub-views always work across spliced frames).

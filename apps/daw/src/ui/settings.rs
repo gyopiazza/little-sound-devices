@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use daw_core::{DawHost, PluginFormat, latency_ms};
 use daw_ui::{
     EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, TogglePill,
-    dialog_button, dialog_card, stack, theme,
+    dialog_button, dialog_card, end_inset, nested_radius, stack, theme,
 };
 use gpui_kit::{
     component::{
@@ -99,7 +99,9 @@ fn render_settings_modal_shell(
             div()
                 .flex_none()
                 .h(px(t.dialogs.settings_header_h))
-                .px(px(t.space.s16))
+                .rounded_t(px(nested_radius(t.radius.large, t.stroke.thin)))
+                .pl(px(t.space.s16))
+                .pr(px(end_inset(t.dialogs.settings_header_h, t.control.medium)))
                 .bg(rgb(p.bg_dark))
                 .border_b(px(t.stroke.thin))
                 .border_color(rgb(p.border))
@@ -421,7 +423,7 @@ fn render_plugins_settings_tab<H: DawHost>(
             StatusBanner::new(
                 "PLUGIN CATALOG",
                 if app.scanning_plugins {
-                    "Scanning plugins...".to_string()
+                    "Scanning plugins…".to_string()
                 } else {
                     format!("{} plugins indexed", app.scanned_plugins.len())
                 },
@@ -492,7 +494,7 @@ fn render_plugins_settings_tab<H: DawHost>(
             stack(t.space.s6)
                 .child(
                     SectionHeader::new("Individual Plugins (.vst3 / .clap / .component)").trailing(
-                        dialog_button("btn-add-individual-plugin", "+ Add Plugin...")
+                        dialog_button("btn-add-individual-plugin", "+ Add Plugin…")
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.add_individual_plugin_dialog(cx);
                             })),
@@ -500,7 +502,7 @@ fn render_plugins_settings_tab<H: DawHost>(
                 )
                 .when(cfg.individual_plugins.is_empty(), |el| {
                     el.child(EmptyStateCard::new(
-                        "No individual plugins added yet. Click \"+ Add Plugin...\" or drag a plugin onto the Devices panel.",
+                        "No individual plugins added yet. Click \"+ Add Plugin…\" or drag a plugin onto the Devices panel.",
                     ))
                 })
                 .children(cfg.individual_plugins.iter().enumerate().map(|(i, path)| {
@@ -526,7 +528,7 @@ fn render_path_list_section<H: DawHost>(
     stack(t.space.s6)
         .child(
             SectionHeader::new(title).trailing(
-                dialog_button(("btn-add-path", format as usize), "+ Add Folder...")
+                dialog_button(("btn-add-path", format as usize), "+ Add Folder…")
                     .on_click(cx.listener(move |this, _, _w, cx| {
                         this.add_plugin_path_dialog(format, cx);
                     })),

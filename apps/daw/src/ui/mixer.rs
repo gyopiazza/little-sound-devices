@@ -12,8 +12,8 @@ use daw_core::{
 };
 use daw_host::{MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
 use daw_ui::{
-    Chooser, OverlayScrollbar, PeakMeter, TogglePill, WrenchIcon, disabled_chooser, format_db,
-    segment, theme, track_rgb,
+    Chooser, OverlayScrollbar, PeakMeter, TogglePill, WrenchIcon, disabled_chooser, end_inset,
+    format_db, nested_radius, segment, theme, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -281,7 +281,7 @@ pub fn render_mixer_panel<H: DawHost>(
                         .bg(rgb(p.bg_panel))
                         .border_l(px(t.stroke.thin))
                         .border_color(rgb(p.border))
-                        .py(px(t.space.s6))
+                        .py(px(end_inset(t.mixer.rail_w, t.parts.toggle_w)))
                         .flex()
                         .flex_col()
                         .items_center()
@@ -644,7 +644,6 @@ fn render_channel_strip<H: DawHost>(
                 .flex_none()
                 .h(px(t.control.large))
                 .px(px(t.space.s4))
-                .pb(px(t.space.s4))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -761,7 +760,6 @@ fn render_mixer_device_slot<H: DawHost>(
         .flex_none()
         .w_full()
         .h(px(t.control.small))
-        .px(px(t.space.s2))
         .rounded(px(t.radius.medium))
         .bg(if bypassed {
             rgb(p.bg_panel)
@@ -778,6 +776,8 @@ fn render_mixer_device_slot<H: DawHost>(
         .flex_row()
         .items_center()
         .gap(px(t.space.s2))
+        // The name is at the end where there is no icon.
+        .when(!has_editor, |el| el.pr(px(t.space.s4)))
         .context_menu(move |menu, _window, _cx| {
             let a_editor = app_weak.clone();
             let a_bypass = app_weak.clone();
@@ -814,7 +814,8 @@ fn render_mixer_device_slot<H: DawHost>(
             div()
                 .id(("mixer-dev-bypass", device_id.0))
                 .flex_none()
-                .w(px(t.control.small))
+                // Square inside the border of the slot.
+                .w(px(t.control.small - 2.0 * t.stroke.thin))
                 .h_full()
                 .flex()
                 .items_center()
@@ -859,13 +860,10 @@ fn render_mixer_device_slot<H: DawHost>(
                 div()
                     .id(("mixer-dev-editor", device_id.0))
                     .flex_none()
-                    .w(px(t.control.small))
+                    .w(px(t.control.small - 2.0 * t.stroke.thin))
                     .h_full()
-                    .rounded(px(t.radius.medium))
-                    .bg(rgb(p.bg_dark))
-                    .border(px(t.stroke.thin))
-                    .border_color(rgb(p.border))
-                    .hover(|s| s.bg(rgb(p.bg_elevated)).border_color(rgb(p.border_strong)))
+                    .rounded(px(nested_radius(t.radius.medium, t.stroke.thin)))
+                    .hover(|s| s.bg(rgb(p.bg_selected)))
                     .flex()
                     .items_center()
                     .justify_center()

@@ -577,6 +577,7 @@ fn render_preview<H: DawHost>(
                 .top_0()
                 .left_0()
                 .max_w_full()
+                .rounded_tl(px(t.radius.medium))
                 .px(px(t.space.s4))
                 .truncate()
                 .bg(tint(p.bg_panel, t.opacity.file_name))

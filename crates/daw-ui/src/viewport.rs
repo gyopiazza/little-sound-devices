@@ -28,6 +28,13 @@ pub fn is_pan_mod(m: &Modifiers) -> bool {
     is_primary_mod(m) && m.alt
 }
 
+/// Held while dragging to drag a copy: `Option` on macOS, `Alt` on Windows/Linux. Together with the
+/// primary modifier, which only turns snapping around, it copies as well.
+#[inline]
+pub fn is_copy_mod(m: &Modifiers) -> bool {
+    m.alt
+}
+
 /// Exponential progressive zoom factor for a vertical wheel/trackpad pixel delta.
 #[inline]
 pub fn wheel_zoom_factor(delta_y: f32) -> f32 {

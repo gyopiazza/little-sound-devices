@@ -7,7 +7,7 @@ use daw_core::{
     AutomationTarget, ClipId, DawHost, Edit, MidiEventKind, MidiNote, TrackId, WarpMap,
     WarpSettings,
 };
-use daw_ui::{PanSession, RegionDrag, ScrollbarDrag, SliderDrag};
+use daw_ui::{PanSession, RegionDrag, ScrollbarDrag, SliderDrag, is_copy_mod};
 use gpui_kit::*;
 
 use super::warp::ClipParamDragKind;
@@ -15,6 +15,7 @@ use super::{ActivePanel, DawApp, MidiLaneKind, MidiNoteResizeEdge, TimeSelection
 
 mod changes;
 mod clips;
+mod copies;
 mod cursor;
 mod notes;
 
@@ -253,10 +254,14 @@ pub struct Drag {
     pub state: Option<DragState>,
     /// Becomes an undo step if the drag changes something.
     pub(super) undo: Option<Edit>,
-    /// Dragged clips at their place before the drag.
+    /// Dragged clips, or copies of clips, and their place before the drag.
     pub clips: Vec<(TrackId, ClipId, f64)>,
-    /// Dragged notes as they were before the drag.
+    /// Dragged notes, or copies of notes, as they were before the drag.
     pub notes: Vec<(usize, MidiNote)>,
+    /// What each of `clips` is a copy of, while copies are dragged.
+    copied_clips: Vec<ClipId>,
+    /// What each of `notes` is a copy of, while copies are dragged.
+    copied_notes: Vec<usize>,
     /// Selected before the marquee, which extends it.
     pub(super) marquee_base: Option<TimeSelection>,
     /// Selected before the marquee, which adds to it.
@@ -275,6 +280,8 @@ impl Default for Drag {
             undo: None,
             clips: Vec::new(),
             notes: Vec::new(),
+            copied_clips: Vec::new(),
+            copied_notes: Vec::new(),
             marquee_base: None,
             marquee_notes: BTreeSet::new(),
             warp: None,
@@ -290,6 +297,8 @@ impl Drag {
     fn forget_origins(&mut self) {
         self.notes.clear();
         self.clips.clear();
+        self.copied_clips.clear();
+        self.copied_notes.clear();
         self.marquee_notes.clear();
         self.marquee_base = None;
         self.warp = None;
@@ -458,6 +467,7 @@ impl<H: DawHost> DawApp<H> {
                 );
             }
         }
+        self.set_drag_copies(is_copy_mod(&ev.modifiers), cx);
     }
 
     fn notify_scrolled(&self, bar: Scrollbar, cx: &mut Context<Self>) {
@@ -469,6 +479,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn handle_mouse_up(&mut self, cx: &mut Context<Self>) {
+        self.drop_copies(cx);
         let mut undo = self.drag.undo.take();
         if let Some(drag) = self.drag.state.take() {
             self.finish_click(drag, undo.as_mut(), cx);

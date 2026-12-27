@@ -2024,3 +2024,234 @@ fn undo_leaves_the_insert_marker_where_it_is(cx: &mut TestAppContext) {
         assert_eq!(a.effective_insert_marker_beat(), 0.0);
     });
 }
+
+fn alt(held: bool) -> gpui_kit::Modifiers {
+    gpui_kit::Modifiers { alt: held, ..Default::default() }
+}
+
+fn drag_to(position: Point<gpui_kit::Pixels>, copy: bool) -> gpui_kit::PlatformInput {
+    gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+        position,
+        pressed_button: Some(gpui_kit::MouseButton::Left),
+        modifiers: alt(copy),
+    })
+}
+
+fn hold_alt(held: bool) -> gpui_kit::PlatformInput {
+    gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent {
+        modifiers: alt(held),
+        ..Default::default()
+    })
+}
+
+#[gpui_kit::test]
+fn dragging_clips_with_alt_copies_them(cx: &mut TestAppContext) {
+    use daw_core::{AutomationLane, AutomationTarget, AutomationValueKind, MixerParam};
+
+    let (handle, app) = open_test_daw(cx);
+    let (track, originals) = app.update(cx, |a, cx| {
+        let track = a.project.tracks[0].id;
+        a.add_midi_clip(track, 0.0, cx);
+        a.add_midi_clip(track, 8.0, cx);
+        for clip in &mut a.project.tracks[0].clips {
+            clip.length_beats = 4.0;
+        }
+        let target = AutomationTarget::Mixer(MixerParam::Volume);
+        let mut lane =
+            AutomationLane::new(target, "Volume", AutomationValueKind::Continuous, 0.5);
+        lane.insert_point(1.0, 0.2);
+        lane.insert_point(3.0, 0.9);
+        a.project.tracks[0].automation = vec![lane];
+        let ids = a.project.tracks[0].clips.iter().map(|c| (track, c.id));
+        a.project.selected_clips = ids.collect();
+        a.arrangement.view.px_per_beat = 20.0;
+        a.arrangement.view.scroll_x = 0.0;
+        (track, a.project.selected_clips.clone())
+    });
+    cx.run_until_parked();
+    cursor_after(cx, handle, [move_to(Point::default())]);
+    let title = app.read_with(cx, |a, _| {
+        let tracks = a.arrangement.bounds.get().origin.y;
+        gpui_kit::point(a.arrangement.view.bounds.get().origin.x + px(40.0), tracks + px(8.0))
+    });
+    let right = |beats: f32| title + gpui_kit::point(px(beats * 20.0), px(0.0));
+    let clips = |cx: &mut TestAppContext| {
+        app.read_with(cx, |a, _| {
+            let clips = a.project.tracks[0].clips.iter();
+            let mut clips: Vec<_> = clips.map(|c| (c.start_beat, c.length_beats)).collect();
+            clips.sort_by(|a, b| a.0.total_cmp(&b.0));
+            clips
+        })
+    };
+    let volume = |cx: &mut TestAppContext, beat: f64| {
+        app.read_with(cx, |a, _| {
+            let target = AutomationTarget::Mixer(MixerParam::Volume);
+            a.project.track(track).unwrap().automation_lane(target).unwrap().value_at(beat).unwrap()
+        })
+    };
+    let before = [(0.0, 4.0), (8.0, 4.0)];
+
+    // A click with Alt copies nothing, nor does a drag that ends where it started.
+    cursor_after(cx, handle, [move_to(title), press_at(title), hold_alt(true), release_at(title)]);
+    assert_eq!(clips(cx), before);
+    let steps = [press_at(title), drag_to(right(16.0), true), drag_to(title, true)];
+    assert_eq!(cursor_after(cx, handle, steps), "DragCopy");
+    cursor_after(cx, handle, [release_at(title)]);
+    assert_eq!(clips(cx), before);
+    app.read_with(cx, |a, _| {
+        assert_eq!(a.project.selected_clips, originals);
+        assert_ne!(a.history.undo_label().as_deref(), Some("Copy Clips"));
+    });
+
+    // Alt counts from the moment it is pressed until it is released, without moving the mouse.
+    let steps = [press_at(title), drag_to(right(16.0), false)];
+    assert_eq!(cursor_after(cx, handle, steps), "ClosedHand");
+    assert_eq!(clips(cx), [(16.0, 4.0), (24.0, 4.0)]);
+    assert_eq!(cursor_after(cx, handle, [hold_alt(true)]), "DragCopy");
+    assert_eq!(clips(cx), [(0.0, 4.0), (8.0, 4.0), (16.0, 4.0), (24.0, 4.0)]);
+    assert!((volume(cx, 1.0) - 0.2).abs() < 1e-6 && (volume(cx, 17.0) - 0.2).abs() < 1e-6);
+    assert_eq!(cursor_after(cx, handle, [hold_alt(false)]), "ClosedHand");
+    assert_eq!(clips(cx), [(16.0, 4.0), (24.0, 4.0)]);
+    app.read_with(cx, |a, _| assert_eq!(a.project.selected_clips, originals));
+
+    // The copies cut what they are dropped on, but only then.
+    cursor_after(cx, handle, [drag_to(right(2.0), true)]);
+    assert_eq!(clips(cx), [(0.0, 4.0), (2.0, 4.0), (8.0, 4.0), (10.0, 4.0)]);
+    cursor_after(cx, handle, [release_at(right(2.0))]);
+    let copied = [(0.0, 2.0), (2.0, 4.0), (8.0, 2.0), (10.0, 4.0)];
+    assert_eq!(clips(cx), copied);
+    app.update(cx, |a, cx| {
+        let selected = a.project.selected_clips.clone();
+        assert_eq!(selected.len(), 2);
+        assert!(selected.is_disjoint(&originals));
+        assert!(selected.contains(&a.project.selected_clip.unwrap()));
+        assert_eq!(a.history.undo_label().as_deref(), Some("Copy Clips"));
+        a.undo(cx);
+        assert_eq!(a.project.selected_clips, originals);
+    });
+    assert_eq!(clips(cx), before);
+    app.update(cx, |a, cx| a.redo(cx));
+    assert_eq!(clips(cx), copied);
+}
+
+#[gpui_kit::test]
+fn dragging_notes_with_alt_copies_them(cx: &mut TestAppContext) {
+    use super::DragState;
+    use daw_core::MidiNote;
+    use gpui_kit::{MouseButton, MouseMoveEvent, point};
+
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        let track = a.project.tracks[0].id;
+        let mut quiet = MidiNote::new(64, 30, 1.0, 0.5);
+        quiet.probability = 0.5;
+        let before = vec![MidiNote::new(60, 100, 0.0, 1.0), quiet, MidiNote::new(67, 90, 2.0, 1.0)];
+        let midi = ClipKind::Midi(MidiClip::new(before.clone()));
+        let clip = a.project.add_clip(track, "MIDI", 0.0, 8.0, midi).unwrap();
+        a.detail.view.px_per_beat = 64.0;
+        a.detail.grid = daw_ui::GridSettings {
+            snap: true,
+            mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+        };
+        let notes = |a: &DawApp<TestPluginHost>| match &a.project.clip(track, clip).unwrap().kind {
+            ClipKind::Midi(midi) => midi.notes.as_slice().to_vec(),
+            ClipKind::Audio(_) => unreachable!(),
+        };
+        let press = |a: &mut DawApp<TestPluginHost>| {
+            a.selection.notes = [0, 1].into();
+            a.snapshot_selected_notes_for_drag(track, clip);
+            a.begin_drag_undo("Move MIDI Notes", daw_core::FocusTarget::Global);
+            a.drag.state = Some(DragState::MoveMidiNote {
+                track_id: track,
+                clip_id: clip,
+                note_idx: 0,
+                orig_pitch: 60,
+                orig_start_beat: 0.0,
+                orig_duration_beats: 1.0,
+                start_x: px(100.0),
+                start_y: px(100.0),
+                has_dragged: false,
+            });
+        };
+        let row = daw_ui::theme().piano_roll.row_h;
+        let to = |beats: f32, up: f32, copy: bool| MouseMoveEvent {
+            position: point(px(100.0 + beats * 64.0), px(100.0 - up * row)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: alt(copy),
+        };
+        let moved = |note: MidiNote| MidiNote {
+            pitch: note.pitch + 2,
+            start_beat: note.start_beat + 4.0,
+            ..note
+        };
+
+        // Back where they were made, copies go away.
+        press(a);
+        a.handle_mouse_move(&to(4.0, 2.0, true), cx);
+        assert_eq!(notes(a).len(), 5);
+        a.handle_mouse_move(&to(0.0, 0.0, true), cx);
+        a.handle_mouse_up(cx);
+        assert_eq!(notes(a), before);
+        assert_ne!(a.history.undo_label().as_deref(), Some("Copy MIDI Notes"));
+
+        // Letting go of Alt moves the notes after all.
+        press(a);
+        a.handle_mouse_move(&to(4.0, 2.0, true), cx);
+        a.handle_mouse_move(&to(4.0, 2.0, false), cx);
+        a.handle_mouse_up(cx);
+        assert_eq!(notes(a), [moved(before[0]), moved(before[1]), before[2]]);
+        assert_eq!(a.selection.notes, [0, 1].into());
+        a.undo(cx);
+
+        press(a);
+        a.handle_mouse_move(&to(2.0, 0.0, false), cx);
+        a.handle_mouse_move(&to(4.0, 2.0, true), cx);
+        a.handle_mouse_up(cx);
+        let copied = [&before[..], &[moved(before[0]), moved(before[1])]].concat();
+        assert_eq!(notes(a), copied);
+        assert_eq!(a.selection.notes, [3, 4].into());
+        assert_eq!(a.history.undo_label().as_deref(), Some("Copy MIDI Notes"));
+        a.undo(cx);
+        assert_eq!(notes(a), before);
+        a.redo(cx);
+        assert_eq!(notes(a), copied);
+        assert_eq!(a.selection.notes, [3, 4].into());
+    });
+}
+
+/// The rule on insets in DESIGN.md: the gap beside a control at the end of a bar is the one above
+/// and below it.
+#[gpui_kit::test]
+fn controls_at_the_ends_of_bars_have_even_insets(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| a.open_settings_tab(super::SettingsTab::General, cx));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = |id: &'static str| {
+            window.try_find(id).unwrap_or_else(|| panic!("{id} is not shown")).bounds()
+        };
+        // Half a line, where a bar has a border on one side only.
+        let even = |what: &str, beside: gpui_kit::Pixels, above: gpui_kit::Pixels| {
+            assert!((beside - above).abs() <= px(0.5), "{what}: {beside:?} beside, {above:?} above");
+        };
+
+        let browser = bounds("btn-browser");
+        even("Browser", browser.left(), browser.top());
+        let device = bounds("btn-transport-audio-settings");
+        even("audio device", px(1360.0) - device.right(), device.top());
+
+        let (position, follow) = (bounds("transport-position"), bounds("btn-follow"));
+        even("Follow", follow.left() - position.left(), follow.top() - position.top());
+        even("Follow", follow.top() - position.top(), position.bottom() - follow.bottom());
+
+        let t = daw_ui::theme();
+        let grid = bounds("arr-grid");
+        even("Grid", px(1360.0) - grid.right(), grid.top() - px(t.transport.height));
+
+        // The dialog is in the middle of the window.
+        let (w, h) = t.dialogs.settings;
+        let done = bounds("settings-close-btn");
+        even("Done", px((1360.0 + w) * 0.5) - done.right(), done.top() - px((840.0 - h) * 0.5));
+    })
+    .unwrap();
+}

@@ -79,7 +79,7 @@ where
     }
 
     if !any_added {
-        out = out.item(PopupMenuItem::new("No plugins found (scanning...)").disabled(true));
+        out = out.item(PopupMenuItem::new("No plugins found (scanning…)").disabled(true));
     }
     out
 }

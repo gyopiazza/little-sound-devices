@@ -17,7 +17,7 @@ use daw_core::{
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
     Chooser, GridSelect, GridSettings, KindLabel, OverlayScrollbar, RegionHandle,
-    RegionHandles, RegionPress, TimeRuler, TogglePill, WaveformTiles, button, control_field, control_frame,
+    RegionHandles, RegionPress, TimeRuler, TogglePill, WaveformTiles, button, control_field, header_end_inset,
     disabled_chooser, field_value, fine_ticks, is_pan_mod, paint_outside_region, paint_playhead,
     paint_region_edges, paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
     paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, panel_header,
@@ -470,6 +470,7 @@ fn render_detail_header<H: DawHost>(
     };
 
     panel_header()
+        .pr(px(header_end_inset()))
         .gap(px(t.space.s12))
         // Left: color swatch, clip name, kind badge, metadata
         .child(
@@ -2194,30 +2195,12 @@ fn render_midi_lane_gutter<H: DawHost>(
                 .child(title),
         )
         .child(
-            div()
-                .id((id_prefix, 1u32))
-                .w_full()
-                .h(px(t.control.small))
-                .rounded(px(t.radius.medium))
-                .bg(rgb(p.bg_surface))
-                .hover(|s| s.bg(rgb(t.colors.bg_selected_soft)))
-                .border(px(t.stroke.thin))
-                .border_color(rgb(p.border))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(px(t.text.caption))
-                .text_color(rgb(p.text_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                        this.active_panel = ActivePanel::ClipDetail;
-                        this.randomize_midi_lane(track_id, clip_id, lane, cx);
-                    }),
-                )
-                .child("Rand"),
+            button((id_prefix, 1u32), "Rand").w_full().px(px(t.space.s4)).on_click(cx.listener(
+                move |this, _, _w, cx| {
+                    this.active_panel = ActivePanel::ClipDetail;
+                    this.randomize_midi_lane(track_id, clip_id, lane, cx);
+                },
+            )),
         )
         .child(
             div()
@@ -2938,29 +2921,12 @@ fn render_audio_warp_controls_bar<H: DawHost>(
         .gap(px(t.space.s6))
         // 1. Warp On/Off toggle
         .child(
-            control_frame("clip-warp-toggle")
-                .px(px(t.space.s8))
-                .cursor_pointer()
-                .text_size(px(t.text.label))
-                .font_weight(t.weight.strong)
-                .map(|el| {
-                    if warp_on {
-                        el.bg(rgb(p.accent))
-                            .border_color(rgb(p.warp))
-                            .text_color(rgb(p.bg_dark))
-                    } else {
-                        el.text_color(rgb(p.text_muted))
-                    }
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                        this.active_panel = ActivePanel::ClipDetail;
-                        this.toggle_audio_clip_warp(track_id, clip_id, cx);
-                    }),
-                )
-                .child("Warp"),
+            TogglePill::new("clip-warp-toggle", "Warp", warp_on).quiet().on_click(cx.listener(
+                move |this, _, _w, cx| {
+                    this.active_panel = ActivePanel::ClipDetail;
+                    this.toggle_audio_clip_warp(track_id, clip_id, cx);
+                },
+            )),
         )
         // 2. Seg. BPM + ÷2 / ×2
         .child(render_clip_drag_param_pill(
@@ -3132,6 +3098,7 @@ fn render_audio_warp_controls_bar<H: DawHost>(
         ));
 
     panel_header()
+        .pl(px(header_end_inset()))
         .gap(px(t.space.s8))
         .child(left_group)
         .when(is_rendering, |el| {
