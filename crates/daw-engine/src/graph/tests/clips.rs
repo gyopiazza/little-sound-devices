@@ -17,6 +17,7 @@ fn resamples_mismatched_audio_clip_sample_rate() {
         start_beat: 0.0,
         length_beats: 1.0,
         loop_length_beats: 1.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(buf, "ramp.wav".into(), None)),
     };
@@ -55,6 +56,7 @@ fn loops_audio_and_midi_clips_across_loop_boundaries() {
         start_beat: 0.0,
         length_beats: 0.5,
         loop_length_beats: 0.25,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(audio_buf, "loop.wav".into(), None)),
     };
@@ -65,6 +67,7 @@ fn loops_audio_and_midi_clips_across_loop_boundaries() {
         start_beat: 0.0,
         length_beats: 0.5,
         loop_length_beats: 0.25,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[1],
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
             pitch: 69,
@@ -132,6 +135,7 @@ fn sync_track_clips_swaps_clips_and_retires_old_vec() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(
             Arc::new(AudioBuffer::from_stereo(sr, vec![0.4; 256], vec![0.4; 256])),
@@ -167,6 +171,7 @@ fn span_split_looped_audio_mix_matches_one_to_one_and_resampled_across_boundarie
         start_beat: 0.0,
         length_beats: 0.1,
         loop_length_beats: 0.01, // 240 samples @ 48kHz 120 BPM
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio({
             let mut c = AudioClip::new(Arc::clone(&buf_1_to_1), "loop.wav".into(), None);
@@ -205,6 +210,7 @@ fn span_split_looped_audio_mix_matches_one_to_one_and_resampled_across_boundarie
         start_beat: 0.0,
         length_beats: 0.1,
         loop_length_beats: 0.01,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio({
             let mut c = AudioClip::new(
@@ -277,6 +283,7 @@ fn binary_search_midi_collection_matches_dense_looped_and_long_notes() {
             start_beat: 0.0,
             length_beats: 32.0,
             loop_length_beats: 8.0,
+            cut_beats: 0.0,
             color: TrackColor::PALETTE[0],
             kind: ClipKind::Midi(MidiClip::new(notes)),
         }],
@@ -342,6 +349,7 @@ fn midi_clip_region_offset_plays_only_active_region_and_loops_cleanly() {
             start_beat: 0.0,
             length_beats: 4.0, // 2 loops of 2.0 beats
             loop_length_beats: 2.0,
+            cut_beats: 0.0,
             color: TrackColor::PALETTE[0],
             kind: ClipKind::Midi(midi),
         }],
@@ -401,6 +409,7 @@ fn midi_note_probability_gates_events_and_pairs_note_on_off_across_blocks() {
             start_beat: 0.0,
             length_beats: 64.0,
             loop_length_beats: 1.0,
+            cut_beats: 0.0,
             color: TrackColor::PALETTE[0],
             kind: ClipKind::Midi(midi),
         }],
@@ -472,6 +481,7 @@ fn warped_audio_clip_leading_silence_plays_after_start_beat() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(audio),
     };
@@ -498,5 +508,137 @@ fn warped_audio_clip_leading_silence_plays_after_start_beat() {
     for i in 100..200 {
         assert!((out_l[i] - 0.75).abs() < 1e-6, "expected audio at frame {}", 23_900 + i);
         assert!((out_r[i] - (-0.5)).abs() < 1e-6);
+    }
+}
+
+/// What is left of a clip that was cut sounds as it did in the whole clip, with and without
+/// resampling, and repeats go on where they were.
+#[test]
+fn cut_audio_clips_sound_like_the_whole_clip() {
+    for sample_rate in [48_000, 44_100] {
+        let ramp: Vec<f32> = (0..1000).map(|i| i as f32 * 0.001).collect();
+        let buffer = Arc::new(AudioBuffer::from_stereo(sample_rate, ramp.clone(), ramp));
+        let mut audio = AudioClip::new(buffer, "loop.wav".into(), None);
+        audio.offset_secs = 100.0 / 48_000.0;
+        // At 120 BPM, 0.125 beats are 3000 samples and the region has 1500.
+        let whole = Clip {
+            id: ClipId(1),
+            name: "Loop".into(),
+            start_beat: 0.0625,
+            length_beats: 0.25,
+            loop_length_beats: 0.0625,
+            cut_beats: 0.0,
+            color: TrackColor::PALETTE[0],
+            kind: ClipKind::Audio(audio),
+        };
+        let render = |clip: &Clip| {
+            let (mut l, mut r) = (vec![0.0f32; 9_000], vec![0.0f32; 9_000]);
+            for (i, (l, r)) in l.chunks_mut(512).zip(r.chunks_mut(512)).enumerate() {
+                let start = i as u64 * 512;
+                let end = start + l.len() as u64;
+                mix_audio_clips(&[clip.clone()], l, r, &mut true, start, end, 48_000, 120.0);
+            }
+            l
+        };
+        let expected = render(&whole);
+        assert!(expected.iter().any(|s| *s > 0.0));
+        // The third pass, from its middle to the middle of the fourth: samples 5250 to 6750.
+        let mut cut = whole.clone();
+        cut.cut_to(0.15625, 0.21875);
+        assert_eq!(cut.cut_beats, 0.03125);
+        for (i, (got, whole)) in render(&cut).iter().zip(&expected).enumerate() {
+            let want = if (5_250..6_750).contains(&i) { *whole } else { 0.0 };
+            assert!((got - want).abs() < 1e-5, "sample {i} at {sample_rate}: {got}, not {want}");
+        }
+    }
+}
+
+/// Notes of a cut clip play when they did in the whole clip. Of one that the cut goes through, the
+/// rest is heard.
+#[test]
+fn cut_midi_clips_play_notes_when_the_whole_clip_does() {
+    const BEAT: u64 = 24_000;
+    let midi = MidiClip::new(vec![
+        MidiNote::new(60, 100, 0.0, 0.5),
+        MidiNote::new(64, 100, 1.0, 1.0),
+        MidiNote::new(67, 100, 3.0, 0.5),
+    ]);
+    // Three passes from beat 1.
+    let mut clip = Clip {
+        id: ClipId(1),
+        name: "Loop".into(),
+        start_beat: 1.0,
+        length_beats: 12.0,
+        loop_length_beats: 4.0,
+        cut_beats: 0.0,
+        color: TrackColor::PALETTE[0],
+        kind: ClipKind::Midi(midi),
+    };
+    // From the middle of the second note of the second pass into the third pass.
+    clip.cut_to(5.5, 9.5);
+    let track = TrackRuntimeState { clips: vec![clip], ..simple_track(TrackId(1), TrackKind::Midi) };
+    let mut track = TrackNode::new(track);
+    let mut played = Vec::new();
+    let mut events = Vec::with_capacity(64);
+    for start in (0..14 * BEAT).step_by(500) {
+        events.clear();
+        collect_midi_events(&mut track, &mut events, start, start + 500, 48_000.0, 120.0, 1);
+        for event in &events {
+            let beat = (start + event.sample_offset as u64) as f64 / BEAT as f64;
+            match event.kind {
+                MidiEventKind::NoteOn { note, .. } => played.push((beat, note, true)),
+                MidiEventKind::NoteOff { note, .. } => played.push((beat, note, false)),
+                _ => {}
+            }
+        }
+    }
+    let expected = [
+        (6.5, 64, true),
+        (7.0, 64, false),
+        (8.0, 67, true),
+        (8.5, 67, false),
+        (9.0, 60, true),
+        (9.5, 60, false),
+        (10.0, 64, true),
+        (10.5, 64, false),
+    ];
+    assert_eq!(played, expected);
+}
+
+/// Wherever the start of a clip is cut, it ends with its region: rounding adds no sample and no
+/// note of another pass.
+#[test]
+fn cut_clips_end_with_their_region() {
+    // Loud only where the region starts, where a note starts too.
+    let mut samples = vec![0.0f32; 60_000];
+    samples[0] = 1.0;
+    let buffer = Arc::new(AudioBuffer::from_stereo(48_000, samples.clone(), samples));
+    let audio = ClipKind::Audio(AudioClip::new(buffer, "click.wav".into(), None));
+    let midi = ClipKind::Midi(MidiClip::new(vec![MidiNote::new(60, 100, 0.0, 0.01)]));
+    let mut events = Vec::with_capacity(64);
+    for i in 1..500 {
+        let mut clip = Clip {
+            id: ClipId(1),
+            name: "Clip".into(),
+            start_beat: i as f64 / 7.0,
+            length_beats: 1.1,
+            loop_length_beats: 1.1,
+            cut_beats: 0.0,
+            color: TrackColor::PALETTE[0],
+            kind: audio.clone(),
+        };
+        clip.cut_to(0.02 + i as f64 / 503.0, 1.1);
+        let from = beats_to_samples(clip.start_beat, 48_000.0, 133.0);
+        let to = from + 48_000;
+        let (mut l, mut r) = (vec![0.0f32; 48_000], vec![0.0f32; 48_000]);
+        mix_audio_clips(&[clip.clone()], &mut l, &mut r, &mut true, from, to, 48_000, 133.0);
+        assert!(l.iter().all(|s| *s == 0.0), "cut at {}", clip.cut_beats);
+
+        clip.kind = midi.clone();
+        let cut = clip.cut_beats;
+        let track = TrackRuntimeState { clips: vec![clip], ..simple_track(TrackId(1), TrackKind::Midi) };
+        events.clear();
+        collect_midi_events(&mut TrackNode::new(track), &mut events, from, to, 48_000.0, 133.0, 1);
+        assert!(events.is_empty(), "cut at {cut}");
     }
 }

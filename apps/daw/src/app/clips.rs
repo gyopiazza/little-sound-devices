@@ -90,7 +90,6 @@ impl<H: DawHost> DawApp<H> {
                 (start, start + length)
             }
         };
-        let sync_clip_length = (clip.length_beats - clip.loop_length_beats).abs() < 1e-2;
         let start_beat = clip.start_beat;
 
         let label = match handle {
@@ -110,7 +109,6 @@ impl<H: DawHost> DawApp<H> {
             track_id,
             clip_id,
             region: RegionDrag::new(handle, start, end, start_x),
-            sync_clip_length,
         });
         self.notify_clip_detail(cx);
     }
@@ -375,6 +373,7 @@ impl<H: DawHost> DawApp<H> {
             // Whole clips move, as when dragging them.
             self.selection.time = self.selection.time.filter(|s| !s.is_range());
             self.carry_clip_automation(&before, &keys);
+            self.project.clear_under_clips(&keys);
             let label = if origs.len() == 1 {
                 "Move Clip"
             } else {
@@ -466,7 +465,7 @@ impl<H: DawHost> DawApp<H> {
         );
     }
 
-    /// Add an empty MIDI clip of four bars and select it.
+    /// Add an empty MIDI clip of four bars, replacing what is there, and select it.
     pub fn add_midi_clip(&mut self, track_id: TrackId, start_beat: f64, cx: &mut Context<Self>) {
         const BARS: u32 = 4;
         let before = self.project.clone();
@@ -476,6 +475,7 @@ impl<H: DawHost> DawApp<H> {
             .project
             .add_clip(track_id, "MIDI Clip", start_beat, length, clip)
         {
+            self.project.clear_under_clips(&[(track_id, cid)]);
             self.project.selected_clips = BTreeSet::from([(track_id, cid)]);
             self.selection.notes.clear();
             self.center_piano_roll_on_clip(track_id, cid);

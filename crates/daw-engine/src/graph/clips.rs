@@ -33,7 +33,11 @@ pub(super) fn mix_audio_clips(
         }
 
         let loop_len_samples = beats_to_samples(clip.loop_length_beats.max(1e-4), sr_f64, bpm);
-        let looped = loop_len_samples > 0 && clip_len > loop_len_samples;
+        // Where in the first pass the clip starts. Measured from the end of the clip, so that
+        // rounding does not make a clip repeat that ends with its region.
+        let cut_end = beats_to_samples(clip.cut_beats + clip.length_beats, sr_f64, bpm);
+        let cut = cut_end.saturating_sub(clip_len);
+        let looped = loop_len_samples > 0 && cut + clip_len > loop_len_samples;
 
         let start_frame = clip_start.saturating_sub(block_start) as usize;
         let end_frame = (clip_end.min(block_end) - block_start) as usize;
@@ -58,7 +62,7 @@ pub(super) fn mix_audio_clips(
             let offset_samples = offset_engine_round as i64;
             let mut f = start_frame;
             while f < end_frame {
-                let rel = block_start + f as u64 - clip_start;
+                let rel = block_start + f as u64 - clip_start + cut;
                 let (rel_loop, max_loop_span) = if looped {
                     let r = (rel % loop_len_samples) as usize;
                     (r, (loop_len_samples as usize).saturating_sub(r))
@@ -126,7 +130,7 @@ pub(super) fn mix_audio_clips(
 
             let mut f = start_frame;
             while f < end_frame {
-                let rel = block_start + f as u64 - clip_start;
+                let rel = block_start + f as u64 - clip_start + cut;
                 let (rel_loop, max_loop_span) = if looped {
                     let r = rel % loop_len_samples;
                     (r, (loop_len_samples - r) as usize)
@@ -231,7 +235,8 @@ pub(super) fn collect_midi_events(
         }
         let clip_start = beats_to_samples(clip.start_beat, sr_f64, bpm);
         let clip_end = clip_start.saturating_add(beats_to_samples(clip.length_beats, sr_f64, bpm));
-        if clip_end <= block_start || clip_start >= block_end {
+        // A clip that ends just where the block starts still has to end its last notes.
+        if clip_end < block_start || clip_start >= block_end {
             continue;
         }
 
@@ -240,18 +245,20 @@ pub(super) fn collect_midi_events(
         let max_dur = stats.max_duration_beats.max(0.0);
 
         let clip_end_beat = clip.end_beat();
+        let first_pass_beat = clip.start_beat - clip.cut_beats;
         let timeline = clip.timeline(bpm);
         let loop_len = timeline.loop_beats;
         let (region_start, region_end) = (timeline.content_start, timeline.content_end());
 
-        let first_iter = ((block_start_beat - clip.start_beat).max(0.0) / loop_len).floor() as u64;
+        let first_iter = ((block_start_beat - first_pass_beat).max(0.0) / loop_len).floor() as u64;
         let last_iter =
-            ((block_end_beat.min(clip_end_beat) - clip.start_beat).max(0.0) / loop_len).floor()
+            ((block_end_beat.min(clip_end_beat) - first_pass_beat).max(0.0) / loop_len).floor()
                 as u64;
 
         for iter in first_iter.saturating_sub(1)..=last_iter {
-            let iter_start_beat = clip.start_beat + (iter as f64) * loop_len;
-            if iter_start_beat >= clip_end_beat {
+            let iter_start_beat = first_pass_beat + (iter as f64) * loop_len;
+            // Rounding must not start another pass at the very end.
+            if iter_start_beat >= clip_end_beat - 1e-9 {
                 break;
             }
             let iter_end_beat = (iter_start_beat + loop_len).min(clip_end_beat);
@@ -270,6 +277,11 @@ pub(super) fn collect_midi_events(
                     continue;
                 }
                 let note_end_beat = (note_start_beat + note.duration_beats).min(iter_end_beat);
+                // Of notes that the start of the clip cuts through, the rest is heard.
+                if note_start_beat < clip.start_beat && note_end_beat <= clip.start_beat + 1e-5 {
+                    continue;
+                }
+                let note_start_beat = note_start_beat.max(clip.start_beat);
                 let on_sample = beats_to_samples(note_start_beat, sr_f64, bpm);
                 let off_sample = beats_to_samples(note_end_beat, sr_f64, bpm);
 

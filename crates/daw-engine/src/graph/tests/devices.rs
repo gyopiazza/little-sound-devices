@@ -88,6 +88,7 @@ fn post_fx_mute_keeps_synth_running_and_ramps_click_free() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
             pitch: 60,
@@ -272,6 +273,7 @@ fn midi_effects_chain_in_series_with_passthrough_bypass_and_suppression() {
         start_beat: 0.0,
         length_beats: 1.0,
         loop_length_beats: 1.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
             pitch: 60,
@@ -575,6 +577,7 @@ fn stop_flush_cc123_remains_sorted_before_later_midi_fx_events() {
         start_beat: 0.0,
         length_beats: 1.0,
         loop_length_beats: 1.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
             pitch: 60,

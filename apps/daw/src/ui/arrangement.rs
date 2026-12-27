@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use daw_core::{
-    AudioBuffer, ClipId, ClipKind, DawHost, PEAK_BLOCK_SIZE, PluginDescriptor, Project, SharedNotes,
+    AudioBuffer, Clip, ClipId, ClipKind, DawHost, PEAK_BLOCK_SIZE, PluginDescriptor, Project, SharedNotes,
     Track, TrackColor, TrackId, TrackKind, return_track_letter,
 };
 use daw_host::OverlayRect;
@@ -137,7 +137,6 @@ struct ClipLaneHit {
     clip_id: ClipId,
     start_beat: f64,
     length_beats: f64,
-    loop_length_beats: f64,
     zone: ArrHoverZone,
 }
 
@@ -147,6 +146,7 @@ pub struct PaintClipItem {
     pub start_beat: f64,
     pub length_beats: f64,
     pub loop_length_beats: f64,
+    pub cut_beats: f64,
     /// Selected, touched by the time selection, or shown in the Clip Detail.
     pub is_selected: bool,
     /// The part that commands apply to, in beats from the start of the clip.
@@ -184,21 +184,26 @@ pub fn collect_visible_paint_clips(
 ) -> Vec<PaintClipItem> {
     let eff_w = if view_w > 1.0 { view_w } else { 1800.0 };
     let mut out = Vec::new();
-    for clip in &track.clips {
+    let in_selection = |clip: &Clip| selected_clips.contains(&(track_id, clip.id));
+    let is_selected =
+        |clip: &Clip| in_selection(clip) || selected_clip == Some((track_id, clip.id));
+    // Clips only overlap while selected ones are dragged over others. Those come last, so that they
+    // cover the others as they will when dropped.
+    let others = track.clips.iter().filter(|c| !is_selected(c)).map(|c| (c, false));
+    let selected = track.clips.iter().filter(|c| is_selected(c)).map(|c| (c, true));
+    for (clip, is_selected) in others.chain(selected) {
         let clip_x = (clip.start_beat as f32) * px_per_beat - scroll_x;
         let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(theme().clip.min_w);
         if clip_x + clip_w < -24.0 || clip_x > eff_w + 24.0 {
             continue;
         }
-        let in_selection = selected_clips.contains(&(track_id, clip.id));
-        let is_selected = in_selection || selected_clip == Some((track_id, clip.id));
         let outline = match time_range {
             Some((start, end)) => {
                 let start = (start - clip.start_beat).max(0.0);
                 let end = (end - clip.start_beat).min(clip.length_beats);
                 (end - start > 1e-4).then_some((start, end))
             }
-            None => in_selection.then_some((0.0, clip.length_beats)),
+            None => in_selection(clip).then_some((0.0, clip.length_beats)),
         };
         let is_hovered = hovered_clip == Some((track_id, clip.id));
         let kind = match &clip.kind {
@@ -231,6 +236,7 @@ pub fn collect_visible_paint_clips(
             start_beat: clip.start_beat,
             length_beats: clip.length_beats,
             loop_length_beats: clip.loop_length_beats,
+            cut_beats: clip.cut_beats,
             is_selected,
             outline,
             is_hovered,
@@ -245,33 +251,35 @@ pub fn collect_visible_paint_clips(
 struct ClipShapes {
     clip_w: f32,
     loop_w: f32,
+    /// How much of the first repeat is cut off.
+    cut_w: f32,
     count: usize,
 }
 
 impl ClipShapes {
-    fn new(clip_w: f32, loop_w: f32, repeat_count: usize) -> Self {
+    fn new(clip_w: f32, loop_w: f32, cut_w: f32, repeat_count: usize) -> Self {
         // Repeats without room for their corners are drawn as one shape.
         if loop_w < theme().radius.medium * 2.0 {
-            return Self { clip_w, loop_w: clip_w, count: 1 };
+            return Self { clip_w, loop_w: clip_w, cut_w: 0.0, count: 1 };
         }
         // So is a last repeat that is just a sliver, together with the one before it.
-        let last_w = clip_w - (repeat_count - 1) as f32 * loop_w;
+        let last_w = cut_w + clip_w - (repeat_count - 1) as f32 * loop_w;
         let count = if last_w <= 2.0 { repeat_count - 1 } else { repeat_count };
-        Self { clip_w, loop_w, count: count.max(1) }
+        Self { clip_w, loop_w, cut_w, count: count.max(1) }
     }
 
     /// The shapes between `from` and `to`, all in pixels from the start of the clip.
     fn visible(&self, from: f32, to: f32) -> std::ops::Range<usize> {
-        let first = ((from / self.loop_w).max(0.0) as usize).min(self.count - 1);
-        let end = ((to / self.loop_w).ceil().max(1.0) as usize).min(self.count);
+        let first = (((from + self.cut_w) / self.loop_w).max(0.0) as usize).min(self.count - 1);
+        let end = (((to + self.cut_w) / self.loop_w).ceil().max(1.0) as usize).min(self.count);
         first..end.max(first + 1)
     }
 
     /// Left and right edge of a shape.
     fn edges(&self, index: usize) -> (f32, f32) {
-        let left = index as f32 * self.loop_w;
+        let left = index as f32 * self.loop_w - self.cut_w;
         let right = if index + 1 == self.count { self.clip_w } else { left + self.loop_w };
-        (left, right)
+        (left.max(0.0), right)
     }
 }
 
@@ -368,9 +376,11 @@ pub fn paint_track_clips_in_canvas(
 
             let loop_beats = clip.loop_length_beats.max(0.01);
             let loop_w = ((loop_beats as f32) * px_per_beat).max(2.0);
-            let repeat_count =
-                ((clip.length_beats.max(0.01) / loop_beats).ceil() as usize).clamp(1, 100_000);
-            let shapes = ClipShapes::new(clip_w, loop_w, repeat_count);
+            let cut_w = (clip.cut_beats as f32) * px_per_beat;
+            let passes = (clip.cut_beats + clip.length_beats.max(0.01)) / loop_beats;
+            // Rounding when a clip is cut must not add one.
+            let repeat_count = ((passes - 1e-6).ceil() as usize).clamp(1, 100_000);
+            let shapes = ClipShapes::new(clip_w, loop_w, cut_w, repeat_count);
             let clip_x = ox + clip_x_local;
             // Between whole pixels, a seam would show where two repeats meet.
             let scale = window.scale_factor();
@@ -446,8 +456,8 @@ pub fn paint_track_clips_in_canvas(
                 }
             }
 
-            let first_tile = (vis_x0 / loop_w).floor().max(0.0) as usize;
-            let last_tile = ((vis_x1 / loop_w).ceil().max(1.0) as usize).min(repeat_count);
+            let first_tile = ((vis_x0 + cut_w) / loop_w).floor().max(0.0) as usize;
+            let last_tile = (((vis_x1 + cut_w) / loop_w).ceil().max(1.0) as usize).min(repeat_count);
 
             let alpha = if dimmed { t.opacity.mirror_content } else { 1.0 };
             let mut wave_color: Hsla = track_rgb(clip.color).into();
@@ -465,7 +475,7 @@ pub fn paint_track_clips_in_canvas(
                         None => *offset_secs,
                     };
                     for tile_idx in first_tile..last_tile {
-                        let tile_left = (tile_idx as f32) * loop_w;
+                        let tile_left = (tile_idx as f32) * loop_w - cut_w;
                         let tile_right = (tile_left + loop_w).min(vis_x1);
                         let seg_x0 = (vis_x0 - tile_left).max(0.0);
                         let seg_x1 = (tile_right - tile_left).min(loop_w);
@@ -506,6 +516,7 @@ pub fn paint_track_clips_in_canvas(
                             clip.start_beat,
                             clip.length_beats,
                             loop_beats,
+                            clip.cut_beats,
                             px_per_beat,
                             vis_s,
                             vis_e,
@@ -576,7 +587,6 @@ fn hit_test_track_lane(
             clip_id: clip.id,
             start_beat: clip.start_beat,
             length_beats: clip.length_beats,
-            loop_length_beats: clip.loop_length_beats,
             zone,
         });
     }
@@ -1801,7 +1811,6 @@ fn render_user_track_row<H: DawHost>(
                             let clip_id = hit.clip_id;
                             let start_beat = hit.start_beat;
                             let length_beats = hit.length_beats;
-                            let loop_beats = hit.loop_length_beats;
                             match hit.zone {
                                 ArrHoverZone::ResizeRight => {
                                     this.select_clip(track_id, clip_id, cx);
@@ -1831,24 +1840,11 @@ fn render_user_track_row<H: DawHost>(
                                             start_beat,
                                         },
                                     );
-                                    let bpm = this.project.bpm.max(1.0);
-                                    let orig_offset = this
-                                        .project
-                                        .clip(track_id, clip_id)
-                                        .and_then(|c| match &c.kind {
-                                            ClipKind::Audio(a) => {
-                                                Some(a.region_start_secs(bpm))
-                                            }
-                                            ClipKind::Midi(m) => Some(m.offset_beats),
-                                        })
-                                        .unwrap_or(0.0);
                                     this.drag.state = Some(DragState::ResizeClipLeft {
                                         track_id,
                                         clip_id,
                                         orig_start_beat: start_beat,
                                         orig_length_beats: length_beats,
-                                        orig_offset,
-                                        orig_loop_length_beats: loop_beats,
                                         start_x: ev.position.x,
                                     });
                                 }
@@ -2847,7 +2843,7 @@ mod tests {
     #[test]
     fn a_looped_clip_has_a_shape_for_each_repeat() {
         // Two and a half repeats: the last one ends with the clip.
-        let shapes = ClipShapes::new(250.0, 100.0, 3);
+        let shapes = ClipShapes::new(250.0, 100.0, 0.0, 3);
         assert_eq!(shapes.visible(0.0, 250.0), 0..3);
         assert_eq!(shapes.edges(1), (100.0, 200.0));
         assert_eq!(shapes.edges(2), (200.0, 250.0));
@@ -2855,12 +2851,17 @@ mod tests {
         assert_eq!(shapes.visible(110.0, 190.0), 1..2);
 
         // One shape without a loop, with tiny repeats, and for a sliver at the end.
-        assert_eq!(ClipShapes::new(80.0, 100.0, 1).edges(0), (0.0, 80.0));
-        let tiny = ClipShapes::new(400.0, 4.0, 100);
+        assert_eq!(ClipShapes::new(80.0, 100.0, 0.0, 1).edges(0), (0.0, 80.0));
+        let tiny = ClipShapes::new(400.0, 4.0, 0.0, 100);
         assert_eq!((tiny.visible(200.0, 300.0), tiny.edges(0)), (0..1, (0.0, 400.0)));
-        let sliver = ClipShapes::new(201.0, 100.0, 3);
+        let sliver = ClipShapes::new(201.0, 100.0, 0.0, 3);
         assert_eq!(sliver.visible(200.5, 201.0), 1..2);
         assert_eq!(sliver.edges(1), (100.0, 201.0));
+
+        // The first repeat is shorter when the clip starts within it.
+        let cut = ClipShapes::new(180.0, 100.0, 70.0, 3);
+        assert_eq!([cut.edges(0), cut.edges(1), cut.edges(2)], [(0.0, 30.0), (30.0, 130.0), (130.0, 180.0)]);
+        assert_eq!(cut.visible(40.0, 120.0), 1..2);
     }
 
     #[::core::prelude::v1::test]

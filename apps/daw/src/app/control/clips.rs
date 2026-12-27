@@ -33,8 +33,8 @@ fn midi_mut(clip: &mut Clip) -> Result<&mut MidiClip, ToolError> {
     }
 }
 
-/// Which notes of a clip a call is about. Agents count beats from the start of the clip, while
-/// notes are stored relative to material that may begin earlier.
+/// Which notes of a clip a call is about. Agents count beats from the start of the clip, or from
+/// `cut` before it, while notes are stored relative to material that may begin earlier.
 struct NoteRange {
     offset: f64,
     from: f64,
@@ -195,6 +195,7 @@ fn edit_clips(draft: &mut Draft, edits: &[ClipEdit]) -> Result<Vec<ClipId>, Tool
                     // New clips have a minimum length that the source may be below.
                     clip.length_beats = source.length_beats;
                     clip.loop_length_beats = source.loop_length_beats;
+                    clip.cut_beats = source.cut_beats;
                     clip.color = source.color;
                 }
                 let (from, at) = before
@@ -251,6 +252,7 @@ fn set_clip(clip: &mut Clip, edit: &ClipEdit) -> Result<(), ToolError> {
     if let Some(length) = edit.loop_length {
         midi_mut(clip).map_err(|_| "Only MIDI clips can change `loop_length`.")?;
         clip.loop_length_beats = length.max(MIN_LENGTH_BEATS);
+        clip.set_cut(clip.cut_beats);
     }
     if let Some(length) = edit.length {
         clip.length_beats = length.max(MIN_LENGTH_BEATS);

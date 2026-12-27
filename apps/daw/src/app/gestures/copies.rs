@@ -162,7 +162,6 @@ impl<H: DawHost> DawApp<H> {
             return;
         }
         let clips: Vec<_> = self.drag.clips.iter().map(|&(tid, cid, _)| (tid, cid)).collect();
-        self.project.clear_under_clips(&clips);
         for &(track_id, clip_id) in &clips {
             // The render of the original may not be finished yet.
             self.schedule_audio_clip_render(track_id, clip_id, Duration::ZERO);

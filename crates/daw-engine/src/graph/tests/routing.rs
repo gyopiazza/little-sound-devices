@@ -11,6 +11,7 @@ fn routing_sends_only_bypasses_master_and_feeds_return() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(audio_buf, "dc.wav".into(), None)),
     };
@@ -256,6 +257,7 @@ fn auto_monitor_plays_clips_when_armed_and_mutes_only_when_recording() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(clip_buf, "take.wav".into(), None)),
     });
@@ -390,6 +392,7 @@ fn audio_from_track_works_regardless_of_track_order_and_when_soloed() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
             pitch: 60,
@@ -458,6 +461,7 @@ fn transitive_solo_pruning_keeps_upstream_chain_and_prunes_unrelated_pair() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(
             Arc::new(AudioBuffer::from_stereo(
@@ -566,6 +570,7 @@ fn audio_from_track_respects_pre_fx_post_fx_and_post_mixer_taps() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(
             Arc::new(AudioBuffer::from_stereo(
@@ -647,6 +652,7 @@ fn midi_sent_to_a_muted_track_is_not_played_once_it_is_unmuted() {
         start_beat,
         length_beats: 0.02,
         loop_length_beats: 0.02,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote::new(pitch, 100, 0.0, 0.01)])),
     };

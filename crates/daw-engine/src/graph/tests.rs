@@ -20,6 +20,7 @@ fn dc_audio_clip(level: f32, frames: usize, sr: u32) -> Clip {
         start_beat: 0.0,
         length_beats: 64.0,
         loop_length_beats: 64.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(
             Arc::new(AudioBuffer::from_stereo(

@@ -89,9 +89,6 @@ pub enum DragState {
         clip_id: ClipId,
         orig_start_beat: f64,
         orig_length_beats: f64,
-        /// `offset_secs` for Audio clips, `offset_beats` for MIDI clips.
-        orig_offset: f64,
-        orig_loop_length_beats: f64,
         start_x: Pixels,
     },
     MoveMidiNote {
@@ -192,8 +189,6 @@ pub enum DragState {
         track_id: TrackId,
         clip_id: ClipId,
         region: RegionDrag,
-        /// The clip is as long as its region and stays so.
-        sync_clip_length: bool,
     },
     LoopRegion(RegionDrag),
     /// Dragging (or just-added) automation breakpoint on an Arrangement lane.
@@ -394,10 +389,9 @@ impl<H: DawHost> DawApp<H> {
                 track_id,
                 clip_id,
                 region,
-                sync_clip_length,
             } => {
                 let x = ev.position.x;
-                self.drag_clip_region(track_id, clip_id, region, sync_clip_length, x, cx);
+                self.drag_clip_region(track_id, clip_id, region, x, cx);
             }
             DragState::LoopRegion(region) => {
                 let snap = self.arrangement_snap_beats();
@@ -486,6 +480,7 @@ impl<H: DawHost> DawApp<H> {
             if let Some(edit) = undo {
                 let (changed, focus_after) = self.evaluate_drag_change(drag, &edit.before);
                 if changed {
+                    self.crop_clips_under_drag(drag);
                     self.record_undo(edit.then_focus(focus_after));
                 }
             }

@@ -115,7 +115,7 @@ _Avoid_: Peak Line, Peak Hold
 ### Clips & Musical Content
 
 **Clip**:
-A bounded **Audio Clip** or **MIDI Clip** placed on a user **Track** in the **Arrangement**, with a start **Beat**, total length, and **Clip Region**.
+A bounded **Audio Clip** or **MIDI Clip** placed on a user **Track** in the **Arrangement**, with a **Clip Span** and a **Clip Region**. Clips on a **Track** never overlap: a clip placed over others cuts off what is under it, which dragging an edge of the cut clip brings back.
 _Avoid_: Region (for the clip itself)
 
 **Audio Clip**:
@@ -130,8 +130,12 @@ The transposition of an **Audio Clip** in semitones.
 _Avoid_: Pitch (unqualified, for clips)
 
 **Clip Region**:
-The active slice of a **Clip**'s underlying audio or MIDI content played on each pass, keeping trimmed content outside it intact.
+The active slice of a **Clip**'s underlying audio or MIDI content played on each pass, keeping trimmed content outside it intact. It is edited in **Clip Detail** and does not change the **Clip Span**.
 _Avoid_: Sample Region, Audio Clip Region
+
+**Clip Span**:
+The stretch of the **Arrangement** a **Clip** takes up, from its start to its end **Beat**. It is independent of the **Clip Region**: a shorter span hides part of the region, a longer one repeats it.
+_Avoid_: Clip Length, Total Length, Size
 
 **MIDI Clip**:
 A **Clip** containing **MIDI Notes** positioned relative to the clip start, bounded by its **Clip Region** and optional **Clip Loop**.
@@ -148,7 +152,7 @@ The chance that a **MIDI Note** sounds each time playback reaches it.
 _Avoid_: Chance
 
 **Clip Loop**:
-The repeating cycle of a **Clip** when its **Arrangement** length exceeds the length of its **Clip Region**.
+The repeating cycle of a **Clip** when its **Clip Span** reaches past the end of its **Clip Region**.
 
 ---
 

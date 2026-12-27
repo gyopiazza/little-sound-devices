@@ -2134,6 +2134,197 @@ fn dragging_clips_with_alt_copies_them(cx: &mut TestAppContext) {
     assert_eq!(clips(cx), copied);
 }
 
+/// Whatever puts a clip over others, only that one is left there. The others keep their region, so
+/// that their edges can be dragged back.
+#[gpui_kit::test]
+fn clips_placed_over_others_crop_them(cx: &mut TestAppContext) {
+    use super::DragState;
+    use crate::ui::arrangement::collect_visible_paint_clips;
+    use daw_core::{AudioBuffer, AudioClip, FocusTarget, TrackKind};
+    use daw_ui::{RegionDrag, RegionHandle};
+    use gpui_kit::{MouseButton, MouseMoveEvent, point};
+
+    let (_handle, app) = open_test_daw(cx);
+    app.update(cx, |a, cx| {
+        a.project.bpm = 120.0;
+        a.arrangement.view.px_per_beat = 20.0;
+        a.detail.view.px_per_beat = 20.0;
+        let grid = daw_ui::GridSettings {
+            snap: true,
+            mode: daw_ui::GridMode::Fixed(daw_ui::FixedGrid::Quarter),
+        };
+        (a.arrangement.grid, a.detail.grid) = (grid, grid);
+        // 8 beats.
+        let sound = Arc::new(AudioBuffer::from_stereo(1_000, vec![0.5; 4_000], vec![0.5; 4_000]));
+        let audio = ClipKind::Audio(AudioClip::new(sound, "a.wav".into(), None));
+        let midi = ClipKind::Midi(MidiClip::new(vec![daw_core::MidiNote::new(60, 100, 0.0, 8.0)]));
+
+        for (track_kind, kind) in [(TrackKind::Audio, audio), (TrackKind::Midi, midi)] {
+            let track = a.project.add_track(track_kind, None);
+            let mut add = |start: f64, length: f64| {
+                a.project.add_clip(track, "Clip", start, length, kind.clone()).unwrap()
+            };
+            let (first, second) = (add(0.0, 4.0), add(8.0, 8.0));
+            let spans = |a: &DawApp<TestPluginHost>| {
+                let clips = &a.project.track(track).unwrap().clips;
+                let mut spans: Vec<_> =
+                    clips.iter().map(|c| (c.start_beat, c.length_beats, c.id == first)).collect();
+                spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+                spans
+            };
+            let before = [(0.0, 4.0, true), (8.0, 8.0, false)];
+            let start_x = px(500.0);
+            let drag = |a: &mut DawApp<TestPluginHost>, state, beats: f32, cx: &mut _| {
+                a.begin_drag_undo("Drag", FocusTarget::Global);
+                a.drag.state = Some(state);
+                let to = MouseMoveEvent {
+                    position: point(start_x + px(beats * 20.0), px(0.0)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                };
+                a.handle_mouse_move(&to, cx);
+            };
+            let drop = |a: &mut DawApp<TestPluginHost>, after: &[(f64, f64, bool)], cx: &mut _| {
+                a.handle_mouse_up(cx);
+                assert_eq!(spans(a), after);
+                a.undo(cx);
+                assert_eq!(spans(a), before);
+                a.redo(cx);
+                assert_eq!(spans(a), after);
+                a.undo(cx);
+            };
+
+            // Moved into the middle of the other, which it covers during the drag.
+            a.select_clip(track, first, cx);
+            a.snapshot_selected_clips_for_drag();
+            let state = DragState::MoveClip {
+                track_id: track,
+                clip_id: first,
+                start_beat: 0.0,
+                start_x,
+                start_scroll_x: a.arrangement.view.scroll_x,
+                current_x: start_x,
+                has_dragged: false,
+            };
+            drag(a, state, 10.0, cx);
+            assert_eq!(spans(a), [(8.0, 8.0, false), (10.0, 4.0, true)]);
+            let painted = collect_visible_paint_clips(
+                a.project.track(track).unwrap(),
+                track,
+                a.project.selected_clip,
+                &a.project.selected_clips,
+                None,
+                None,
+                20.0,
+                0.0,
+                800.0,
+                true,
+            );
+            assert_eq!(painted.last().unwrap().start_beat, 10.0);
+            drop(a, &[(8.0, 2.0, false), (10.0, 4.0, true), (14.0, 2.0, false)], cx);
+
+            // Looped over the beginning of the other, and over all of it.
+            let state = DragState::ResizeClipRight {
+                track_id: track,
+                clip_id: first,
+                orig_start_beat: 0.0,
+                orig_length_beats: 4.0,
+                start_x,
+            };
+            a.select_clip(track, first, cx);
+            drag(a, state, 8.0, cx);
+            drop(a, &[(0.0, 12.0, true), (12.0, 4.0, false)], cx);
+            a.select_clip(track, first, cx);
+            drag(a, state, 12.0, cx);
+            drop(a, &[(0.0, 16.0, true)], cx);
+
+            // Extended to the left, by repeats.
+            a.project.clip_mut(track, second).unwrap().loop_length_beats = 4.0;
+            let resize_left = |clip_id, start: f64, length: f64| DragState::ResizeClipLeft {
+                track_id: track,
+                clip_id,
+                orig_start_beat: start,
+                orig_length_beats: length,
+                start_x,
+            };
+            a.select_clip(track, second, cx);
+            drag(a, resize_left(second, 8.0, 8.0), -6.0, cx);
+            drop(a, &[(0.0, 2.0, true), (2.0, 14.0, false)], cx);
+
+            // What was cut off comes back at both ends, without a change to the region.
+            a.project.clip_mut(track, second).unwrap().loop_length_beats = 8.0;
+            let whole = a.project.clip(track, second).unwrap().clone();
+            let same_region = |a: &DawApp<TestPluginHost>, clip_id| {
+                let (now, then) =
+                    (a.project.clip(track, clip_id).unwrap().timeline(120.0), whole.timeline(120.0));
+                assert_eq!(now.content_start, then.content_start);
+                assert_eq!(now.loop_beats, then.loop_beats);
+                assert_eq!(now.origin(), then.origin());
+            };
+            a.project.move_clip(track, first, 6.0);
+            a.project.clear_under_clips(&[(track, first)]);
+            assert_eq!(spans(a), [(6.0, 4.0, true), (10.0, 6.0, false)]);
+            same_region(a, second);
+            a.project.move_clip(track, first, 0.0);
+            a.select_clip(track, second, cx);
+            drag(a, resize_left(second, 10.0, 6.0), -2.0, cx);
+            a.handle_mouse_up(cx);
+            assert_eq!(spans(a), before);
+            same_region(a, second);
+            a.project.move_clip(track, first, 14.0);
+            a.project.clear_under_clips(&[(track, first)]);
+            assert_eq!(spans(a), [(8.0, 6.0, false), (14.0, 4.0, true)]);
+            same_region(a, second);
+            a.project.move_clip(track, first, 0.0);
+            a.project.resize_clip(track, second, 8.0, 8.0);
+            assert_eq!(spans(a), before);
+
+            // The start of a clip that plays its whole region only hides what it passes, and adds a
+            // repeat on the other side.
+            let region = a.project.clip(track, second).unwrap().timeline(120.0);
+            for (beats, start, cut) in [(3.0, 11.0, 3.0), (-2.0, 6.0, 6.0)] {
+                a.select_clip(track, second, cx);
+                drag(a, resize_left(second, 8.0, 8.0), beats, cx);
+                a.handle_mouse_up(cx);
+                let clip = a.project.clip(track, second).unwrap();
+                assert_eq!((clip.start_beat, clip.end_beat(), clip.cut_beats), (start, 16.0, cut));
+                let now = clip.timeline(120.0);
+                assert_eq!(now.content_start, region.content_start);
+                assert_eq!(now.loop_beats, region.loop_beats);
+                assert_eq!(now.playing_at(12.0), region.playing_at(12.0));
+                a.undo(cx);
+            }
+            assert_eq!(spans(a), before);
+
+            // The region is changed in the Clip Detail, which leaves the clips in place.
+            a.project.move_clip(track, first, 6.0);
+            a.project.move_clip(track, second, 10.0);
+            let state = DragState::ClipRegion {
+                track_id: track,
+                clip_id: first,
+                region: RegionDrag::new(RegionHandle::End, 0.0, 4.0, start_x),
+            };
+            a.select_clip(track, first, cx);
+            drag(a, state, 2.0, cx);
+            a.handle_mouse_up(cx);
+            assert_eq!(spans(a), [(6.0, 4.0, true), (10.0, 8.0, false)]);
+            assert_eq!(a.project.clip(track, first).unwrap().loop_length_beats, 6.0);
+            a.undo(cx);
+            assert_eq!(a.project.clip(track, first).unwrap().loop_length_beats, 4.0);
+
+            // Moved with the arrow keys.
+            a.select_clip(track, first, cx);
+            a.nudge_selected_clips(1, cx);
+            assert_eq!(spans(a), [(7.0, 4.0, true), (11.0, 7.0, false)]);
+
+            if track_kind == TrackKind::Midi {
+                a.add_midi_clip(track, 9.0, cx);
+                assert_eq!(spans(a), [(7.0, 2.0, true), (9.0, 16.0, false)]);
+            }
+        }
+    });
+}
+
 #[gpui_kit::test]
 fn dragging_notes_with_alt_copies_them(cx: &mut TestAppContext) {
     use super::DragState;

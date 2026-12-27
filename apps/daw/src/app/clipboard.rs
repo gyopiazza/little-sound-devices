@@ -289,7 +289,7 @@ impl<H: DawHost> DawApp<H> {
                 let target_beat = self
                     .selection.time
                     .filter(|s| s.track_id == track_id)
-                    .map_or(timeline.content_start, |s| {
+                    .map_or(timeline.first_content(), |s| {
                         timeline.to_content(s.start()).max(0.0)
                     });
 
@@ -421,6 +421,7 @@ impl<H: DawHost> DawApp<H> {
                         ) {
                             if let Some(c) = self.project.clip_mut(dest_tid, cid) {
                                 c.loop_length_beats = src.loop_length_beats;
+                                c.cut_beats = src.cut_beats;
                                 c.color = src.color;
                             }
                             pasted_ids.push((dest_tid, cid, start));
@@ -738,6 +739,7 @@ impl<H: DawHost> DawApp<H> {
             {
                 if let Some(c) = self.project.clip_mut(tid, new_cid) {
                     c.loop_length_beats = src.loop_length_beats;
+                    c.cut_beats = src.cut_beats;
                     c.color = src.color;
                 }
                 created.push((tid, new_cid, new_start));

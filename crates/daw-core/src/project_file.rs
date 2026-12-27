@@ -28,6 +28,10 @@ pub const PROJECT_FORMAT_VERSION: u32 = 1;
 /// File extension used for DAW projects.
 pub const PROJECT_FILE_EXTENSION: &str = "daw";
 
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
 fn default_loop_length_beats() -> f64 {
     Project::DEFAULT_LOOP_LENGTH_BEATS
 }
@@ -87,6 +91,8 @@ pub struct SavedClip {
     pub start_beat: f64,
     pub length_beats: f64,
     pub loop_length_beats: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cut_beats: f64,
     pub color: TrackColor,
     pub kind: SavedClipKind,
 }
@@ -394,6 +400,7 @@ impl SavedClip {
             start_beat: clip.start_beat,
             length_beats: clip.length_beats,
             loop_length_beats: clip.loop_length_beats,
+            cut_beats: clip.cut_beats,
             color: clip.color,
             kind,
         }
@@ -481,6 +488,7 @@ impl SavedClip {
             start_beat: self.start_beat,
             length_beats: self.length_beats,
             loop_length_beats: self.loop_length_beats,
+            cut_beats: self.cut_beats,
             color: self.color,
             kind,
         }
@@ -560,6 +568,8 @@ mod tests {
             )
             .unwrap();
 
+        p.clip_mut(midi_tid, cid).unwrap().cut_to(2.0, 5.0);
+
         let dev_id = p
             .add_device(
                 midi_tid,
@@ -588,7 +598,9 @@ mod tests {
         assert_eq!(loaded.project.selected_clip, Some((midi_tid, cid)));
         assert_eq!(loaded.device_states.get(&dev_id).unwrap(), &vec![1, 2, 3, 4, 42]);
         let restored_clip = loaded.project.clip(midi_tid, cid).unwrap();
-        assert_eq!(restored_clip.start_beat, 4.0);
+        let (start, length) = (restored_clip.start_beat, restored_clip.length_beats);
+        assert_eq!((start, length), (6.0, 3.0));
+        assert_eq!((restored_clip.cut_beats, restored_clip.loop_length_beats), (2.0, 8.0));
         match &restored_clip.kind {
             ClipKind::Midi(m) => assert_eq!(m.notes.len(), 1),
             _ => panic!("expected midi clip"),

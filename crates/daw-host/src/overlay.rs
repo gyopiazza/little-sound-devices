@@ -145,6 +145,7 @@ pub struct OverlayLayout {
     pub detail_clip_start_beat: f64,
     pub detail_clip_length_beats: f64,
     pub detail_clip_loop_beats: f64,
+    pub detail_clip_cut_beats: f64,
     pub detail_wrap_loop: bool,
     pub detail_px_per_beat: f32,
     pub detail_scroll_x: f32,
@@ -228,7 +229,7 @@ impl OverlayLayout {
                 } else if past_end {
                     (step.to, None)
                 } else {
-                    let mut in_loop = beat - clip_start;
+                    let mut in_loop = beat - clip_start + self.detail_clip_cut_beats;
                     let mut next = clip_end.min(step.to);
                     if self.detail_wrap_loop {
                         in_loop %= loop_len;
@@ -266,6 +267,7 @@ impl OverlayLayout {
         self.detail_clip_start_beat = other.detail_clip_start_beat;
         self.detail_clip_length_beats = other.detail_clip_length_beats;
         self.detail_clip_loop_beats = other.detail_clip_loop_beats;
+        self.detail_clip_cut_beats = other.detail_clip_cut_beats;
         self.detail_wrap_loop = other.detail_wrap_loop;
         self.detail_px_per_beat = other.detail_px_per_beat;
         self.detail_scroll_x = other.detail_scroll_x;
@@ -309,6 +311,16 @@ mod tests {
         );
         assert_steps(&path(0.1, 3.9, 4.1), &[outside(0.05), step(0.05, -10.0, 0.0)]);
         assert_steps(&path(0.1, 6.9, 7.1), &[step(0.05, 80.0, 90.0), outside(0.05)]);
+        // Without its first beat, the rest of the clip plays when it did.
+        let cut = OverlayLayout {
+            detail_clip_start_beat: 5.0,
+            detail_clip_length_beats: 2.0,
+            detail_clip_cut_beats: 1.0,
+            ..layout.clone()
+        };
+        let cut_path = |secs, from, to| cut.detail_path(&[step(secs, from, to)]);
+        assert_steps(&cut_path(0.1, 5.9, 6.1), &path(0.1, 5.9, 6.1));
+        assert_steps(&cut_path(0.1, 4.9, 5.1), &[outside(0.05), step(0.05, 90.0, 100.0)]);
         // Standing still.
         assert_steps(&path(0.0, 7.0, 7.0), &[step(0.0, 90.0, 90.0)]);
         assert_steps(&path(0.0, 7.1, 7.1), &[outside(0.0)]);

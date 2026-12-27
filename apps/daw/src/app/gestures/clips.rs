@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use daw_core::{ClipId, ClipKind, DawHost, TrackId};
+use daw_core::{Clip, ClipId, ClipKind, DawHost, TrackId};
 use daw_ui::{RegionDrag, RegionHandle, edge_autoscroll_velocity, min_length, snap_to_grid};
 use gpui_kit::*;
 
@@ -149,19 +149,26 @@ impl<H: DawHost> DawApp<H> {
         self.notify_arrangement(cx);
     }
 
+    /// Put a dragged clip back to where the drag found it, and return it.
+    fn restore_dragged_clip(&mut self, track_id: TrackId, clip_id: ClipId) -> Option<Clip> {
+        let before = self.drag.undo.as_ref()?.before.clip(track_id, clip_id)?.clone();
+        self.project.clip_mut(track_id, clip_id)?.restore_placement(&before);
+        Some(before)
+    }
+
     /// Drag the region of the clip shown in the Clip Detail with the pointer at `x`.
     pub(super) fn drag_clip_region(
         &mut self,
         track_id: TrackId,
         clip_id: ClipId,
         region: RegionDrag,
-        sync_clip_length: bool,
         x: Pixels,
         cx: &mut Context<Self>,
     ) {
         let snap = self.detail_snap_beats();
         let (mut start, mut end) = region.region_at(x, self.detail.view.px_per_beat, snap);
         let bpm = self.project.bpm.max(1.0);
+        let before = self.restore_dragged_clip(track_id, clip_id);
         let changed = match self.project.clip(track_id, clip_id).map(|c| &c.kind) {
             Some(ClipKind::Audio(audio)) => {
                 let secs_per_beat = 60.0 / bpm;
@@ -178,18 +185,21 @@ impl<H: DawHost> DawApp<H> {
                     clip_id,
                     start * secs_per_beat,
                     end * secs_per_beat,
-                    sync_clip_length,
                 )
             }
-            Some(ClipKind::Midi(_)) => self.project.set_midi_clip_region(
-                track_id,
-                clip_id,
-                start,
-                end,
-                sync_clip_length,
-            ),
+            Some(ClipKind::Midi(_)) => {
+                self.project.set_midi_clip_region(track_id, clip_id, start, end)
+            }
             None => false,
         };
+        // A clip whose beginning is cut off goes on playing what it does.
+        if region.handle == RegionHandle::Start
+            && let Some(before) = before.filter(|c| c.cut_beats > 0.0)
+            && let Some(clip) = self.project.clip_mut(track_id, clip_id)
+        {
+            let first = before.timeline(bpm).first_content();
+            clip.set_cut((first - clip.timeline(bpm).content_start).max(0.0));
+        }
         if changed {
             self.notify_clip_detail(cx);
             self.notify_arrangement(cx);
@@ -234,6 +244,20 @@ impl<H: DawHost> DawApp<H> {
         if updated || near_edge {
             self.notify_arrangement(cx);
         }
+    }
+
+    /// Cut out of the other clips what the clips changed by `drag` were dropped on.
+    pub(super) fn crop_clips_under_drag(&mut self, drag: DragState) {
+        let clips: Vec<_> = match drag {
+            // While copies are dragged, these are the copies.
+            DragState::MoveClip { .. } => {
+                self.drag.clips.iter().map(|&(tid, cid, _)| (tid, cid)).collect()
+            }
+            DragState::ResizeClipRight { track_id, clip_id, .. }
+            | DragState::ResizeClipLeft { track_id, clip_id, .. } => vec![(track_id, clip_id)],
+            _ => return,
+        };
+        self.project.clear_under_clips(&clips);
     }
 
     pub(super) fn drag_clip_marquee(&mut self, drag: DragState, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -299,85 +323,30 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
+    /// Drag the start of a clip. What it plays stays in place, and past the start of its region it
+    /// repeats, as it does past the end.
     pub(super) fn drag_clip_start(&mut self, drag: DragState, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let DragState::ResizeClipLeft {
             track_id,
             clip_id,
             orig_start_beat,
             orig_length_beats,
-            orig_offset,
-            orig_loop_length_beats,
             start_x,
         } = drag else {
             return;
         };
         let dx: f32 = (ev.position.x - start_x).into();
         let snap = self.arrangement_snap_beats();
-        let min_len = min_length(snap);
         let delta_beats = (dx / self.arrangement.view.px_per_beat.max(1.0)) as f64;
-        let orig_end = orig_start_beat + orig_length_beats;
-        let max_start = (orig_end - min_len).max(0.0);
-        let mut new_start =
-            snap_to_grid(orig_start_beat + delta_beats, snap).clamp(0.0, max_start);
-        let is_unlooped = (orig_length_beats - orig_loop_length_beats).abs() < 1e-2;
-        let clip_is_audio = self
-            .project
-            .clip(track_id, clip_id)
-            .map(|c| matches!(c.kind, ClipKind::Audio(_)));
-        if is_unlooped && clip_is_audio == Some(true) {
-            let bpm = self.project.bpm.max(1.0);
-            let secs_per_beat = 60.0 / bpm;
-            // Clamp left uncrop so we never move before buffer time 0.0.
-            let min_start = (orig_start_beat - orig_offset / secs_per_beat).max(0.0);
-            new_start = new_start.clamp(min_start, max_start);
-            let applied_delta = new_start - orig_start_beat;
-            let new_offset_secs =
-                (orig_offset + applied_delta * secs_per_beat).max(0.0);
-            let new_len = (orig_end - new_start).max(min_len);
-            let new_end_secs = new_offset_secs + new_len * secs_per_beat;
-            if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
-                clip.start_beat = new_start;
-            }
-            if self.project.set_audio_clip_region(
-                track_id,
-                clip_id,
-                new_offset_secs,
-                new_end_secs,
-                true,
-            ) {
-                self.notify_arrangement(cx);
-                self.notify_clip_detail(cx);
-            }
-        } else if is_unlooped && clip_is_audio == Some(false) {
-            // Clamp left uncrop so we never move before MIDI beat 0.0.
-            let min_start = (orig_start_beat - orig_offset).max(0.0);
-            new_start = new_start.clamp(min_start, max_start);
-            let applied_delta = new_start - orig_start_beat;
-            let new_offset_beats = (orig_offset + applied_delta).max(0.0);
-            let new_len = (orig_end - new_start).max(min_len);
-            let new_end_beats = new_offset_beats + new_len;
-            if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
-                clip.start_beat = new_start;
-            }
-            if self.project.set_midi_clip_region(
-                track_id,
-                clip_id,
-                new_offset_beats,
-                new_end_beats,
-                true,
-            ) {
-                self.notify_arrangement(cx);
-                self.notify_clip_detail(cx);
-            }
-        } else {
-            let new_len = (orig_end - new_start).max(min_len);
-            if self
-                .project
-                .resize_clip(track_id, clip_id, new_start, new_len)
-            {
-                self.notify_arrangement(cx);
-                self.notify_clip_detail(cx);
-            }
+        let max_start = (orig_start_beat + orig_length_beats - min_length(snap)).max(0.0);
+        let new_start = snap_to_grid(orig_start_beat + delta_beats, snap).clamp(0.0, max_start);
+        if self.restore_dragged_clip(track_id, clip_id).is_none() {
+            return;
+        }
+        if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
+            clip.cut_to(new_start - orig_start_beat, orig_length_beats);
+            self.notify_arrangement(cx);
+            self.notify_clip_detail(cx);
         }
     }
 

@@ -302,6 +302,7 @@ pub struct History {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClipGet {
+    /// A note at beat n is heard at start + n, less `cut` if the clip has one.
     pub clip: u64,
     /// Only notes starting at or after this beat in the clip.
     pub from: Option<f64>,

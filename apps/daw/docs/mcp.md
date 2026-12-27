@@ -71,7 +71,7 @@ agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
 ### Conventions
 
 - **Ids** are unique within the project, so a clip or device id is enough without its track.
-- **Time** is in beats: from the start of the project, or from the start of the clip for notes.
+- **Time** is in beats: from the start of the project, or from the start of the clip for notes. A clip with a `cut` leaves out that many beats at its start: a note at beat `n` is heard at `start + n - cut`.
 - **Levels** are in dB, where -60 means silent. Pan is -1 to 1. Plugin parameters are 0 to 1, with the plugin's own display text next to them.
 - **Notes** are `[pitch, start, length, velocity, probability]`, **automation points** `[beat, value, curve]`. Trailing values are optional.
 

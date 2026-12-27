@@ -303,14 +303,8 @@ pub fn render_clip_detail_panel<H: DawHost>(
     };
     let view_bounds_cell = app.detail.view.bounds.clone();
 
-    let loop_info = if clip.length_beats > clip.loop_length_beats + 0.01 {
-        format!(
-            "Loop: {:.2}b · Total: {:.2}b",
-            clip.loop_length_beats, clip.length_beats
-        )
-    } else {
-        format!("Length: {:.2}b", clip.length_beats)
-    };
+    let lengths =
+        format!("Region: {:.2}b · Span: {:.2}b", clip.loop_length_beats, clip.length_beats);
 
     let header = render_detail_header(
         clip,
@@ -318,7 +312,7 @@ pub fn render_clip_detail_panel<H: DawHost>(
         draw_mode,
         show_velocity_lane,
         show_probability_lane,
-        &loop_info,
+        &lengths,
         grid,
         grid_step,
         bpb,
@@ -334,6 +328,7 @@ pub fn render_clip_detail_panel<H: DawHost>(
         ov.detail_clip_start_beat = timeline.start_beat;
         ov.detail_clip_length_beats = timeline.length_beats;
         ov.detail_clip_loop_beats = timeline.loop_beats;
+        ov.detail_clip_cut_beats = timeline.cut_beats;
         ov.detail_wrap_loop = timeline.repeats();
         ov.detail_px_per_beat = px_per_beat;
         ov.detail_scroll_x = scroll_x - (timeline.content_start as f32) * px_per_beat;
@@ -449,7 +444,7 @@ fn render_detail_header<H: DawHost>(
     draw_mode: bool,
     show_velocity_lane: bool,
     show_probability_lane: bool,
-    loop_info: &str,
+    lengths: &str,
     grid: GridSettings,
     grid_step: f64,
     beats_per_bar: u32,
@@ -488,7 +483,7 @@ fn render_detail_header<H: DawHost>(
                         .truncate()
                         .text_size(px(t.text.label))
                         .text_color(rgb(p.text_muted))
-                        .child(format!("{extra_info} · {loop_info}")),
+                        .child(format!("{extra_info} · {lengths}")),
                 ),
         )
         // Right: Write toggle (MIDI) + Reusable Snap Grid + Zoom controls
@@ -831,7 +826,7 @@ fn render_audio_waveform_detail<H: DawHost>(
         (dur_b, start_b, end_b)
     };
     // Arrangement beat of the start of the audio file.
-    let clip_origin_beat = clip.start_beat - region_start_beat;
+    let clip_origin_beat = clip.start_beat - clip.cut_beats - region_start_beat;
 
     let region_x0 = (region_start_beat as f32) * px_per_beat - scroll_x;
     let region_x1 = (region_end_beat as f32) * px_per_beat - scroll_x;

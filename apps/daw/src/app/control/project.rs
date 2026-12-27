@@ -91,6 +91,9 @@ pub(super) fn clip_json(clip: &Clip) -> Value {
     if (clip.loop_length_beats - clip.length_beats).abs() > 1e-6 {
         out["loop_length"] = num(clip.loop_length_beats);
     }
+    if clip.cut_beats > 1e-6 {
+        out["cut"] = num(clip.cut_beats);
+    }
     match &clip.kind {
         ClipKind::Midi(midi) => out["notes"] = json!(midi.notes.len()),
         ClipKind::Audio(audio) => {

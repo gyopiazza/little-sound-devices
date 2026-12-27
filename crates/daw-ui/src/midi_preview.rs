@@ -128,7 +128,8 @@ thread_local! {
 }
 
 /// Paint MIDI clip note bars inside `clip_bounds` (where `clip_bounds.origin.x` corresponds
-/// to `clip_start_beat`), culled strictly to `[vis_start_beat, vis_end_beat]`.
+/// to `clip_start_beat`), culled strictly to `[vis_start_beat, vis_end_beat]`. `cut_beats` of the
+/// first loop iteration are cut off.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_midi_clip_preview(
     notes: &SharedNotes,
@@ -137,6 +138,7 @@ pub fn paint_midi_clip_preview(
     clip_start_beat: f64,
     clip_length_beats: f64,
     loop_length_beats: f64,
+    cut_beats: f64,
     px_per_beat: f32,
     vis_start_beat: f64,
     vis_end_beat: f64,
@@ -186,8 +188,9 @@ pub fn paint_midi_clip_preview(
     let loop_len = loop_length_beats.max(daw_core::MIN_LENGTH_BEATS);
     let loop_px = (loop_len as f32) * px_per_beat;
     let merge_gap_beats = (MERGE_GAP_PX / px_per_beat) as f64;
-    let first_iter = ((draw_start - clip_start_beat).max(0.0) / loop_len).floor() as u64;
-    let last_iter = ((draw_end - clip_start_beat).max(0.0) / loop_len).floor() as u64;
+    let first_pass_beat = clip_start_beat - cut_beats;
+    let first_iter = ((draw_start - first_pass_beat).max(0.0) / loop_len).floor() as u64;
+    let last_iter = ((draw_end - first_pass_beat).max(0.0) / loop_len).floor() as u64;
 
     RUN_SCRATCH.with(|scratch| {
         let mut runs = scratch.borrow_mut();
@@ -235,7 +238,7 @@ pub fn paint_midi_clip_preview(
 
             let mut open: Option<(f32, f32)> = None;
             for iter in first_iter..=last_iter {
-                let iter_start = clip_start_beat + (iter as f64) * loop_len;
+                let iter_start = first_pass_beat + (iter as f64) * loop_len;
                 if iter_start >= draw_end {
                     break;
                 }

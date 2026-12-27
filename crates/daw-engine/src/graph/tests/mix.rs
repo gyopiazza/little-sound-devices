@@ -27,6 +27,7 @@ fn mixes_audio_midi_return_and_master() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(audio_buf, "dc.wav".into(), None)),
     };
@@ -37,6 +38,7 @@ fn mixes_audio_midi_return_and_master() {
         start_beat: 0.0,
         length_beats: 4.0,
         loop_length_beats: 4.0,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[1],
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
             pitch: 69, // A4 = 440Hz
@@ -211,6 +213,7 @@ fn meter_decay_and_idle_three_publish_cap() {
         start_beat: 0.0,
         length_beats: 0.01, // 240 samples @ 48kHz 120 BPM
         loop_length_beats: 0.01,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(
             Arc::new(AudioBuffer::from_stereo(sr, vec![0.8; 256], vec![0.8; 256])),
@@ -265,6 +268,7 @@ fn meters_go_on_when_a_project_edit_syncs_the_tracks() {
         start_beat: 0.0,
         length_beats: 0.01,
         loop_length_beats: 0.01,
+        cut_beats: 0.0,
         color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(
             Arc::new(AudioBuffer::from_stereo(48_000, vec![0.8; 256], vec![0.8; 256])),

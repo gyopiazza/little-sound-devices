@@ -505,11 +505,14 @@ pub struct Clip {
     pub name: String,
     /// Position on the arrangement timeline in beats.
     pub start_beat: f64,
-    /// Total duration on the arrangement timeline in beats (may exceed `loop_length_beats` when looped).
+    /// Length of the Clip Span: what the clip takes up of the arrangement, in beats. Independent of
+    /// `loop_length_beats`, which it may exceed when looped.
     pub length_beats: f64,
-    /// Duration of one loop iteration in beats. When `length_beats > loop_length_beats`,
-    /// playback and visuals repeat every `loop_length_beats`.
+    /// Length of the Clip Region in beats. Playback and visuals repeat every `loop_length_beats`.
     pub loop_length_beats: f64,
+    /// Beats of the first pass that are cut off at the start of the clip, less than
+    /// `loop_length_beats`. The region keeps them, so that the clip can be extended again.
+    pub cut_beats: f64,
     pub color: TrackColor,
     pub kind: ClipKind,
 }
@@ -1352,6 +1355,7 @@ impl Project {
             start_beat: start_beat.max(0.0),
             length_beats: len,
             loop_length_beats: len,
+            cut_beats: 0.0,
             color,
             kind,
         });
@@ -1382,6 +1386,7 @@ impl Project {
             start_beat: start,
             length_beats: len,
             loop_length_beats: len,
+            cut_beats: 0.0,
             color,
             kind,
         });
@@ -1479,16 +1484,14 @@ impl Project {
     /// inside its underlying `AudioBuffer`, keeping the full buffer intact so non-active
     /// portions remain visible (greyed out) and re-editable.
     ///
-    /// When `sync_clip_length` is `true` (typically when the clip was not looped),
-    /// `clip.length_beats` is updated to match the new region duration; otherwise
-    /// `clip.length_beats` is preserved (clamped to at least `new_loop_length_beats`).
+    /// The clip keeps its place in the arrangement: it hides what does not fit of a longer region
+    /// and repeats a shorter one.
     pub fn set_audio_clip_region(
         &mut self,
         track_id: TrackId,
         clip_id: ClipId,
         region_start_secs: f64,
         region_end_secs: f64,
-        sync_clip_length: bool,
     ) -> bool {
         let bpm = self.bpm.max(1.0);
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
@@ -1523,25 +1526,21 @@ impl Project {
             audio.offset_secs = start * pitch_factor;
         }
         clip.loop_length_beats = new_loop_beats;
-        if sync_clip_length || clip.length_beats < new_loop_beats {
-            clip.length_beats = new_loop_beats;
-        }
+        clip.set_cut(clip.cut_beats);
         true
     }
 
     /// Update the active Clip Region `[region_start_beats, region_end_beats]` inside a MIDI clip's
     /// underlying note timeline without destroying notes outside the region.
     ///
-    /// When `sync_clip_length` is `true` (typically when the clip was not looped),
-    /// `clip.length_beats` is updated to match the new region duration; otherwise
-    /// `clip.length_beats` is preserved (clamped to at least `new_loop_length_beats`).
+    /// The clip keeps its place in the arrangement: it hides what does not fit of a longer region
+    /// and repeats a shorter one.
     pub fn set_midi_clip_region(
         &mut self,
         track_id: TrackId,
         clip_id: ClipId,
         region_start_beats: f64,
         region_end_beats: f64,
-        sync_clip_length: bool,
     ) -> bool {
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
@@ -1555,9 +1554,7 @@ impl Project {
 
         midi.offset_beats = start;
         clip.loop_length_beats = new_loop_beats;
-        if sync_clip_length || clip.length_beats < new_loop_beats {
-            clip.length_beats = new_loop_beats;
-        }
+        clip.set_cut(clip.cut_beats);
         true
     }
 
@@ -1965,7 +1962,8 @@ impl Project {
     }
 
     /// Delete/cut out the beat range `[range_start, range_end]` on `track_id`, trimming or splitting
-    /// any overlapping clips so portions outside the range are preserved.
+    /// any overlapping clips so portions outside the range are preserved. Clips keep their region, so
+    /// that what is cut off can be brought back.
     pub fn delete_track_range(
         &mut self,
         track_id: TrackId,
@@ -1980,7 +1978,6 @@ impl Project {
         if r1 - r0 <= 1e-4 {
             return false;
         }
-        let bpm = self.bpm.max(1.0);
         let Some(track_idx) = self.tracks.iter().position(|t| t.id == track_id) else {
             return false;
         };
@@ -1998,17 +1995,17 @@ impl Project {
             changed = true;
             // Left overhang before r0
             if c0 < r0 - 1e-4 {
-                let left = slice_clip_segment(&clip, clip.id, 0.0, r0 - c0, bpm);
+                let mut left = clip.clone();
+                left.cut_to(0.0, r0 - c0);
                 new_clips.push(left);
             }
             // Right overhang after r1
             if c1 > r1 + 1e-4 {
-                let right_id = if c0 < r0 - 1e-4 {
-                    ClipId(self.alloc_id())
-                } else {
-                    clip.id
-                };
-                let right = slice_clip_segment(&clip, right_id, r1 - c0, clip.length_beats, bpm);
+                let mut right = clip;
+                if c0 < r0 - 1e-4 {
+                    right.id = ClipId(self.alloc_id());
+                }
+                right.cut_to(r1 - c0, c1 - c0);
                 new_clips.push(right);
             }
         }
@@ -2154,6 +2151,7 @@ impl Project {
             start_beat: r0.max(0.0),
             length_beats: total_len,
             loop_length_beats: total_len,
+            cut_beats: 0.0,
             color: if track_kind == TrackKind::Audio || track_kind == TrackKind::Midi {
                 joined_color
             } else {
@@ -2204,7 +2202,8 @@ fn remap_automation_devices(lanes: &mut [AutomationLane], device_map: &[(DeviceI
     }
 }
 
-/// Slice a clip to the clip-relative beat range `[rel_start, rel_end]`.
+/// A clip with just what is heard in the clip-relative beat range `[rel_start, rel_end]`, without
+/// repeats. [`Clip::cut_to`] keeps the rest.
 fn slice_clip_segment(
     clip: &Clip,
     new_id: ClipId,
@@ -2216,16 +2215,18 @@ fn slice_clip_segment(
     let r1 = rel_end.clamp(r0, clip.length_beats);
     let seg_len = (r1 - r0).max(MIN_LENGTH_BEATS);
     let loop_len = clip.loop_length_beats.max(MIN_LENGTH_BEATS);
+    // From the start of the first pass.
+    let (p0, p1) = (clip.cut_beats + r0, clip.cut_beats + r1);
 
     let kind = match &clip.kind {
         ClipKind::Midi(midi) => {
             let mut notes = Vec::new();
             let timeline = clip.timeline(bpm);
             let (region_start, region_end) = (timeline.content_start, timeline.content_end());
-            let first_iter = (r0 / loop_len).floor().max(0.0) as u64;
-            let last_iter = (r1 / loop_len).floor().max(0.0) as u64;
+            let first_iter = (p0 / loop_len).floor().max(0.0) as u64;
+            let last_iter = (p1 / loop_len).floor().max(0.0) as u64;
             for iter in first_iter..=last_iter {
-                let iter_start = (iter as f64) * loop_len;
+                let iter_start = (iter as f64) * loop_len - clip.cut_beats;
                 let iter_end = (iter_start + loop_len).min(clip.length_beats);
                 for n in &midi.notes {
                     if n.start_beat < region_start || n.start_beat >= region_end {
@@ -2255,22 +2256,17 @@ fn slice_clip_segment(
         }
         ClipKind::Audio(audio) => {
             let secs_per_beat = 60.0 / bpm.max(1.0);
-            let crosses_loop = r1 > loop_len + 1e-4 && clip.length_beats > loop_len + 1e-4;
+            let crosses_loop = p1 > loop_len + 1e-4;
             if !crosses_loop {
-                let offset_beats = if clip.length_beats > loop_len + 1e-4 {
-                    r0 % loop_len
-                } else {
-                    r0
-                };
                 let (new_offset_secs, new_offset_beats) = if audio.warp.enabled {
-                    let ob = audio.offset_beats + offset_beats;
+                    let ob = audio.offset_beats + p0;
                     (audio.warp_map().beat_to_source_sec(ob), ob)
                 } else {
                     let pitch_factor =
                         2.0_f64.powf(audio.effective_transpose_semitones() as f64 / 12.0);
                     (
-                        audio.offset_secs + offset_beats * secs_per_beat * pitch_factor,
-                        audio.offset_beats + offset_beats,
+                        audio.offset_secs + p0 * secs_per_beat * pitch_factor,
+                        audio.offset_beats + p0,
                     )
                 };
                 ClipKind::Audio(AudioClip {
@@ -2298,7 +2294,7 @@ fn slice_clip_segment(
                 if buf_frames > 0 {
                     let loop_secs = loop_len * secs_per_beat;
                     for i in 0..out_frames {
-                        let t_secs = r0 * secs_per_beat + (i as f64) / sr_f;
+                        let t_secs = p0 * secs_per_beat + (i as f64) / sr_f;
                         let in_loop = if loop_secs > 1e-6 {
                             t_secs % loop_secs
                         } else {
@@ -2327,6 +2323,7 @@ fn slice_clip_segment(
         start_beat: clip.start_beat + r0,
         length_beats: seg_len,
         loop_length_beats: seg_len,
+        cut_beats: 0.0,
         color: clip.color,
         kind,
     }
@@ -2689,6 +2686,98 @@ mod tests {
         assert!((p.tracks[1].clips[1].length_beats - 1.0).abs() < 1e-6);
     }
 
+    /// Cutting hides, for audio and MIDI alike: regions stay, and extending a piece again brings
+    /// back what it played.
+    #[test]
+    fn cutting_a_range_keeps_the_region_of_clips() {
+        let mut p = Project::new_default(48_000);
+        p.bpm = 120.0;
+        let sound = Arc::new(AudioBuffer::from_stereo(1_000, vec![0.5; 4_000], vec![0.5; 4_000]));
+        let notes = vec![MidiNote::new(60, 100, 1.0, 1.0), MidiNote::new(62, 100, 3.0, 2.0)];
+        let mut midi = MidiClip::new(notes);
+        midi.offset_beats = 1.0;
+        let mut audio = AudioClip::new(sound, "a.wav".into(), None);
+        audio.offset_secs = 0.5;
+
+        for (tid, kind) in
+            [(p.tracks[0].id, ClipKind::Midi(midi)), (p.tracks[1].id, ClipKind::Audio(audio))]
+        {
+            // The region, from beat 1 to 5, plays two and a half times.
+            let id = p.add_clip(tid, "Loop", 2.0, 4.0, kind).unwrap();
+            p.resize_clip(tid, id, 2.0, 10.0);
+            let whole = p.clip(tid, id).unwrap().clone();
+            assert!(p.delete_track_range(tid, 4.0, 7.0));
+
+            let clips = p.track(tid).unwrap().clips.clone();
+            let places: Vec<_> =
+                clips.iter().map(|c| (c.start_beat, c.length_beats, c.cut_beats)).collect();
+            assert_eq!(places, [(2.0, 2.0, 0.0), (7.0, 5.0, 1.0)]);
+            for clip in &clips {
+                let (now, then) = (clip.timeline(p.bpm), whole.timeline(p.bpm));
+                assert_eq!(now.content_start, then.content_start);
+                assert_eq!(now.loop_beats, then.loop_beats);
+                for beat in [2.5, 3.5, 7.5, 9.5, 10.5] {
+                    if let Some(content) = now.playing_at(beat) {
+                        assert_eq!(Some(content), then.playing_at(beat));
+                    }
+                }
+                if let (ClipKind::Midi(now), ClipKind::Midi(then)) = (&clip.kind, &whole.kind) {
+                    assert_eq!(now.notes, then.notes);
+                }
+            }
+            for (mut clip, (from, to)) in clips.into_iter().zip([(0.0, 10.0), (-5.0, 5.0)]) {
+                clip.cut_to(from, to);
+                let place = (clip.start_beat, clip.length_beats, clip.cut_beats);
+                assert_eq!(place, (2.0, 10.0, 0.0));
+            }
+
+            // Joining makes one clip of just what is heard.
+            let right = p.track(tid).unwrap().clips[1].id;
+            let joined = p.join_clips_in_range(tid, 7.0, 12.0).unwrap();
+            assert!(p.clip(tid, right).is_none());
+            let joined = p.clip(tid, joined).unwrap();
+            assert_eq!((joined.cut_beats, joined.loop_length_beats), (0.0, 5.0));
+            if let ClipKind::Midi(midi) = &joined.kind {
+                let notes: Vec<_> =
+                    midi.notes.iter().map(|n| (n.pitch, n.start_beat, n.duration_beats)).collect();
+                assert_eq!(notes, [(62, 1.0, 2.0), (60, 3.0, 1.0)]);
+            }
+        }
+    }
+
+    /// The region says what a clip plays, not how much of the arrangement it takes up.
+    #[test]
+    fn editing_the_region_leaves_the_clip_in_place() {
+        let mut p = Project::new_default(48_000);
+        p.bpm = 120.0;
+        // 16 beats.
+        let sound = Arc::new(AudioBuffer::from_stereo(1_000, vec![0.5; 8_000], vec![0.5; 8_000]));
+        let audio = ClipKind::Audio(AudioClip::new(sound, "a.wav".into(), None));
+        let midi = ClipKind::Midi(MidiClip::new(Vec::new()));
+        for (tid, kind) in [(p.tracks[0].id, midi), (p.tracks[1].id, audio)] {
+            let id = p.add_clip(tid, "Clip", 2.0, 8.0, kind.clone()).unwrap();
+            let mut edit = |start: f64, end: f64| {
+                assert!(match kind {
+                    ClipKind::Midi(_) => p.set_midi_clip_region(tid, id, start, end),
+                    ClipKind::Audio(_) => p.set_audio_clip_region(tid, id, start / 2.0, end / 2.0),
+                });
+                let clip = p.clip(tid, id).unwrap();
+                assert_eq!((clip.start_beat, clip.length_beats), (2.0, 8.0));
+                let timeline = clip.timeline(p.bpm);
+                assert_eq!((timeline.content_start, timeline.content_end()), (start, end));
+                timeline
+            };
+            assert!(!edit(0.0, 12.0).repeats());
+            assert!(edit(0.0, 4.0).repeats());
+            assert_eq!(edit(3.0, 6.0).playing_at(2.0), Some(3.0));
+
+            // Whatever is cut off stays within the region.
+            p.clip_mut(tid, id).unwrap().set_cut(2.5);
+            assert!(p.set_midi_clip_region(tid, id, 0.0, 2.0) || p.set_audio_clip_region(tid, id, 0.0, 1.0));
+            assert_eq!(p.clip(tid, id).unwrap().cut_beats, 0.5);
+        }
+    }
+
     #[test]
     fn exclusive_and_shift_additive_solo_and_arm() {
         let mut p = Project::new_default(48_000);
@@ -2793,7 +2882,7 @@ mod tests {
         assert!((ra.offset_secs - 1.5).abs() < 1e-6);
 
         // Dragging start/end markers on the right clip can uncrop back into the full buffer.
-        assert!(p.set_audio_clip_region(audio_tid, right_id, 0.5, 3.5, true));
+        assert!(p.set_audio_clip_region(audio_tid, right_id, 0.5, 3.5));
         let edited = p.clip(audio_tid, right_id).unwrap();
         let ClipKind::Audio(ea) = &edited.kind else {
             panic!("expected audio clip");
@@ -2801,11 +2890,11 @@ mod tests {
         assert!(Arc::ptr_eq(&ea.buffer, &buf));
         assert!((ea.offset_secs - 0.5).abs() < 1e-6);
         assert!((edited.loop_length_beats - 6.0).abs() < 1e-6);
-        assert!((edited.length_beats - 6.0).abs() < 1e-6);
+        assert!((edited.length_beats - 5.0).abs() < 1e-6);
 
-        // When looped (sync_clip_length = false), editing region preserves arrangement length_beats.
+        // Editing the region preserves arrangement length_beats.
         assert!(p.resize_clip(audio_tid, right_id, 3.0, 12.0));
-        assert!(p.set_audio_clip_region(audio_tid, right_id, 1.0, 2.0, false));
+        assert!(p.set_audio_clip_region(audio_tid, right_id, 1.0, 2.0));
         let looped = p.clip(audio_tid, right_id).unwrap();
         assert!((looped.loop_length_beats - 2.0).abs() < 1e-6);
         assert!((looped.length_beats - 12.0).abs() < 1e-6);
@@ -3013,11 +3102,11 @@ mod tests {
             )
             .unwrap();
 
-        // Trim Clip Region to [1.0, 3.0] with sync_clip_length = true: notes outside remain intact.
-        assert!(p.set_midi_clip_region(midi_tid, cid, 1.0, 3.0, true));
+        // Trim Clip Region to [1.0, 3.0]: notes outside remain intact, and the clip repeats it.
+        assert!(p.set_midi_clip_region(midi_tid, cid, 1.0, 3.0));
         let clip = p.clip(midi_tid, cid).unwrap();
         assert!((clip.loop_length_beats - 2.0).abs() < 1e-6);
-        assert!((clip.length_beats - 2.0).abs() < 1e-6);
+        assert!((clip.length_beats - 4.0).abs() < 1e-6);
         if let ClipKind::Midi(m) = &clip.kind {
             assert!((m.offset_beats - 1.0).abs() < 1e-6);
             assert_eq!(m.notes.len(), 3);
@@ -3025,9 +3114,9 @@ mod tests {
             panic!("expected midi");
         }
 
-        // Loop on arrangement (length 6.0) then adjust region with sync_clip_length = false.
+        // Loop on arrangement (length 6.0) then adjust region.
         assert!(p.resize_clip(midi_tid, cid, 0.0, 6.0));
-        assert!(p.set_midi_clip_region(midi_tid, cid, 1.0, 2.5, false));
+        assert!(p.set_midi_clip_region(midi_tid, cid, 1.0, 2.5));
         let clip = p.clip(midi_tid, cid).unwrap();
         assert!((clip.loop_length_beats - 1.5).abs() < 1e-6);
         assert!((clip.length_beats - 6.0).abs() < 1e-6);
@@ -3125,7 +3214,7 @@ mod tests {
         }
 
         // C2/S1: set_audio_clip_region updates offset_beats when warped.
-        assert!(p.set_audio_clip_region(tid, cid, 1.0, 3.0, true));
+        assert!(p.set_audio_clip_region(tid, cid, 1.0, 3.0));
         if let ClipKind::Audio(a) = &p.clip(tid, cid).unwrap().kind {
             assert!((a.offset_beats - 2.0).abs() < 1e-6);
             assert!((a.playback_offset_secs(120.0) - 1.0).abs() < 1e-6);

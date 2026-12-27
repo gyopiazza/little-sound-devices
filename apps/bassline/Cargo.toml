@@ -1,0 +1,20 @@
+[package]
+name = "bassline"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tempo-synced MIDI bassline generator plugin"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+nice-plug.workspace = true
+nice-plug-iced.workspace = true
+parking_lot.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+triple_buffer.workspace = true
+ui.workspace = true
