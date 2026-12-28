@@ -214,7 +214,9 @@ impl<H: DawHost> DawApp<H> {
             },
             _ => "Edit Tracks",
         };
+        let order = |project: &Project| project.all_tracks().map(|t| t.id).collect::<Vec<_>>();
         let new = self.edit_project(label, cx, |draft| {
+            let before = order(&draft.project);
             let mut new = Vec::new();
             for edit in edits {
                 if edit.action == TrackAction::Add {
@@ -255,16 +257,15 @@ impl<H: DawHost> DawApp<H> {
                         draft.project.rename_track(id, name);
                     }
                     TrackAction::Move => {
-                        let tracks = &draft.project.tracks;
-                        let from = tracks
-                            .iter()
-                            .position(|t| t.id == id)
-                            .ok_or("Return tracks cannot be moved.")?;
-                        let to = need(edit.index, "index")?.min(tracks.len() - 1);
-                        draft.project.reorder_track(from, to);
+                        let to = need(edit.index, "index")?;
+                        let (_, from) = draft.project.section_of(id).ok_or_else(|| no_track(id.0))?;
+                        // The place the track leaves shifts those after it.
+                        draft.project.move_track(id, if to > from { to.saturating_add(1) } else { to });
                     }
                 }
             }
+            draft.is_unchanged = edits.iter().all(|e| e.action == TrackAction::Move)
+                && before == order(&draft.project);
             Ok(new)
         })?;
         let tracks = new.iter().filter_map(|id| {

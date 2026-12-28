@@ -160,6 +160,28 @@ pub struct TrackRuntimeState {
     pub automation: Vec<AutomationLane>,
 }
 
+impl TrackRuntimeState {
+    /// An empty track as it is by default. Does not allocate.
+    pub fn new(id: TrackId, kind: TrackKind) -> Self {
+        Self {
+            id,
+            kind,
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            soloed: false,
+            armed: false,
+            routing: RtTrackRouting::default_for(kind),
+            audio_in_slot: None,
+            midi_in_port: None,
+            midi_out_port: None,
+            clips: Vec::new(),
+            sends: Vec::new(),
+            automation: Vec::new(),
+        }
+    }
+}
+
 /// Boxed payload for [`EngineCommand::SyncTracks`] so the command enum stays compact
 /// and fits in L1 cache inside the lock-free `rtrb` ring buffer.
 #[derive(Debug, Clone)]

@@ -7,56 +7,75 @@ use daw_ui::{RegionDrag, RegionHandle, edge_autoscroll_velocity, min_length, sna
 use gpui_kit::*;
 
 use super::{DRAG_THRESHOLD_PX, DragState};
-use super::super::{ActivePanel, DawApp, TimeSelection};
+use super::super::{ActivePanel, DawApp, TimeSelection, TrackPanel};
 
-/// Width of the zones at the edges of the arrangement that scroll it during a drag.
+/// Width of the zones at the edges of a panel that scroll it during a drag.
 const AUTOSCROLL_EDGE_X: f32 = 32.0;
 const AUTOSCROLL_EDGE_Y: f32 = 28.0;
 
+fn unless_at_end(velocity: f32, scroll: f32, max: f32) -> f32 {
+    let at_end = if velocity < 0.0 { scroll <= 0.0 } else { scroll >= max };
+    if at_end { 0.0 } else { velocity }
+}
+
 impl<H: DawHost> DawApp<H> {
-    /// How fast to scroll the arrangement while something is dragged to or past its edges, in
+    /// How fast to scroll the panel something is dragged in while it is at or past the edges, in
     /// pixels per second. Zero where there is nothing more to scroll to.
-    fn autoscroll_velocity(&self, drag: DragState) -> (f32, f32) {
+    fn autoscroll_velocity(&self, drag: DragState) -> Option<(f32, f32)> {
         let (x, y) = match drag {
             DragState::MoveClip {
                 current_x,
                 has_dragged: true,
                 ..
-            } => (current_x, None),
+            } => (Some(current_x), None),
             DragState::MarqueeSelectClips {
                 current_window_x,
                 current_window_y,
                 has_dragged: true,
                 ..
-            } => (current_window_x, Some(current_window_y)),
-            _ => return (0.0, 0.0),
+            } => (Some(current_window_x), Some(current_window_y)),
+            DragState::MoveTrack {
+                panel: TrackPanel::Arrangement,
+                position,
+                has_dragged: true,
+                ..
+            } => (None, Some(position.y)),
+            DragState::MoveTrack {
+                track_id,
+                panel: TrackPanel::Mixer,
+                position,
+                has_dragged: true,
+                ..
+            } => return Some((self.mixer_autoscroll_velocity(track_id, position.x), 0.0)),
+            _ => return None,
         };
         let view = &self.arrangement.view;
-        let mut vx = edge_autoscroll_velocity(view.local_x(x), 0.0, view.width(), AUTOSCROLL_EDGE_X);
-        if vx < 0.0 && view.scroll_x <= 0.0 {
-            vx = 0.0;
-        }
-
+        let vx = x.map_or(0.0, |x| {
+            let v = edge_autoscroll_velocity(view.local_x(x), 0.0, view.width(), AUTOSCROLL_EDGE_X);
+            unless_at_end(v, view.scroll_x, f32::INFINITY)
+        });
         let bounds = self.arrangement.bounds.get();
         let view_h = f32::from(bounds.size.height);
-        let mut vy = 0.0;
-        if let Some(y) = y
-            && view_h > 1.0
-        {
+        let vy = y.filter(|_| view_h > 1.0).map_or(0.0, |y| {
             let y = f32::from(y - bounds.origin.y);
-            vy = edge_autoscroll_velocity(y, 0.0, view_h, AUTOSCROLL_EDGE_Y);
-            let scroll_y = self.arrangement_scroll_y();
-            if (vy < 0.0 && scroll_y <= 0.0)
-                || (vy > 0.0 && scroll_y >= self.max_arrangement_scroll_y())
-            {
-                vy = 0.0;
-            }
-        }
-        (vx, vy)
+            let v = edge_autoscroll_velocity(y, 0.0, view_h, AUTOSCROLL_EDGE_Y);
+            unless_at_end(v, self.arrangement_scroll_y(), self.max_arrangement_scroll_y())
+        });
+        Some((vx, vy))
     }
 
-    /// Scroll the arrangement on the next frame if the drag in progress needs it.
-    pub(in crate::app) fn schedule_arrangement_drag_autoscroll(
+    /// Returns are always in view.
+    fn mixer_autoscroll_velocity(&self, track_id: TrackId, x: Pixels) -> f32 {
+        if !self.project.tracks.iter().any(|t| t.id == track_id) {
+            return 0.0;
+        }
+        let view = self.overlay_layout.borrow().mixer_scroll_clip;
+        let v = edge_autoscroll_velocity(f32::from(x) - view.x, 0.0, view.w, AUTOSCROLL_EDGE_X);
+        unless_at_end(v, self.mixer_scroll_x(), self.max_mixer_scroll_x())
+    }
+
+    /// Scroll on the next frame if the drag in progress needs it.
+    pub(in crate::app) fn schedule_drag_autoscroll(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -64,10 +83,10 @@ impl<H: DawHost> DawApp<H> {
         if self.drag.scroll_scheduled {
             return;
         }
-        let Some(drag) = self.drag.state else {
+        let Some(velocity) = self.drag.state.and_then(|drag| self.autoscroll_velocity(drag)) else {
             return;
         };
-        if self.autoscroll_velocity(drag) == (0.0, 0.0) {
+        if velocity == (0.0, 0.0) {
             self.drag.last_scroll = Instant::now();
             return;
         }
@@ -76,12 +95,12 @@ impl<H: DawHost> DawApp<H> {
         window.on_next_frame(move |_window, cx| {
             let _ = entity.update(cx, |this, cx| {
                 this.drag.scroll_scheduled = false;
-                this.tick_arrangement_drag_autoscroll(cx);
+                this.tick_drag_autoscroll(cx);
             });
         });
     }
 
-    pub(in crate::app) fn tick_arrangement_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn tick_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.drag.last_scroll)
@@ -92,11 +111,19 @@ impl<H: DawHost> DawApp<H> {
         let Some(drag) = self.drag.state else {
             return;
         };
-        let (vx, vy) = self.autoscroll_velocity(drag);
+        let Some((vx, vy)) = self.autoscroll_velocity(drag) else {
+            return;
+        };
+        if let DragState::MoveTrack { panel: TrackPanel::Mixer, .. } = drag {
+            if self.set_mixer_scroll_x(self.mixer_scroll_x() + vx * dt) {
+                self.notify_mixer(cx);
+            }
+            return;
+        }
         let old = (self.arrangement.view.scroll_x, self.arrangement_scroll_y());
         let new = (
             (old.0 + vx * dt).max(0.0),
-            (old.1 + vy * dt).clamp(0.0, self.max_arrangement_scroll_y().max(old.1)),
+            (old.1 + vy * dt).clamp(0.0, self.max_arrangement_scroll_y()),
         );
         let moved_x = (new.0 - old.0).abs() > 1e-3;
         let moved_y = (new.1 - old.1).abs() > 1e-3;
@@ -246,7 +273,7 @@ impl<H: DawHost> DawApp<H> {
             start_scroll_x,
             ev.position.x,
         );
-        let near_edge = self.drag.state.is_some_and(|d| self.autoscroll_velocity(d).0 != 0.0);
+        let near_edge = self.drag.state.and_then(|d| self.autoscroll_velocity(d)).is_some_and(|(vx, _)| vx != 0.0);
         if updated || near_edge {
             self.notify_arrangement(cx);
         }

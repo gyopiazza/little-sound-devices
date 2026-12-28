@@ -23,8 +23,8 @@ use daw_core::{
     EngineCommand, MeterLevel, MeterSnapshot, MidiBuffer, MidiChannelFilter, MidiEvent,
     MidiEventKind, MixerParam,
     MonitorMode, ProcessContext, Project, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
-    RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
-    SharedTransport, TrackId, TrackKind, TrackRouting, TrackRuntimeState, TrackTapPoint,
+    RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest,
+    SharedTransport, TrackId, TrackKind, TrackRuntimeState, TrackTapPoint,
     TransportSnapshot, beats_to_samples, push_midi, samples_to_beats, sort_midi,
 };
 
@@ -102,10 +102,11 @@ pub struct AudioGraph {
     loop_end_beat: f64,
     midi_rng_generation: u64,
 
+    /// In the order of their IDs, not of the project.
     tracks: Vec<TrackNode>,
     returns: Vec<TrackNode>,
     master: TrackNode,
-    saved_tracks: Vec<SavedTrack>,
+    removed_tracks: Vec<TrackRuntimeState>,
     /// What a change of the routing cuts off.
     cut_midi: Vec<CutMidi>,
     /// Cached topological processing order of `tracks` (recomputed only on `SyncTracks`/`SetTrackRouting`).
@@ -156,23 +157,6 @@ impl AudioGraph {
         transport: Arc<SharedTransport>,
     ) -> Self {
         let block = max_block_size.max(64);
-        let master_state = TrackRuntimeState {
-            id: Project::MASTER_ID,
-            kind: TrackKind::Master,
-            volume: 1.0,
-            pan: 0.0,
-            muted: false,
-            soloed: false,
-            armed: false,
-            routing: RtTrackRouting::from(&TrackRouting::default_for(TrackKind::Master)),
-            audio_in_slot: None,
-            midi_in_port: None,
-            midi_out_port: None,
-            clips: Vec::new(),
-            sends: Vec::new(),
-            automation: Vec::new(),
-        };
-
         let graph = Self {
             sample_rate: sample_rate.max(1),
             max_block_size: block,
@@ -190,8 +174,8 @@ impl AudioGraph {
             midi_rng_generation: 1,
             tracks: Vec::with_capacity(MAX_TRACKS),
             returns: Vec::with_capacity(MAX_RETURNS),
-            master: TrackNode::new(master_state),
-            saved_tracks: Vec::with_capacity(MAX_TRACKS),
+            master: TrackNode::new(TrackRuntimeState::new(Project::MASTER_ID, TrackKind::Master)),
+            removed_tracks: Vec::with_capacity(MAX_TRACKS),
             cut_midi: Vec::with_capacity(MAX_CUTS),
             track_order: [0; MAX_TRACKS],
             track_order_len: 0,

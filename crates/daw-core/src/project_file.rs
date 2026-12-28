@@ -668,6 +668,19 @@ mod tests {
     }
 
     #[test]
+    fn project_file_roundtrip_preserves_the_order_of_moved_tracks() {
+        let mut p = Project::new_default(48_000);
+        let order = |p: &Project| p.all_tracks().map(|t| t.id).collect::<Vec<_>>();
+        let added = order(&p);
+        assert!(p.move_track(p.tracks[0].id, 2) && p.move_track(p.returns[1].id, 0));
+        let json = serde_json::to_string(&ProjectFile::from_project(&p, &HashMap::new())).unwrap();
+        let parsed: ProjectFile = serde_json::from_str(&json).unwrap();
+        let loaded = parsed.into_project(|_| Err("unused".into())).project;
+        assert_eq!(order(&loaded), order(&p));
+        assert_ne!(order(&loaded), added);
+    }
+
+    #[test]
     fn project_file_roundtrip_preserves_track_height_and_collapse() {
         let mut p = Project::new_default(48_000);
         let (resized, collapsed) = (p.tracks[0].id, p.tracks[1].id);

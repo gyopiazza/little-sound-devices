@@ -48,6 +48,7 @@ pub struct TimelinePanel {
     pub grid: GridSettings,
     /// Where the content was painted last, without rulers and headers.
     pub bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// May be past the end after the content got shorter, see [`DawApp::arrangement_scroll_y`].
     pub scroll_y: f32,
 }
 
@@ -70,7 +71,8 @@ impl TimelinePanel {
 pub struct MixerPanel {
     pub show_io: bool,
     pub show_devices: bool,
-    pub scroll_x: f32,
+    /// May be past the end after the content got shorter, see [`DawApp::mixer_scroll_x`].
+    pub(super) scroll_x: f32,
     pub viewport_w: Rc<Cell<f32>>,
 }
 
@@ -87,10 +89,13 @@ impl Default for MixerPanel {
 
 impl<H: DawHost> DawApp<H> {
     pub fn max_arrangement_scroll_y(&self) -> f32 {
-        let view_h =
-            f32::from(self.arrangement.bounds.get().size.height).max(theme().arrangement.track_h * 2.0);
-        let content_h = arrangement_natural_content_height(&self.project);
-        (content_h - view_h).max(0.0)
+        let view_h = f32::from(self.arrangement.bounds.get().size.height);
+        (arrangement_natural_content_height(&self.project) - view_h).max(0.0)
+    }
+
+    /// How far the tracks of the Arrangement are scrolled.
+    pub fn arrangement_scroll_y(&self) -> f32 {
+        self.arrangement.scroll_y.min(self.max_arrangement_scroll_y())
     }
 
     pub fn set_arrangement_scroll_y(&mut self, y: f32) -> bool {
@@ -137,9 +142,13 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn max_mixer_scroll_x(&self) -> f32 {
-        let view_w = self.mixer.viewport_w.get().max(160.0);
         let total_w = (self.project.tracks.len() as f32) * self.mixer_strip_step_w();
-        (total_w - view_w).max(0.0)
+        (total_w - self.mixer.viewport_w.get()).max(0.0)
+    }
+
+    /// How far the tracks of the Mixer are scrolled.
+    pub fn mixer_scroll_x(&self) -> f32 {
+        self.mixer.scroll_x.min(self.max_mixer_scroll_x())
     }
 
     pub fn set_mixer_scroll_x(&mut self, x: f32) -> bool {
@@ -165,7 +174,7 @@ impl<H: DawHost> DawApp<H> {
         } else {
             0.0
         };
-        if dx.abs() > 0.01 && self.set_mixer_scroll_x(self.mixer.scroll_x + dx) {
+        if dx.abs() > 0.01 && self.set_mixer_scroll_x(self.mixer_scroll_x() + dx) {
             cx.stop_propagation();
             self.notify_mixer(cx);
         }
@@ -209,7 +218,7 @@ impl<H: DawHost> DawApp<H> {
         let view_h = raw_view_h.max(theme().arrangement.track_h * 2.0);
         let block_h = if include_lanes { total_h } else { main_h };
         let row_bottom = row_top + block_h;
-        let current_top = self.arrangement.scroll_y;
+        let current_top = self.arrangement_scroll_y();
         let current_bottom = current_top + view_h;
 
         if include_lanes {
@@ -275,14 +284,10 @@ impl<H: DawHost> DawApp<H> {
             return;
         };
         let strip_w = self.mixer_strip_step_w();
-        let target_x = ((idx as f32) * strip_w - strip_w).max(0.0);
-        let _ = self.set_mixer_scroll_x(target_x);
-    }
-
-    /// Current vertical scroll distance (in positive pixels) of the Arrangement tracks viewport.
-    #[inline]
-    pub fn arrangement_scroll_y(&self) -> f32 {
-        self.arrangement.scroll_y.max(0.0)
+        let left = idx as f32 * strip_w - self.mixer_scroll_x();
+        if left < 0.0 || left + strip_w > self.mixer.viewport_w.get() {
+            let _ = self.set_mixer_scroll_x((idx as f32 - 1.0) * strip_w);
+        }
     }
 
     /// Keep `detail_view.max_px_per_beat` matched to the currently selected clip kind:
@@ -429,7 +434,7 @@ impl<H: DawHost> DawApp<H> {
                 if dy.abs() > 0.01 {
                     let changed = match panel {
                         ActivePanel::Arrangement => {
-                            self.set_arrangement_scroll_y(self.arrangement.scroll_y - dy)
+                            self.set_arrangement_scroll_y(self.arrangement_scroll_y() - dy)
                         }
                         ActivePanel::ClipDetail => {
                             self.set_piano_roll_scroll_y(self.detail.scroll_y - dy)
@@ -484,7 +489,7 @@ impl<H: DawHost> DawApp<H> {
         };
         if vertical {
             pan.orig_scroll_y = match panel {
-                ActivePanel::Arrangement => self.arrangement.scroll_y,
+                ActivePanel::Arrangement => self.arrangement_scroll_y(),
                 ActivePanel::ClipDetail => self.detail.scroll_y,
             };
         }
@@ -607,15 +612,11 @@ impl<H: DawHost> DawApp<H> {
 
     pub fn toggle_mixer_io(&mut self, cx: &mut Context<Self>) {
         self.mixer.show_io = !self.mixer.show_io;
-        let max_x = self.max_mixer_scroll_x();
-        self.mixer.scroll_x = self.mixer.scroll_x.clamp(0.0, max_x);
         self.notify_mixer(cx);
     }
 
     pub fn toggle_mixer_devices(&mut self, cx: &mut Context<Self>) {
         self.mixer.show_devices = !self.mixer.show_devices;
-        let max_x = self.max_mixer_scroll_x();
-        self.mixer.scroll_x = self.mixer.scroll_x.clamp(0.0, max_x);
         self.notify_mixer(cx);
     }
 }

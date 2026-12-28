@@ -1,9 +1,9 @@
 //! Thin DAW-specific wiring adapters over reusable `daw_ui` components.
 
-use daw_core::{DawHost, PluginDescriptor, Track, TrackId, TrackKind};
+use daw_core::{DawHost, PluginDescriptor, Track, TrackColor, TrackId, TrackKind};
 use daw_ui::{
-    Chooser, HorizontalSlider, InlineTextInput, TogglePill, VerticalFader, append_plugin_submenus, format_db,
-    format_pan, name_label, theme,
+    Chooser, HorizontalSlider, InlineTextInput, TogglePill, VerticalFader, append_plugin_submenus, drag_preview,
+    format_db, format_pan, name_label, theme, track_rgb,
 };
 use gpui_kit::{
     component::{
@@ -13,7 +13,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::{DawApp, DragState, RenameLocation};
+use crate::app::{DawApp, DragState, TrackMove, TrackPanel};
 
 /// What a view is taken to measure before its first layout, so that it has content in it.
 pub const UNMEASURED_W: f32 = 1600.0;
@@ -148,7 +148,7 @@ pub fn track_name<H: DawHost>(
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 if ev.click_count >= 2 {
                     cx.stop_propagation();
-                    this.begin_rename_track(track_id, RenameLocation::Arrangement, window, cx);
+                    this.begin_rename_track(track_id, TrackPanel::Arrangement, window, cx);
                 }
             }),
         )
@@ -253,6 +253,69 @@ pub fn append_mpe_switch<H: DawHost>(
     menu.item(item.on_click(move |_, _w, cx| {
         let _ = app.update(cx, |app, cx| app.toggle_mpe(track_id, cx));
     }))
+}
+
+/// The moves that are possible for a track, called as they look in `panel`.
+pub fn append_track_moves<H: DawHost>(
+    menu: PopupMenu,
+    track_id: TrackId,
+    panel: TrackPanel,
+    app: &WeakEntity<DawApp<H>>,
+    cx: &App,
+) -> PopupMenu {
+    let Some(entity) = app.upgrade() else {
+        return menu;
+    };
+    let project = &entity.read(cx).project;
+    let is_return = project.track(track_id).is_some_and(|track| track.kind == TrackKind::Return);
+    let noun = if is_return { "Return Track" } else { "Track" };
+    let moves = TrackMove::ALL.into_iter().filter(|to| to.gap(project, track_id).is_some());
+    moves.fold(menu, |menu, to| {
+        let app = app.clone();
+        let item = PopupMenuItem::new(format!("Move {noun} {}", to.direction(panel)));
+        menu.item(item.on_click(move |_, _w, cx| {
+            let _ = app.update(cx, |app, cx| app.move_track_to(track_id, to, cx));
+        }))
+    })
+}
+
+/// Marks what is in `el` as controls of a track: a press on them does not drag the track.
+pub fn track_controls<H: DawHost>(el: Div, cx: &mut Context<DawApp<H>>) -> Div {
+    el.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.drag.pressed_control = true))
+}
+
+/// Follows the pointer while a track is dragged.
+pub fn track_drag_preview(name: &str, color: TrackColor) -> Div {
+    let t = theme();
+    drag_preview()
+        .max_w(px(t.timeline.header_w))
+        .h(px(t.arrangement.track_collapsed_h))
+        .px(px(t.space.s8))
+        .rounded(px(t.radius.medium))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(t.space.s6))
+        .child(
+            div()
+                .flex_none()
+                .w(px(t.parts.color_strip))
+                .h(px(t.control.small))
+                .rounded(px(t.radius.small))
+                .bg(track_rgb(color)),
+        )
+        .child(div().truncate().font_weight(t.weight.medium).child(name.to_string()))
+}
+
+/// Shows the gap a dragged track would land in, across the tracks that are next to each other
+/// along `axis`.
+pub fn track_drop_line(axis: Axis, start: f32) -> Div {
+    let t = theme();
+    let line = div().absolute().bg(rgb(t.colors.accent));
+    match axis {
+        Axis::Vertical => line.top(px(start)).left_0().right_0().h(px(t.stroke.thick)),
+        Axis::Horizontal => line.left(px(start)).top_0().bottom_0().w(px(t.stroke.thick)),
+    }
 }
 
 /// Give `field` a menu to pick its value from. `prepare` runs before `build` adds the items.

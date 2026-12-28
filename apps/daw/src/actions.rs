@@ -3,7 +3,7 @@
 use daw_core::{APP_NAME, DawHost};
 use gpui_kit::*;
 
-use crate::app::DawApp;
+use crate::app::{DawApp, TrackMove};
 
 /// Shortcuts that would type text only work outside of text fields.
 const NOT_TYPING: Option<&str> = Some("!Input");
@@ -17,6 +17,21 @@ const FOLLOW: &str = if cfg!(target_os = "macos") { "alt-shift-f" } else { "ctrl
 fn shortcut(keys: &str, action: impl Action, when: Option<&str>, cx: &App) -> KeyBinding {
     let when = when.map(|when| KeyBindingContextPredicate::parse(when).unwrap().into());
     KeyBinding::load(keys, Box::new(action), when, false, None, cx).expect("a valid shortcut")
+}
+
+/// Whether `key` is a shortcut that does not work now, as a text field has the focus. The window has
+/// to claim such a key: macOS runs the menu item with that shortcut if nothing else wants the key.
+/// It only does so for keys that type no text.
+pub fn is_shortcut_off_while_typing(key: &Keystroke, window: &Window, cx: &App) -> bool {
+    let not_typing = NOT_TYPING.map(|when| KeyBindingContextPredicate::parse(when).unwrap());
+    key.key_char.is_none()
+        && cx
+            .key_bindings()
+            .borrow()
+            .all_bindings_for_input(std::slice::from_ref(key))
+            .iter()
+            .filter_map(KeyBinding::predicate)
+            .any(|when| Some(&*when) == not_typing.as_ref() && !when.eval(&window.context_stack()))
 }
 
 /// Declares an action per command, binds its shortcuts, and runs it on the app.
@@ -69,6 +84,10 @@ commands! {
     SplitClip NOT_TYPING ["secondary-e"] => |app, cx| app.split_at_selection(cx);
     JoinClips NOT_TYPING ["secondary-j"] => |app, cx| app.join_selection(cx);
     RenameTrack NOT_TYPING ["secondary-r"] => |app, cx| app.request_rename_selected_track(cx);
+    MoveTrackUp NOT_TYPING ["alt-up"] => |app, cx| app.move_selected_track(TrackMove::Up, cx);
+    MoveTrackDown NOT_TYPING ["alt-down"] => |app, cx| app.move_selected_track(TrackMove::Down, cx);
+    MoveTrackToTop => |app, cx| app.move_selected_track(TrackMove::Top, cx);
+    MoveTrackToBottom => |app, cx| app.move_selected_track(TrackMove::Bottom, cx);
 
     TogglePlay NOT_TYPING ["space"] => |app, cx| app.toggle_play(cx);
     ContinuePlay NOT_TYPING ["shift-space"] => |app, cx| app.continue_play(cx);
@@ -150,6 +169,10 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
                 MenuItem::action("Join Clips", JoinClips),
                 MenuItem::separator(),
                 MenuItem::action("Rename Track", RenameTrack),
+                MenuItem::action("Move Track Up", MoveTrackUp),
+                MenuItem::action("Move Track Down", MoveTrackDown),
+                MenuItem::action("Move Track to Top", MoveTrackToTop),
+                MenuItem::action("Move Track to Bottom", MoveTrackToBottom),
                 MenuItem::separator(),
                 MenuItem::action("Command Palette...", ToggleCommandPalette),
             ],

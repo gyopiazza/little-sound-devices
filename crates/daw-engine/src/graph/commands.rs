@@ -2,18 +2,6 @@
 
 use super::*;
 
-/// What a track keeps when the app sends its state anew.
-pub(super) struct SavedTrack {
-    id: TrackId,
-    devices: DeviceChain,
-    active_notes: ChannelNotes,
-    mpe: MpeZone,
-    midi_out: (RtMidiOutputDest, Option<usize>),
-    mute_gain: f32,
-    route_gain: f32,
-    meter: Meter,
-}
-
 /// What a track with MPE played for another receiver, in case that no longer gets its MIDI after a
 /// change.
 pub(super) struct CutMidi {
@@ -92,88 +80,54 @@ impl AudioGraph {
         self.cut_midi = cuts;
     }
 
-    pub(super) fn sync_track_list(
-        dest: &mut Vec<TrackNode>,
+    /// Bring `nodes` in line with `incoming`, which gets their old state to retire. Tracks that stay
+    /// keep all else, such as devices, notes and gains. `removed` is empty before and after.
+    ///
+    /// The nodes are in the order of their IDs, so that moving a track in the project changes
+    /// nothing in what is heard: neither the order of the sum, nor who is late in a routing loop.
+    /// Returns whether tracks that stay are at another index, where they find the buffers of others.
+    fn sync_track_list(
+        nodes: &mut Vec<TrackNode>,
         incoming: &mut Vec<TrackRuntimeState>,
-        saved: &mut Vec<SavedTrack>,
+        removed: &mut Vec<TrackRuntimeState>,
         drop_tx: &mut RetireQueue,
-    ) {
-        saved.clear();
-        // 1. Extract existing device chains and ramp/note state into `saved`, keeping old
-        //    `TrackRuntimeState`s in `dest` temporarily so we can swap them into `incoming`.
-        for node in dest.iter_mut() {
-            let devices = std::mem::replace(&mut node.devices, DeviceChain::new());
-            if saved.len() < saved.capacity() {
-                saved.push(SavedTrack {
-                    id: node.state.id,
-                    devices,
-                    active_notes: node.active_notes,
-                    mpe: node.mpe,
-                    midi_out: node.midi_out(),
-                    mute_gain: node.mute_gain,
-                    route_gain: node.route_gain,
-                    meter: node.meter,
-                });
-            } else {
-                let mut devs = devices;
-                devs.retire_all(drop_tx);
-            }
+    ) -> bool {
+        incoming.sort_unstable_by_key(|state| state.id);
+        let count = incoming.len().min(nodes.capacity());
+        let is_gone = |node: &mut TrackNode| {
+            incoming[..count].binary_search_by_key(&node.state.id, |state| state.id).is_err()
+        };
+        for mut node in nodes.extract_if(.., is_gone) {
+            node.devices.retire_all(drop_tx);
+            removed.push(node.state);
         }
 
-        // 2. Swap incoming states into `dest` and move old states into `incoming` (reusing
-        //    `incoming`'s heap buffer so the entire batch retires in one `SyncPayload` push).
-        let common = dest.len().min(incoming.len());
-        for i in 0..common {
-            std::mem::swap(&mut dest[i].state, &mut incoming[i]);
-            dest[i].clear_automation();
-            dest[i].live_midi_len = 0;
-            dest[i].resolved = ResolvedRouting::default();
-        }
-        if incoming.len() > common {
-            for state in incoming.drain(common..) {
-                if dest.len() < dest.capacity() {
-                    dest.push(TrackNode::new(state));
-                } else {
-                    drop_tx.retire_track(state);
+        let mut has_shifted = !removed.is_empty();
+        for (idx, state) in incoming[..count].iter_mut().enumerate() {
+            match nodes.get_mut(idx).filter(|node| node.state.id == state.id) {
+                Some(node) => {
+                    let midi_out = node.midi_out();
+                    std::mem::swap(&mut node.state, state);
+                    node.mpe.needs_setup |= node.midi_out() != midi_out;
+                    node.clear_automation();
                 }
-            }
-        } else {
-            while dest.len() > common {
-                if let Some(old_node) = dest.pop() {
-                    if incoming.len() < incoming.capacity() {
-                        incoming.push(old_node.state);
-                    } else {
-                        drop_tx.retire_track(old_node.state);
-                    }
+                None => {
+                    has_shifted |= idx < nodes.len();
+                    let old = removed
+                        .pop()
+                        .unwrap_or_else(|| TrackRuntimeState::new(state.id, state.kind));
+                    nodes.insert(idx, TrackNode::new(std::mem::replace(state, old)));
                 }
             }
         }
-
-        // 3. Re-attach preserved device chains and smooth gain/note state by TrackId.
-        for node in dest.iter_mut() {
-            let default_gain = if node.state.muted { 0.0 } else { 1.0 };
-            if let Some(pos) = saved.iter().position(|old| old.id == node.state.id) {
-                let old = saved.swap_remove(pos);
-                node.devices = old.devices;
-                node.active_notes = old.active_notes;
-                node.mpe = old.mpe;
-                node.mpe.needs_setup |= old.midi_out != node.midi_out();
-                node.mute_gain = old.mute_gain;
-                node.route_gain = old.route_gain;
-                node.meter = old.meter;
+        for state in removed.drain(..) {
+            if incoming.len() < incoming.capacity() {
+                incoming.push(state);
             } else {
-                node.meter = Meter::default();
-                node.active_notes = ChannelNotes::default();
-                node.mpe = MpeZone::new(false);
-                node.mute_gain = default_gain;
-                node.route_gain = default_gain;
+                drop_tx.retire_track(state);
             }
         }
-
-        // 4. Retire any processors that belonged to removed tracks.
-        while let Some(mut old) = saved.pop() {
-            old.devices.retire_all(drop_tx);
-        }
+        has_shifted
     }
 
     /// Precompute resolved per-track routing indices, topological processing order, and which
@@ -439,23 +393,16 @@ impl AudioGraph {
                     std::mem::swap(&mut self.master.state, &mut payload.master);
                     self.master.clear_automation();
 
-                    Self::sync_track_list(
-                        &mut self.tracks,
-                        &mut payload.tracks,
-                        &mut self.saved_tracks,
-                        &mut self.drop_tx,
-                    );
-                    Self::sync_track_list(
-                        &mut self.returns,
-                        &mut payload.returns,
-                        &mut self.saved_tracks,
-                        &mut self.drop_tx,
-                    );
-                    self.drop_tx.retire(RetiredResource::SyncPayload(payload));
-                    for midi in &mut self.track_midi {
-                        midi.routed.clear();
-                        midi.last.clear();
+                    let (removed, drop_tx) = (&mut self.removed_tracks, &mut self.drop_tx);
+                    let daw_core::SyncTracksPayload { tracks, returns, .. } = &mut *payload;
+                    Self::sync_track_list(&mut self.returns, returns, removed, drop_tx);
+                    if Self::sync_track_list(&mut self.tracks, tracks, removed, drop_tx) {
+                        for midi in &mut self.track_midi {
+                            midi.routed.clear();
+                            midi.last.clear();
+                        }
                     }
+                    self.drop_tx.retire(RetiredResource::SyncPayload(payload));
                     self.rebuild_routing_plan();
                     self.end_cut_midi();
                     self.idle_zero_meter_publishes = 0;

@@ -391,7 +391,7 @@ impl<H: DawHost> DawApp<H> {
         match mode {
             InteractionBenchMode::ScrollArr => {
                 let delta_y = if step % 60 < 30 { 22.0 } else { -22.0 };
-                let next_y = (self.arrangement.scroll_y + delta_y)
+                let next_y = (self.arrangement_scroll_y() + delta_y)
                     .clamp(0.0, self.max_arrangement_scroll_y());
                 self.arrangement.scroll_y = next_y;
                 let dx = if step % 40 < 20 { 30.0 } else { -30.0 };
@@ -425,7 +425,7 @@ impl<H: DawHost> DawApp<H> {
             }
             InteractionBenchMode::ScrollMixer => {
                 let dx = if step % 60 < 30 { 36.0 } else { -36.0 };
-                let next_x = (self.mixer.scroll_x + dx).clamp(0.0, self.max_mixer_scroll_x());
+                let next_x = (self.mixer_scroll_x() + dx).clamp(0.0, self.max_mixer_scroll_x());
                 self.mixer.scroll_x = next_x;
                 self.notify_mixer(cx);
             }

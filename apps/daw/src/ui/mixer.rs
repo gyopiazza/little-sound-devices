@@ -25,12 +25,13 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    BrowserItem, DawApp, DeviceStatus, DragState, RenameLocation, RoutingMenuKind, Scrollbar,
+    BrowserItem, DawApp, DeviceStatus, DragState, RoutingMenuKind, Scrollbar, TrackPanel,
 };
 use crate::ui::routing_menu::routing_menu;
 use crate::ui::widgets::{
-    append_mpe_switch, append_track_plugin_submenus, arm_pill, inline_rename_input, mute_pill, pan_h_slider,
-    send_h_slider, solo_pill, value_menu, volume_v_fader,
+    append_mpe_switch, append_track_moves, append_track_plugin_submenus, arm_pill, inline_rename_input,
+    mute_pill, pan_h_slider, send_h_slider, solo_pill, track_controls, track_drop_line, value_menu,
+    volume_v_fader,
 };
 
 pub fn render_mixer_panel<H: DawHost>(
@@ -61,22 +62,18 @@ pub fn render_mixer_panel<H: DawHost>(
     let renaming_mixer = app
         .renaming_track
         .as_ref()
-        .filter(|r| r.location == RenameLocation::Mixer)
+        .filter(|r| r.location == TrackPanel::Mixer)
         .map(|r| (r.track_id, r.input.clone()));
 
     let overlay_active = app.overlay_active();
     let overlay_layout = Rc::clone(&app.overlay_layout);
+    let track_drop = app.track_drop_in(TrackPanel::Mixer);
     let step_w = app.mixer_strip_step_w();
     let total_tracks = app.project.tracks.len();
     let total_w = (total_tracks as f32) * step_w;
     let raw_view_w = app.mixer.viewport_w.get();
     let eff_view_w = if raw_view_w > 1.0 { raw_view_w } else { 1400.0 };
-    let max_scroll_x = if raw_view_w > 1.0 {
-        (total_w - raw_view_w).max(0.0)
-    } else {
-        total_w
-    };
-    let scroll_x = app.mixer.scroll_x.clamp(0.0, max_scroll_x);
+    let scroll_x = app.mixer_scroll_x();
 
     let first_idx = ((scroll_x / step_w).floor() as usize)
         .saturating_sub(1)
@@ -226,6 +223,9 @@ pub fn render_mixer_panel<H: DawHost>(
                             el.child(div().flex_none().w(px(right_spacer_w)).h_full())
                         }),
                 )
+                .when_some(track_drop.filter(|drop| !drop.is_return), |el, drop| {
+                    el.child(track_drop_line(Axis::Horizontal, drop.line))
+                })
                 .child(
                     OverlayScrollbar::new(
                         "mixer-hscroll",
@@ -304,7 +304,10 @@ pub fn render_mixer_panel<H: DawHost>(
                                     this.toggle_mixer_devices(cx);
                                 })),
                         ),
-                ),
+                )
+                .when_some(track_drop.filter(|drop| drop.is_return), |el, drop| {
+                    el.child(track_drop_line(Axis::Horizontal, drop.line))
+                }),
         )
 }
 
@@ -361,9 +364,10 @@ fn render_channel_strip<H: DawHost>(
         .overflow_hidden()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _, _w, cx| {
+            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                 this.clear_time_selection(cx);
-                this.select_track_in(track_id, RenameLocation::Mixer, cx);
+                this.select_track_in(track_id, TrackPanel::Mixer, cx);
+                this.press_track(track_id, TrackPanel::Mixer, ev.position);
             }),
         )
         .drag_over::<BrowserItem>(move |style, _, _, _| {
@@ -395,7 +399,7 @@ fn render_channel_strip<H: DawHost>(
                 m = m
                     .item(PopupMenuItem::new(rename_label).on_click(move |_, _w, cx| {
                         let _ = a_rename.update(cx, |this, cx| {
-                            this.request_rename_track(track_id, RenameLocation::Mixer, cx);
+                            this.request_rename_track(track_id, TrackPanel::Mixer, cx);
                         });
                     }))
                     .item(PopupMenuItem::new(dup_label).on_click(move |_, _w, cx| {
@@ -403,6 +407,7 @@ fn render_channel_strip<H: DawHost>(
                             this.duplicate_track(track_id, cx);
                         });
                     }));
+                m = append_track_moves(m, track_id, TrackPanel::Mixer, &app_weak, cx);
                 m = append_mpe_switch(m, track_id, &app_weak, cx).separator();
             }
             m = m
@@ -478,7 +483,7 @@ fn render_channel_strip<H: DawHost>(
                                         cx.stop_propagation();
                                         this.begin_rename_track(
                                             track_id,
-                                            RenameLocation::Mixer,
+                                            TrackPanel::Mixer,
                                             window,
                                             cx,
                                         );
@@ -507,10 +512,14 @@ fn render_channel_strip<H: DawHost>(
         )
         // Device slots section (aligned across all tracks when any track has devices)
         .when(visible_device_rows > 0, |el| {
-            el.child(render_devices_section(app, track, visible_device_rows, cx))
+            let devices = render_devices_section(app, track, visible_device_rows, cx);
+            el.child(track_controls(div(), cx).flex_none().child(devices))
         })
         // Routing & I/O section (Audio From / MIDI From, Monitor, Audio To / MIDI To)
-        .when(show_io, |el| el.child(render_io_section(app, track, cx)))
+        .when(show_io, |el| {
+            let io = render_io_section(app, track, cx);
+            el.child(track_controls(div(), cx).flex_none().child(io))
+        })
         // Sends section (only for Audio/MIDI tracks when returns exist)
         .when(
             !is_master && !is_return && !return_labels.is_empty(),
@@ -640,7 +649,7 @@ fn render_channel_strip<H: DawHost>(
         )
         // Bottom row: Track index / Mute + Solo + Record Arm buttons
         .child(
-            div()
+            track_controls(div(), cx)
                 .flex_none()
                 .h(px(t.control.large))
                 .px(px(t.space.s4))

@@ -9,19 +9,58 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use crate::ui::widgets::MAX_VOLUME;
-use super::{ActivePanel, DawApp};
+use super::{ActivePanel, DawApp, Hover};
 
-/// Which panel hosts an active in-place track/return rename editor.
+/// A panel that shows the tracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RenameLocation {
+pub enum TrackPanel {
     Arrangement,
     Mixer,
+}
+
+/// The commands that move a track among those of its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackMove {
+    Up,
+    Down,
+    Top,
+    Bottom,
+}
+
+impl TrackMove {
+    pub const ALL: [Self; 4] = [Self::Up, Self::Down, Self::Top, Self::Bottom];
+
+    /// The gap to move the track into, or `None` if it is there already.
+    pub fn gap(self, project: &Project, track_id: TrackId) -> Option<usize> {
+        let (section, index) = project.section_of(track_id)?;
+        let gap = match self {
+            Self::Up => index.saturating_sub(1),
+            Self::Down => index + 2,
+            Self::Top => 0,
+            Self::Bottom => section.len(),
+        };
+        project.can_move_track(track_id, gap).then_some(gap)
+    }
+
+    /// Where the track goes as `panel` shows it.
+    pub fn direction(self, panel: TrackPanel) -> &'static str {
+        match (self, panel) {
+            (Self::Up, TrackPanel::Arrangement) => "Up",
+            (Self::Down, TrackPanel::Arrangement) => "Down",
+            (Self::Top, TrackPanel::Arrangement) => "to Top",
+            (Self::Bottom, TrackPanel::Arrangement) => "to Bottom",
+            (Self::Up, TrackPanel::Mixer) => "Left",
+            (Self::Down, TrackPanel::Mixer) => "Right",
+            (Self::Top, TrackPanel::Mixer) => "to Far Left",
+            (Self::Bottom, TrackPanel::Mixer) => "to Far Right",
+        }
+    }
 }
 
 /// Active in-place rename editor state for an Audio, MIDI, or Return track.
 pub struct TrackRenameState {
     pub track_id: TrackId,
-    pub location: RenameLocation,
+    pub location: TrackPanel,
     pub input: Entity<InputState>,
     _subscription: Subscription,
 }
@@ -99,7 +138,7 @@ impl<H: DawHost> DawApp<H> {
     pub fn request_rename_track(
         &mut self,
         track_id: TrackId,
-        location: RenameLocation,
+        location: TrackPanel,
         cx: &mut Context<Self>,
     ) {
         if track_id == Project::MASTER_ID || self.project.track(track_id).is_none() {
@@ -115,7 +154,7 @@ impl<H: DawHost> DawApp<H> {
     pub fn begin_rename_track(
         &mut self,
         track_id: TrackId,
-        location: RenameLocation,
+        location: TrackPanel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -141,8 +180,8 @@ impl<H: DawHost> DawApp<H> {
         self.last_rename_location = location;
         self.project.selected_track = track_id;
         match location {
-            RenameLocation::Arrangement => self.scroll_arrangement_to_track(track_id),
-            RenameLocation::Mixer => self.scroll_mixer_to_track(track_id),
+            TrackPanel::Arrangement => self.scroll_arrangement_to_track(track_id),
+            TrackPanel::Mixer => self.scroll_mixer_to_track(track_id),
         }
 
         let input = cx.new(|cx| InputState::new(window, cx));
@@ -283,27 +322,38 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    pub fn reorder_track_by_id(
-        &mut self,
-        dragged_id: TrackId,
-        target_id: TrackId,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(from_idx) = self.project.tracks.iter().position(|t| t.id == dragged_id) else {
-            return;
-        };
-        let Some(to_idx) = self.project.tracks.iter().position(|t| t.id == target_id) else {
-            return;
-        };
-        let before = self.project.clone();
-        if self.project.reorder_track(from_idx, to_idx) {
-            let focus = FocusTarget::Track {
-                track_id: dragged_id,
-            };
-            self.record_undo(Edit::new("Reorder Track", before, focus));
-            self.sync_engine();
-            self.notify_all(cx);
+    pub fn move_selected_track(&mut self, to: TrackMove, cx: &mut Context<Self>) {
+        self.move_track_to(self.project.selected_track, to, cx);
+    }
+
+    pub fn move_track_to(&mut self, track_id: TrackId, to: TrackMove, cx: &mut Context<Self>) {
+        if let Some(gap) = to.gap(&self.project, track_id) {
+            self.move_track(track_id, gap, cx);
         }
+    }
+
+    /// Move a track into a gap between those of its kind, see [`Project::move_track`]. Does
+    /// nothing during a drag, whose undo step would contain the move.
+    pub fn move_track(&mut self, track_id: TrackId, gap: usize, cx: &mut Context<Self>) {
+        if self.drag.state.is_some() {
+            return;
+        }
+        let before = self.project.clone();
+        if !self.project.move_track(track_id, gap) {
+            return;
+        }
+        // Undoing the recording must not undo this as well.
+        if let Some(session) = &mut self.recording {
+            session.before_project.move_track(track_id, gap);
+        }
+        self.project.selected_track = track_id;
+        self.keep_time_selection(&before);
+        self.hover = Hover::default();
+        self.scroll_arrangement_to_track(track_id);
+        self.scroll_mixer_to_track(track_id);
+        self.record_undo(Edit::new("Move Track", before, FocusTarget::Track { track_id }));
+        self.sync_engine();
+        self.notify_all(cx);
     }
 
     pub fn set_track_volume(&mut self, track_id: TrackId, volume: f32, cx: &mut Context<Self>) {
@@ -559,7 +609,7 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.clear_time_selection(cx);
-        self.select_track_in(track_id, RenameLocation::Mixer, cx);
+        self.select_track_in(track_id, TrackPanel::Mixer, cx);
         if kind == RoutingMenuKind::AudioInType {
             self.settings_window.hardware.inputs = AudioEngine::list_input_devices();
         }

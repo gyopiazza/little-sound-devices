@@ -2,7 +2,7 @@
 //! - Time Ruler (`MM:SS.mmm` + bar ticks, click-to-seek)
 //! - Vertically scrollable Audio & MIDI track rows with Left Arrangement Lanes
 //!   (clips, waveform peaks, MIDI notes, drag-to-move, right-click menus)
-//!   and Right-Anchored Track Headers (drag-and-drop reorder, M/S, volume slider)
+//!   and Right-Anchored Track Headers (drag to move the track, M/S, volume slider)
 //! - Bottom-anchored Return tracks + Master track pinned at the bottom.
 
 use std::cell::Cell;
@@ -17,7 +17,7 @@ use daw_core::{
 use daw_host::OverlayRect;
 use daw_ui::{
     GridSelect, GridSettings, KindLabel, OverlayScrollbar, PeakColumns, RegionHandle, RegionHandles,
-    RegionPress, TimeRuler, WaveformTiles, bar_ticks, button, drag_preview, fold_arrow,
+    RegionPress, TimeRuler, WaveformTiles, bar_ticks, button, fold_arrow,
     is_pan_mod, is_primary_mod, paint_midi_clip_preview, paint_region_edges,
     paint_region_marker_triangle, paint_scrub_area_canvas, paint_text_cached,
     paint_time_selection_overlay, paint_timeline_grid, paint_waveform_segment, end_inset, header_end_inset, nested_radius, panel_header,
@@ -33,13 +33,14 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    ActivePanel, ActiveTrackRecording, BrowserItem, DawApp, DragState, RenameLocation, Scrollbar,
-    TimeSelection,
+    ActivePanel, ActiveTrackRecording, BrowserItem, DawApp, DragState, Scrollbar, TimeSelection,
+    TrackPanel,
 };
 use crate::ui::automation::{LaneView, render_automation_lane, render_track_automation_choosers};
 use crate::ui::widgets::{
-    UNMEASURED_H, append_mpe_switch, append_track_plugin_submenus, arm_pill, mute_pill, solo_pill, track_name,
-    measured_or, volume_h_slider,
+    UNMEASURED_H, append_mpe_switch, append_track_moves, append_track_plugin_submenus,
+    arm_pill, measured_or, mute_pill, solo_pill, track_controls, track_drop_line, track_name,
+    volume_h_slider,
 };
 
 /// What unfolding a track adds below its controls: the two choosers and the space around them.
@@ -750,47 +751,6 @@ pub fn arrangement_track_y_range(
     None
 }
 
-/// Drag payload for GPUI drag-and-drop vertical track reordering.
-#[derive(Clone)]
-pub struct DraggedTrack {
-    pub track_id: TrackId,
-    pub name: String,
-    pub color: TrackColor,
-}
-
-/// Visual ghost shown while dragging a track header to reorder.
-pub struct DraggedTrackPreview {
-    name: String,
-    color: TrackColor,
-}
-
-impl Render for DraggedTrackPreview {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme();
-        drag_preview()
-            .w(px(t.timeline.header_w))
-            .h(px(t.arrangement.track_collapsed_h))
-            .px(px(t.space.s8))
-            .rounded(px(t.radius.medium))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(t.space.s6))
-            .child(
-                div()
-                    .w(px(t.parts.color_strip))
-                    .h(px(t.control.small))
-                    .rounded(px(t.radius.small))
-                    .bg(track_rgb(self.color)),
-            )
-            .child(
-                div()
-                    .font_weight(t.weight.medium)
-                    .child(self.name.clone()),
-            )
-    }
-}
-
 pub fn render_arrangement_panel<H: DawHost>(
     app: &DawApp<H>,
     cx: &mut Context<DawApp<H>>,
@@ -822,7 +782,7 @@ pub fn render_arrangement_panel<H: DawHost>(
     let renaming_arr = app
         .renaming_track
         .as_ref()
-        .filter(|r| r.location == RenameLocation::Arrangement)
+        .filter(|r| r.location == TrackPanel::Arrangement)
         .map(|r| (r.track_id, r.input.clone()));
 
     let lane_view = LaneView {
@@ -837,16 +797,12 @@ pub fn render_arrangement_panel<H: DawHost>(
 
     // Vertical virtualization: build lightweight unified row geometry table (user tracks,
     // bottom-alignment gap, bus divider, Return tracks, Master, and unfolded automation lanes).
+    let track_drop = app.track_drop_in(TrackPanel::Arrangement);
     let raw_view_h = f32::from(app.arrangement.bounds.get().size.height);
     let (row_specs, total_content_h, natural_content_h) =
         build_arrangement_rows(&app.project, raw_view_h);
     let eff_view_h = measured_or(raw_view_h, UNMEASURED_H);
-    let max_scroll_y = if raw_view_h > 1.0 {
-        (natural_content_h - raw_view_h).max(0.0)
-    } else {
-        natural_content_h
-    };
-    let scroll_y = app.arrangement.scroll_y.clamp(0.0, max_scroll_y);
+    let scroll_y = app.arrangement_scroll_y();
 
     let first_vis = row_specs
         .partition_point(|r| r.top + r.height <= scroll_y)
@@ -1208,6 +1164,9 @@ pub fn render_arrangement_panel<H: DawHost>(
                                 });
                             })),
                         )
+                        .when_some(track_drop, |el, drop| {
+                            el.child(track_drop_line(Axis::Vertical, drop.line))
+                        })
                         .when_some(marquee_rect, |el, (mx, my, mw, mh)| {
                             el.child(
                                 div()
@@ -1803,7 +1762,7 @@ fn render_user_track_row<H: DawHost>(
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
                         this.active_panel = ActivePanel::Arrangement;
-                        this.last_rename_location = RenameLocation::Arrangement;
+                        this.last_rename_location = TrackPanel::Arrangement;
                         if is_pan_mod(&ev.modifiers) {
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
@@ -2112,7 +2071,8 @@ fn render_user_track_row<H: DawHost>(
                         _ => menu,
                     };
 
-                    m.separator()
+                    let m = m
+                        .separator()
                         .item(
                             PopupMenuItem::new("Add Audio Track").on_click(move |_, _w, cx| {
                                 let _ = a_audio
@@ -2137,19 +2097,19 @@ fn render_user_track_row<H: DawHost>(
                                 let _ = a_rename.update(cx, |this, cx| {
                                     this.request_rename_track(
                                         track_id,
-                                        RenameLocation::Arrangement,
+                                        TrackPanel::Arrangement,
                                         cx,
                                     );
                                 });
                             }),
-                        )
-                        .item(
-                            PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
-                                let _ = a_del.update(cx, |this, cx| {
-                                    this.delete_track(track_id, cx);
-                                });
-                            }),
-                        )
+                        );
+                    append_track_moves(m, track_id, TrackPanel::Arrangement, &app_lane, cx).item(
+                        PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
+                            let _ = a_del.update(cx, |this, cx| {
+                                this.delete_track(track_id, cx);
+                            });
+                        }),
+                    )
                 })
                 // Single canvas per lane: timeline grid + all visible clips + time selection
                 .child(
@@ -2196,7 +2156,7 @@ fn render_user_track_row<H: DawHost>(
                 // Live red recording clip overlay (Ableton Live style)
                 .when_some(live_rec_el, |el, rec_el| el.child(rec_el)),
         )
-        // Right-Anchored Track Header (draggable to reorder)
+        // Right-Anchored Track Header (drag to move the track)
         .child(
             div()
                 .id(("arr-header", track_id.0))
@@ -2224,29 +2184,10 @@ fn render_user_track_row<H: DawHost>(
                             return;
                         }
                         this.clear_time_selection(cx);
-                        this.select_track_in(track_id, RenameLocation::Arrangement, cx);
+                        this.select_track_in(track_id, TrackPanel::Arrangement, cx);
+                        this.press_track(track_id, TrackPanel::Arrangement, ev.position);
                     }),
                 )
-                // Drag-and-drop vertical track reordering
-                .on_drag(
-                    DraggedTrack {
-                        track_id,
-                        name: track.name.clone(),
-                        color: track.color,
-                    },
-                    |dragged, _pos, _window, cx| {
-                        cx.new(|_| DraggedTrackPreview {
-                            name: dragged.name.clone(),
-                            color: dragged.color,
-                        })
-                    },
-                )
-                .drag_over::<DraggedTrack>(move |style, _, _, _| {
-                    style.border_t(px(t.stroke.thick)).border_color(rgb(p.accent))
-                })
-                .on_drop(cx.listener(move |this, dragged: &DraggedTrack, _w, cx| {
-                    this.reorder_track_by_id(dragged.track_id, track_id, cx);
-                }))
                 .drag_over::<ExternalPaths>(move |style, _, _, _| {
                     style.border(px(t.stroke.thick)).border_color(rgb(p.accent))
                 })
@@ -2272,7 +2213,7 @@ fn render_user_track_row<H: DawHost>(
                                 let _ = a_rename.update(cx, |this, cx| {
                                     this.request_rename_track(
                                         track_id,
-                                        RenameLocation::Arrangement,
+                                        TrackPanel::Arrangement,
                                         cx,
                                     );
                                 });
@@ -2285,6 +2226,7 @@ fn render_user_track_row<H: DawHost>(
                                 });
                             }),
                         );
+                    let m = append_track_moves(m, track_id, TrackPanel::Arrangement, &app_hdr, cx);
                     let m = append_mpe_switch(m, track_id, &app_hdr, cx)
                         .separator()
                         .item(
@@ -2377,7 +2319,7 @@ fn render_user_track_row<H: DawHost>(
                                 // Fixed offset: controls stay put when the track unfolds.
                                 .mt(px(controls_gap))
                                 .child(
-                                    div()
+                                    track_controls(div(), cx)
                                         .flex_none()
                                         .flex()
                                         .flex_row()
@@ -2410,7 +2352,7 @@ fn render_user_track_row<H: DawHost>(
                         ))
                         // Unfolded: automation device / parameter choosers + add-lane button
                         .when_some(automation_choosers, |el, choosers| {
-                            el.child(div().mt(px(t.space.s8)).child(choosers))
+                            el.child(track_controls(div(), cx).mt(px(t.space.s8)).child(choosers))
                         }),
                 )
                 // Bottom-border handle: drag to resize the row (drag up past the minimum to collapse)
@@ -2500,26 +2442,27 @@ fn render_fixed_track_row<H: DawHost>(
                             return;
                         }
                         this.clear_time_selection(cx);
-                        this.select_track_in(track_id, RenameLocation::Arrangement, cx);
+                        this.select_track_in(track_id, TrackPanel::Arrangement, cx);
                     }),
                 );
             if !is_master {
                 bus_lane
-                    .context_menu(move |menu, _w, _cx| {
+                    .context_menu(move |menu, _w, cx| {
                         let a_rename = app_lane.clone();
                         let a_ret = app_lane.clone();
                         let a_del = app_lane.clone();
-                        menu.item(PopupMenuItem::new("Rename Return Track").on_click(
+                        let m = menu.item(PopupMenuItem::new("Rename Return Track").on_click(
                             move |_, _w, cx| {
                                 let _ = a_rename.update(cx, |this, cx| {
                                     this.request_rename_track(
                                         track_id,
-                                        RenameLocation::Arrangement,
+                                        TrackPanel::Arrangement,
                                         cx,
                                     );
                                 });
                             },
-                        ))
+                        ));
+                        append_track_moves(m, track_id, TrackPanel::Arrangement, &app_lane, cx)
                         .separator()
                         .item(
                             PopupMenuItem::new("Add Return Track").on_click(move |_, _w, cx| {
@@ -2571,7 +2514,8 @@ fn render_fixed_track_row<H: DawHost>(
                             return;
                         }
                         this.clear_time_selection(cx);
-                        this.select_track_in(track_id, RenameLocation::Arrangement, cx);
+                        this.select_track_in(track_id, TrackPanel::Arrangement, cx);
+                        this.press_track(track_id, TrackPanel::Arrangement, ev.position);
                     }),
                 )
                 .context_menu(move |menu, window, cx| {
@@ -2580,18 +2524,18 @@ fn render_fixed_track_row<H: DawHost>(
                     let a_del = app_hdr.clone();
                     let mut m = menu;
                     if !is_master {
-                        m = m
-                            .item(PopupMenuItem::new("Rename Return Track").on_click(
-                                move |_, _w, cx| {
-                                    let _ = a_rename.update(cx, |this, cx| {
-                                        this.request_rename_track(
-                                            track_id,
-                                            RenameLocation::Arrangement,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            ))
+                        m = m.item(PopupMenuItem::new("Rename Return Track").on_click(
+                            move |_, _w, cx| {
+                                let _ = a_rename.update(cx, |this, cx| {
+                                    this.request_rename_track(
+                                        track_id,
+                                        TrackPanel::Arrangement,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ));
+                        m = append_track_moves(m, track_id, TrackPanel::Arrangement, &app_hdr, cx)
                             .separator();
                     }
                     let m = m
@@ -2666,7 +2610,7 @@ fn render_fixed_track_row<H: DawHost>(
                                         .map(return_track_letter)
                                         .unwrap_or_else(|| "R".to_string());
                                     el.child(
-                                        div()
+                                        track_controls(div(), cx)
                                             .flex_none()
                                             .flex()
                                             .flex_row()
@@ -2697,7 +2641,7 @@ fn render_fixed_track_row<H: DawHost>(
                                 )),
                         )
                         .when_some(automation_choosers, |el, choosers| {
-                            el.child(div().mt(px(t.space.s8)).child(choosers))
+                            el.child(track_controls(div(), cx).mt(px(t.space.s8)).child(choosers))
                         }),
                 ),
         )

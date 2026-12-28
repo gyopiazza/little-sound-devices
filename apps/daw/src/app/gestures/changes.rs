@@ -189,7 +189,9 @@ impl<H: DawHost> DawApp<H> {
                     },
                 )
             }
-            DragState::PanViewport { .. }
+            // Moved when it is dropped.
+            DragState::MoveTrack { .. }
+            | DragState::PanViewport { .. }
             | DragState::MetronomeVolume { .. }
             | DragState::PreviewVolume { .. }
             | DragState::ScrubPlayhead { .. }

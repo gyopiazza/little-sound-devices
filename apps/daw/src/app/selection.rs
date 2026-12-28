@@ -3,12 +3,12 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use daw_core::{AutomationTarget, ClipId, DawHost, NoteKey, Track, TrackId};
+use daw_core::{AutomationTarget, ClipId, DawHost, NoteKey, Project, Track, TrackId};
 use gpui_kit::*;
 
 use crate::ui::arrangement::{track_main_height, track_total_height};
 use super::clipboard::NoteSelection;
-use super::{ActivePanel, DawApp, DragState, RenameLocation};
+use super::{ActivePanel, DawApp, DragState, TrackPanel};
 
 /// Snapped vertical highlight line (`anchor_beat == head_beat`) or dragged time-range
 /// selection (`start() < end()`) spanning one or more tracks in Arrangement beats.
@@ -89,6 +89,17 @@ pub struct Selection {
     pub last_midi_timespan: Option<(TrackId, ClipId, f64, f64)>,
 }
 
+/// See [`DawApp::time_selection_track_ids`].
+fn selected_track_ids(project: &Project, sel: &TimeSelection) -> Vec<TrackId> {
+    let row = |id: TrackId| project.tracks.iter().position(|t| t.id == id);
+    match (row(sel.track_id), row(sel.end_track_id)) {
+        (Some(a), Some(b)) if sel.lane.is_none() => {
+            project.tracks[a.min(b)..=a.max(b)].iter().map(|t| t.id).collect()
+        }
+        _ => vec![sel.track_id],
+    }
+}
+
 impl<H: DawHost> DawApp<H> {
     /// Begin a marquee selection drag in the Arrangement tracks panel. If `additive`, it extends
     /// what is selected.
@@ -125,26 +136,26 @@ impl<H: DawHost> DawApp<H> {
     /// Ordered list of user tracks spanned by `sel` (single track for point/lane selections,
     /// or every track between `sel.track_id` and `sel.end_track_id` inclusive for marquee ranges).
     pub fn time_selection_track_ids(&self, sel: &TimeSelection) -> Vec<TrackId> {
-        if sel.track_id == sel.end_track_id || sel.lane.is_some() {
-            return vec![sel.track_id];
-        }
-        let i0 = self
-            .project
-            .tracks
-            .iter()
-            .position(|t| t.id == sel.track_id);
-        let i1 = self
-            .project
-            .tracks
-            .iter()
-            .position(|t| t.id == sel.end_track_id);
-        match (i0, i1) {
-            (Some(a), Some(b)) => {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                self.project.tracks[lo..=hi].iter().map(|t| t.id).collect()
+        selected_track_ids(&self.project, sel)
+    }
+
+    /// Keep the time selection on the tracks it was on in `before`, or drop it if others are
+    /// between them now.
+    pub(super) fn keep_time_selection(&mut self, before: &Project) {
+        self.selection.time = self.selection.time.and_then(|sel| {
+            let selected = selected_track_ids(before, &sel);
+            if selected.len() == 1 {
+                return self.project.track(sel.track_id).map(|_| sel);
             }
-            _ => vec![sel.track_id],
-        }
+            let ids = self.project.tracks.iter().map(|t| t.id);
+            let still: Vec<_> = ids.filter(|id| selected.contains(id)).collect();
+            let (mut track_id, mut end_track_id) = (*still.first()?, *still.last()?);
+            if sel.track_id != selected[0] {
+                std::mem::swap(&mut track_id, &mut end_track_id);
+            }
+            let sel = TimeSelection { track_id, end_track_id, ..sel };
+            (selected_track_ids(&self.project, &sel) == still).then_some(sel)
+        });
     }
 
     /// True if `track_id`'s clip row is covered by `sel`.
@@ -367,7 +378,7 @@ impl<H: DawHost> DawApp<H> {
             }
         };
         if panel == ActivePanel::Arrangement {
-            self.last_rename_location = RenameLocation::Arrangement;
+            self.last_rename_location = TrackPanel::Arrangement;
             self.project.selected_clips.clear();
             // Select the clip under the click (if any) in Clip Detail so its waveform/piano roll stays synced.
             if let Some(clip_id) = self.project.track(track_id).and_then(|t| {
@@ -488,7 +499,7 @@ impl<H: DawHost> DawApp<H> {
     pub fn select_track_in(
         &mut self,
         track_id: TrackId,
-        location: RenameLocation,
+        location: TrackPanel,
         cx: &mut Context<Self>,
     ) {
         self.last_rename_location = location;

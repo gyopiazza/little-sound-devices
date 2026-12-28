@@ -48,6 +48,8 @@ struct Draft {
     /// Clip whose notes were edited, and the former indices of those removed. All others keep
     /// their order and come before any new ones.
     edited_notes: Option<(ClipId, Vec<usize>)>,
+    /// The edits left everything as it was, so there is nothing to undo.
+    is_unchanged: bool,
 }
 
 impl Draft {
@@ -245,8 +247,12 @@ impl<H: DawHost> DawApp<H> {
             focus: FocusTarget::Global,
             copied_devices: Vec::new(),
             edited_notes: None,
+            is_unchanged: false,
         };
         let value = edit(&mut draft)?;
+        if draft.is_unchanged {
+            return Ok(value);
+        }
         self.commit_draft(format!("{AGENT_LABEL}: {label}"), draft, cx)?;
         Ok(value)
     }
@@ -262,6 +268,7 @@ impl<H: DawHost> DawApp<H> {
             focus,
             copied_devices,
             edited_notes,
+            is_unchanged: _,
         } = draft;
 
         // The user's selection is theirs; editing functions move it to what they create.
@@ -421,9 +428,6 @@ impl<H: DawHost> DawApp<H> {
                 Some(NoteKey { track_id, index, ..key })
             })
             .collect();
-        self.selection.time = self
-            .selection.time
-            .filter(|s| has_track(s.track_id) && has_track(s.end_track_id));
         self.selection.last_midi_timespan = self
             .selection.last_midi_timespan
             .and_then(|(_, clip, from, to)| Some((track_of(clip)?, clip, from, to)));
@@ -434,6 +438,7 @@ impl<H: DawHost> DawApp<H> {
         self.automation_picks.retain(|&track, _| has_track(track));
         self.renaming_track = self.renaming_track.take().filter(|r| has_track(r.track_id));
         self.pending_rename = self.pending_rename.filter(|&(track, _)| has_track(track));
+        self.keep_time_selection(before);
         self.sync_detail_zoom_limits();
     }
 }

@@ -82,7 +82,7 @@ pub use selection::{Selection, TimeSelection};
 pub use settings::{
     AudioHardware, CommandPalette, SettingSelect, SettingsTab, SettingsWindow,
 };
-pub use tracks::{MPE_ON, RenameLocation, RoutingMenuKind, TrackRenameState};
+pub use tracks::{MPE_ON, RoutingMenuKind, TrackMove, TrackPanel, TrackRenameState};
 pub use transport::{TransportEditField, TransportEditState};
 pub use view::{ActivePanel, Hover, MixerPanel, TimelinePanel};
 pub use warp::ClipParamDragKind;
@@ -100,6 +100,7 @@ pub use device_loads::DeviceStatus;
 use plugins::PluginEdits;
 use profile::ProfileState;
 
+use crate::actions::is_shortcut_off_while_typing;
 use crate::ui::{
     command_palette::render_command_palette, dialogs::{render_missing_audio_dialog, render_unsaved_changes_dialog},
     settings::render_settings_panel,
@@ -212,8 +213,8 @@ pub struct DawApp<H: DawHost> {
     play_selection_stop_sample: Option<u64>,
     follow_pause: follow::FollowPause,
     pub status_message: Option<String>,
-    pub last_rename_location: RenameLocation,
-    pending_rename: Option<(TrackId, RenameLocation)>,
+    pub last_rename_location: TrackPanel,
+    pending_rename: Option<(TrackId, TrackPanel)>,
     pub renaming_track: Option<TrackRenameState>,
     pub editing_transport: Option<TransportEditState>,
     next_frame_scheduled: bool,
@@ -400,7 +401,7 @@ impl<H: DawHost> DawApp<H> {
             follow_pause: Default::default(),
             clipboard: None,
             status_message,
-            last_rename_location: RenameLocation::Arrangement,
+            last_rename_location: TrackPanel::Arrangement,
             pending_rename: None,
             renaming_track: None,
             editing_transport: None,
@@ -547,20 +548,7 @@ impl<H: DawHost> Render for DawApp<H> {
         if matches!(self.drag.state, Some(DragState::ScrubPlayhead { .. })) {
             self.schedule_scrub_autoscroll(window, cx);
         }
-        if matches!(
-            self.drag.state,
-            Some(
-                DragState::MoveClip {
-                    has_dragged: true,
-                    ..
-                } | DragState::MarqueeSelectClips {
-                    has_dragged: true,
-                    ..
-                }
-            )
-        ) {
-            self.schedule_arrangement_drag_autoscroll(window, cx);
-        }
+        self.schedule_drag_autoscroll(window, cx);
 
         let settings_open = self.settings_window.open;
         let command_palette_open = self.palette.open;
@@ -587,6 +575,7 @@ impl<H: DawHost> Render for DawApp<H> {
             // Track the snap-inversion modifier before any child mouse-down handler runs.
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 this.update_snap_bypass(&ev.modifiers);
+                this.drag.pressed_control = false;
                 // Panels handle clicks without taking focus, which would leave the keyboard
                 // with the browser. A click inside the browser focuses it again.
                 if this.browser.focus_handle.contains_focused(window, cx) {
@@ -646,12 +635,18 @@ impl<H: DawHost> Render for DawApp<H> {
             // Escape cancels rename / closes modals / hides time selection; +/= and -: zoom active panel
             // (Space, Backspace/Delete, Cmd/Ctrl+C/V/E/J/R/Z/Y/Q/N/O/S/, are handled via actions.rs)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if is_shortcut_off_while_typing(&ev.keystroke, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.browser.focus_handle.contains_focused(window, cx) {
                     return;
                 }
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        if this.editing_transport.is_some() {
+                        if this.cancel_track_drag(cx) {
+                            // Nothing else.
+                        } else if this.editing_transport.is_some() {
                             this.cancel_edit_transport(window, cx);
                         } else if this.renaming_track.is_some() {
                             this.cancel_rename_track(window, cx);

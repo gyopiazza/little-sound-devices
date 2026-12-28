@@ -22,13 +22,15 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    ClearExpression, CollectAudioFiles, ContinuePlay, CopySelection, CutNotes, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
-    NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
+    ClearExpression, CollectAudioFiles, ContinuePlay, CopySelection, CutNotes, DeleteSelection, DuplicateSelection, JoinClips,
+    MoveTrackDown, MoveTrackToBottom, MoveTrackToTop, MoveTrackUp, NarrowGrid, NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
     PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, SaveProject,
     SaveProjectAs, SearchBrowser, SelectAllNotes, ShowProjectFolder, SplitClip, StopAndRewind, ToggleBrowser, ToggleCollapseAllTracks,
     ToggleFocusMode, ToggleFollow, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
 };
-use crate::app::{ActivePanel, DawApp, MidiLane, MidiLaneKind, SettingsTab, TransportEditField};
+use crate::app::{
+    ActivePanel, DawApp, MidiLane, MidiLaneKind, SettingsTab, TrackMove, TrackPanel, TransportEditField,
+};
 
 /// Executable payload for a Command Palette row.
 ///
@@ -481,6 +483,19 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
 
         if !is_master {
             g.action("Rename Track", &["name", "title", "track", &track.name], RenameTrack);
+            for (to, action) in [
+                (TrackMove::Up, MoveTrackUp.boxed_clone()),
+                (TrackMove::Down, MoveTrackDown.boxed_clone()),
+                (TrackMove::Top, MoveTrackToTop.boxed_clone()),
+                (TrackMove::Bottom, MoveTrackToBottom.boxed_clone()),
+            ] {
+                if to.gap(&app.project, track.id).is_some() {
+                    let label = format!("Move Track {}", to.direction(TrackPanel::Arrangement));
+                    let keywords = &["order", "reorder", to.direction(TrackPanel::Mixer), &track.name];
+                    let item = item(label, keywords).action(action);
+                    g.push(item, PaletteCommand::ActionDispatched);
+                }
+            }
             g.command(
                 "Duplicate Track",
                 &["clone", "copy", "track", &track.name],

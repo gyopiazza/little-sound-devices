@@ -5,12 +5,13 @@ mod mix;
 mod mpe;
 mod random_projects;
 mod routing;
+mod track_list;
 mod transport;
 
 use super::test_support::{GainDevice, TestToneSynth};
 use super::*;
 use daw_core::{
-    AudioBuffer, AudioClip, AutomationLane, Clip, ClipId, MidiClip, MidiNote, SendLevel,
+    AudioBuffer, AudioClip, AutomationLane, Clip, ClipId, MidiClip, MidiNote, RtTrackRouting, SendLevel,
     SyncTracksPayload, TrackColor,
 };
 
@@ -67,39 +68,9 @@ fn make_graph(
 }
 
 fn simple_master() -> TrackRuntimeState {
-    TrackRuntimeState {
-        id: Project::MASTER_ID,
-        kind: TrackKind::Master,
-        volume: 1.0,
-        pan: 0.0,
-        muted: false,
-        soloed: false,
-        armed: false,
-        routing: RtTrackRouting::default_for(TrackKind::Master),
-        audio_in_slot: None,
-        midi_in_port: None,
-        midi_out_port: None,
-        clips: Vec::new(),
-        sends: Vec::new(),
-        automation: Vec::new(),
-    }
+    TrackRuntimeState::new(Project::MASTER_ID, TrackKind::Master)
 }
 
 fn simple_track(id: TrackId, kind: TrackKind) -> TrackRuntimeState {
-    TrackRuntimeState {
-        id,
-        kind,
-        volume: 1.0,
-        pan: 0.0,
-        muted: false,
-        soloed: false,
-        armed: false,
-        routing: RtTrackRouting::default_for(kind),
-        audio_in_slot: None,
-        midi_in_port: None,
-        midi_out_port: None,
-        clips: Vec::new(),
-        sends: Vec::new(),
-        automation: Vec::new(),
-    }
+    TrackRuntimeState::new(id, kind)
 }

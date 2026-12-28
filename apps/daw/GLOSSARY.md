@@ -95,7 +95,7 @@ The searchable list of commands and **Plugins**, ordered by what is currently se
 ### Tracks & Routing
 
 **Track**:
-A single signal lane in a **Project**, classified as an **Audio Track**, **MIDI Track**, **Return Track**, or **Master Track**.
+A single signal lane in a **Project**, classified as an **Audio Track**, **MIDI Track**, **Return Track**, or **Master Track**. The user sets the order, which the **Arrangement** and the **Mixer** share: **Return Tracks** come after the other **Tracks**, and the **Master Track** is last.
 _Avoid_: Channel (for the whole track), Bus Track
 
 **Audio Track**:
@@ -105,7 +105,7 @@ A user **Track** that holds **Audio Clips** and processes stereo audio from clip
 A user **Track** that holds **MIDI Clips** and sends **MIDI Notes** to an **Instrument** **Device** or MIDI output.
 
 **Return Track**:
-A shared auxiliary **Track** labeled by letter (`A`, `B`, …) that sums **Sends** from user **Tracks** for shared effects.
+A shared auxiliary **Track** labeled by a letter for its place (`A`, `B`, …) that sums **Sends** from user **Tracks** for shared effects.
 _Avoid_: Return Bus, Aux, Bus
 
 **Master Track**:

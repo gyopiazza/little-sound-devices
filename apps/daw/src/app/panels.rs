@@ -7,7 +7,7 @@ use daw_core::DawHost;
 use daw_ui::WaveformTiles;
 use gpui_kit::{component::menu::PopupMenu, *};
 
-use super::{ActivePanel, DawApp, DragState};
+use super::{ActivePanel, DawApp, DragState, TrackPanel};
 use crate::ui::arrangement::render_arrangement_panel;
 use crate::ui::browser::render_browser_panel;
 use crate::ui::clip_detail::render_clip_detail_panel;
@@ -61,7 +61,10 @@ impl<H: DawHost> Panels<H> {
             transport: panel(|app, _, cx| render_transport_bar(app, cx).into_any_element()),
             arrangement: panel(arrangement),
             clip_detail: panel(clip_detail),
-            mixer: panel(|app, _, cx| render_mixer_panel(app, cx).into_any_element()),
+            mixer: panel(|app, window, cx| {
+                app.schedule_drag_autoscroll(window, cx);
+                render_mixer_panel(app, cx).into_any_element()
+            }),
             devices: panel(|app, _, cx| render_devices_panel(app, cx).into_any_element()),
             browser: panel(browser),
         }
@@ -94,15 +97,7 @@ fn arrangement<H: DawHost>(
     if app.settings.browser.visible && app.is_project_audio_outdated() {
         cx.on_next_frame(window, |app, _, cx| app.notify_browser(cx));
     }
-    if matches!(
-        app.drag.state,
-        Some(
-            DragState::MoveClip { has_dragged: true, .. }
-                | DragState::MarqueeSelectClips { has_dragged: true, .. }
-        )
-    ) {
-        app.schedule_arrangement_drag_autoscroll(window, cx);
-    }
+    app.schedule_drag_autoscroll(window, cx);
     div()
         .size_full()
         .child(render_arrangement_panel(app, cx))
@@ -216,6 +211,13 @@ impl<H: DawHost> DawApp<H> {
 
     pub fn notify_browser(&self, cx: &mut Context<Self>) {
         self.redraw(&self.panels.browser, cx);
+    }
+
+    pub(super) fn notify_track_panel(&self, panel: TrackPanel, cx: &mut Context<Self>) {
+        match panel {
+            TrackPanel::Arrangement => self.notify_arrangement(cx),
+            TrackPanel::Mixer => self.notify_mixer(cx),
+        }
     }
 
     pub fn notify_active_panel(&self, cx: &mut Context<Self>) {

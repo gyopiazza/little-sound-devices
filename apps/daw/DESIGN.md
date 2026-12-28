@@ -124,7 +124,7 @@ People look at this app for hours, often in a dark room, and at many tracks at o
 
 ## Colors
 
-- **Primary** (`accent` in the code) is for what is on, what is dragged and the main button of a dialog. It is not a decoration.
+- **Primary** (`accent` in the code) is for what is on, what is dragged and the main button of a dialog. It is not a decoration. A line of `stroke.thick` in it shows the gap where something dragged will land; without the line, dropping it changes nothing.
 - **Backgrounds** go from `bg-inset` for wells over `bg-dark`, `bg-panel` and `bg-surface` to `bg-elevated` for what can be pressed. `bg-selected` is what is selected.
 - **Text** is `text-primary`, or `text-muted` for what explains or is off.
 - **States have colours of their own**: `solo-active`, `arm-active`, `record`, `automation`, `probability`, `expression`, `warning`. Do not use one of them for something else.

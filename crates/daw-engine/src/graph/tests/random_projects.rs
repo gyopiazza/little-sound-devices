@@ -242,12 +242,19 @@ struct Session {
     next_id: u64,
     devices: Vec<(TrackId, DeviceId)>,
     sources: Vec<Arc<AudioBuffer>>,
+    options: Options,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Options {
     /// Whether some tracks play MPE.
     has_mpe: bool,
+    /// Whether tracks and returns are moved in the project.
+    moves_tracks: bool,
 }
 
 impl Session {
-    fn new(seed: u64, has_mpe: bool) -> Self {
+    fn new(seed: u64, options: Options) -> Self {
         let mut rng = Rng(seed.wrapping_mul(0x1234_5678_9ABC_DEF1));
         let sample_rate = rng.pick(&[44_100, 48_000]);
         let sources = (0..3)
@@ -269,7 +276,7 @@ impl Session {
             next_id: 1_000,
             devices: Vec::new(),
             sources,
-            has_mpe,
+            options,
         }
     }
 
@@ -345,7 +352,7 @@ impl Session {
             _ => RtMidiOutputDest::Track(self.any_track()),
         };
         routing.midi_out_channel = 1 + self.rng.below(3) as u8;
-        routing.mpe = self.has_mpe && self.rng.chance(60);
+        routing.mpe = self.options.has_mpe && self.rng.chance(60);
         routing
     }
 
@@ -374,7 +381,7 @@ impl Session {
                             ..Default::default()
                         })
                         .collect();
-                    for note in notes.iter_mut().filter(|_| self.has_mpe) {
+                    for note in notes.iter_mut().filter(|_| self.options.has_mpe) {
                         note.edit_expression(|e| {
                             for kind in ExpressionKind::ALL {
                                 let value = self.rng.unit() * 2.0 - 0.5;
@@ -464,16 +471,18 @@ impl Session {
                 self.strip(id, kind)
             })
             .collect();
-        if self.rng.chance(50) {
-            let by = self.rng.below(tracks.len());
-            tracks.rotate_left(by);
-        }
-        let returns = self
+        let mut returns: Vec<_> = self
             .return_ids
             .clone()
             .into_iter()
             .map(|id| self.strip(id, TrackKind::Return))
             .collect();
+        for section in [&mut tracks, &mut returns] {
+            let by = self.rng.below(section.len());
+            if self.options.moves_tracks {
+                section.rotate_left(by);
+            }
+        }
         let mut master = self.strip(Project::MASTER_ID, TrackKind::Master);
         master.muted = self.rng.chance(3);
         EngineCommand::SyncTracks(Box::new(SyncTracksPayload { tracks, returns, master }))
@@ -597,8 +606,8 @@ struct Played {
     peak: f32,
 }
 
-fn play(seed: u64, threads: usize, has_mpe: bool) -> Played {
-    let mut session = Session::new(seed, has_mpe);
+fn play(seed: u64, threads: usize, options: Options) -> Played {
+    let mut session = Session::new(seed, options);
     let block = session.rng.pick(&[64, 128, 512]);
     let sample_rate = session.sample_rate;
     let channels = session.rng.pick(&[1, 2, 2, 2, 4, 6]);
@@ -677,10 +686,7 @@ fn play(seed: u64, threads: usize, has_mpe: bool) -> Played {
             print.add(event.port_idx as u64);
             print.midi(event.event);
         }
-        while let Ok(retired) = drop_rx.pop() {
-            print.add(1);
-            drop(retired);
-        }
+        while drop_rx.pop().is_ok() {}
         let transport = transport.snapshot();
         print.add(transport.sample_position);
         print.add(transport.is_playing as u64 | (transport.is_recording as u64) << 1);
@@ -695,7 +701,7 @@ fn play(seed: u64, threads: usize, has_mpe: bool) -> Played {
 }
 
 /// Play the projects `seeds` on all cores, in the order of the seeds. `threads` render each.
-fn play_all(seeds: std::ops::Range<u64>, threads: usize, has_mpe: bool) -> Vec<Played> {
+fn play_all(seeds: std::ops::Range<u64>, threads: usize, options: Options) -> Vec<Played> {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let at_once = cores.div_ceil(threads);
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
@@ -709,7 +715,7 @@ fn play_all(seeds: std::ops::Range<u64>, threads: usize, has_mpe: bool) -> Vec<P
                         if seed >= seeds.end {
                             return mine;
                         }
-                        mine.push((seed, play(seed, threads, has_mpe)));
+                        mine.push((seed, play(seed, threads, options)));
                     }
                 })
             })
@@ -720,12 +726,14 @@ fn play_all(seeds: std::ops::Range<u64>, threads: usize, has_mpe: bool) -> Vec<P
     played.into_iter().map(|(_, played)| played).collect()
 }
 
+/// Neither moving tracks while they play nor the number of threads changes anything, not even in
+/// routing loops.
 #[test]
-fn random_projects_play_the_same_on_any_number_of_threads() {
+fn random_projects_play_the_same_in_any_order_and_on_any_number_of_threads() {
     for has_mpe in [false, true] {
-        let alone = play_all(0..60, 1, has_mpe);
+        let alone = play_all(0..60, 1, Options { has_mpe, moves_tracks: false });
         for threads in [1, 2, 8] {
-            let together = play_all(0..60, threads, has_mpe);
+            let together = play_all(0..60, threads, Options { has_mpe, moves_tracks: true });
             for (seed, (a, b)) in alone.iter().zip(&together).enumerate() {
                 assert_eq!(a.blocks, b.blocks, "seed {seed} on {threads} threads");
             }
@@ -742,7 +750,7 @@ fn fingerprints() {
     let seeds = std::env::var("DAW_SEEDS").map_or(20_000, |n| n.parse().unwrap());
     let threads = std::env::var("DAW_AUDIO_THREADS").map_or(1, |n| n.parse().unwrap());
     let mut text = String::new();
-    for (seed, played) in play_all(0..seeds, threads, false).iter().enumerate() {
+    for (seed, played) in play_all(0..seeds, threads, Options::default()).iter().enumerate() {
         write!(text, "{seed}").unwrap();
         for block in &played.blocks {
             write!(text, " {block:016x}").unwrap();

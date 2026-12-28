@@ -28,6 +28,16 @@ pub(super) fn open_test_daw(
     gpui_kit::AnyWindowHandle,
     gpui_kit::Entity<DawApp<TestPluginHost>>,
 ) {
+    open_test_daw_sized(size(px(1360.0), px(840.0)), cx)
+}
+
+pub(super) fn open_test_daw_sized(
+    window_size: gpui_kit::Size<gpui_kit::Pixels>,
+    cx: &mut TestAppContext,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<DawApp<TestPluginHost>>,
+) {
     cx.update(gpui_kit::init);
     cx.update(|cx| daw_ui::apply_theme(cx));
     cx.update(setup_menus_and_keybindings);
@@ -35,7 +45,7 @@ pub(super) fn open_test_daw(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             Point::default(),
-            size(px(1360.0), px(840.0)),
+            window_size,
         ))),
         ..Default::default()
     };
@@ -1704,7 +1714,7 @@ fn a_routing_is_picked_from_a_menu_that_stays_in_the_window(cx: &mut TestAppCont
 }
 
 /// The mouse cursor, after `events`.
-fn cursor_after(
+pub(super) fn cursor_after(
     cx: &mut TestAppContext,
     handle: gpui_kit::AnyWindowHandle,
     events: impl IntoIterator<Item = gpui_kit::PlatformInput>,
@@ -1721,11 +1731,11 @@ fn cursor_after(
     state["windows"][0]["cursor_style"].as_str().unwrap_or("Arrow").to_string()
 }
 
-fn move_to(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
+pub(super) fn move_to(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
     gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent { position, ..Default::default() })
 }
 
-fn press_at(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
+pub(super) fn press_at(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
     gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
         position,
         button: gpui_kit::MouseButton::Left,
@@ -1734,7 +1744,7 @@ fn press_at(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
     })
 }
 
-fn release_at(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
+pub(super) fn release_at(position: Point<gpui_kit::Pixels>) -> gpui_kit::PlatformInput {
     gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
         position,
         button: gpui_kit::MouseButton::Left,
@@ -1790,6 +1800,94 @@ fn controls_below_a_modal_do_not_change_the_cursor(cx: &mut TestAppContext) {
         app.read_with(cx, |a, _| assert!(!a.settings_window.open && !a.palette.open, "{name}"));
         assert_eq!(cursor_after(cx, handle, [move_to(bpm)]), "ResizeUpDown", "{name}");
     }
+}
+
+/// macOS runs the menu item of a shortcut that the window leaves alone and that types nothing.
+#[gpui_kit::test]
+fn shortcuts_leave_the_project_alone_while_typing(cx: &mut TestAppContext) {
+    use super::{TrackPanel, TransportEditField};
+    use gpui_kit::{App, Context, InputEvent as _, KeyDownEvent, Keystroke, Window};
+
+    type Open = fn(&mut DawApp<TestPluginHost>, &mut Window, &mut Context<DawApp<TestPluginHost>>);
+    let fields: [(&str, Open); 5] = [
+        ("track in the Arrangement", |a, window, cx| {
+            a.begin_rename_track(a.project.tracks[0].id, TrackPanel::Arrangement, window, cx);
+        }),
+        ("track in the Mixer", |a, window, cx| {
+            a.begin_rename_track(a.project.tracks[0].id, TrackPanel::Mixer, window, cx);
+        }),
+        ("tempo", |a, window, cx| a.begin_edit_transport(TransportEditField::Bpm, window, cx)),
+        ("browser", |a, _, cx| a.search_browser(cx)),
+        ("command palette", |a, _, cx| a.open_command_palette(cx)),
+    ];
+    let key_down = |keystroke: Keystroke| {
+        KeyDownEvent { keystroke, is_held: false, prefer_character_input: false }.to_platform_input()
+    };
+    let (handle, app) = open_test_daw_sized(size(px(1360.0), px(1500.0)), cx);
+    let shortcuts: Vec<Keystroke> = cx.update(|cx| {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let ours = keymap.bindings().filter(|b| b.action().name().starts_with("daw::"));
+        let off = ours.filter(|b| b.predicate().is_some());
+        off.map(|b| b.keystrokes()[0].inner().clone().with_simulated_ime()).collect()
+    });
+    assert!(shortcuts.len() > 20);
+
+    for (name, open) in fields {
+        let mut in_field = |act: &mut dyn FnMut(&mut Window, &mut App)| {
+            cx.update_window(handle, |_, window, cx| {
+                app.update(cx, |a, cx| open(a, window, cx));
+            })
+            .unwrap();
+            for _ in 0..2 {
+                cx.run_until_parked();
+                cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+            }
+            cx.update_window(handle, |_, window, cx| act(window, cx)).unwrap();
+            cx.run_until_parked();
+        };
+        for key in &shortcuts {
+            in_field(&mut |window, cx| {
+                assert!(window.context_stack().iter().any(|c| c.contains("Input")), "{name}");
+                // Also with nothing selected, which leaves Copy without anything to do.
+                for _ in 0..2 {
+                    let is_left = window.dispatch_event(key_down(key.clone()), cx).propagate;
+                    assert_eq!(is_left, key.key_char.is_some(), "{name}: {key:?}");
+                    window.dispatch_event(key_down(Keystroke::parse("end").unwrap()), cx);
+                }
+            });
+        }
+        // On macOS, Option types other characters.
+        in_field(&mut |window, cx| {
+            let key = Keystroke { key_char: Some("ü".into()), ..Keystroke::parse("alt-u").unwrap() };
+            assert!(window.dispatch_event(key_down(key), cx).propagate, "{name}");
+        });
+
+        let mut cut = None;
+        in_field(&mut |window, cx| {
+            for key in ["secondary-a", "n", "h", "n", "secondary-a", "secondary-x"] {
+                window.press(key, cx);
+            }
+            cut = cx.read_from_clipboard().and_then(|item| item.text());
+        });
+        assert_eq!(cut.as_deref(), Some("nhn"), "{name}");
+        app.read_with(cx, |a, _| {
+            assert!(!a.history.can_undo() && !a.focus_mode, "{name}");
+        });
+    }
+
+    // The same keys work outside of text fields.
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |a, cx| {
+            a.close_command_palette(cx);
+            window.focus(&a.focus_handle, cx);
+        });
+        window.render_frame(cx);
+        window.press("alt-down", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |a, _| assert!(a.history.can_undo()));
 }
 
 #[gpui_kit::test]
@@ -2040,7 +2138,7 @@ fn alt(held: bool) -> gpui_kit::Modifiers {
     gpui_kit::Modifiers { alt: held, ..Default::default() }
 }
 
-fn drag_to(position: Point<gpui_kit::Pixels>, copy: bool) -> gpui_kit::PlatformInput {
+pub(super) fn drag_to(position: Point<gpui_kit::Pixels>, copy: bool) -> gpui_kit::PlatformInput {
     gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
         position,
         pressed_button: Some(gpui_kit::MouseButton::Left),

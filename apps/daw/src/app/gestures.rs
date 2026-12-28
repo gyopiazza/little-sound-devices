@@ -13,7 +13,7 @@ use gpui_kit::*;
 use super::warp::ClipParamDragKind;
 use super::{
     ActivePanel, DawApp, EnvelopePart, EnvelopeTarget, MidiLaneKind, MidiNoteResizeEdge,
-    TimeSelection,
+    TimeSelection, TrackPanel,
 };
 
 mod changes;
@@ -22,6 +22,7 @@ mod copies;
 mod cursor;
 mod expression;
 mod notes;
+mod tracks;
 
 pub(super) use cursor::DragCursor;
 
@@ -225,6 +226,15 @@ pub enum DragState {
         /// The beats of the Clip Detail drawn over so far.
         drawn: (f64, f64),
     },
+    /// Dragging a track to another place in a panel.
+    MoveTrack {
+        track_id: TrackId,
+        panel: TrackPanel,
+        start: Point<Pixels>,
+        position: Point<Pixels>,
+        /// `false` while the press may still be a click.
+        has_dragged: bool,
+    },
     /// Dragging a track header's bottom border to resize its Arrangement row.
     ResizeTrackHeight {
         track_id: TrackId,
@@ -256,6 +266,8 @@ pub enum DragState {
 /// The drag in progress and what it started from.
 pub struct Drag {
     pub state: Option<DragState>,
+    /// Whether the mouse was pressed on a control of a track, which does not drag the track.
+    pub pressed_control: bool,
     /// Becomes an undo step if the drag changes something.
     pub(super) undo: Option<Edit>,
     /// Dragged clips, or copies of clips, and their place before the drag.
@@ -281,6 +293,7 @@ impl Default for Drag {
     fn default() -> Self {
         Self {
             state: None,
+            pressed_control: false,
             undo: None,
             clips: Vec::new(),
             notes: Vec::new(),
@@ -422,6 +435,7 @@ impl<H: DawHost> DawApp<H> {
             } => {
                 self.drag_track_height(track_id, start_y, start_h, ev.position.y, cx);
             }
+            DragState::MoveTrack { .. } => self.drag_track(drag, ev, cx),
             DragState::Scroll { bar, drag } => {
                 let scroll = drag.scroll_at(ev.position);
                 let moved = match bar {
@@ -709,6 +723,7 @@ impl<H: DawHost> DawApp<H> {
                 self.sync_loop_to_engine();
                 self.notify_arrangement(cx);
             }
+            DragState::MoveTrack { .. } => self.drop_track(drag, cx),
             DragState::Scroll { bar, .. } => self.notify_scrolled(bar, cx),
             DragState::MetronomeVolume { .. } | DragState::PreviewVolume { .. } => {
                 self.save_settings();

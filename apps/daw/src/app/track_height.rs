@@ -15,7 +15,7 @@ impl<H: DawHost> DawApp<H> {
 
     /// Re-clamp vertical scroll after row heights changed and repaint the Arrangement.
     fn track_heights_changed(&mut self, cx: &mut Context<Self>) {
-        self.set_arrangement_scroll_y(self.arrangement.scroll_y);
+        self.set_arrangement_scroll_y(self.arrangement_scroll_y());
         self.notify_arrangement(cx);
     }
 

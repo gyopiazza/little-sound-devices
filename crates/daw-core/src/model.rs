@@ -1322,13 +1322,41 @@ impl Project {
         false
     }
 
-    /// Reorder a user track (Audio/MIDI) from `from_idx` to `to_idx`.
-    pub fn reorder_track(&mut self, from_idx: usize, to_idx: usize) -> bool {
-        if from_idx >= self.tracks.len() || to_idx >= self.tracks.len() || from_idx == to_idx {
+    /// The tracks among which `id` can be moved, all user tracks or all Returns, and its index
+    /// there. `None` for Master.
+    pub fn section_of(&self, id: TrackId) -> Option<(&[Track], usize)> {
+        [&self.tracks, &self.returns]
+            .into_iter()
+            .find_map(|section| Some((section.as_slice(), section.iter().position(|t| t.id == id)?)))
+    }
+
+    /// Whether [`Self::move_track`] would change anything.
+    pub fn can_move_track(&self, id: TrackId, gap: usize) -> bool {
+        self.section_of(id)
+            .is_some_and(|(section, from)| gap != from && gap.min(section.len()) != from + 1)
+    }
+
+    /// Move a track into a gap of its section: 0 is before the first track, and the number of
+    /// tracks, or more, after the last. Returns `false` if it is there already, and for Master.
+    pub fn move_track(&mut self, id: TrackId, gap: usize) -> bool {
+        if !self.can_move_track(id, gap) {
             return false;
         }
-        let track = self.tracks.remove(from_idx);
-        self.tracks.insert(to_idx, track);
+        let Some((section, from)) = self.section_of(id) else {
+            return false;
+        };
+        let gap = gap.min(section.len());
+        let to = if gap > from { gap - 1 } else { gap };
+        let is_return = section[from].kind == TrackKind::Return;
+        let section = if is_return { &mut self.returns } else { &mut self.tracks };
+        let track = section.remove(from);
+        section.insert(to, track);
+        if is_return {
+            let place = |send: &SendLevel| self.returns.iter().position(|r| r.id == send.return_id);
+            for track in &mut self.tracks {
+                track.sends.sort_by_key(place);
+            }
+        }
         true
     }
 
@@ -2695,13 +2723,45 @@ mod tests {
     }
 
     #[test]
-    fn reorder_tracks_preserves_order() {
+    fn a_track_moves_into_any_gap_of_its_section() {
+        for kind in [TrackKind::Midi, TrackKind::Return] {
+            for from in 0..4 {
+                for gap in 0..=5 {
+                    let mut p = Project::new_default(48_000);
+                    p.tracks.clear();
+                    p.returns.clear();
+                    let ids = [(); 4].map(|_| p.add_track(kind, None));
+                    let mut expected = ids.to_vec();
+                    expected.insert(gap.min(4), ids[from]);
+                    expected.remove(if gap <= from { from + 1 } else { from });
+
+                    assert_eq!(p.move_track(ids[from], gap), expected != ids, "{from} to {gap}");
+                    let (section, idx) = p.section_of(ids[from]).unwrap();
+                    assert_eq!(section.iter().map(|t| t.id).collect::<Vec<_>>(), expected);
+                    assert_eq!(section[idx].id, ids[from]);
+                }
+            }
+        }
         let mut p = Project::new_default(48_000);
-        let first = p.tracks[0].id;
-        let second = p.tracks[1].id;
-        assert!(p.reorder_track(0, 1));
-        assert_eq!(p.tracks[0].id, second);
-        assert_eq!(p.tracks[1].id, first);
+        assert!(!p.move_track(Project::MASTER_ID, 0));
+        assert!(!p.move_track(TrackId(999), 0));
+    }
+
+    #[test]
+    fn sends_follow_a_moved_return() {
+        let mut p = Project::new_default(48_000);
+        p.returns.clear();
+        let returns = [(); 3].map(|_| p.add_track(TrackKind::Return, None));
+        let track = p.add_track(TrackKind::Audio, None);
+        for (send, amount) in p.track_mut(track).unwrap().sends.iter_mut().zip([0.1, 0.2, 0.3]) {
+            send.amount = amount;
+        }
+        assert!(p.move_track(returns[2], 0));
+        let sends = &p.track(track).unwrap().sends;
+        assert_eq!(
+            sends.iter().map(|s| (s.return_id, s.amount)).collect::<Vec<_>>(),
+            [(returns[2], 0.3), (returns[0], 0.1), (returns[1], 0.2)],
+        );
     }
 
     #[test]

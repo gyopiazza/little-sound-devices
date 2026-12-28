@@ -4,7 +4,7 @@
 //! pauses following until playback starts again, the playhead is placed by hand, or the switch
 //! is pressed.
 
-use daw_core::{AutomationLane, ClipId, ClipKind, DawHost, FocusTarget, Project, TrackId};
+use daw_core::{AutomationLane, ClipId, ClipKind, DawHost, FocusTarget, Project, Track, TrackId};
 use gpui_kit::Context;
 
 use super::{DawApp, DragState, Scrollbar};
@@ -33,17 +33,23 @@ pub(super) fn edits_timeline(
         || !automation(before).eq(automation(after))
 }
 
+/// Moving a track to another place changes nothing on the timeline.
+fn in_any_order<'a>(tracks: impl Iterator<Item = &'a Track>) -> impl Iterator<Item = &'a Track> {
+    let mut tracks: Vec<_> = tracks.collect();
+    tracks.sort_by_key(|t| t.id);
+    tracks.into_iter()
+}
+
 /// Every track, each followed by the start and length of its clips.
 fn clip_spans(project: &Project) -> impl Iterator<Item = (TrackId, Option<(ClipId, f64, f64)>)> {
-    project.tracks.iter().flat_map(|t| {
+    in_any_order(project.tracks.iter()).flat_map(|t| {
         let clips = t.clips.iter().map(|c| Some((c.id, c.start_beat, c.length_beats)));
         std::iter::once(None).chain(clips).map(|clip| (t.id, clip))
     })
 }
 
 fn automation(project: &Project) -> impl Iterator<Item = &AutomationLane> {
-    let tracks = project.tracks.iter().chain(&project.returns);
-    tracks.chain([&project.master]).flat_map(|t| &t.automation)
+    in_any_order(project.all_tracks()).flat_map(|t| &t.automation)
 }
 
 impl<H: DawHost> DawApp<H> {
@@ -139,6 +145,7 @@ fn holds_timeline(drag: DragState) -> bool {
             | DragState::Bpm { .. }
             | DragState::MetronomeVolume { .. }
             | DragState::PreviewVolume { .. }
+            | DragState::MoveTrack { .. }
             | DragState::Scroll { bar: Scrollbar::Mixer, .. }
     )
 }
@@ -320,7 +327,7 @@ mod tests {
             a.handle_mouse_move(&to, cx);
             assert!(!a.follow_is_paused());
             for _ in 0..50 {
-                a.tick_arrangement_drag_autoscroll(cx);
+                a.tick_drag_autoscroll(cx);
             }
             a.handle_mouse_up(cx);
             let scrolled = a.arrangement.view.scroll_x;

@@ -271,7 +271,7 @@ pub struct TrackEdit {
     pub kind: Option<NewTrackKind>,
     /// For add and rename.
     pub name: Option<String>,
-    /// New position for move, 0 = first.
+    /// New position for move, 0 = first. Returns are counted apart from the other tracks.
     pub index: Option<usize>,
 }
 

@@ -1003,3 +1003,38 @@ fn copies_of_plugins_not_found_yet_wait_for_the_scan(cx: &mut TestAppContext) {
         assert_eq!(a.device_status(device), DeviceStatus::Loading);
     });
 }
+
+#[gpui_kit::test]
+fn tracks_move_among_those_of_their_kind(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let add = json!({ "edits": [
+        { "action": "add", "kind": "audio" },
+        { "action": "add", "kind": "return" },
+    ] });
+    ok(&app, "track_edit", add, cx);
+    let order = |cx: &mut TestAppContext| {
+        app.read_with(cx, |a, _| {
+            let ids = |tracks: &[daw_core::Track]| tracks.iter().map(|t| t.id.0).collect::<Vec<_>>();
+            (ids(&a.project.tracks), ids(&a.project.returns), a.history.undo_labels().count())
+        })
+    };
+    let (tracks, returns, steps) = order(cx);
+    let [a, b, c] = tracks[..] else { panic!("{tracks:?}") };
+    let [d, e, f] = returns[..] else { panic!("{returns:?}") };
+    let mut after = |track: u64, index: usize| {
+        let edits = json!({ "edits": [{ "action": "move", "track": track, "index": index }] });
+        ok(&app, "track_edit", edits, cx);
+        order(cx)
+    };
+    assert_eq!(after(a, 1), (vec![b, a, c], returns.clone(), steps + 1));
+    assert_eq!(after(a, 1), (vec![b, a, c], returns.clone(), steps + 1));
+    assert_eq!(after(c, 0), (vec![c, b, a], returns.clone(), steps + 2));
+    assert_eq!(after(c, usize::MAX), (vec![b, a, c], returns.clone(), steps + 3));
+    assert_eq!(after(d, 2), (vec![b, a, c], vec![e, f, d], steps + 4));
+    assert_eq!(after(f, 0), (vec![b, a, c], vec![f, e, d], steps + 5));
+
+    let master = json!({ "edits": [{ "action": "move", "track": Project::MASTER_ID.0, "index": 0 }] });
+    err(&app, "track_edit", master, cx);
+    let label = app.read_with(cx, |a, _| a.history.undo_label().map(str::to_string));
+    assert_eq!(label.as_deref(), Some("Agent: Move Track"));
+}

@@ -93,6 +93,7 @@ agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
 - **All or nothing**: everything that can fail, including loading new plugins, happens before the project changes. So agent edits wait for their plugins, while those the user adds load afterwards (`device_loads.rs`). Until then, tools that need the plugin say it is still being loaded; if it failed, they give the reason.
 - **One call, one undo step**, labelled `Agent: …`.
 - The user's selection is kept, unless what was selected is gone. An edit of notes says which it removed (`Draft::edited_notes`), so the selected ones are found again; after a split they are found by pitch and position.
+- `move` puts a track among those of its kind: returns stay after the other tracks, and the master is last. A move to where the track is already makes no undo step.
 - Clips an edit places may not overlap others. This is checked after all edits of a call, so clips can trade places. Automation follows moved and duplicated clips, as far as they still reach if the same call shortens them; on another track, plugin automation stays behind.
 
 Playing, stopping and seeking are not undo steps. If the user has a metronome count-in, `transport` reports `playing` at once, but the playhead moves only after the count-in. Seeking clears the user's time selection, as playback would start there instead.

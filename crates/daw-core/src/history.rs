@@ -16,7 +16,7 @@ pub const DEFAULT_MAX_HISTORY: usize = 128;
 pub enum FocusTarget {
     /// Project-wide change (e.g., BPM).
     Global,
-    /// A track was added, deleted, reordered, or its mixer controls changed.
+    /// A track was added, deleted, moved, or its mixer controls changed.
     Track { track_id: TrackId },
     /// A clip was added, deleted, moved, or resized.
     Clip {
