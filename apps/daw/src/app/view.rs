@@ -13,7 +13,7 @@ use crate::ui::arrangement::{
     ArrHoverZone, arrangement_natural_content_height, arrangement_track_y_range,
 };
 use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH, PianoNoteHoverZone};
-use super::{DawApp, DragState, LaneHover, MidiLaneKind};
+use super::{DawApp, DragState, EnvelopeTarget, LaneHover, MidiLaneKind};
 
 pub const AUDIO_DETAIL_MAX_PX_PER_BEAT: f32 = 120_000.0;
 
@@ -37,6 +37,7 @@ pub struct Hover {
     pub clip: Option<(TrackId, ClipId, ArrHoverZone)>,
     pub note: Option<(NoteKey, PianoNoteHoverZone)>,
     pub lane_note: Option<(TrackId, ClipId, MidiLaneKind, usize)>,
+    pub envelope: Option<EnvelopeTarget>,
     pub automation: Option<(TrackId, AutomationTarget, LaneHover)>,
     pub warp_marker: Option<(TrackId, ClipId, usize)>,
 }
@@ -444,6 +445,29 @@ impl<H: DawHost> DawApp<H> {
                 }
             }
         }
+    }
+
+    /// Scroll through the lanes below the Piano Roll while there is no room for all of them.
+    pub fn scroll_midi_lanes(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta = ev.delta.pixel_delta(px(24.0));
+        let scroll = &self.midi_lanes.scroll;
+        let is_sideways = delta.x.abs() > delta.y.abs() || ev.modifiers.shift;
+        if is_sideways || is_primary_mod(&ev.modifiers) || scroll.max_offset().y <= px(0.0) {
+            return;
+        }
+        cx.stop_propagation();
+        if self.set_midi_lanes_scroll(-f32::from(scroll.offset().y + delta.y)) {
+            self.notify_clip_detail(cx);
+        }
+    }
+
+    /// Returns whether that moved the lanes.
+    pub(super) fn set_midi_lanes_scroll(&mut self, scroll_y: f32) -> bool {
+        let scroll = &self.midi_lanes.scroll;
+        let next = point(px(0.0), -px(scroll_y).clamp(px(0.0), scroll.max_offset().y));
+        let has_moved = scroll.offset() != next;
+        scroll.set_offset(next);
+        has_moved
     }
 
     pub fn start_pan(

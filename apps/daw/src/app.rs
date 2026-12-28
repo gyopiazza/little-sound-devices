@@ -41,6 +41,7 @@ mod control;
 mod device_loads;
 mod edited_clips;
 mod engine_link;
+mod expression;
 mod follow;
 mod gestures;
 mod metronome;
@@ -68,9 +69,10 @@ pub(crate) mod tests;
 
 pub use clipboard::{AutomationSection, DawClipboard};
 pub use edited_clips::EditedClip;
+pub use expression::{EnvelopePart, EnvelopeScale, EnvelopeTarget, editable_points, envelope_label, has_envelope};
 use gestures::DragCursor;
 pub use gestures::{Drag, DragState, Scrollbar};
-pub use notes::{MidiLaneKind, MidiLanes, MidiNoteResizeEdge};
+pub use notes::{MidiLane, MidiLaneKind, MidiLanes, MidiNoteResizeEdge};
 use notes::{clamp_note_move, move_notes, resize_midi_note_start, shift_midi_note_start};
 pub use panels::{OpenMenus, PanelView, PanelWaveforms};
 use panels::{Panels, filling};
@@ -80,7 +82,7 @@ pub use selection::{Selection, TimeSelection};
 pub use settings::{
     AudioHardware, CommandPalette, SettingSelect, SettingsTab, SettingsWindow,
 };
-pub use tracks::{RenameLocation, RoutingMenuKind, TrackRenameState};
+pub use tracks::{MPE_ON, RenameLocation, RoutingMenuKind, TrackRenameState};
 pub use transport::{TransportEditField, TransportEditState};
 pub use view::{ActivePanel, Hover, MixerPanel, TimelinePanel};
 pub use warp::ClipParamDragKind;
@@ -163,7 +165,7 @@ pub struct DawApp<H: DawHost> {
     pub plugin_param_cache: HashMap<DeviceId, Arc<[PluginParamInfo]>>,
     /// Set when a click just deleted a breakpoint, so the second click of a habitual
     /// double-click does not add a new point.
-    automation_point_just_deleted: bool,
+    point_just_deleted: bool,
     pub pending_unsaved_action: Option<PendingUnsavedAction>,
     pub missing_audio_dialog: Option<MissingAudioDialog>,
     /// The project that the app starts with, while it is read.
@@ -357,7 +359,7 @@ impl<H: DawHost> DawApp<H> {
             last_save_id: 0,
             automation_picks: HashMap::new(),
             plugin_param_cache: HashMap::new(),
-            automation_point_just_deleted: false,
+            point_just_deleted: false,
             pending_unsaved_action: None,
             missing_audio_dialog: None,
             opening: None,
@@ -613,7 +615,12 @@ impl<H: DawHost> Render for DawApp<H> {
                                         .is_some_and(|ent| ent.read(cx).drag.state.is_some())
                                 {
                                     let _ = move_entity.update(cx, |this, cx| {
-                                        this.handle_mouse_move(ev, cx);
+                                        if ev.pressed_button.is_some() {
+                                            this.handle_mouse_move(ev, cx);
+                                        } else {
+                                            // Released where the window did not hear of it.
+                                            this.handle_mouse_up(cx);
+                                        }
                                     });
                                 }
                             },

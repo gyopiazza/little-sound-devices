@@ -16,15 +16,15 @@ use crate::app::{
 };
 use crate::ui::clip_detail::MAX_PITCH;
 
-type App = DawApp<TestPluginHost>;
-type Key = (TrackId, ClipId);
+pub(in crate::app) type App = DawApp<TestPluginHost>;
+pub(in crate::app) type Key = (TrackId, ClipId);
 
-const PX_PER_BEAT: f32 = 40.0;
+pub(in crate::app) const PX_PER_BEAT: f32 = 40.0;
 
 /// Two clips on different tracks, both edited, the first of them active. `a` plays from beat 4 to
 /// 8. `b` plays from 8 to 12 and leaves out the first two beats of its material, so its content
 /// starts at beat 6: 2 beats into the Piano Roll, which starts at beat 4.
-fn edit_two_clips(app: &mut App) -> (Key, Key) {
+pub(in crate::app) fn edit_two_clips(app: &mut App) -> (Key, Key) {
     let mut add = |start_beat: f64, offset_beats: f64, notes: &[(u8, f64)]| {
         let track = app.project.add_track(TrackKind::Midi, None);
         let notes: Vec<_> =
@@ -50,7 +50,7 @@ fn edit_two_clips(app: &mut App) -> (Key, Key) {
     (a, b)
 }
 
-fn key((track_id, clip_id): Key, index: usize) -> NoteKey {
+pub(in crate::app) fn key((track_id, clip_id): Key, index: usize) -> NoteKey {
     NoteKey { track_id, clip_id, index }
 }
 
@@ -86,7 +86,7 @@ fn press(app: &mut App, note: NoteKey, edge: Option<MidiNoteResizeEdge>, cx: &mu
 }
 
 /// A position in the Piano Roll, in beats and in the row of `pitch`.
-fn at(beat: f32, pitch: u8) -> Point<Pixels> {
+pub(in crate::app) fn at(beat: f32, pitch: u8) -> Point<Pixels> {
     let row = f32::from(MAX_PITCH - pitch) + 0.5;
     point(px(beat * PX_PER_BEAT), px(row * theme().piano_roll.row_h))
 }
@@ -480,8 +480,8 @@ fn clicking_a_note_or_the_bar_of_another_clip_makes_it_active(cx: &mut TestAppCo
     let (a, b) = app.update(cx, |app, cx| {
         let clips = edit_two_clips(app);
         // Leaves room for the notes.
-        app.midi_lanes.show_velocity = false;
-        app.midi_lanes.show_probability = false;
+        app.midi_lanes.velocity.shown = false;
+        app.midi_lanes.probability.shown = false;
         app.notify_all(cx);
         clips
     });
@@ -869,7 +869,7 @@ fn several_clips_share_the_grid_of_the_arrangement(cx: &mut TestAppContext) {
             press(app, key(a, 1), Some(edge), cx);
             app.handle_mouse_move(&drag_by(beats, 0.0), cx);
             app.handle_mouse_up(cx);
-            let note = app.project.midi_note(key(a, 1)).unwrap();
+            let note = app.project.midi_note(key(a, 1)).unwrap().clone();
             app.undo(cx);
             (3.5 + note.start_beat, note.duration_beats)
         };
@@ -925,8 +925,8 @@ fn a_note_is_drawn_on_the_grid_of_the_arrangement(cx: &mut TestAppContext) {
         app.project.move_clip(a.0, a.1, 3.5);
         app.settle_detail_view();
         app.piano_roll_draw_mode = true;
-        app.midi_lanes.show_velocity = false;
-        app.midi_lanes.show_probability = false;
+        app.midi_lanes.velocity.shown = false;
+        app.midi_lanes.probability.shown = false;
         app.notify_all(cx);
         (a, b)
     });
@@ -999,7 +999,7 @@ fn notes_cut_from_their_middle_are_pasted_whole(cx: &mut TestAppContext) {
         app.undo(cx);
         app.selection.time = Some(TimeSelection::point(a.0, 4.125));
         app.paste_selection(cx);
-        let [first, second] = both(app)[0][..] else { panic!("two notes") };
+        let [first, second] = &both(app)[0][..] else { panic!("two notes") };
         assert_eq!((first.start_beat, first.duration_beats), (0.0, 0.375));
         assert_eq!((second.start_beat, second.duration_beats), (0.875, 0.5));
     });
@@ -1057,7 +1057,7 @@ fn a_lane_is_drawn_over_the_notes_of_an_offset_clip(cx: &mut TestAppContext) {
         let (a, b) = edit_two_clips(app);
         app.activate_clip(b.0, b.1, cx);
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(76.0)));
-        app.midi_lanes.velocity_bounds.set(bounds);
+        app.midi_lanes.velocity.bounds.set(bounds);
         let velocities = |app: &App, (track, clip): Key| -> Vec<u8> {
             app.project.midi_clip(track, clip).unwrap().notes.iter().map(|n| n.velocity).collect()
         };

@@ -172,7 +172,11 @@ pub struct PianoRollMetrics {
     pub note_named_w: f32,
     /// The corner that marks a note that is not always played.
     pub probability_corner: f32,
-    /// The velocity or probability lane.
+    /// What the lanes leave of the notes in a low panel.
+    pub grid_min_h: f32,
+    /// How much of the panel they take at most, from 0 to 1.
+    pub lanes_max: f32,
+    /// A lane below the grid.
     pub lane_h: f32,
     /// Above and below the values in a lane. The stems go through it to the bottom edge.
     pub lane_padding: f32,

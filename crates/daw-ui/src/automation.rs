@@ -3,7 +3,7 @@
 //! automation lanes.
 
 use daw_core::{AutomationLane, AutomationPoint, AutomationValueKind};
-use gpui_kit::{Bounds, Hsla, PathBuilder, Pixels, Window, fill, point, px, size};
+use gpui_kit::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, point, px, size};
 
 use crate::theme::theme;
 
@@ -181,25 +181,19 @@ pub fn paint_automation_lane(
         window.paint_path(path, style.line);
     }
 
-    let half = m.point * 0.5;
-    let center = m.point_center * 0.5;
     for p in &points[start..idx] {
-        let x = x_of(p.beat).clamp(left, right);
-        let y = y_of(p.value);
-        window.paint_quad(
-            fill(
-                Bounds::new(point(px(x - half), px(y - half)), size(px(m.point), px(m.point))),
-                style.line,
-            )
-            .corner_radii(px(half)),
-        );
-        window.paint_quad(
-            fill(
-                Bounds::new(point(px(x - center), px(y - center)), size(px(m.point_center), px(m.point_center))),
-                style.point_center,
-            )
-            .corner_radii(px(center)),
-        );
+        let center = point(px(x_of(p.beat).clamp(left, right)), px(y_of(p.value)));
+        paint_envelope_point(window, center, style.line, style.point_center);
+    }
+}
+
+/// A point of an envelope that can be dragged.
+pub fn paint_envelope_point(window: &mut Window, center: Point<Pixels>, edge: Hsla, inside: Hsla) {
+    let m = &theme().automation;
+    for (diameter, color) in [(m.point, edge), (m.point_center, inside)] {
+        let radius = px(diameter * 0.5);
+        let bounds = Bounds::new(center - point(radius, radius), size(px(diameter), px(diameter)));
+        window.paint_quad(fill(bounds, color).corner_radii(radius));
     }
 }
 

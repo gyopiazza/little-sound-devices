@@ -212,21 +212,47 @@ pub(super) fn note_triggers_with_probability(
     u < probability
 }
 
-pub(super) fn collect_midi_events(
-    track: &mut TrackNode,
-    midi_buf: &mut Vec<MidiEvent>,
+/// A note of a clip, in one of the passes of its loop.
+pub(super) struct ClipNote<'a> {
+    pub(super) clip_id: u64,
+    pub(super) clip_idx: usize,
+    pub(super) iter: u64,
+    pub(super) note: &'a daw_core::MidiNote,
+    /// Among the sorted notes of the clip.
+    pub(super) note_idx: usize,
+    /// Song position where the note starts, or would if the clip did not start later.
+    pub(super) origin_beat: f64,
+    /// Song positions in samples.
+    pub(super) on: u64,
+    pub(super) off: u64,
+}
+
+impl ClipNote<'_> {
+    pub(super) fn triggers(&self, rng_generation: u64) -> bool {
+        note_triggers_with_probability(
+            rng_generation,
+            self.clip_id,
+            self.iter,
+            self.note.start_beat,
+            self.note.pitch,
+            self.note.probability,
+        )
+    }
+}
+
+/// Visit all notes that start, sound or end in the block, and some just before or after it.
+pub(super) fn for_each_note(
+    clips: &[daw_core::Clip],
     block_start: u64,
     block_end: u64,
     sr_f64: f64,
     bpm: f64,
-    rng_generation: u64,
+    mut visit: impl FnMut(ClipNote<'_>),
 ) {
-    let mut active_notes = track.active_notes;
-
     let block_start_beat = samples_to_beats(block_start, sr_f64, bpm);
     let block_end_beat = samples_to_beats(block_end, sr_f64, bpm);
 
-    for clip in &track.state.clips {
+    for (clip_idx, clip) in clips.iter().enumerate() {
         let ClipKind::Midi(midi_clip) = &clip.kind else {
             continue;
         };
@@ -268,11 +294,12 @@ pub(super) fn collect_midi_events(
             let rel_hi = (region_start + block_end_beat - iter_start_beat + 1e-6).min(region_end);
             let start_idx = sorted.partition_point(|n| n.start_beat < rel_lo);
 
-            for note in &sorted[start_idx..] {
+            for (note_idx, note) in sorted.iter().enumerate().skip(start_idx) {
                 if note.start_beat >= region_end || note.start_beat > rel_hi {
                     break;
                 }
-                let note_start_beat = iter_start_beat + (note.start_beat - region_start);
+                let origin_beat = iter_start_beat + (note.start_beat - region_start);
+                let note_start_beat = origin_beat;
                 if note_start_beat >= iter_end_beat {
                     continue;
                 }
@@ -282,73 +309,64 @@ pub(super) fn collect_midi_events(
                     continue;
                 }
                 let note_start_beat = note_start_beat.max(clip.start_beat);
-                let on_sample = beats_to_samples(note_start_beat, sr_f64, bpm);
-                let off_sample = beats_to_samples(note_end_beat, sr_f64, bpm);
-
-                let on_in_block = on_sample >= block_start && on_sample < block_end;
-                let off_in_block = off_sample >= block_start && off_sample < block_end;
-                if (on_in_block || off_in_block)
-                    && !note_triggers_with_probability(
-                        rng_generation,
-                        clip.id.0,
-                        iter,
-                        note.start_beat,
-                        note.pitch,
-                        note.probability,
-                    )
-                {
-                    continue;
-                }
-
-                if on_in_block {
-                    push_midi(
-                        midi_buf,
-                        MidiEvent {
-                            sample_offset: (on_sample - block_start) as u32,
-                            kind: MidiEventKind::NoteOn {
-                                channel: 0,
-                                note: note.pitch,
-                                velocity: note.velocity,
-                            },
-                        },
-                    );
-                    let p = (note.pitch & 0x7F) as usize;
-                    active_notes[p / 64] |= 1u64 << (p % 64);
-                }
-
-                if off_in_block {
-                    push_midi(
-                        midi_buf,
-                        MidiEvent {
-                            sample_offset: (off_sample - block_start) as u32,
-                            kind: MidiEventKind::NoteOff {
-                                channel: 0,
-                                note: note.pitch,
-                                velocity: 0,
-                            },
-                        },
-                    );
-                    let p = (note.pitch & 0x7F) as usize;
-                    active_notes[p / 64] &= !(1u64 << (p % 64));
-                }
+                visit(ClipNote {
+                    clip_id: clip.id.0,
+                    clip_idx,
+                    iter,
+                    note,
+                    note_idx,
+                    origin_beat,
+                    on: beats_to_samples(note_start_beat, sr_f64, bpm),
+                    off: beats_to_samples(note_end_beat, sr_f64, bpm),
+                });
             }
         }
     }
+}
 
-    track.active_notes = active_notes;
-    if midi_buf.len() > 1 {
-        #[inline]
-        fn midi_sort_key(e: &MidiEvent) -> (u32, u8) {
-            let order = match e.kind {
-                MidiEventKind::NoteOff { .. } => 0u8,
-                MidiEventKind::ControlChange { .. } => 1u8,
-                MidiEventKind::NoteOn { .. } => 2u8,
-            };
-            (e.sample_offset, order)
+pub(super) fn collect_midi_events(
+    track: &mut TrackNode,
+    midi_buf: &mut Vec<MidiEvent>,
+    block_start: u64,
+    block_end: u64,
+    sr_f64: f64,
+    bpm: f64,
+    rng_generation: u64,
+) {
+    let active_notes = &mut track.active_notes;
+    for_each_note(&track.state.clips, block_start, block_end, sr_f64, bpm, |n| {
+        let on_in_block = n.on >= block_start && n.on < block_end;
+        let off_in_block = n.off >= block_start && n.off < block_end;
+        if (on_in_block || off_in_block) && !n.triggers(rng_generation) {
+            return;
         }
-        if !midi_buf.is_sorted_by_key(midi_sort_key) {
-            // Order NoteOff before NoteOn when both occur on the exact same sample (clean loop retrigger).
-            midi_buf.sort_unstable_by_key(midi_sort_key);
+        let (channel, note) = (0, n.note.pitch);
+        if on_in_block {
+            let kind = MidiEventKind::NoteOn { channel, note, velocity: n.note.velocity };
+            push_midi(midi_buf, MidiEvent { sample_offset: (n.on - block_start) as u32, kind }, false);
+            active_notes.set(channel, note, true);
         }
+        if off_in_block {
+            let kind = MidiEventKind::NoteOff { channel, note, velocity: 0 };
+            push_midi(midi_buf, MidiEvent { sample_offset: (n.off - block_start) as u32, kind }, false);
+            active_notes.set(channel, note, false);
+        }
+    });
+
+    #[inline]
+    fn midi_sort_key(e: &MidiEvent) -> (u32, u8) {
+        let order = match e.kind {
+            MidiEventKind::NoteOff { .. } => 0u8,
+            MidiEventKind::ControlChange { .. }
+            | MidiEventKind::PitchBend { .. }
+            | MidiEventKind::ChannelPressure { .. }
+            | MidiEventKind::PolyPressure { .. } => 1u8,
+            MidiEventKind::NoteOn { .. } => 2u8,
+        };
+        (e.sample_offset, order)
+    }
+    // Order NoteOff before NoteOn when both occur on the exact same sample (clean loop retrigger).
+    if !midi_buf.is_sorted_by_key(midi_sort_key) {
+        midi_buf.sort_unstable_by_key(midi_sort_key);
     }
 }

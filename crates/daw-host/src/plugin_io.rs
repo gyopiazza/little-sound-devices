@@ -2,8 +2,17 @@
 //! DAW's stereo signal into whatever channels a plugin has. Nothing here allocates while audio
 //! runs.
 
+use daw_core::audio::MidiEventKind;
+
 /// Most events a plugin gets in one block. Space for them is reserved up front.
 pub(crate) const MAX_BLOCK_EVENTS: usize = 1024;
+
+/// Whether a plugin that gets `len` events in this block may get this one too. Expression
+/// leaves space for the notes.
+pub(crate) fn has_room(len: usize, kind: MidiEventKind) -> bool {
+    let reserved = if kind.is_expression(true) { MAX_BLOCK_EVENTS / 4 } else { 0 };
+    len < MAX_BLOCK_EVENTS - reserved
+}
 
 /// Range of a parameter in the plugin's own units.
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +105,19 @@ pub(crate) fn read_output(channels: &[Vec<f32>], left: &mut [f32], right: &mut [
     };
     left.copy_from_slice(&l[..frames]);
     right.copy_from_slice(&r[..frames]);
+}
+
+/// For the tests of what the formats make of MIDI.
+#[cfg(test)]
+pub(crate) fn every_midi_kind() -> [MidiEventKind; 6] {
+    [
+        MidiEventKind::NoteOn { channel: 15, note: 60, velocity: 100 },
+        MidiEventKind::NoteOff { channel: 1, note: 60, velocity: 30 },
+        MidiEventKind::ControlChange { channel: 2, controller: 74, value: 127 },
+        MidiEventKind::PitchBend { channel: 3, value: 16383 },
+        MidiEventKind::ChannelPressure { channel: 4, value: 90 },
+        MidiEventKind::PolyPressure { channel: 5, note: 61, value: 80 },
+    ]
 }
 
 #[cfg(test)]

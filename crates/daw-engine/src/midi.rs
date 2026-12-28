@@ -106,7 +106,7 @@ impl MidiRuntime {
                 port,
                 &client_name(&format!("in-{port_idx}")),
                 move |_stamp, msg, _| {
-                    if let Some(event) = msg.first_chunk().and_then(|m| MidiEventKind::from_bytes(*m)) {
+                    if let Some(event) = MidiEventKind::from_bytes(msg) {
                         let _ = tx.lock().push(IncomingMidiEvent { port_idx, event });
                     }
                 },
@@ -135,7 +135,7 @@ impl MidiRuntime {
     pub fn flush_outgoing(&mut self) {
         while let Ok(out) = self.midi_out_rx.pop() {
             if let Some(Some(conn)) = self.output_conns.get_mut(out.port_idx) {
-                let _ = conn.send(&out.event.to_bytes());
+                let _ = conn.send(&out.event.to_bytes()[..out.event.byte_len()]);
             }
         }
     }

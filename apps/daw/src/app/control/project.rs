@@ -40,6 +40,9 @@ fn mixer_json(track: &Track) -> Value {
     if track.soloed {
         out["solo"] = json!(true);
     }
+    if track.routing.mpe {
+        out["mpe"] = json!(true);
+    }
     let sends: Vec<Value> = track
         .sends
         .iter()
@@ -290,6 +293,10 @@ impl<H: DawHost> DawApp<H> {
                 }
                 track.muted = change.mute.unwrap_or(track.muted);
                 track.soloed = change.solo.unwrap_or(track.soloed);
+                if change.mpe.is_some() && track.kind != TrackKind::Midi {
+                    return Err("Only MIDI tracks have MPE.".into());
+                }
+                track.routing.mpe = change.mpe.unwrap_or(track.routing.mpe);
                 for send in change.sends.iter() {
                     let level = track
                         .sends

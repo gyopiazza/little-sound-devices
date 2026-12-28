@@ -399,7 +399,7 @@ fn audio_from_track_works_regardless_of_track_order_and_when_soloed() {
             velocity: 100,
             start_beat: 0.0,
             duration_beats: 2.0,
-            probability: 1.0,
+            ..Default::default()
         }])),
     });
 

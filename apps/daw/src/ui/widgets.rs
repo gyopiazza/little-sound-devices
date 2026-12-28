@@ -8,7 +8,7 @@ use daw_ui::{
 use gpui_kit::{
     component::{
         input::InputState,
-        menu::{DropdownMenu as _, PopupMenu},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     *,
 };
@@ -234,6 +234,25 @@ pub fn append_track_plugin_submenus<H: DawHost>(
             this.insert_plugin(track_id, desc, cx);
         });
     })
+}
+
+/// The switch for MPE, which only MIDI Tracks have.
+pub fn append_mpe_switch<H: DawHost>(
+    menu: PopupMenu,
+    track_id: TrackId,
+    app: &WeakEntity<DawApp<H>>,
+    cx: &App,
+) -> PopupMenu {
+    let entity = app.upgrade();
+    let track = entity.as_ref().and_then(|app| app.read(cx).project.track(track_id));
+    let Some(track) = track.filter(|track| track.kind == TrackKind::Midi) else {
+        return menu;
+    };
+    let app = app.clone();
+    let item = PopupMenuItem::new("MPE").checked(track.routing.mpe);
+    menu.item(item.on_click(move |_, _w, cx| {
+        let _ = app.update(cx, |app, cx| app.toggle_mpe(track_id, cx));
+    }))
 }
 
 /// Give `field` a menu to pick its value from. `prepare` runs before `build` adds the items.

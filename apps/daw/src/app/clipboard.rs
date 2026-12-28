@@ -217,7 +217,7 @@ impl<H: DawHost> DawApp<H> {
         let timeline = self.detail_timeline()?;
         let clips = self.editable_clips();
         let selected = clips.iter().flat_map(|clip| {
-            clip.selected_notes().map(|(key, note)| (key, *note, clip.offset + note.start_beat))
+            clip.selected_notes().map(|(key, note)| (key, note.clone(), clip.offset + note.start_beat))
         });
         let mut notes: Vec<_> = selected.collect();
 
@@ -233,7 +233,7 @@ impl<H: DawHost> DawApp<H> {
                     let within = self.editable_notes().filter(|(_, _, (note_start, note_end))| {
                         *note_end > start + 1e-4 && *note_start < end - 1e-4
                     });
-                    notes = within.map(|(key, note, (start, _))| (key, note, start)).collect();
+                    notes = within.map(|(key, note, (start, _))| (key, note.clone(), start)).collect();
                 }
                 (start, end)
             }
@@ -344,8 +344,9 @@ impl<H: DawHost> DawApp<H> {
                         let start_beat = start + note.start_beat - offset;
                         // One that began before what was copied may not fit, and loses its start.
                         let duration_beats = note.duration_beats + start_beat.min(0.0);
-                        let start_beat = start_beat.max(0.0);
-                        (track_id, clip_id, MidiNote { start_beat, duration_beats, ..*note })
+                        let mut note = MidiNote { start_beat, ..note.clone() };
+                        note.set_start(start_beat.max(0.0), duration_beats);
+                        (track_id, clip_id, note)
                     })
                     .collect();
                 if let Some(length) = frame_length_beats {

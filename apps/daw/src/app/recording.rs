@@ -1,5 +1,7 @@
 //! Recording audio and MIDI takes from armed tracks.
 
+mod midi_take;
+
 use std::sync::Arc;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7,7 +9,7 @@ use std::time::Instant;
 
 use daw_core::{
     AudioClip, AudioInputSource, AudioOutputDest, ClipId, ClipKind, DawHost, Edit,
-    EngineCommand, FocusTarget, MIN_LENGTH_BEATS, MidiClip, MidiEventKind, MidiNote, MonitorMode,
+    EngineCommand, FocusTarget, MIN_LENGTH_BEATS, MidiClip, MonitorMode,
     Project, TrackId, TrackKind, samples_to_beats,
 };
 use daw_engine::{RecordedTake, TakeProgress};
@@ -15,6 +17,7 @@ use gpui_kit::*;
 
 use super::audio_files;
 use super::DawApp;
+use midi_take::ActiveMidiRecording;
 
 /// An audio take that the engine is writing to disk.
 pub struct ActiveAudioRecording {
@@ -24,82 +27,6 @@ pub struct ActiveAudioRecording {
     /// Peak buckets (every `PEAK_BLOCK_SIZE` frames) for the waveform shown while recording.
     pub peaks: Vec<(f32, f32)>,
     progress: TakeProgress,
-}
-
-/// Live in-progress MIDI recording buffer for one armed MIDI track.
-pub struct ActiveMidiRecording {
-    pub track_id: TrackId,
-    pub start_beat: f64,
-    pub completed_notes: Vec<MidiNote>,
-    /// Currently held notes: `(pitch, velocity, start_beat_rel)`.
-    pub open_notes: Vec<(u8, u8, f64)>,
-}
-
-impl ActiveMidiRecording {
-    pub fn new(track_id: TrackId, start_beat: f64) -> Self {
-        Self {
-            track_id,
-            start_beat,
-            completed_notes: Vec::new(),
-            open_notes: Vec::new(),
-        }
-    }
-
-    pub fn push_event(&mut self, event: MidiEventKind, rel_beat: f64) {
-        let rel = rel_beat.max(0.0);
-        match event {
-            MidiEventKind::NoteOn { note, velocity, .. } if velocity > 0 => {
-                // Close any already-open note of the same pitch first.
-                if let Some(pos) = self.open_notes.iter().position(|&(p, _, _)| p == note) {
-                    let (pitch, vel, start_b) = self.open_notes.remove(pos);
-                    self.completed_notes.push(MidiNote {
-                        pitch,
-                        velocity: vel,
-                        start_beat: start_b,
-                        duration_beats: (rel - start_b).max(1.0 / 32.0),
-                        probability: 1.0,
-                    });
-                }
-                self.open_notes.push((note, velocity, rel));
-            }
-            MidiEventKind::NoteOff { note, .. }
-            | MidiEventKind::NoteOn {
-                note, velocity: 0, ..
-            } => {
-                if let Some(pos) = self.open_notes.iter().position(|&(p, _, _)| p == note) {
-                    let (pitch, vel, start_b) = self.open_notes.remove(pos);
-                    self.completed_notes.push(MidiNote {
-                        pitch,
-                        velocity: vel,
-                        start_beat: start_b,
-                        duration_beats: (rel - start_b).max(1.0 / 32.0),
-                        probability: 1.0,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Close all still-held notes at `end_rel_beat` and return sorted notes.
-    pub fn finalize_notes(mut self, end_rel_beat: f64) -> Vec<MidiNote> {
-        let end = end_rel_beat.max(0.0);
-        for (pitch, vel, start_b) in self.open_notes.drain(..) {
-            self.completed_notes.push(MidiNote {
-                pitch,
-                velocity: vel,
-                start_beat: start_b,
-                duration_beats: (end - start_b).max(1.0 / 32.0),
-                probability: 1.0,
-            });
-        }
-        self.completed_notes.sort_by(|a, b| {
-            a.start_beat
-                .total_cmp(&b.start_beat)
-                .then(a.pitch.cmp(&b.pitch))
-        });
-        self.completed_notes
-    }
 }
 
 /// Per-track live recording take.
@@ -180,7 +107,9 @@ impl<H: DawHost> DawApp<H> {
                 }))
             }
             TrackKind::Midi => Some(ActiveTrackRecording::Midi(ActiveMidiRecording::new(
-                track_id, start_beat,
+                track_id,
+                start_beat,
+                track.routing.mpe,
             ))),
             TrackKind::Return | TrackKind::Master => None,
         }
@@ -336,14 +265,11 @@ impl<H: DawHost> DawApp<H> {
         let track_id = rec.track_id;
         let start_beat = rec.start_beat;
         let length_beats = (end_beat - start_beat).max(0.0);
-        if length_beats < 0.05
-            && rec.completed_notes.is_empty()
-            && rec.open_notes.is_empty()
-        {
+        if length_beats < 0.05 && rec.is_empty() {
             return None;
         }
         let clip_len = length_beats.max(MIN_LENGTH_BEATS);
-        let notes = rec.finalize_notes(clip_len);
+        let notes = rec.notes(clip_len);
         let track_name = self
             .project
             .track(track_id)
@@ -425,7 +351,8 @@ mod tests {
     use std::sync::Arc;
 
     use daw_core::{
-        AudioBuffer, AudioClip, AudioInputSource, AudioOutputDest, ClipKind, TrackId, TrackKind,
+        AudioBuffer, AudioClip, AudioInputSource, AudioOutputDest, ClipKind, ExpressionKind,
+        MidiClip, MidiInputSource, MidiNote, TrackId, TrackKind,
     };
     use daw_engine::{AudioEngine, load_audio_file};
     use gpui_kit::{Context, TestAppContext};
@@ -463,6 +390,66 @@ mod tests {
             app.engine.as_mut().unwrap().process_offline(&mut out, 2);
         }
         app.transport = app.engine.as_mut().unwrap().transport();
+    }
+
+    #[gpui_kit::test]
+    fn expression_is_recorded_as_it_was_played(cx: &mut TestAppContext) {
+        let (_window, app) = open_test_daw(cx);
+        app.update(cx, |app, cx| {
+            let project = &mut app.project;
+            project.bpm = 120.0;
+            project.sample_rate = 48_000;
+            let mut notes = [60, 60, 67].map(|pitch| MidiNote::new(pitch, 90, 0.5, 2.0));
+            notes[1].start_beat = 1.0;
+            for (note, bend) in notes.iter_mut().zip([2.0, -7.0, 12.0]) {
+                note.release_velocity = 30;
+                note.edit_expression(|e| {
+                    let points = [(0.0, 0.0), (1.0, bend), (1.5, bend), (2.0, 0.0)];
+                    e.set_points(ExpressionKind::PitchBend, points.map(Into::into).into());
+                    let points = [(0.25, 0.9), (1.75, 0.1)];
+                    e.set_points(ExpressionKind::Slide, points.map(Into::into).into());
+                    let points = [(0.0, 0.2), (0.5, 0.2), (0.5, 0.8)];
+                    e.set_points(ExpressionKind::Pressure, points.map(Into::into).into());
+                });
+            }
+            let [source, take] = [(); 2].map(|_| {
+                let id = project.add_track(TrackKind::Midi, None);
+                project.track_mut(id).unwrap().routing.mpe = true;
+                id
+            });
+            let clip = ClipKind::Midi(MidiClip::new(notes.to_vec()));
+            project.add_clip(source, "Played", 0.0, 4.0, clip).unwrap();
+            let track = project.track_mut(take).unwrap();
+            track.armed = true;
+            track.routing.midi_in = MidiInputSource::Track(source);
+            app.engine = Some(AudioEngine::start_offline(48_000, 512));
+            app.sync_engine();
+            app.toggle_record(cx);
+            for _ in 0..40 {
+                play(app, 5);
+                app.drain_recording_buffers();
+            }
+            app.stop_recording(cx);
+
+            let clip = &app.project.track(take).unwrap().clips[0];
+            let ClipKind::Midi(midi) = &clip.kind else { panic!("expected MIDI") };
+            assert_eq!(midi.notes.len(), 3);
+            notes.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat).then(a.pitch.cmp(&b.pitch)));
+            for (recorded, played) in midi.notes.iter().zip(&notes) {
+                assert_eq!((recorded.pitch, recorded.release_velocity), (played.pitch, 30));
+                assert!((recorded.start_beat - played.start_beat).abs() < 1e-3);
+                assert!((recorded.duration_beats - played.duration_beats).abs() < 1e-3);
+                let [now, was] = [recorded, played].map(|n| n.expression.as_ref().unwrap());
+                for (kind, tolerance) in ExpressionKind::ALL.into_iter().zip([0.15, 0.02, 0.02]) {
+                    assert!(now.points(kind).len() < 12, "{kind:?}: {:?}", now.points(kind));
+                    // Away from the jump of the pressure.
+                    for beat in [0.0, 0.3, 0.48, 0.52, 0.9, 1.2, 1.6, 1.9] {
+                        let [now, was] = [now, was].map(|e| e.value_at(kind, beat));
+                        assert!((now - was).abs() < tolerance, "{kind:?} at {beat}: {now} {was}");
+                    }
+                }
+            }
+        });
     }
 
     #[gpui_kit::test]

@@ -598,7 +598,7 @@ fn marquee_time_frame_piano_roll_preserves_offsets_and_enter_toggles_notes_only(
             start_beat: 0.25,
             duration_beats: 0.5,
             velocity: 100,
-            probability: 1.0,
+            ..Default::default()
         });
         let cid = a
             .project
@@ -701,7 +701,7 @@ fn notes_keep_their_place_in_a_clip_without_its_beginning(cx: &mut TestAppContex
             start_beat,
             duration_beats: 0.5,
             velocity: 100,
-            probability: 1.0,
+            ..Default::default()
         };
         let mut midi = MidiClip::new(vec![note(0.25), note(2.25)]);
         midi.offset_beats = 2.0;
@@ -926,14 +926,14 @@ fn resize_midi_notes_from_start_and_end_works_in_both_modes(cx: &mut TestAppCont
                         start_beat: 1.0,
                         duration_beats: 1.0,
                         velocity: 100,
-                        probability: 1.0,
+                        ..Default::default()
                     },
                     MidiNote {
                         pitch: 64,
                         start_beat: 0.25,
                         duration_beats: 0.75,
                         velocity: 100,
-                        probability: 1.0,
+                        ..Default::default()
                     },
                 ])),
             )
@@ -1024,11 +1024,11 @@ fn midi_velocity_and_probability_ramp_randomize_and_reset(cx: &mut gpui_kit::Tes
             .unwrap();
         a.detail.view.px_per_beat = 64.0;
         a.detail.view.scroll_x = 0.0;
-        a.midi_lanes.velocity_bounds.set(Bounds::new(
+        a.midi_lanes.velocity.bounds.set(Bounds::new(
             gpui_kit::point(px(0.0), px(0.0)),
             size(px(400.0), px(76.0)),
         ));
-        a.midi_lanes.probability_bounds.set(Bounds::new(
+        a.midi_lanes.probability.bounds.set(Bounds::new(
             gpui_kit::point(px(0.0), px(0.0)),
             size(px(400.0), px(76.0)),
         ));
@@ -1193,9 +1193,9 @@ fn command_palette_smart_prioritization_and_plugin_ordering(
         let notes = vec![MidiNote {
             pitch: 60,
             velocity: 100,
-            probability: 1.0,
             start_beat: 0.0,
             duration_beats: 1.0,
+            ..Default::default()
         }];
         let clip_id = a
             .project
@@ -1271,6 +1271,12 @@ fn command_palette_open_close_occlusion_and_execution(cx: &mut gpui_kit::TestApp
                 // Execute Mute Track and Add Audio Track via palette executor
                 execute_palette_command(a, PaletteCommand::ToggleMute(t0), window, cx);
                 assert!(a.project.track(t0).unwrap().muted);
+                execute_palette_command(a, PaletteCommand::ToggleMpe(t0), window, cx);
+                assert!(a.project.track(t0).unwrap().routing.mpe);
+                a.undo(cx);
+                assert!(!a.project.track(t0).unwrap().routing.mpe);
+                a.redo(cx);
+                assert!(a.project.track(t0).unwrap().routing.mpe);
 
                 let before_tracks = a.project.tracks.len();
                 execute_palette_command(
@@ -1668,13 +1674,21 @@ fn a_routing_is_picked_from_a_menu_that_stays_in_the_window(cx: &mut TestAppCont
 
     let menu = step(&mut |window, cx| window.click(chooser, cx)).expect("the menu is open");
     assert!(menu.right() < px(1360.0) && menu.bottom() < px(840.0), "{menu:?}");
-    // "All Ch.", a line, then the channels.
-    let menu = step(&mut |window, cx| window.within("popup-menu").click(4usize, cx));
+    // "All Ch.", "MPE", a line, then the channels.
+    step(&mut |window, cx| window.within("popup-menu").click(1usize, cx));
+    step(&mut |window, cx| {
+        let a = app.read(cx);
+        assert!(a.project.track(track_id).unwrap().routing.mpe);
+        assert_eq!(a.history.undo_label().as_deref(), Some("Turn MPE On"));
+        window.click(chooser, cx);
+    });
+    let menu = step(&mut |window, cx| window.within("popup-menu").click(5usize, cx));
     assert!(menu.is_none());
     step(&mut |_, cx| {
         let a = app.read(cx);
         let routing = &a.project.track(track_id).unwrap().routing;
         assert_eq!(routing.midi_in_channel, MidiChannelFilter::Channel(3));
+        assert!(!routing.mpe);
         assert_eq!(a.history.undo_label().as_deref(), Some("Set MIDI Input Channel"));
     });
 
@@ -1752,10 +1766,10 @@ fn a_drag_keeps_its_cursor_over_other_controls(cx: &mut TestAppContext) {
     assert_eq!(cursor_after(cx, handle, [move_to(ruler)]), "PointingHand");
 
     assert_eq!(cursor_after(cx, handle, [move_to(bpm), press_at(bpm)]), "ResizeUpDown");
-    assert_eq!(cursor_after(cx, handle, [move_to(ruler)]), "ResizeUpDown");
+    assert_eq!(cursor_after(cx, handle, [drag_to(ruler, false)]), "ResizeUpDown");
     assert_eq!(cursor_after(cx, handle, [release_at(ruler)]), "PointingHand");
 
-    assert_eq!(cursor_after(cx, handle, [press_at(ruler), move_to(bpm)]), "ResizeLeftRight");
+    assert_eq!(cursor_after(cx, handle, [press_at(ruler), drag_to(bpm, false)]), "ResizeLeftRight");
     assert_eq!(cursor_after(cx, handle, [release_at(bpm)]), "ResizeUpDown");
 }
 
@@ -1897,7 +1911,7 @@ fn undoing_a_drag_keeps_all_clips_selected(cx: &mut TestAppContext) {
         gpui_kit::point(a.arrangement.view.bounds.get().origin.x + px(40.0), tracks + px(8.0))
     });
     let to = title + gpui_kit::point(px(80.0), px(0.0));
-    cursor_after(cx, handle, [move_to(title), press_at(title), move_to(to), release_at(to)]);
+    cursor_after(cx, handle, [move_to(title), press_at(title), drag_to(to, false), release_at(to)]);
     app.update(cx, |a, cx| {
         let start = |a: &DawApp<TestPluginHost>| a.project.tracks[0].clips[0].start_beat;
         assert_eq!(start(a), 4.0);
@@ -1913,12 +1927,35 @@ fn a_drag_is_all_that_the_mouse_does(cx: &mut TestAppContext) {
 
     let (handle, app) = open_test_daw(cx);
     let (ruler, bpm) = ruler_and_bpm(cx, &app, handle);
-    cursor_after(cx, handle, [press_at(bpm), move_to(ruler), press_at(ruler)]);
+    cursor_after(cx, handle, [press_at(bpm), drag_to(ruler, false), press_at(ruler)]);
     app.read_with(cx, |a, _| assert!(matches!(a.drag.state, Some(DragState::Bpm { .. }))));
     // The mouse works as usual again right after it.
     cursor_after(cx, handle, [release_at(ruler), press_at(ruler)]);
     app.read_with(cx, |a, _| {
         assert!(matches!(a.drag.state, Some(DragState::ScrubPlayhead { .. })));
+    });
+}
+
+/// Such as when a dialog of the system took the release.
+#[gpui_kit::test]
+fn a_drag_ends_if_the_window_did_not_hear_of_the_release(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (ruler, bpm) = ruler_and_bpm(cx, &app, handle);
+    let before = app.read_with(cx, |a, _| a.project.bpm);
+    let up = bpm - gpui_kit::point(px(0.0), px(10.0));
+    cursor_after(cx, handle, [press_at(bpm), drag_to(up, false)]);
+    let dragged = app.read_with(cx, |a, _| a.project.bpm);
+    assert_ne!(dragged, before);
+    app.update(cx, |a, cx| {
+        a.undo(cx);
+        assert_eq!(a.project.bpm, dragged);
+    });
+    cursor_after(cx, handle, [move_to(ruler)]);
+    app.update(cx, |a, cx| {
+        assert!(a.drag.state.is_none() && a.drag.undo.is_none());
+        assert_eq!(a.project.bpm, dragged);
+        a.undo(cx);
+        assert_eq!(a.project.bpm, before);
     });
 }
 
@@ -2332,10 +2369,10 @@ fn dragging_notes_with_alt_copies_them(cx: &mut TestAppContext) {
             pressed_button: Some(MouseButton::Left),
             modifiers: alt(copy),
         };
-        let moved = |note: MidiNote| MidiNote {
+        let moved = |note: &MidiNote| MidiNote {
             pitch: note.pitch + 2,
             start_beat: note.start_beat + 4.0,
-            ..note
+            ..note.clone()
         };
 
         // Back where they were made, copies go away.
@@ -2352,7 +2389,7 @@ fn dragging_notes_with_alt_copies_them(cx: &mut TestAppContext) {
         a.handle_mouse_move(&to(4.0, 2.0, true), cx);
         a.handle_mouse_move(&to(4.0, 2.0, false), cx);
         a.handle_mouse_up(cx);
-        assert_eq!(notes(a), [moved(before[0]), moved(before[1]), before[2]]);
+        assert_eq!(notes(a), [moved(&before[0]), moved(&before[1]), before[2].clone()]);
         assert_eq!(a.selection.notes, note_keys(track, clip, [0, 1]));
         a.undo(cx);
 
@@ -2360,7 +2397,7 @@ fn dragging_notes_with_alt_copies_them(cx: &mut TestAppContext) {
         a.handle_mouse_move(&to(2.0, 0.0, false), cx);
         a.handle_mouse_move(&to(4.0, 2.0, true), cx);
         a.handle_mouse_up(cx);
-        let copied = [&before[..], &[moved(before[0]), moved(before[1])]].concat();
+        let copied = [&before[..], &[moved(&before[0]), moved(&before[1])]].concat();
         assert_eq!(notes(a), copied);
         assert_eq!(a.selection.notes, note_keys(track, clip, [3, 4]));
         assert_eq!(a.history.undo_label().as_deref(), Some("Copy MIDI Notes"));

@@ -452,7 +452,7 @@ impl<H: DawHost> DawApp<H> {
         self.update_snap_bypass(&ev.modifiers);
         self.selection.track_active = false;
         self.project.selected_track = track_id;
-        if std::mem::take(&mut self.automation_point_just_deleted) && ev.click_count >= 2 {
+        if std::mem::take(&mut self.point_just_deleted) && ev.click_count >= 2 {
             return;
         }
         let lane_top = f32::from(lane_bounds.origin.y);

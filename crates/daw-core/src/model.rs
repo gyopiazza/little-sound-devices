@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioBuffer;
 use crate::audio_files::{AudioFileId, AudioFiles};
 use crate::automation::{AutomationLane, AutomationTarget, MixerParam, move_automation_ranges};
+use crate::expression::{ExpressionKind, ExpressionPoint, NoteExpression};
 use crate::plugin::{PluginDescriptor, PluginFormat};
 use crate::time::{DEFAULT_BEATS_PER_BAR, DEFAULT_BPM, MIN_LENGTH_BEATS};
 use crate::warp::{
@@ -83,8 +84,18 @@ pub fn sanitize_note_probability(p: f32) -> f32 {
     }
 }
 
+pub const DEFAULT_RELEASE_VELOCITY: u8 = 64;
+
+fn default_release_velocity() -> u8 {
+    DEFAULT_RELEASE_VELOCITY
+}
+
+fn is_default_release_velocity(velocity: &u8) -> bool {
+    *velocity == DEFAULT_RELEASE_VELOCITY
+}
+
 /// A single MIDI note inside a `MidiClip`, positioned relative to the clip start (in beats).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MidiNote {
     pub pitch: u8,
     pub velocity: u8,
@@ -93,6 +104,20 @@ pub struct MidiNote {
     /// Trigger probability in `0.0..=1.0` (default `1.0` = 100%).
     #[serde(default = "default_note_probability")]
     pub probability: f32,
+    /// How fast the key is let go, `0..=127`. Like `expression`, only sent by tracks with MPE.
+    #[serde(
+        default = "default_release_velocity",
+        skip_serializing_if = "is_default_release_velocity"
+    )]
+    pub release_velocity: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<Arc<NoteExpression>>,
+}
+
+impl Default for MidiNote {
+    fn default() -> Self {
+        Self::new(60, 100, 0.0, 1.0)
+    }
 }
 
 impl MidiNote {
@@ -104,6 +129,93 @@ impl MidiNote {
             start_beat,
             duration_beats,
             probability: 1.0,
+            release_velocity: DEFAULT_RELEASE_VELOCITY,
+            expression: None,
+        }
+    }
+
+    pub fn end_beat(&self) -> f64 {
+        self.start_beat + self.duration_beats
+    }
+
+    pub fn expression_points(&self, kind: ExpressionKind) -> &[ExpressionPoint] {
+        self.expression.as_deref().map_or(&[], |expression| expression.points(kind))
+    }
+
+    pub fn expression_at(&self, kind: ExpressionKind, beat: f64) -> f32 {
+        self.expression.as_deref().map_or(kind.neutral(), |e| e.value_at(kind, beat))
+    }
+
+    /// Whether it sounds different with MPE.
+    fn needs_mpe(&self) -> bool {
+        self.expression.is_some() || !is_default_release_velocity(&self.release_velocity)
+    }
+
+    /// Change the expression with `edit`, starting from none if there is none.
+    pub fn edit_expression<R>(&mut self, edit: impl FnOnce(&mut NoteExpression) -> R) -> R {
+        let result = edit(Arc::make_mut(self.expression.get_or_insert_default()));
+        self.expression.take_if(|expression| expression.is_empty());
+        result
+    }
+
+    /// Move the start alone. Expression stays where it is in time.
+    pub fn set_start(&mut self, start_beat: f64, duration_beats: f64) {
+        let shift = self.start_beat - start_beat;
+        if self.expression.is_some() && shift != 0.0 {
+            self.edit_expression(|expression| expression.shift(shift));
+        }
+        (self.start_beat, self.duration_beats) = (start_beat, duration_beats);
+    }
+
+    /// Change the length, and stretch expression with it.
+    pub fn stretch_to(&mut self, duration_beats: f64) {
+        let factor = duration_beats / self.duration_beats;
+        if self.expression.is_some() && factor != 1.0 && factor.is_finite() {
+            self.edit_expression(|expression| expression.scale(factor));
+        }
+        self.duration_beats = duration_beats;
+    }
+
+    /// Expression of the part `from..to`, in beats from the start of the note. It is only cut
+    /// where the note is.
+    fn expression_between(&self, from: f64, to: f64) -> Option<Arc<NoteExpression>> {
+        let mut part = self.clone();
+        if part.expression.is_some() && (from > 0.0 || to < self.duration_beats - 1e-9) {
+            part.edit_expression(|expression| {
+                if to < self.duration_beats - 1e-9 {
+                    expression.cut_end(to);
+                }
+                if from > 0.0 {
+                    expression.cut_start(from);
+                    expression.shift(-from);
+                }
+            });
+        }
+        part.expression
+    }
+
+    /// Grow by a note of the same pitch that starts where this one ends.
+    fn append(&mut self, next: &Self) {
+        if self.expression.is_some() || next.expression.is_some() {
+            let neutral = NoteExpression::default();
+            let end = self.duration_beats;
+            self.edit_expression(|expression| {
+                expression.append(end, next.expression.as_deref().unwrap_or(&neutral));
+            });
+        }
+        self.duration_beats = next.end_beat().max(self.end_beat()) - self.start_beat;
+        self.release_velocity = next.release_velocity;
+    }
+
+    fn sanitized(self) -> Self {
+        Self {
+            pitch: self.pitch.min(127),
+            velocity: self.velocity.clamp(1, 127),
+            start_beat: self.start_beat.max(0.0),
+            duration_beats: self.duration_beats.max(MIN_LENGTH_BEATS),
+            probability: sanitize_note_probability(self.probability),
+            release_velocity: self.release_velocity.min(127),
+            expression: self.expression,
         }
     }
 }
@@ -120,6 +232,8 @@ pub struct MidiNoteStats {
     pub min_pitch: u8,
     pub max_pitch: u8,
     pub max_duration_beats: f64,
+    /// Whether any note has expression, which only MPE sends.
+    pub needs_mpe: bool,
     pub sorted: Arc<[MidiNote]>,
 }
 
@@ -129,6 +243,7 @@ fn compute_note_stats(notes: &[MidiNote]) -> MidiNoteStats {
             min_pitch: 127,
             max_pitch: 0,
             max_duration_beats: 0.0,
+            needs_mpe: false,
             sorted: Arc::from([]),
         };
     }
@@ -150,6 +265,7 @@ fn compute_note_stats(notes: &[MidiNote]) -> MidiNoteStats {
         min_pitch,
         max_pitch,
         max_duration_beats,
+        needs_mpe: notes.iter().any(MidiNote::needs_mpe),
         sorted: Arc::from(sorted),
     }
 }
@@ -721,6 +837,10 @@ pub struct TrackRouting {
     /// 1-based MIDI output channel (`1..=16`).
     #[serde(default = "default_midi_out_channel")]
     pub midi_out_channel: u8,
+    /// Play notes on the member channels of the MPE lower zone, with their expression, and read
+    /// input like that. Only of use to MIDI tracks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mpe: bool,
 }
 
 fn default_midi_out_channel() -> u8 {
@@ -747,6 +867,7 @@ impl TrackRouting {
                 midi_in_channel: MidiChannelFilter::All,
                 midi_out: MidiOutputDest::NoOutput,
                 midi_out_channel: 1,
+                mpe: false,
             },
             TrackKind::Midi => Self {
                 monitor: MonitorMode::Auto,
@@ -759,6 +880,7 @@ impl TrackRouting {
                 midi_in_channel: MidiChannelFilter::All,
                 midi_out: MidiOutputDest::NoOutput,
                 midi_out_channel: 1,
+                mpe: false,
             },
             TrackKind::Return => Self {
                 monitor: MonitorMode::Off,
@@ -771,6 +893,7 @@ impl TrackRouting {
                 midi_in_channel: MidiChannelFilter::All,
                 midi_out: MidiOutputDest::NoOutput,
                 midi_out_channel: 1,
+                mpe: false,
             },
             TrackKind::Master => Self {
                 monitor: MonitorMode::Off,
@@ -783,6 +906,7 @@ impl TrackRouting {
                 midi_in_channel: MidiChannelFilter::All,
                 midi_out: MidiOutputDest::NoOutput,
                 midi_out_channel: 1,
+                mpe: false,
             },
         }
     }
@@ -1470,8 +1594,8 @@ impl Project {
         }
     }
 
-    pub fn midi_note(&self, key: NoteKey) -> Option<MidiNote> {
-        self.midi_clip(key.track_id, key.clip_id)?.notes.get(key.index).copied()
+    pub fn midi_note(&self, key: NoteKey) -> Option<&MidiNote> {
+        self.midi_clip(key.track_id, key.clip_id)?.notes.get(key.index)
     }
 
     /// The MIDI clips that the Piano Roll edits together: the active clip, and then the others
@@ -1647,14 +1771,7 @@ impl Project {
         let ClipKind::Midi(midi) = &mut clip.kind else {
             return None;
         };
-        let sanitized = MidiNote {
-            pitch: note.pitch.min(127),
-            velocity: note.velocity.clamp(1, 127),
-            start_beat: note.start_beat.max(0.0),
-            duration_beats: note.duration_beats.max(MIN_LENGTH_BEATS),
-            probability: sanitize_note_probability(note.probability),
-        };
-        midi.notes.push(sanitized);
+        midi.notes.push(note.sanitized());
         Some(midi.notes.len() - 1)
     }
 
@@ -1677,27 +1794,13 @@ impl Project {
         false
     }
 
-    pub fn update_midi_note(
-        &mut self,
-        track_id: TrackId,
-        clip_id: ClipId,
-        note_idx: usize,
-        pitch: u8,
-        start_beat: f64,
-        duration_beats: f64,
-    ) -> bool {
-        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+    /// Put `note` in place of the one at `key`. Returns whether there is one.
+    pub fn set_midi_note(&mut self, key: NoteKey, note: MidiNote) -> bool {
+        let midi = self.midi_clip_mut(key.track_id, key.clip_id);
+        let Some(old) = midi.and_then(|midi| midi.notes.get_mut(key.index)) else {
             return false;
         };
-        let ClipKind::Midi(midi) = &mut clip.kind else {
-            return false;
-        };
-        let Some(note) = midi.notes.get_mut(note_idx) else {
-            return false;
-        };
-        note.pitch = pitch.min(127);
-        note.start_beat = start_beat.max(0.0);
-        note.duration_beats = duration_beats.max(MIN_LENGTH_BEATS);
+        *old = note.sanitized();
         true
     }
 
@@ -1751,6 +1854,17 @@ impl Project {
         };
         note.probability = p;
         true
+    }
+
+    pub fn set_midi_note_release_velocity(&mut self, key: NoteKey, velocity: u8) -> bool {
+        let release_velocity = velocity.min(127);
+        match self.midi_note(key) {
+            Some(note) if note.release_velocity != release_velocity => {
+                let note = MidiNote { release_velocity, ..note.clone() };
+                self.set_midi_note(key, note)
+            }
+            _ => false,
+        }
     }
 
     pub fn add_device(&mut self, track_id: TrackId, descriptor: PluginDescriptor) -> Option<DeviceId> {
@@ -2174,12 +2288,12 @@ impl Project {
                             let e = (seg.start_beat + n.start_beat + n.duration_beats)
                                 .clamp(s, total_len);
                             if e - s > 1e-5 {
+                                let start = seg.start_beat + n.start_beat;
                                 notes.push(MidiNote {
-                                    pitch: n.pitch,
-                                    velocity: n.velocity,
                                     start_beat: s,
                                     duration_beats: e - s,
-                                    probability: n.probability,
+                                    expression: n.expression_between(s - start, e - start),
+                                    ..n.clone()
                                 });
                             }
                         }
@@ -2198,9 +2312,7 @@ impl Project {
                             && ((prev.start_beat + prev.duration_beats) - note.start_beat).abs()
                                 < 1e-3
                         {
-                            let new_end = (note.start_beat + note.duration_beats)
-                                .max(prev.start_beat + prev.duration_beats);
-                            prev.duration_beats = new_end - prev.start_beat;
+                            prev.append(&note);
                             continue;
                         }
                     }
@@ -2317,11 +2429,10 @@ fn slice_clip_segment(
                     let e = ne.min(r1);
                     if e - s > 1e-5 {
                         notes.push(MidiNote {
-                            pitch: n.pitch,
-                            velocity: n.velocity,
                             start_beat: s - r0,
                             duration_beats: e - s,
-                            probability: n.probability,
+                            expression: n.expression_between(s - ns, e - ns),
+                            ..n.clone()
                         });
                     }
                 }
@@ -2501,6 +2612,7 @@ fn join_audio_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expression::ExpressionKind::PitchBend;
     use crate::automation::AutomationValueKind;
 
     fn test_descriptor() -> PluginDescriptor {
@@ -2624,12 +2736,13 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.5,
                     duration_beats: 1.0,
-                    probability: 1.0,
+                    ..Default::default()
                 },
             )
             .unwrap();
         assert_eq!(idx, 0);
-        assert!(p.update_midi_note(midi_tid, cid, 0, 64, 1.0, 1.5));
+        let key = NoteKey { track_id: midi_tid, clip_id: cid, index: 0 };
+        assert!(p.set_midi_note(key, MidiNote::new(64, 100, 1.0, 1.5)));
         assert!(p.remove_midi_note(midi_tid, cid, 0));
 
         // Removing clip clears selected_clip.
@@ -2652,7 +2765,7 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.0,
                     duration_beats: 4.0,
-                    probability: 1.0,
+                    ..Default::default()
                 }])),
             )
             .unwrap();
@@ -3016,14 +3129,14 @@ mod tests {
                     velocity: 100,
                     start_beat: 0.5,
                     duration_beats: 0.5,
-                    probability: 1.0,
+                    ..Default::default()
                 },
                 MidiNote {
                     pitch: 64,
                     velocity: 100,
                     start_beat: 6.5,
                     duration_beats: 0.5,
-                    probability: 1.0,
+                    ..Default::default()
                 },
             ])),
         );
@@ -3041,7 +3154,7 @@ mod tests {
                     velocity: 110,
                     start_beat: 0.0,
                     duration_beats: 1.0,
-                    probability: 1.0,
+                    ..Default::default()
                 }])),
             )
             .expect("commit recorded clip");
@@ -3110,14 +3223,14 @@ mod tests {
                 velocity: 100,
                 start_beat: 2.0,
                 duration_beats: 1.5,
-                probability: 1.0,
+                ..Default::default()
             },
             MidiNote {
                 pitch: 48,
                 velocity: 90,
                 start_beat: 0.5,
                 duration_beats: 0.5,
-                probability: 1.0,
+                ..Default::default()
             },
         ]);
         let mut b = a.clone();
@@ -3134,7 +3247,7 @@ mod tests {
             velocity: 110,
             start_beat: 1.0,
             duration_beats: 3.0,
-            probability: 1.0,
+            ..Default::default()
         });
         assert_ne!(a.id(), b.id());
         assert_eq!(a.len(), 2);
@@ -3176,21 +3289,21 @@ mod tests {
                         velocity: 100,
                         start_beat: 0.0,
                         duration_beats: 0.5,
-                        probability: 1.0,
+                        ..Default::default()
                     },
                     MidiNote {
                         pitch: 64,
                         velocity: 100,
                         start_beat: 1.5,
                         duration_beats: 0.5,
-                        probability: 1.0,
+                        ..Default::default()
                     },
                     MidiNote {
                         pitch: 67,
                         velocity: 100,
                         start_beat: 3.0,
                         duration_beats: 0.5,
-                        probability: 1.0,
+                        ..Default::default()
                     },
                 ])),
             )
@@ -3255,6 +3368,7 @@ mod tests {
                     start_beat: 0.0,
                     duration_beats: 0.5,
                     probability: 1.5,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3341,5 +3455,76 @@ mod tests {
         } else {
             panic!("expected audio");
         }
+    }
+
+    /// A note from beat 1 to 5 that bends up by a semitone per beat, in a clip of 8 beats.
+    fn bending_note() -> (Project, TrackId, ClipId) {
+        let mut note = MidiNote::new(60, 100, 1.0, 4.0);
+        note.release_velocity = 20;
+        note.edit_expression(|e| {
+            e.set_points(PitchBend, vec![(0.0, 0.0).into(), (4.0, 4.0).into(), (6.0, 9.0).into()]);
+        });
+        let mut project = Project::new_default(48_000);
+        let track = project.add_track(TrackKind::Midi, None);
+        let kind = ClipKind::Midi(MidiClip::new(vec![note]));
+        let clip = project.add_clip(track, "Clip", 0.0, 8.0, kind).unwrap();
+        (project, track, clip)
+    }
+
+    fn only_note(project: &Project, track_id: TrackId, clip_id: ClipId) -> &MidiNote {
+        let notes = &project.midi_clip(track_id, clip_id).unwrap().notes;
+        assert_eq!(notes.len(), 1);
+        &notes[0]
+    }
+
+    fn bend_at(note: &MidiNote, beat: f64) -> f32 {
+        note.expression.as_ref().unwrap().value_at(PitchBend, beat)
+    }
+
+    #[test]
+    fn resizing_a_note_keeps_expression_in_time() {
+        let (project, track, clip) = bending_note();
+        let mut note = only_note(&project, track, clip).clone();
+        note.set_start(3.0, 2.0);
+        assert_eq!([bend_at(&note, 0.0), bend_at(&note, 2.0)], [2.0, 4.0]);
+        note.set_start(1.0, 4.0);
+        assert_eq!(&note, only_note(&project, track, clip));
+        note.stretch_to(2.0);
+        assert_eq!([bend_at(&note, 1.0), bend_at(&note, 2.0)], [2.0, 4.0]);
+    }
+
+    #[test]
+    fn split_notes_continue_with_their_expression_and_join_again() {
+        let (mut project, track, clip) = bending_note();
+        let (left, right) = project.split_clip(track, clip, 2.0).unwrap();
+        let first = only_note(&project, track, left);
+        assert_eq!([bend_at(first, 0.0), bend_at(first, 9.0)], [0.0, 1.0]);
+        let second = only_note(&project, track, right);
+        assert_eq!([bend_at(second, 0.0), bend_at(second, 3.0)], [1.0, 4.0]);
+        // What is hidden after the end of the note is so still.
+        assert_eq!(bend_at(second, 5.0), 9.0);
+
+        let joined = project.join_selected_clips(track, &[left, right]).unwrap();
+        let note = only_note(&project, track, joined);
+        assert_eq!((note.start_beat, note.duration_beats), (1.0, 4.0));
+        assert_eq!(note.release_velocity, 20);
+        for beat in [0.0, 0.5, 1.0, 2.5, 4.0] {
+            assert!((bend_at(note, beat) - beat as f32).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn expression_is_saved_only_where_there_is_some() {
+        let plain = serde_json::to_string(&MidiNote::default()).unwrap();
+        assert!(!plain.contains("release_velocity") && !plain.contains("expression"), "{plain}");
+        assert_eq!(serde_json::from_str::<MidiNote>(&plain).unwrap(), MidiNote::default());
+
+        let (project, track, clip) = bending_note();
+        let note = only_note(&project, track, clip);
+        let json = serde_json::to_string(note).unwrap();
+        assert_eq!(&serde_json::from_str::<MidiNote>(&json).unwrap(), note);
+
+        let routing: TrackRouting = serde_json::from_str("{}").unwrap();
+        assert!(!routing.mpe);
     }
 }

@@ -22,11 +22,12 @@ impl AudioGraph {
             if output.records_midi {
                 if let Some(tx) = &mut self.rec_midi_tx {
                     for ev in &self.track_midi[idx].recorded {
-                        let _ = tx.push(RecordedMidiEvent {
+                        let recorded = RecordedMidiEvent {
                             track_id,
                             sample_position: block.start + ev.sample_offset as u64,
                             event: ev.kind,
-                        });
+                        };
+                        send_midi(tx, ev.kind, recorded, output.keeps_channels);
                     }
                 }
             }
@@ -36,8 +37,9 @@ impl AudioGraph {
                 {
                     let channel = track.midi_out_channel();
                     for ev in &self.track_midi[idx].events {
-                        let event = ev.kind.with_channel(channel);
-                        let _ = tx.push(OutgoingMidiEvent { port_idx, event });
+                        let is_mpe = output.keeps_channels;
+                        let event = if is_mpe { ev.kind } else { ev.kind.with_channel(channel) };
+                        send_midi(tx, event, OutgoingMidiEvent { port_idx, event }, is_mpe);
                     }
                 }
             }
@@ -73,9 +75,10 @@ impl AudioGraph {
                     buses.in_bus.of(dest, frames).add(buses.post_mixer.get(idx, frames));
                 }
             }
-            if let Some(dest) = midi_dest {
-                if let Ok([track, dest]) = self.tracks.get_disjoint_mut([idx, dest]) {
-                    track.pass_midi_on(dest);
+            if let Some(dest_idx) = midi_dest {
+                if let Ok([midi, dest]) = self.track_midi.get_disjoint_mut([idx, dest_idx]) {
+                    let to = &self.tracks[dest_idx];
+                    track.pass_midi_on(&midi.last, &mut dest.routed, to.is_mpe(), to.has_mpe());
                 }
             }
         }
@@ -276,6 +279,18 @@ impl TrackNode {
         }
         self.output.to_main = true;
         self.meter.measure(signal.left, signal.right, &block.ballistics);
+    }
+}
+
+/// Queue a MIDI event for the app. When it does not keep up, notes have what room is left.
+pub(super) fn send_midi<T>(
+    tx: &mut rtrb::Producer<T>,
+    kind: MidiEventKind,
+    event: T,
+    is_mpe: bool,
+) {
+    if !kind.is_expression(is_mpe) || tx.slots() > MAX_MIDI_EVENTS {
+        let _ = tx.push(event);
     }
 }
 

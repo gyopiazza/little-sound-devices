@@ -17,6 +17,7 @@ pub(crate) const MISSED_MIDI: usize = 256;
 
 /// Keep the MIDI of a block the plugin could not be used in, so that no note hangs.
 pub(crate) fn keep_midi(missed: &mut MidiBuffer, midi: &[MidiEvent]) {
+    missed.is_mpe = true;
     for event in midi {
         missed.push(MidiEvent {
             sample_offset: 0,

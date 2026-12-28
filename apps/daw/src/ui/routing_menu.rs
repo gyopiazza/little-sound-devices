@@ -11,7 +11,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::{DawApp, RoutingMenuKind, SettingsTab};
+use crate::app::{DawApp, MPE_ON, RoutingMenuKind, SettingsTab};
 
 /// Changes the routing of a track from a menu.
 struct Route<'a, H: DawHost> {
@@ -59,6 +59,11 @@ pub fn routing_menu<H: DawHost>(
         RoutingMenuKind::MidiOutChannel => "Set MIDI Output Channel",
     };
     let route = Route { app: entity, track_id, routing, undo_label };
+    // Notes have channels of their own then, so it is a choice among the channels.
+    let mpe = || {
+        let route = Route { app: entity, track_id, routing, undo_label: MPE_ON };
+        route.item("MPE".into(), |r| r.mpe = true)
+    };
     let other_tracks = |only: Option<TrackKind>| -> Vec<(TrackId, String)> {
         let tracks = app.project.tracks.iter().filter(|t| t.id != track_id);
         tracks
@@ -167,10 +172,13 @@ pub fn routing_menu<H: DawHost>(
         }
         RoutingMenuKind::MidiInChannel => {
             let filter = |label: String, filter: MidiChannelFilter| {
-                route.item(label, move |r| r.midi_in_channel = filter)
+                route.item(label, move |r| {
+                    r.midi_in_channel = filter;
+                    r.mpe = false;
+                })
             };
             choices
-                .group([filter("All Ch.".into(), MidiChannelFilter::All)])
+                .group([filter("All Ch.".into(), MidiChannelFilter::All), mpe()])
                 .group((1..=MIDI_CHANNELS).map(MidiChannelFilter::Channel).map(|channel| {
                     filter(channel.label(), channel)
                 }))
@@ -190,8 +198,11 @@ pub fn routing_menu<H: DawHost>(
                 )
         }
         RoutingMenuKind::MidiOutChannel => {
-            choices.group((1..=MIDI_CHANNELS).map(|channel| {
-                route.item(format!("Ch. {channel}"), move |r| r.midi_out_channel = channel)
+            choices.group([mpe()]).group((1..=MIDI_CHANNELS).map(|channel| {
+                route.item(format!("Ch. {channel}"), move |r| {
+                    r.midi_out_channel = channel;
+                    r.mpe = false;
+                })
             }))
         }
     }

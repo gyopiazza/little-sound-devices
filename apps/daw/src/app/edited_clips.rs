@@ -124,10 +124,10 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Every note that can be selected, with its start and end in the Clip Detail.
-    pub(super) fn editable_notes(&self) -> impl Iterator<Item = (NoteKey, MidiNote, (f64, f64))> {
+    pub fn editable_notes(&self) -> impl Iterator<Item = (NoteKey, &MidiNote, (f64, f64))> {
         self.editable_clips().into_iter().flat_map(|clip| {
             let notes = clip.midi.notes.iter().enumerate();
-            notes.filter_map(move |(i, note)| Some((clip.key(i), *note, clip.span_at(i, note)?)))
+            notes.filter_map(move |(i, note)| Some((clip.key(i), note, clip.span_at(i, note)?)))
         })
     }
 
@@ -166,6 +166,7 @@ impl<H: DawHost> DawApp<H> {
         self.project.selected_track = track_id;
         self.selection.track_active = false;
         self.hover.lane_note = None;
+        self.hover.envelope = None;
         self.drop_stale_notes();
         self.notify_arrangement(cx);
         self.notify_clip_detail(cx);
@@ -181,6 +182,7 @@ impl<H: DawHost> DawApp<H> {
         }
         self.focus_mode = !self.focus_mode;
         self.hover.note = None;
+        self.hover.envelope = None;
         self.drop_stale_notes();
         self.notify_clip_detail(cx);
     }
@@ -290,4 +292,4 @@ impl<H: DawHost> DawApp<H> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -304,7 +304,7 @@ pub fn parse_midi_bytes(bytes: &[u8]) -> Result<LoadedMidi, String> {
                                 velocity: vel,
                                 start_beat: start_tick as f64 / tpq,
                                 duration_beats: (dur_ticks as f64 / tpq).max(daw_core::MIN_LENGTH_BEATS),
-                                probability: 1.0,
+                                ..Default::default()
                             });
                             max_end_tick = max_end_tick.max(tick);
                         }
@@ -343,7 +343,7 @@ pub fn parse_midi_bytes(bytes: &[u8]) -> Result<LoadedMidi, String> {
                     velocity: vel,
                     start_beat: start_tick as f64 / tpq,
                     duration_beats: ((end_tick - start_tick) as f64 / tpq).max(daw_core::MIN_LENGTH_BEATS),
-                    probability: 1.0,
+                    ..Default::default()
                 });
                 max_end_tick = max_end_tick.max(end_tick);
             }

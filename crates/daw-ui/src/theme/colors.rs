@@ -92,6 +92,8 @@ pub struct StudioPalette {
     pub automation: u32,
     pub warp: u32,
     pub probability: u32,
+    /// Pitch Bend, Slide, Pressure and Release Velocity of notes.
+    pub expression: u32,
     pub send_fill: u32,
     /// Waveform outside the region a clip plays.
     pub wave_outside: u32,

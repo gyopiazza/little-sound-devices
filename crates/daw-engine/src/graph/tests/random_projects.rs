@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 
 use super::*;
-use daw_core::{CountIn, MetronomeConfig, MidiChannelFilter, SetTrackRoutingPayload};
+use daw_core::{CountIn, ExpressionKind, MetronomeConfig, SetTrackRoutingPayload};
 
 const STEPS: usize = 80;
 const PARAM: u32 = 7;
@@ -66,6 +66,12 @@ impl Fingerprint {
             MidiEventKind::ControlChange { channel, controller, value } => {
                 (3, channel, controller, value)
             }
+            MidiEventKind::PitchBend { channel, value } => {
+                let [low, high] = value.to_le_bytes();
+                (4, channel, low, high)
+            }
+            MidiEventKind::ChannelPressure { channel, value } => (5, channel, value, 0),
+            MidiEventKind::PolyPressure { channel, note, value } => (6, channel, note, value),
         };
         self.add(u64::from_le_bytes([kind, channel, a, b, 0, 0, 0, 0]));
     }
@@ -114,6 +120,13 @@ impl AudioProcessor for Synth {
                     }
                     MidiEventKind::ControlChange { controller: 123, .. } => self.held = [None; 8],
                     MidiEventKind::ControlChange { .. } => {}
+                    MidiEventKind::PitchBend { channel, value } => {
+                        self.phase[usize::from(channel % 8)] += f32::from(value) * 1e-5;
+                    }
+                    MidiEventKind::ChannelPressure { channel, value }
+                    | MidiEventKind::PolyPressure { channel, value, .. } => {
+                        self.phase[usize::from(channel % 8)] += f32::from(value) * 1e-3;
+                    }
                 }
             }
             for (phase, held) in self.phase.iter_mut().zip(&self.held) {
@@ -192,7 +205,7 @@ impl AudioProcessor for Transpose {
                     velocity,
                 },
                 // Lost, as with plugins that only know notes.
-                MidiEventKind::ControlChange { .. } => continue,
+                _ => continue,
             };
             out.push(MidiEvent { sample_offset: event.sample_offset, kind });
         }
@@ -229,10 +242,12 @@ struct Session {
     next_id: u64,
     devices: Vec<(TrackId, DeviceId)>,
     sources: Vec<Arc<AudioBuffer>>,
+    /// Whether some tracks play MPE.
+    has_mpe: bool,
 }
 
 impl Session {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, has_mpe: bool) -> Self {
         let mut rng = Rng(seed.wrapping_mul(0x1234_5678_9ABC_DEF1));
         let sample_rate = rng.pick(&[44_100, 48_000]);
         let sources = (0..3)
@@ -254,6 +269,7 @@ impl Session {
             next_id: 1_000,
             devices: Vec::new(),
             sources,
+            has_mpe,
         }
     }
 
@@ -329,6 +345,7 @@ impl Session {
             _ => RtMidiOutputDest::Track(self.any_track()),
         };
         routing.midi_out_channel = 1 + self.rng.below(3) as u8;
+        routing.mpe = self.has_mpe && self.rng.chance(60);
         routing
     }
 
@@ -347,15 +364,24 @@ impl Session {
                 } else {
                     // Now and then more than what fits in the queue between two tracks.
                     let most = if self.rng.chance(10) { 2_000 } else { 40 };
-                    let notes: Vec<_> = (0..self.rng.below(most))
+                    let mut notes: Vec<_> = (0..self.rng.below(most))
                         .map(|_| MidiNote {
                             pitch: 30 + self.rng.below(40) as u8,
                             velocity: 1 + self.rng.below(127) as u8,
                             start_beat: self.rng.unit() as f64 * 2.0,
                             duration_beats: 0.01 + self.rng.unit() as f64 * 0.5,
                             probability: self.rng.pick(&[1.0, 1.0, 0.5]),
+                            ..Default::default()
                         })
                         .collect();
+                    for note in notes.iter_mut().filter(|_| self.has_mpe) {
+                        note.edit_expression(|e| {
+                            for kind in ExpressionKind::ALL {
+                                let value = self.rng.unit() * 2.0 - 0.5;
+                                e.insert_point(kind, self.rng.unit().into(), value);
+                            }
+                        });
+                    }
                     ClipKind::Midi(MidiClip::new(notes))
                 };
                 Clip {
@@ -571,8 +597,8 @@ struct Played {
     peak: f32,
 }
 
-fn play(seed: u64, threads: usize) -> Played {
-    let mut session = Session::new(seed);
+fn play(seed: u64, threads: usize, has_mpe: bool) -> Played {
+    let mut session = Session::new(seed, has_mpe);
     let block = session.rng.pick(&[64, 128, 512]);
     let sample_rate = session.sample_rate;
     let channels = session.rng.pick(&[1, 2, 2, 2, 4, 6]);
@@ -669,7 +695,7 @@ fn play(seed: u64, threads: usize) -> Played {
 }
 
 /// Play the projects `seeds` on all cores, in the order of the seeds. `threads` render each.
-fn play_all(seeds: std::ops::Range<u64>, threads: usize) -> Vec<Played> {
+fn play_all(seeds: std::ops::Range<u64>, threads: usize, has_mpe: bool) -> Vec<Played> {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let at_once = cores.div_ceil(threads);
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
@@ -683,7 +709,7 @@ fn play_all(seeds: std::ops::Range<u64>, threads: usize) -> Vec<Played> {
                         if seed >= seeds.end {
                             return mine;
                         }
-                        mine.push((seed, play(seed, threads)));
+                        mine.push((seed, play(seed, threads, has_mpe)));
                     }
                 })
             })
@@ -696,14 +722,17 @@ fn play_all(seeds: std::ops::Range<u64>, threads: usize) -> Vec<Played> {
 
 #[test]
 fn random_projects_play_the_same_on_any_number_of_threads() {
-    let alone = play_all(0..60, 1);
-    for threads in [1, 2, 8] {
-        for (seed, (a, b)) in alone.iter().zip(&play_all(0..60, threads)).enumerate() {
-            assert_eq!(a.blocks, b.blocks, "seed {seed} on {threads} threads");
+    for has_mpe in [false, true] {
+        let alone = play_all(0..60, 1, has_mpe);
+        for threads in [1, 2, 8] {
+            let together = play_all(0..60, threads, has_mpe);
+            for (seed, (a, b)) in alone.iter().zip(&together).enumerate() {
+                assert_eq!(a.blocks, b.blocks, "seed {seed} on {threads} threads");
+            }
         }
+        let audible = alone.iter().filter(|p| p.peak > 0.01).count();
+        assert!(audible > 45, "only {audible} of 60 projects make a sound");
     }
-    let audible = alone.iter().filter(|p| p.peak > 0.01).count();
-    assert!(audible > 45, "only {audible} of 60 projects make a sound");
 }
 
 #[test]
@@ -713,7 +742,7 @@ fn fingerprints() {
     let seeds = std::env::var("DAW_SEEDS").map_or(20_000, |n| n.parse().unwrap());
     let threads = std::env::var("DAW_AUDIO_THREADS").map_or(1, |n| n.parse().unwrap());
     let mut text = String::new();
-    for (seed, played) in play_all(0..seeds, threads).iter().enumerate() {
+    for (seed, played) in play_all(0..seeds, threads, false).iter().enumerate() {
         write!(text, "{seed}").unwrap();
         for block in &played.blocks {
             write!(text, " {block:016x}").unwrap();

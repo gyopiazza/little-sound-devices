@@ -95,7 +95,7 @@ fn post_fx_mute_keeps_synth_running_and_ramps_click_free() {
             velocity: 100,
             start_beat: 0.0,
             duration_beats: 4.0,
-            probability: 1.0,
+            ..Default::default()
         }])),
     });
 
@@ -280,7 +280,7 @@ fn midi_effects_chain_in_series_with_passthrough_bypass_and_suppression() {
             start_beat: 0.0,
             duration_beats: 0.5,
             velocity: 100,
-            probability: 1.0,
+            ..Default::default()
         }])),
     });
     cmd_tx
@@ -584,7 +584,7 @@ fn stop_flush_cc123_remains_sorted_before_later_midi_fx_events() {
             start_beat: 0.0,
             duration_beats: 0.5,
             velocity: 100,
-            probability: 1.0,
+            ..Default::default()
         }])),
     });
 

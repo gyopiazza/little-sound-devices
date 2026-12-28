@@ -29,7 +29,7 @@ use crate::app::{
 };
 use crate::ui::routing_menu::routing_menu;
 use crate::ui::widgets::{
-    append_track_plugin_submenus, arm_pill, inline_rename_input, mute_pill, pan_h_slider,
+    append_mpe_switch, append_track_plugin_submenus, arm_pill, inline_rename_input, mute_pill, pan_h_slider,
     send_h_slider, solo_pill, value_menu, volume_v_fader,
 };
 
@@ -402,8 +402,8 @@ fn render_channel_strip<H: DawHost>(
                         let _ = a_dup.update(cx, |this, cx| {
                             this.duplicate_track(track_id, cx);
                         });
-                    }))
-                    .separator();
+                    }));
+                m = append_mpe_switch(m, track_id, &app_weak, cx).separator();
             }
             m = m
                 .item(
@@ -984,11 +984,12 @@ fn render_io_section<H: DawHost>(
         TrackKind::Midi => {
             let in_type_label = midi_in_source_label(app, &routing.midi_in);
             let in_ch_enabled = has_input;
-            let in_ch_label = if in_ch_enabled {
-                routing.midi_in_channel.label()
-            } else {
-                String::new()
+            let ch_label = |enabled, channel: String| match enabled {
+                true if routing.mpe => "MPE".to_string(),
+                true => channel,
+                false => String::new(),
             };
+            let in_ch_label = ch_label(in_ch_enabled, routing.midi_in_channel.label());
 
             // Matches Ableton Live: MIDI tracks with an instrument/device route Audio To;
             // MIDI tracks without devices route MIDI To.
@@ -1020,11 +1021,7 @@ fn render_io_section<H: DawHost>(
                     "MIDI To",
                     midi_out_dest_label(app, &routing.midi_out),
                     RoutingMenuKind::MidiOutType,
-                    if ch_en {
-                        format!("Ch. {}", routing.midi_out_channel.clamp(1, 16))
-                    } else {
-                        String::new()
-                    },
+                    ch_label(ch_en, format!("Ch. {}", routing.midi_out_channel.clamp(1, 16))),
                     ch_en,
                     RoutingMenuKind::MidiOutChannel,
                 )

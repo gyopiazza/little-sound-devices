@@ -38,7 +38,7 @@ _Avoid_: Console
 The bottom editor workspace showing the **Piano Roll** for the selected **MIDI Clips** or the waveform editor for a selected **Audio Clip**.
 
 **Active Clip**:
-The one **Clip** among those selected that **Clip Detail** is about: its **Clip Region**, **Velocity Lane** and **Probability Lane** are shown, and it lies in front of the other **Edited Clips**.
+The one **Clip** among those selected that **Clip Detail** is about: its **Clip Region** and the lanes below the **Piano Roll** are shown, and it lies in front of the other **Edited Clips**.
 _Avoid_: Focused Clip, Primary Clip, Current Clip
 
 **Edited Clips**:
@@ -56,8 +56,15 @@ The strip below the **Piano Roll** for editing the velocity of each **MIDI Note*
 The strip below the **Piano Roll** for editing the **Probability** of each **MIDI Note** of the **Active Clip**.
 _Avoid_: Chance Lane
 
+**Release Velocity Lane**:
+The strip below the **Piano Roll** for editing the **Release Velocity** of each **MIDI Note** of the **Active Clip**.
+
+**Slide Lane**, **Pressure Lane**:
+The strips below the **Piano Roll** that show and edit the **Slide** or **Pressure** of each **MIDI Note** of the **Active Clip** over its duration. **Pitch Bend** has no lane: it is shown over the notes, with a row for each semitone.
+_Avoid_: Expression Lane (for one of them), Pitch Bend Lane
+
 **Draw Mode**:
-The **Piano Roll** editing mode in which dragging creates **MIDI Notes** directly instead of box-selecting them.
+The **Piano Roll** editing mode in which dragging creates **MIDI Notes** directly instead of box-selecting them, and draws values and **Note Expression** over the notes it passes. In a lane with selected notes, it draws over those only.
 _Avoid_: Write, Write Mode
 
 **Focus Mode**:
@@ -110,7 +117,7 @@ A post-fader gain tap from a user **Track** into a specific **Return Track**.
 _Avoid_: Aux Send
 
 **Routing**:
-A **Track**'s audio and MIDI input/output configuration, including source, destination, **Audio Channel**, **MIDI Channel**, **Tap Point**, and **Monitor Mode**.
+A **Track**'s audio and MIDI input/output configuration, including source, destination, **Audio Channel**, **MIDI Channel**, **MPE**, **Tap Point**, and **Monitor Mode**.
 
 **Tap Point**:
 The stage in a source **Track**'s signal chain (`Pre FX`, `Post FX`, or `Post Mixer`) where another **Track** taps its audio.
@@ -169,15 +176,39 @@ _Avoid_: Clip Length, Total Length, Size
 A **Clip** containing **MIDI Notes** positioned relative to the clip start, bounded by its **Clip Region** and optional **Clip Loop**.
 
 **MIDI Note**:
-A single musical event in a **MIDI Clip** defined by **Pitch**, velocity, start **Beat**, duration, and **Probability**.
+A single musical event in a **MIDI Clip** defined by **Pitch**, velocity, start **Beat**, duration, **Probability**, **Release Velocity**, and optional **Note Expression**.
 
 **Pitch**:
 A MIDI note number (`0`–`127`) representing musical pitch.
-_Avoid_: Note (when referring to the numeric pitch field)
+_Avoid_: Note (when referring to the numeric pitch field), Pitch (for **Pitch Bend**)
 
 **Probability**:
 The chance that a **MIDI Note** sounds each time playback reaches it.
 _Avoid_: Chance
+
+**Note Expression**:
+How a single **MIDI Note** changes while it sounds: an envelope each for **Pitch Bend**, **Slide**, and **Pressure**, relative to the start of the note. Only heard on a **MIDI Track** with **MPE** on.
+_Avoid_: Per-note Automation, Articulation, Modulation
+
+**Expression Point**:
+A single timed value of the **Note Expression** of a **MIDI Note**. Those before the start or after the end of the note are kept, but not shown.
+_Avoid_: Automation Point, Breakpoint
+
+**Pitch Bend**:
+The **Note Expression** that moves the sound of a note away from its **Pitch**, by up to 48 semitones either way.
+_Avoid_: Pitch, Tuning, Glide
+
+**Slide**:
+The **Note Expression** for moving a finger along a key, from `0` to `1` with `0.5` as neutral. MIDI controller 74 carries it.
+_Avoid_: Timbre, Brightness, CC 74, Y
+
+**Pressure**:
+The **Note Expression** for pressing a held key harder, from `0` to `1`.
+_Avoid_: Aftertouch, Z
+
+**Release Velocity**:
+How fast the key of a **MIDI Note** is let go (`0`–`127`). Like **Note Expression**, only heard with **MPE** on.
+_Avoid_: Note-off Velocity, Lift
 
 **Clip Loop**:
 The repeating cycle of a **Clip** when its **Clip Span** reaches past the end of its **Clip Region**.
@@ -249,6 +280,10 @@ _Avoid_: MIDI Device
 
 **MIDI Channel**:
 A 1-based MIDI protocol channel (`1`–`16`) or `All` filter in a **MIDI Track**'s **Routing**.
+
+**MPE**:
+MIDI Polyphonic Expression: a switch in a **MIDI Track**'s **Routing** that gives each sounding **MIDI Note** a **MIDI Channel** of its own (`2`–`16`), which carries its **Note Expression**; input is read the same way. **Notes** of clips, held keys and other **Tracks** that meet on one channel share their expression.
+_Avoid_: Multi-channel Mode
 
 ---
 

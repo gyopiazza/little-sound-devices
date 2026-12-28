@@ -29,10 +29,12 @@ use crate::midi::{list_midi_input_ports, list_midi_output_ports, MidiRuntime};
 const CMD_QUEUE_CAPACITY: usize = 512;
 const DROP_QUEUE_CAPACITY: usize = 1024;
 const EXT_AUDIO_IN_CAPACITY: usize = 65_536;
-const MIDI_QUEUE_CAPACITY: usize = 512;
+/// The app sends what is in it every few hundredths of a second, and MPE is thousands of events
+/// per second.
+const MIDI_QUEUE_CAPACITY: usize = 4096;
 /// Enough for half a second of 8 tracks in the smallest blocks, 64 frames.
 const REC_AUDIO_QUEUE_CAPACITY: usize = 4096;
-const REC_MIDI_QUEUE_CAPACITY: usize = 1024;
+const REC_MIDI_QUEUE_CAPACITY: usize = 8192;
 
 struct ActiveAudioInput {
     _stream: cpal::Stream,
@@ -1024,7 +1026,7 @@ mod tests {
                 velocity: 100,
                 start_beat: 0.0,
                 duration_beats: 2.0,
-                probability: 1.0,
+                ..Default::default()
             }])),
         );
 

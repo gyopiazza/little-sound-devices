@@ -4,7 +4,7 @@ use daw_core::DawHost;
 use daw_ui::RegionHandle;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::super::DawApp;
+use super::super::{DawApp, EnvelopePart, EnvelopeTarget};
 use super::DragState;
 use crate::ui::arrangement::ArrHoverZone;
 
@@ -40,7 +40,10 @@ impl<H: DawHost> DawApp<H> {
             | DragState::AdjustMidiLaneRandomAmount { .. }
             | DragState::AutomationCurve { .. }
             | DragState::ResizeTrackHeight { .. }
-            | DragState::DragClipParam { .. } => CursorStyle::ResizeUpDown,
+            | DragState::DragClipParam { .. }
+            | DragState::Envelope {
+                target: EnvelopeTarget { part: EnvelopePart::Segment(_), .. }, ..
+            } => CursorStyle::ResizeUpDown,
             DragState::ResizeClipRight { .. }
             | DragState::ResizeClipLeft { .. }
             | DragState::ResizeMidiNote { .. }
@@ -53,6 +56,7 @@ impl<H: DawHost> DawApp<H> {
             DragState::MoveClip { .. }
             | DragState::MoveMidiNote { .. }
             | DragState::PanViewport { .. }
+            | DragState::Envelope { .. }
             | DragState::AutomationPoint { .. } => CursorStyle::ClosedHand,
             DragState::ClipRegion { region, .. } | DragState::LoopRegion(region) => {
                 match region.handle {
@@ -60,9 +64,9 @@ impl<H: DawHost> DawApp<H> {
                     RegionHandle::Whole => CursorStyle::ClosedHand,
                 }
             }
-            DragState::DrawMidiNote { .. } | DragState::DrawMidiLane { .. } => {
-                CursorStyle::Crosshair
-            }
+            DragState::DrawMidiNote { .. }
+            | DragState::DrawMidiLane { .. }
+            | DragState::DrawEnvelopes { .. } => CursorStyle::Crosshair,
             DragState::AuditionPianoKey { .. } | DragState::DragWarpMarker { .. } => {
                 CursorStyle::PointingHand
             }

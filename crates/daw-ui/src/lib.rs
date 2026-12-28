@@ -27,6 +27,7 @@ pub mod waveform;
 
 pub use automation::{
     AutomationLaneStyle, automation_value_to_y, automation_y_to_value, hit_test_automation_point, paint_automation_lane,
+    paint_envelope_point,
 };
 pub use badge::{FormatBadge, KindLabel, TogglePill, WrenchIcon};
 pub use button::{Chooser, button, dialog_button, disabled_chooser};

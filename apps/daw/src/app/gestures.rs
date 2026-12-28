@@ -4,19 +4,23 @@ use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use daw_core::{
-    AutomationTarget, ClipId, DawHost, Edit, MidiEventKind, MidiNote, NoteKey, TrackId, WarpMap,
+    AutomationTarget, ClipId, DawHost, Edit, ExpressionKind, MidiEventKind, MidiNote, NoteKey, TrackId, WarpMap,
     WarpSettings,
 };
 use daw_ui::{PanSession, RegionDrag, ScrollbarDrag, SliderDrag, is_copy_mod};
 use gpui_kit::*;
 
 use super::warp::ClipParamDragKind;
-use super::{ActivePanel, DawApp, MidiLaneKind, MidiNoteResizeEdge, TimeSelection};
+use super::{
+    ActivePanel, DawApp, EnvelopePart, EnvelopeTarget, MidiLaneKind, MidiNoteResizeEdge,
+    TimeSelection,
+};
 
 mod changes;
 mod clips;
 mod copies;
 mod cursor;
+mod expression;
 mod notes;
 
 pub(super) use cursor::DragCursor;
@@ -32,6 +36,8 @@ pub enum Scrollbar {
     Mixer,
     /// Down the keys of the piano roll.
     PianoRoll,
+    /// Down the lanes below it.
+    MidiLanes,
 }
 
 /// Active pointer-drag gesture tracked at the root level so dragging remains
@@ -93,13 +99,14 @@ pub enum DragState {
     },
     MoveMidiNote {
         key: NoteKey,
-        orig: MidiNote,
+        orig_start_beat: f64,
         start: Point<Pixels>,
         has_dragged: bool,
     },
     ResizeMidiNote {
         key: NoteKey,
-        orig: MidiNote,
+        orig_start_beat: f64,
+        orig_length_beats: f64,
         edge: MidiNoteResizeEdge,
         start_x: Pixels,
         has_dragged: bool,
@@ -124,11 +131,9 @@ pub enum DragState {
     },
     DrawMidiNote {
         key: NoteKey,
-        pitch: u8,
-        start_beat: f64,
         start_x: Pixels,
     },
-    /// Dragging a Velocity or Probability marker vertically (single note or relative multi-selection).
+    /// Dragging the value of a note vertically, and with it those of the other selected notes.
     EditMidiLaneMarker {
         track_id: TrackId,
         clip_id: ClipId,
@@ -139,7 +144,7 @@ pub enum DragState {
         orig_norm: f32,
         current_norm: f32,
     },
-    /// Freehand drawing or `Alt+Drag` linear ramp across Velocity or Probability lane.
+    /// Freehand drawing or `Alt+Drag` linear ramp across the values in a lane.
     DrawMidiLane {
         track_id: TrackId,
         clip_id: ClipId,
@@ -151,13 +156,12 @@ pub enum DragState {
         current_y: Pixels,
         ramp: bool,
     },
-    /// Dragging the per-lane Randomize amount (`±vel` / `±prob%`) control.
+    /// Dragging how far the lane randomizes.
     AdjustMidiLaneRandomAmount {
         lane: MidiLaneKind,
         start_x: Pixels,
         start_y: Pixels,
-        orig_vel_amount: u8,
-        orig_prob_amount: f32,
+        orig_amount: f32,
     },
     MarqueeSelectNotes {
         track_id: TrackId,
@@ -204,6 +208,22 @@ pub enum DragState {
         start_curve: f32,
         direction: f32,
         lane_h: f32,
+    },
+    /// Dragging a point or a segment of the envelope of a note.
+    Envelope {
+        target: EnvelopeTarget,
+        start: Point<Pixels>,
+        has_dragged: bool,
+    },
+    /// Drawing envelopes freehand over the notes under the pointer.
+    DrawEnvelopes {
+        kind: ExpressionKind,
+        /// The note drawn over last.
+        key: Option<NoteKey>,
+        /// Where the pointer was before.
+        from: Point<Pixels>,
+        /// The beats of the Clip Detail drawn over so far.
+        drawn: (f64, f64),
     },
     /// Dragging a track header's bottom border to resize its Arrangement row.
     ResizeTrackHeight {
@@ -338,6 +358,8 @@ impl<H: DawHost> DawApp<H> {
             DragState::EditMidiLaneMarker { .. } => self.drag_lane_marker(drag, ev, cx),
             DragState::DrawMidiLane { .. } => self.drag_lane_line(drag, ev, cx),
             DragState::AdjustMidiLaneRandomAmount { .. } => self.drag_random_amount(drag, ev, cx),
+            DragState::Envelope { .. } => self.drag_envelope(drag, ev, cx),
+            DragState::DrawEnvelopes { .. } => self.draw_envelopes(drag, ev.position, cx),
             DragState::PanViewport { panel, pan } => {
                 let dx: f32 = (ev.position.x - pan.start_x).into();
                 let dy: f32 = (ev.position.y - pan.start_y).into();
@@ -406,6 +428,7 @@ impl<H: DawHost> DawApp<H> {
                     Scrollbar::Arrangement => self.set_arrangement_scroll_y(scroll),
                     Scrollbar::Mixer => self.set_mixer_scroll_x(scroll),
                     Scrollbar::PianoRoll => self.set_piano_roll_scroll_y(scroll),
+                    Scrollbar::MidiLanes => self.set_midi_lanes_scroll(scroll),
                 };
                 if moved {
                     self.notify_scrolled(bar, cx);
@@ -457,7 +480,7 @@ impl<H: DawHost> DawApp<H> {
         match bar {
             Scrollbar::Arrangement => self.notify_arrangement(cx),
             Scrollbar::Mixer => self.notify_mixer(cx),
-            Scrollbar::PianoRoll => self.notify_clip_detail(cx),
+            Scrollbar::PianoRoll | Scrollbar::MidiLanes => self.notify_clip_detail(cx),
         }
     }
 
@@ -491,10 +514,28 @@ impl<H: DawHost> DawApp<H> {
                 ..
             } => {
                 if self.delete_automation_point(track_id, target, point_idx) {
-                    self.automation_point_just_deleted = true;
+                    self.point_just_deleted = true;
                     if let Some(edit) = undo {
                         edit.label = "Delete Automation Point".to_string();
                     }
+                }
+            }
+            DragState::Envelope {
+                target: EnvelopeTarget { key, kind, part: EnvelopePart::Point(index), .. },
+                has_dragged: false,
+                ..
+            } => {
+                if self.delete_expression_point(key, kind, index) {
+                    self.point_just_deleted = true;
+                    if let Some(edit) = undo {
+                        edit.label = format!("Delete {} Point", kind.label());
+                    }
+                }
+            }
+            DragState::DrawEnvelopes { kind, drawn, .. } => {
+                self.thin_drawn_envelopes(kind, drawn);
+                if let Some(edit) = undo {
+                    edit.focus_before = self.expression_change(&edit.before).1;
                 }
             }
             DragState::AuditionPianoKey {
@@ -651,6 +692,12 @@ impl<H: DawHost> DawApp<H> {
             DragState::EditMidiLaneMarker { track_id, .. }
             | DragState::DrawMidiLane { track_id, .. } => {
                 self.sync_track_clips_only(track_id);
+                self.notify_clip_detail(cx);
+            }
+            DragState::Envelope { .. } | DragState::DrawEnvelopes { .. } => {
+                let tracks: Vec<TrackId> =
+                    self.drag.notes.iter().map(|(key, _)| key.track_id).collect();
+                self.sync_tracks_clips_only(tracks);
                 self.notify_clip_detail(cx);
             }
             DragState::AutomationPoint { .. }

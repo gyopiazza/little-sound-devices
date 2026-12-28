@@ -240,6 +240,74 @@ fn notes_are_relative_to_the_clip_and_paged(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn chords_of_any_size_can_be_read(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let midi = track_id(&app, 0, cx);
+    let clip = add_clip(&app, midi, 0.0, 4.0, cx);
+    let line: Vec<_> = (0..400).map(|i| json!([f64::from(i) * 0.001, 0.25])).collect();
+    // The last chord starts almost, but not quite, together.
+    let dense = |i: u32| {
+        let start = f64::from(i / 5) + if i > 10 { f64::from(i) * 2e-5 } else { 0.0 };
+        json!([60 + i, start, 0.5, { "slide": line }])
+    };
+    let many = |i: u32| json!([i * 128 / 300, 3, 0.01]);
+    let notes: Vec<_> = (0..15).map(dense).chain((0..300).map(many)).collect();
+    ok(&app, "notes_write", json!({ "clip": clip, "notes": notes }), cx);
+
+    let mut read = Vec::new();
+    let mut from = json!(0);
+    while !from.is_null() {
+        let page = ok(&app, "clip_get", json!({ "clip": clip, "from": from }), cx);
+        read.extend(page["notes"].as_array().unwrap().iter().map(|note| note[0].clone()));
+        assert!(read.len() <= notes.len(), "{read:?}");
+        from = page["next_from"].clone();
+    }
+    assert!(read.iter().eq(notes.iter().map(|note| &note[0])));
+}
+
+#[gpui_kit::test]
+fn notes_keep_their_expression(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let midi = track_id(&app, 0, cx);
+    let clip = add_clip(&app, midi, 0.0, 4.0, cx);
+    let bent = json!({ "pitch_bend": [[0, 0], [1, 2.5]], "pressure": [[0.5, 0.75]],
+                       "release_velocity": 20 });
+    let notes = json!([[60, 0, 1, 100, bent], [64, 1, 1, 100, 0.5, { "slide": [[0, 1]] }]]);
+    ok(&app, "notes_write", json!({ "clip": clip, "notes": notes }), cx);
+    let written = ok(&app, "clip_get", json!({ "clip": clip }), cx);
+    assert_eq!(written["notes"], notes);
+
+    let transform = json!({ "clip": clip, "to": 1, "shift": 1, "length_scale": 2 });
+    ok(&app, "notes_transform", transform, cx);
+    let out = ok(&app, "clip_get", json!({ "clip": clip }), cx);
+    let stretched = json!({ "pitch_bend": [[0, 0], [2, 2.5]], "pressure": [[1, 0.75]],
+                            "release_velocity": 20 });
+    assert_eq!(out["notes"][0], json!([60, 1, 2, 100, stretched]));
+
+    // Dense expression is spread over pages.
+    let line: Vec<_> = (0..400).map(|i| json!([i as f64 * 0.001, 0.25])).collect();
+    let dense: Vec<_> =
+        (0..5).map(|i| json!([60, i as f64 * 0.5, 0.5, { "slide": line }])).collect();
+    let dense = json!({ "clip": clip, "notes": dense, "replace": true });
+    ok(&app, "notes_write", dense, cx);
+    let page = ok(&app, "clip_get", json!({ "clip": clip }), cx);
+    assert_eq!(page["notes"].as_array().unwrap().len(), 2);
+    assert_eq!(page["next_from"], json!(1));
+}
+
+#[gpui_kit::test]
+fn mpe_is_switched_on_midi_tracks(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let (midi, audio) = (track_id(&app, 0, cx), track_id(&app, 1, cx));
+    let set = |track: u64, mpe: bool| json!({ "changes": [{ "track": track, "mpe": mpe }] });
+    let out = ok(&app, "mixer_set", set(midi, true), cx);
+    assert_eq!(out["tracks"][0]["mpe"], json!(true));
+    let out = ok(&app, "mixer_set", set(midi, false), cx);
+    assert_eq!(out["tracks"][0].get("mpe"), None);
+    assert!(err(&app, "mixer_set", set(audio, true), cx).contains("Only MIDI tracks"));
+}
+
+#[gpui_kit::test]
 fn clips_may_trade_places_but_not_overlap(cx: &mut TestAppContext) {
     let app = open(cx);
     let midi = track_id(&app, 0, cx);

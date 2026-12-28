@@ -10,8 +10,10 @@ pub const MAX_PITCHES: usize = 128;
 /// Automation points accepted by one call.
 pub const MAX_POINTS_WRITTEN: usize = 512;
 
-/// Notes returned by one call.
+/// Notes returned by one call, or more if they start together.
 pub const NOTES_PAGE: usize = 256;
+/// Expression points returned with them, unless the first notes have more.
+pub const EXPRESSION_PAGE: usize = 1024;
 /// Clips listed by one call.
 pub const CLIPS_PAGE: usize = 50;
 /// Automation points returned per lane by one call.

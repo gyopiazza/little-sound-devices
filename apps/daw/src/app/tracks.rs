@@ -26,6 +26,9 @@ pub struct TrackRenameState {
     _subscription: Subscription,
 }
 
+/// Undo label.
+pub const MPE_ON: &str = "Turn MPE On";
+
 /// Which routing dropdown on a mixer channel strip is currently open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingMenuKind {
@@ -540,6 +543,12 @@ impl<H: DawHost> DawApp<H> {
         self.sync_overlay_monitoring();
         self.notify_mixer(cx);
         self.notify_transport(cx);
+    }
+
+    pub fn toggle_mpe(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        let is_on = self.project.track(track_id).is_some_and(|track| track.routing.mpe);
+        let label = if is_on { "Turn MPE Off" } else { MPE_ON };
+        self.update_track_routing(track_id, label, |routing| routing.mpe = !is_on, cx);
     }
 
     /// Before the menu of `kind` opens in a mixer strip.

@@ -74,7 +74,7 @@ fn loops_audio_and_midi_clips_across_loop_boundaries() {
             velocity: 100,
             start_beat: 0.0,
             duration_beats: 0.125,
-            probability: 1.0,
+            ..Default::default()
         }])),
     };
 
@@ -264,7 +264,7 @@ fn binary_search_midi_collection_matches_dense_looped_and_long_notes() {
         velocity: 110,
         start_beat: 0.25,
         duration_beats: 6.0,
-        probability: 1.0,
+        ..Default::default()
     });
     // Add 500 dense short notes unsorted
     for i in (0..500).rev() {
@@ -273,7 +273,7 @@ fn binary_search_midi_collection_matches_dense_looped_and_long_notes() {
             velocity: 90,
             start_beat: (i as f64) * 0.015,
             duration_beats: 0.01,
-            probability: 1.0,
+            ..Default::default()
         });
     }
     let mut track = TrackNode::new(TrackRuntimeState {
@@ -323,21 +323,21 @@ fn midi_clip_region_offset_plays_only_active_region_and_loops_cleanly() {
             velocity: 100,
             start_beat: 0.0,
             duration_beats: 0.5,
-            probability: 1.0,
+            ..Default::default()
         },
         MidiNote {
             pitch: 64, // at region start (2.0) -> plays at beat 0.0 and beat 2.0 (loop)
             velocity: 100,
             start_beat: 2.0,
             duration_beats: 0.5,
-            probability: 1.0,
+            ..Default::default()
         },
         MidiNote {
             pitch: 67, // at region end (4.0) -> must not play
             velocity: 100,
             start_beat: 4.0,
             duration_beats: 0.5,
-            probability: 1.0,
+            ..Default::default()
         },
     ]);
     midi.offset_beats = 2.0;
@@ -385,13 +385,14 @@ fn midi_note_probability_gates_events_and_pairs_note_on_off_across_blocks() {
             start_beat: 0.0,
             duration_beats: 0.5,
             probability: 0.0, // never triggers
+            ..Default::default()
         },
         MidiNote {
             pitch: 64,
             velocity: 100,
             start_beat: 0.0,
             duration_beats: 0.5,
-            probability: 1.0, // always triggers
+            ..Default::default() // always triggers
         },
         MidiNote {
             pitch: 67,
@@ -399,6 +400,7 @@ fn midi_note_probability_gates_events_and_pairs_note_on_off_across_blocks() {
             start_beat: 0.0,
             duration_beats: 0.5,
             probability: 0.5, // ~50% triggers across 64 loops
+            ..Default::default()
         },
     ]);
 

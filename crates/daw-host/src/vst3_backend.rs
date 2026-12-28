@@ -475,36 +475,7 @@ impl AudioProcessor for Vst3AudioProcessor {
         // MIDI events
         for ev in self.missed_midi.as_slice().iter().chain(midi) {
             let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32) as i32;
-            let vst_ev = match ev.kind {
-                MidiEventKind::NoteOn {
-                    channel,
-                    note,
-                    velocity,
-                } => Vst3MidiEvent::NoteOn {
-                    channel: to_vst3_channel(channel),
-                    note: note & 0x7F,
-                    velocity: velocity & 0x7F,
-                },
-                MidiEventKind::NoteOff {
-                    channel,
-                    note,
-                    velocity,
-                } => Vst3MidiEvent::NoteOff {
-                    channel: to_vst3_channel(channel),
-                    note: note & 0x7F,
-                    velocity: velocity & 0x7F,
-                },
-                MidiEventKind::ControlChange {
-                    channel,
-                    controller,
-                    value,
-                } => Vst3MidiEvent::ControlChange {
-                    channel: to_vst3_channel(channel),
-                    controller: controller & 0x7F,
-                    value: value & 0x7F,
-                },
-            };
-            let _ = plugin.send_midi_event_at(vst_ev, offset);
+            let _ = plugin.send_midi_event_at(to_vst3(ev.kind), offset);
         }
         self.missed_midi.clear();
 
@@ -523,52 +494,8 @@ impl AudioProcessor for Vst3AudioProcessor {
                     let max_offset = frames.saturating_sub(1) as i32;
                     while let Some(ev) = out_events.pop() {
                         let offset = ev.sample_offset.clamp(0, max_offset) as u32;
-                        if let Some(midi_ev) = ev.to_midi() {
-                            let kind = match midi_ev {
-                                Vst3MidiEvent::NoteOn {
-                                    channel,
-                                    note,
-                                    velocity,
-                                } if velocity > 0 => Some(MidiEventKind::NoteOn {
-                                    channel: channel.as_index() & 0x0F,
-                                    note: note & 0x7F,
-                                    velocity: velocity & 0x7F,
-                                }),
-                                Vst3MidiEvent::NoteOn {
-                                    channel,
-                                    note,
-                                    velocity: _,
-                                } => Some(MidiEventKind::NoteOff {
-                                    channel: channel.as_index() & 0x0F,
-                                    note: note & 0x7F,
-                                    velocity: 0,
-                                }),
-                                Vst3MidiEvent::NoteOff {
-                                    channel,
-                                    note,
-                                    velocity,
-                                } => Some(MidiEventKind::NoteOff {
-                                    channel: channel.as_index() & 0x0F,
-                                    note: note & 0x7F,
-                                    velocity: velocity & 0x7F,
-                                }),
-                                Vst3MidiEvent::ControlChange {
-                                    channel,
-                                    controller,
-                                    value,
-                                } => Some(MidiEventKind::ControlChange {
-                                    channel: channel.as_index() & 0x0F,
-                                    controller: controller & 0x7F,
-                                    value: value & 0x7F,
-                                }),
-                                _ => None,
-                            };
-                            if let Some(kind) = kind {
-                                midi_out.push(MidiEvent {
-                                    sample_offset: offset,
-                                    kind,
-                                });
-                            }
+                        if let Some(kind) = ev.to_midi().and_then(from_vst3) {
+                            midi_out.push(MidiEvent { sample_offset: offset, kind });
                         }
                     }
                 }
@@ -594,25 +521,68 @@ impl AudioProcessor for Vst3AudioProcessor {
     }
 }
 
-fn to_vst3_channel(ch: u8) -> MidiChannel {
-    match ch & 0x0F {
-        0 => MidiChannel::Ch1,
-        1 => MidiChannel::Ch2,
-        2 => MidiChannel::Ch3,
-        3 => MidiChannel::Ch4,
-        4 => MidiChannel::Ch5,
-        5 => MidiChannel::Ch6,
-        6 => MidiChannel::Ch7,
-        7 => MidiChannel::Ch8,
-        8 => MidiChannel::Ch9,
-        9 => MidiChannel::Ch10,
-        10 => MidiChannel::Ch11,
-        11 => MidiChannel::Ch12,
-        12 => MidiChannel::Ch13,
-        13 => MidiChannel::Ch14,
-        14 => MidiChannel::Ch15,
-        _ => MidiChannel::Ch16,
+fn to_vst3(kind: MidiEventKind) -> Vst3MidiEvent {
+    let channel = MidiChannel::from_index(kind.channel() & 0x0F).unwrap_or(MidiChannel::Ch1);
+    match kind {
+        MidiEventKind::NoteOn { note, velocity, .. } => {
+            Vst3MidiEvent::NoteOn { channel, note: note & 0x7F, velocity: velocity & 0x7F }
+        }
+        MidiEventKind::NoteOff { note, velocity, .. } => {
+            Vst3MidiEvent::NoteOff { channel, note: note & 0x7F, velocity: velocity & 0x7F }
+        }
+        MidiEventKind::ControlChange { controller, value, .. } => Vst3MidiEvent::ControlChange {
+            channel,
+            controller: controller & 0x7F,
+            value: value & 0x7F,
+        },
+        MidiEventKind::PitchBend { value, .. } => {
+            Vst3MidiEvent::PitchBend { channel, value: value & 0x3FFF }
+        }
+        MidiEventKind::ChannelPressure { value, .. } => {
+            Vst3MidiEvent::ChannelAftertouch { channel, pressure: value & 0x7F }
+        }
+        MidiEventKind::PolyPressure { note, value, .. } => {
+            Vst3MidiEvent::PolyAftertouch { channel, note: note & 0x7F, pressure: value & 0x7F }
+        }
     }
+}
+
+fn from_vst3(event: Vst3MidiEvent) -> Option<MidiEventKind> {
+    let index = |channel: MidiChannel| channel.as_index() & 0x0F;
+    Some(match event {
+        Vst3MidiEvent::NoteOn { channel, note, velocity } if velocity > 0 => {
+            MidiEventKind::NoteOn {
+                channel: index(channel),
+                note: note & 0x7F,
+                velocity: velocity & 0x7F,
+            }
+        }
+        Vst3MidiEvent::NoteOn { channel, note, velocity }
+        | Vst3MidiEvent::NoteOff { channel, note, velocity } => MidiEventKind::NoteOff {
+            channel: index(channel),
+            note: note & 0x7F,
+            velocity: velocity & 0x7F,
+        },
+        Vst3MidiEvent::ControlChange { channel, controller, value } => {
+            MidiEventKind::ControlChange {
+                channel: index(channel),
+                controller: controller & 0x7F,
+                value: value & 0x7F,
+            }
+        }
+        Vst3MidiEvent::PitchBend { channel, value } => {
+            MidiEventKind::PitchBend { channel: index(channel), value: value & 0x3FFF }
+        }
+        Vst3MidiEvent::ChannelAftertouch { channel, pressure } => {
+            MidiEventKind::ChannelPressure { channel: index(channel), value: pressure & 0x7F }
+        }
+        Vst3MidiEvent::PolyAftertouch { channel, note, pressure } => MidiEventKind::PolyPressure {
+            channel: index(channel),
+            note: note & 0x7F,
+            value: pressure & 0x7F,
+        },
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -628,5 +598,12 @@ mod tests {
         let not_implemented = if cfg!(windows) { i32::MIN + 0x4001 } else { 3 };
         assert!(has_no_state(&error(not_implemented)));
         assert!(!has_no_state(&error(4)), "an internal error is a failure");
+    }
+
+    #[test]
+    fn midi_survives_the_way_there_and_back() {
+        for kind in crate::plugin_io::every_midi_kind() {
+            assert_eq!(from_vst3(to_vst3(kind)), Some(kind));
+        }
     }
 }

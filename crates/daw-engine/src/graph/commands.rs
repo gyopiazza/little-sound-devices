@@ -6,13 +6,92 @@ use super::*;
 pub(super) struct SavedTrack {
     id: TrackId,
     devices: DeviceChain,
-    active_notes: [u64; 2],
+    active_notes: ChannelNotes,
+    mpe: MpeZone,
+    midi_out: (RtMidiOutputDest, Option<usize>),
     mute_gain: f32,
     route_gain: f32,
     meter: Meter,
 }
 
+/// What a track with MPE played for another receiver, in case that no longer gets its MIDI after a
+/// change.
+pub(super) struct CutMidi {
+    from: TrackId,
+    to: MidiReceiver,
+    sounding: Sounding,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MidiReceiver {
+    Port(usize),
+    /// `channel` is the only one it hears, if it is not MPE itself.
+    Track { id: TrackId, channel: Option<u8> },
+}
+
+/// For each track, one with `MIDI To` and one with `MIDI From`.
+pub(super) const MAX_CUTS: usize = 2 * MAX_TRACKS;
+
 impl AudioGraph {
+    /// Whom the track at `idx` sends MIDI to.
+    fn midi_receivers(&self, idx: usize) -> impl Iterator<Item = MidiReceiver> {
+        let track = &self.tracks[idx];
+        let TrackNode { state, resolved, .. } = track;
+        let port = state.midi_out_port.filter(|_| state.routing.midi_out == RtMidiOutputDest::Device);
+        let to = resolved.midi_out_track_idx.map(|idx| (&self.tracks[idx], track.midi_out_channel()));
+        let readers =
+            self.tracks.iter().filter(move |t| t.resolved.midi_in_track_idx == Some(idx));
+        let tracks = to.into_iter().chain(readers.map(|t| (t, 0)));
+        let tracks = tracks.map(|(t, channel)| {
+            let channel = (!t.is_mpe()).then_some(channel);
+            MidiReceiver::Track { id: t.state.id, channel }
+        });
+        port.map(MidiReceiver::Port).into_iter().chain(tracks)
+    }
+
+    /// Before a change of the routing.
+    fn note_cut_midi(&mut self) {
+        let mut cuts = std::mem::take(&mut self.cut_midi);
+        for (idx, track) in self.tracks.iter().enumerate().filter(|(_, t)| t.mpe.is_dirty()) {
+            let (from, sounding) = (track.state.id, track.mpe.sounding);
+            cuts.extend(self.midi_receivers(idx).map(|to| CutMidi { from, to, sounding }));
+        }
+        self.cut_midi = cuts;
+    }
+
+    /// After it: end the notes of receivers that no longer hear of them.
+    fn end_cut_midi(&mut self) {
+        let mut cuts = std::mem::take(&mut self.cut_midi);
+        for CutMidi { from, to, sounding } in cuts.drain(..) {
+            let from = self.tracks.iter().position(|t| t.state.id == from);
+            if from.is_some_and(|idx| self.midi_receivers(idx).any(|receiver| receiver == to)) {
+                continue;
+            }
+            match to {
+                MidiReceiver::Port(port_idx) => {
+                    if let Some(tx) = &mut self.midi_out_tx {
+                        sounding.end(|event| {
+                            send_midi(tx, event, OutgoingMidiEvent { port_idx, event }, true);
+                        });
+                    }
+                }
+                MidiReceiver::Track { id, channel } => {
+                    let Some(idx) = self.tracks.iter().position(|t| t.state.id == id) else {
+                        continue;
+                    };
+                    let routed = &mut self.track_midi[idx].routed;
+                    sounding.end(|kind| {
+                        if channel.is_none() || !kind.is_expression(true) {
+                            let kind = channel.map_or(kind, |channel| kind.with_channel(channel));
+                            push_midi(routed, MidiEvent { sample_offset: 0, kind }, true);
+                        }
+                    });
+                }
+            }
+        }
+        self.cut_midi = cuts;
+    }
+
     pub(super) fn sync_track_list(
         dest: &mut Vec<TrackNode>,
         incoming: &mut Vec<TrackRuntimeState>,
@@ -29,6 +108,8 @@ impl AudioGraph {
                     id: node.state.id,
                     devices,
                     active_notes: node.active_notes,
+                    mpe: node.mpe,
+                    midi_out: node.midi_out(),
                     mute_gain: node.mute_gain,
                     route_gain: node.route_gain,
                     meter: node.meter,
@@ -46,8 +127,6 @@ impl AudioGraph {
             std::mem::swap(&mut dest[i].state, &mut incoming[i]);
             dest[i].clear_automation();
             dest[i].live_midi_len = 0;
-            dest[i].routed_midi_len = 0;
-            dest[i].last_midi_len = 0;
             dest[i].resolved = ResolvedRouting::default();
         }
         if incoming.len() > common {
@@ -77,12 +156,15 @@ impl AudioGraph {
                 let old = saved.swap_remove(pos);
                 node.devices = old.devices;
                 node.active_notes = old.active_notes;
+                node.mpe = old.mpe;
+                node.mpe.needs_setup |= old.midi_out != node.midi_out();
                 node.mute_gain = old.mute_gain;
                 node.route_gain = old.route_gain;
                 node.meter = old.meter;
             } else {
                 node.meter = Meter::default();
-                node.active_notes = [0, 0];
+                node.active_notes = ChannelNotes::default();
+                node.mpe = MpeZone::new(false);
                 node.mute_gain = default_gain;
                 node.route_gain = default_gain;
             }
@@ -353,6 +435,7 @@ impl AudioGraph {
                     }
                 }
                 EngineCommand::SyncTracks(mut payload) => {
+                    self.note_cut_midi();
                     std::mem::swap(&mut self.master.state, &mut payload.master);
                     self.master.clear_automation();
 
@@ -369,7 +452,12 @@ impl AudioGraph {
                         &mut self.drop_tx,
                     );
                     self.drop_tx.retire(RetiredResource::SyncPayload(payload));
+                    for midi in &mut self.track_midi {
+                        midi.routed.clear();
+                        midi.last.clear();
+                    }
                     self.rebuild_routing_plan();
+                    self.end_cut_midi();
                     self.idle_zero_meter_publishes = 0;
                 }
                 EngineCommand::SyncTrackClips { track_id, clips } => {
@@ -411,14 +499,18 @@ impl AudioGraph {
                     }
                 }
                 EngineCommand::SetTrackRouting(payload) => {
+                    self.note_cut_midi();
                     if let Some(t) = self.find_track_mut(payload.track_id) {
+                        let midi_out = t.midi_out();
                         t.state.routing = payload.routing;
                         t.state.audio_in_slot = payload.audio_in_slot;
                         t.state.midi_in_port = payload.midi_in_port;
                         t.state.midi_out_port = payload.midi_out_port;
+                        t.mpe.needs_setup |= t.midi_out() != midi_out;
                     }
                     self.drop_tx.retire(RetiredResource::TrackRouting(payload));
                     self.rebuild_routing_plan();
+                    self.end_cut_midi();
                     self.idle_zero_meter_publishes = 0;
                 }
                 EngineCommand::SetAudioInputSlot {
@@ -455,6 +547,7 @@ impl AudioGraph {
                         processor,
                     };
                     let rejected = if let Some(t) = self.find_track_mut(track_id) {
+                        t.mpe.needs_setup = true;
                         t.devices.insert(node)
                     } else {
                         Some(node.processor)
@@ -490,6 +583,7 @@ impl AudioGraph {
                 } => {
                     if let Some(t) = self.find_track_mut(track_id) {
                         t.devices.set_bypass(device_id, bypassed);
+                        t.mpe.needs_setup |= !bypassed;
                     }
                 }
                 EngineCommand::SetTrackAutomation { track_id, lanes } => {

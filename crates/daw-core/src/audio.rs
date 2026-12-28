@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::expression::SLIDE_CC;
 use crate::time::{DEFAULT_BEATS_PER_BAR, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, samples_to_beats};
 
 static NEXT_AUDIO_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
@@ -220,15 +221,23 @@ pub enum MidiEventKind {
     NoteOn { channel: u8, note: u8, velocity: u8 },
     NoteOff { channel: u8, note: u8, velocity: u8 },
     ControlChange { channel: u8, controller: u8, value: u8 },
+    /// 14 bits, 8192 in the middle.
+    PitchBend { channel: u8, value: u16 },
+    ChannelPressure { channel: u8, value: u8 },
+    PolyPressure { channel: u8, note: u8, value: u8 },
 }
 
 impl MidiEventKind {
     /// Read a channel message. A note-on without velocity is a note-off. `None` for messages the
     /// DAW does not use.
-    pub fn from_bytes(bytes: [u8; 3]) -> Option<Self> {
-        let channel = bytes[0] & 0x0F;
-        let (data1, data2) = (bytes[1] & 0x7F, bytes[2] & 0x7F);
-        match bytes[0] & 0xF0 {
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&[status, data1], rest) = bytes.split_first_chunk()?;
+        let (channel, data1) = (status & 0x0F, data1 & 0x7F);
+        if status & 0xF0 == 0xD0 {
+            return Some(Self::ChannelPressure { channel, value: data1 });
+        }
+        let data2 = rest.first()? & 0x7F;
+        match status & 0xF0 {
             0x90 if data2 > 0 => Some(Self::NoteOn {
                 channel,
                 note: data1,
@@ -244,10 +253,16 @@ impl MidiEventKind {
                 controller: data1,
                 value: data2,
             }),
+            0xA0 => Some(Self::PolyPressure { channel, note: data1, value: data2 }),
+            0xE0 => Some(Self::PitchBend {
+                channel,
+                value: u16::from(data2) << 7 | u16::from(data1),
+            }),
             _ => None,
         }
     }
 
+    /// Only the first [`byte_len`](Self::byte_len) bytes belong to the message.
     pub fn to_bytes(self) -> [u8; 3] {
         let (status, data1, data2) = match self {
             Self::NoteOn { note, velocity, .. } => (0x90, note, velocity),
@@ -255,8 +270,25 @@ impl MidiEventKind {
             Self::ControlChange {
                 controller, value, ..
             } => (0xB0, controller, value),
+            Self::PolyPressure { note, value, .. } => (0xA0, note, value),
+            Self::ChannelPressure { value, .. } => (0xD0, value, 0),
+            Self::PitchBend { value, .. } => (0xE0, value as u8, (value >> 7) as u8),
         };
         [status | self.channel(), data1 & 0x7F, data2 & 0x7F]
+    }
+
+    pub fn byte_len(self) -> usize {
+        if matches!(self, Self::ChannelPressure { .. }) { 2 } else { 3 }
+    }
+
+    /// Whether this is expression, which gives way to notes when there is little room. Only MPE
+    /// has slide: elsewhere, its controller is one like any other.
+    pub fn is_expression(self, is_mpe: bool) -> bool {
+        match self {
+            Self::PitchBend { .. } | Self::ChannelPressure { .. } | Self::PolyPressure { .. } => true,
+            Self::ControlChange { controller, .. } => is_mpe && controller == SLIDE_CC,
+            Self::NoteOn { .. } | Self::NoteOff { .. } => false,
+        }
     }
 
     /// Channel, counted from 0.
@@ -265,7 +297,10 @@ impl MidiEventKind {
         match self {
             Self::NoteOn { channel, .. }
             | Self::NoteOff { channel, .. }
-            | Self::ControlChange { channel, .. } => channel & 0x0F,
+            | Self::ControlChange { channel, .. }
+            | Self::PitchBend { channel, .. }
+            | Self::ChannelPressure { channel, .. }
+            | Self::PolyPressure { channel, .. } => channel & 0x0F,
         }
     }
 
@@ -274,7 +309,10 @@ impl MidiEventKind {
         match &mut self {
             Self::NoteOn { channel, .. }
             | Self::NoteOff { channel, .. }
-            | Self::ControlChange { channel, .. } => *channel = new & 0x0F,
+            | Self::ControlChange { channel, .. }
+            | Self::PitchBend { channel, .. }
+            | Self::ChannelPressure { channel, .. }
+            | Self::PolyPressure { channel, .. } => *channel = new & 0x0F,
         }
         self
     }
@@ -285,6 +323,35 @@ impl MidiEventKind {
 pub struct MidiEvent {
     pub sample_offset: u32,
     pub kind: MidiEventKind,
+}
+
+/// Add `event` if there is room, without allocating. In a full list, it takes the place of the last
+/// [expression](MidiEventKind::is_expression), unless it is some itself: that is hardly missed, but
+/// without a note-off, the note hangs. Returns whether the event was added.
+pub fn push_midi(events: &mut Vec<MidiEvent>, event: MidiEvent, is_mpe: bool) -> bool {
+    if events.len() == events.capacity() {
+        let last = events.iter().rposition(|e| e.kind.is_expression(is_mpe));
+        let Some(last) = last.filter(|_| !event.kind.is_expression(is_mpe)) else {
+            return false;
+        };
+        events.remove(last);
+    }
+    events.push(event);
+    true
+}
+
+/// Order events by `key`, keeping the order of equal ones, without allocating. Fast for a list
+/// that is almost sorted.
+pub fn sort_midi<K: Ord>(events: &mut [MidiEvent], key: impl Fn(&MidiEvent) -> K) {
+    for i in 1..events.len() {
+        let event = events[i];
+        let mut j = i;
+        while j > 0 && key(&events[j - 1]) > key(&event) {
+            events[j] = events[j - 1];
+            j -= 1;
+        }
+        events[j] = event;
+    }
 }
 
 /// Fixed-capacity, zero-allocation MIDI event output buffer for real-time audio processing.
@@ -300,6 +367,8 @@ pub struct MidiEvent {
 pub struct MidiBuffer {
     events: Vec<MidiEvent>,
     replaced: bool,
+    /// Whether slide gives way to notes, see [`MidiEventKind::is_expression`].
+    pub is_mpe: bool,
 }
 
 impl MidiBuffer {
@@ -308,6 +377,7 @@ impl MidiBuffer {
         Self {
             events: Vec::with_capacity(capacity),
             replaced: false,
+            is_mpe: false,
         }
     }
 
@@ -325,14 +395,11 @@ impl MidiBuffer {
         self.replaced = true;
     }
 
-    /// Append a MIDI event without allocating (drops events beyond pre-allocated capacity)
-    /// and mark the buffer as replacing the incoming MIDI stream.
+    /// Append a MIDI event without allocating (see [`push_midi`] for a full buffer) and mark the buffer as replacing the incoming MIDI stream.
     #[inline]
     pub fn push(&mut self, event: MidiEvent) {
         self.replaced = true;
-        if self.events.len() < self.events.capacity() {
-            self.events.push(event);
-        }
+        push_midi(&mut self.events, event, self.is_mpe);
     }
 
     /// Whether the processor replaced the incoming MIDI stream this block.
@@ -356,22 +423,10 @@ impl MidiBuffer {
         &self.events
     }
 
-    /// Ensure events are ordered by ascending `sample_offset` without allocating.
-    /// Fast O(n) no-op when already sorted; insertion-sorts only if out of order.
+    /// Order events by `sample_offset`, see [`sort_midi`].
     #[inline]
     pub fn sort_by_offset(&mut self) {
-        let s = self.events.as_mut_slice();
-        for i in 1..s.len() {
-            if s[i].sample_offset < s[i - 1].sample_offset {
-                let ev = s[i];
-                let mut j = i;
-                while j > 0 && s[j - 1].sample_offset > ev.sample_offset {
-                    s[j] = s[j - 1];
-                    j -= 1;
-                }
-                s[j] = ev;
-            }
-        }
+        sort_midi(&mut self.events, |event| event.sample_offset);
     }
 
     /// O(1) swap of the underlying pre-allocated event vector with `other` (zero copy, zero alloc).
@@ -594,15 +649,40 @@ mod tests {
             MidiEventKind::NoteOn { channel: 2, note: 60, velocity: 100 },
             MidiEventKind::NoteOff { channel: 0, note: 64, velocity: 0 },
             MidiEventKind::ControlChange { channel: 5, controller: 74, value: 127 },
+            MidiEventKind::PitchBend { channel: 15, value: 8193 },
+            MidiEventKind::ChannelPressure { channel: 1, value: 90 },
+            MidiEventKind::PolyPressure { channel: 1, note: 60, value: 90 },
         ] {
-            assert_eq!(MidiEventKind::from_bytes(event.to_bytes()), Some(event));
+            let bytes = &event.to_bytes()[..event.byte_len()];
+            assert_eq!(MidiEventKind::from_bytes(bytes), Some(event));
+            assert_eq!(MidiEventKind::from_bytes(&bytes[..bytes.len() - 1]), None);
             assert_eq!(event.with_channel(9).channel(), 9);
         }
         assert_eq!(
-            MidiEventKind::from_bytes([0x90, 64, 0]),
+            MidiEventKind::from_bytes(&[0x90, 64, 0]),
             Some(MidiEventKind::NoteOff { channel: 0, note: 64, velocity: 0 })
         );
-        assert_eq!(MidiEventKind::from_bytes([0xE0, 0, 64]), None);
+        assert_eq!(MidiEventKind::from_bytes(&[0xF8]), None);
+        assert_eq!(MidiEventKind::from_bytes(&[0xC0, 1, 0]), None);
+    }
+
+    #[test]
+    fn full_lists_drop_expression_before_notes() {
+        let at = |sample_offset, kind| MidiEvent { sample_offset, kind };
+        let on = at(0, MidiEventKind::NoteOn { channel: 1, note: 60, velocity: 100 });
+        let bend = at(1, MidiEventKind::PitchBend { channel: 1, value: 0 });
+        let slide = at(1, MidiEventKind::ControlChange { channel: 1, controller: 74, value: 0 });
+        let off = at(2, MidiEventKind::NoteOff { channel: 1, note: 60, velocity: 0 });
+        for (expression, is_mpe, gives_way) in
+            [(bend, true, true), (bend, false, true), (slide, true, true), (slide, false, false)]
+        {
+            let mut events = Vec::with_capacity(2);
+            let mut push = |event| push_midi(&mut events, event, is_mpe);
+            assert!(push(on) && push(expression) && !push(expression));
+            assert_eq!(push(off), gives_way);
+            assert!(!push(off));
+            assert_eq!(events, [on, if gives_way { off } else { expression }]);
+        }
     }
 
     #[test]

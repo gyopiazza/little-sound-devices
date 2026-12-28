@@ -217,6 +217,10 @@ pub(super) struct TrackMidi {
     pub(super) recorded: Vec<MidiEvent>,
     /// `MIDI From`.
     pub(super) incoming: Vec<MidiEvent>,
+    /// From tracks that have this one as `MIDI To`.
+    pub(super) routed: Vec<MidiEvent>,
+    /// What other tracks get from this one.
+    pub(super) last: Vec<MidiEvent>,
     /// Scratch space for the output of a device.
     pub(super) from_device: MidiBuffer,
 }
@@ -227,6 +231,8 @@ impl TrackMidi {
             events: Vec::with_capacity(MAX_MIDI_EVENTS),
             recorded: Vec::with_capacity(MAX_MIDI_EVENTS),
             incoming: Vec::with_capacity(MAX_MIDI_EVENTS),
+            routed: Vec::with_capacity(MAX_MIDI_EVENTS),
+            last: Vec::with_capacity(MAX_MIDI_EVENTS),
             from_device: MidiBuffer::with_capacity(MAX_MIDI_EVENTS),
         }
     }

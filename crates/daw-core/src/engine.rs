@@ -93,6 +93,7 @@ pub struct RtTrackRouting {
     pub midi_in_channel: MidiChannelFilter,
     pub midi_out: RtMidiOutputDest,
     pub midi_out_channel: u8,
+    pub mpe: bool,
 }
 
 impl From<&TrackRouting> for RtTrackRouting {
@@ -109,6 +110,7 @@ impl From<&TrackRouting> for RtTrackRouting {
             midi_in_channel: r.midi_in_channel,
             midi_out: RtMidiOutputDest::from(&r.midi_out),
             midi_out_channel: r.midi_out_channel,
+            mpe: r.mpe,
         }
     }
 }

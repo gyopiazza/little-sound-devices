@@ -17,8 +17,8 @@ pub(super) struct Cells<'a, T> {
 }
 
 // SAFETY: hands out an element mutably to one thread at a time, for which `Send` is enough. Those
-// that several threads read at once are tracks: their devices, which are not `Sync`, can only be
-// used through a mutable reference.
+// that several threads read at once are tracks and their MIDI: the devices of tracks, which are not
+// `Sync`, can only be used through a mutable reference.
 unsafe impl<T: Send> Sync for Cells<'_, T> {}
 unsafe impl<T: Send> Send for Cells<'_, T> {}
 

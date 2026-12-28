@@ -11,6 +11,7 @@ pub mod automation;
 pub mod clip_time;
 pub mod device_history;
 pub mod engine;
+pub mod expression;
 pub mod history;
 pub mod identity;
 pub mod meter;
@@ -27,7 +28,7 @@ pub use atomic_file::write_atomic;
 pub use audio::{
     AudioBuffer, AudioConfig, AudioDeviceInfo, AudioProcessor, MAX_QUEUED_PARAM_CHANGES, MidiBuffer,
     MidiConfig, MidiEvent, MidiEventKind, PEAK_BLOCK_SIZE, ParamChangeQueue, ProcessContext,
-    WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid,
+    WAVEFORM_PYRAMID_BLOCKS, WaveformPyramid, push_midi, sort_midi,
 };
 pub use audio_files::{AudioFile, AudioFileId, AudioFiles};
 pub use automation::{
@@ -41,6 +42,10 @@ pub use engine::{
     RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
     SetTrackRoutingPayload, SyncTracksPayload, TrackRuntimeState, TransportSnapshot,
 };
+pub use expression::{
+    EnvelopeWriter, ExpressionKind, ExpressionPoint, MPE_BEND_RANGE, MPE_MASTER_CHANNEL,
+    MPE_MEMBER_CHANNELS, NoteExpression,
+};
 pub use history::{
     DeviceParamChange, DeviceStates, Edit, FocusTarget, HistoryEntry, HistoryRestore, UndoHistory,
 };
@@ -48,8 +53,8 @@ pub use identity::{APP_ID, APP_NAME, APP_VENDOR, APP_VERSION, app_cache_dir, app
 pub use meter::{ChannelLevel, MeterLevel, MeterZone, meter_position, meter_position_db};
 pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{
-    AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
-    DeviceSlot, MIDI_CHANNELS, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote,
+    AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind,
+    DEFAULT_RELEASE_VELOCITY, DeviceId, DeviceSlot, MIDI_CHANNELS, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote,
     MidiNoteStats, MidiOutputDest, MonitorMode, NoteKey, Project, SendLevel, SharedNotes, Track, TrackColor,
     TrackId, TrackKind, TrackRouting, TrackTapPoint, return_track_letter,
 };

@@ -37,6 +37,8 @@ pub(super) struct TrackOutput {
     pub(super) midi_to_track: bool,
     /// The MIDI goes to the device set as `MIDI To`.
     pub(super) midi_to_device: bool,
+    /// The MIDI is MPE, and leaves on the channels it has. Else, `MIDI To` has one for all.
+    pub(super) keeps_channels: bool,
     /// `input` is to be recorded.
     pub(super) records_audio: bool,
     /// The MIDI in `recorded` is to be recorded.
@@ -153,10 +155,11 @@ impl Renderer<'_> {
         midi: &mut TrackMidi,
     ) {
         let frames = self.block.frames;
+        let is_mpe = track.mpe.is_open;
         let mut feed = track.resolved.first_midi_feed;
-        while let Some(src) = feed {
-            let src = unsafe { self.tracks.get(src) };
-            src.pass_midi_on(track);
+        while let Some(src_idx) = feed {
+            let (src, src_midi) = unsafe { (self.tracks.get(src_idx), self.midi.get(src_idx)) };
+            src.pass_midi_on(&src_midi.last, &mut midi.routed, is_mpe, track.has_mpe());
             feed = src.resolved.next_midi_feed;
         }
 
@@ -210,15 +213,21 @@ impl Renderer<'_> {
             TrackKind::Midi => {
                 let incoming = &mut midi.incoming;
                 incoming.clear();
-                let channel = routing.midi_in_channel;
+                // Each channel has a note of its own.
+                let channel = if is_mpe { MidiChannelFilter::All } else { routing.midi_in_channel };
                 let port = match routing.midi_in {
                     RtMidiInputSource::NoInput => return,
                     RtMidiInputSource::Track(_) => {
-                        if let Some(src) = track.resolved.midi_in_track_idx {
-                            let src = unsafe { self.tracks.get(src) };
-                            for ev in src.last_midi[..src.last_midi_len].iter().flatten() {
-                                if channel.matches_zero_based(ev.kind.channel()) {
-                                    push_midi(incoming, *ev);
+                        if let Some(src_idx) = track.resolved.midi_in_track_idx {
+                            let src = unsafe { self.tracks.get(src_idx) };
+                            let last = unsafe { &self.midi.get(src_idx).last };
+                            let limit =
+                                if track.has_mpe() { usize::MAX } else { MAX_LIVE_MIDI_EVENTS };
+                            for ev in last.iter().take(limit) {
+                                if let Some(kind) = src.midi_for(ev.kind, is_mpe, 0)
+                                    && channel.matches_zero_based(kind.channel())
+                                {
+                                    push_midi(incoming, MidiEvent { kind, ..*ev }, is_mpe);
                                 }
                             }
                         }
@@ -233,8 +242,10 @@ impl Renderer<'_> {
                 for ev in self.midi_in {
                     if port.is_none_or(|port| port == ev.port_idx)
                         && channel.matches_zero_based(ev.event.channel())
+                        && (is_mpe || !ev.event.is_expression(false))
                     {
-                        push_midi(incoming, MidiEvent { sample_offset: 0, kind: ev.event });
+                        let event = MidiEvent { sample_offset: 0, kind: ev.event };
+                        push_midi(incoming, event, is_mpe);
                     }
                 }
             }
@@ -316,17 +327,45 @@ impl TrackNode {
         self.state.routing.midi_out_channel.clamp(1, 16) - 1
     }
 
-    /// Queue the MIDI of this block for `dest`, the track set as `MIDI To`, if it goes there.
-    pub(super) fn pass_midi_on(&self, dest: &mut TrackNode) {
+    /// What another track gets of an event that this one played. If only this one is MPE, just the
+    /// notes, on one `channel`: their expression would bend all notes that have it. Never the setup
+    /// of the zone: the other one has its own, which must not close with this one.
+    fn midi_for(&self, kind: MidiEventKind, is_mpe: bool, channel: u8) -> Option<MidiEventKind> {
+        if !self.output.keeps_channels {
+            return Some(kind);
+        }
+        let is_dropped = sets_parameter(kind) || (!is_mpe && kind.is_expression(true));
+        (!is_dropped).then(|| if is_mpe { kind } else { kind.with_channel(channel) })
+    }
+
+    /// Queue the MIDI of this block for the track set as `MIDI To`, if it goes there. `is_mpe` is
+    /// about that track, and `has_mpe` about all it gets.
+    pub(super) fn pass_midi_on(
+        &self,
+        last: &[MidiEvent],
+        routed: &mut Vec<MidiEvent>,
+        is_mpe: bool,
+        has_mpe: bool,
+    ) {
         if !self.output.midi_to_track {
             return;
         }
         let channel = self.midi_out_channel();
-        for ev in self.last_midi[..self.last_midi_len].iter().flatten() {
-            dest.push_routed_midi(MidiEvent {
-                sample_offset: ev.sample_offset,
-                kind: ev.kind.with_channel(channel),
-            });
+        let room = MAX_LIVE_MIDI_EVENTS.saturating_sub(routed.len());
+        for ev in last.iter().take(if has_mpe { usize::MAX } else { room }) {
+            if let Some(kind) = self.midi_for(ev.kind, is_mpe, channel) {
+                let kind = if self.output.keeps_channels { kind } else { kind.with_channel(channel) };
+                push_midi(routed, MidiEvent { kind, ..*ev }, is_mpe);
+            }
+        }
+    }
+
+    /// Have the MIDI of this block go to `MIDI To`.
+    pub(super) fn deliver_midi(&mut self) {
+        match self.state.routing.midi_out {
+            RtMidiOutputDest::Device => self.output.midi_to_device = true,
+            RtMidiOutputDest::Track(_) => self.output.midi_to_track = true,
+            RtMidiOutputDest::NoOutput => {}
         }
     }
 
@@ -339,10 +378,11 @@ impl TrackNode {
             if self.resolved.has_in_bus_source {
                 audio.in_bus.clear();
             }
-            self.last_midi_len = 0;
+            midi.last.clear();
+            self.stop_mpe(midi);
             // Or they would all sound at once when the track is unmuted.
             self.live_midi_len = 0;
-            self.routed_midi_len = 0;
+            midi.routed.clear();
             self.meter.fall(&block.ballistics);
             return;
         }
@@ -362,7 +402,16 @@ impl TrackNode {
         }
         let mut has_audio = has_in_bus;
 
-        let flushed_all_notes_off = self.gather_midi(midi, monitoring, recording);
+        let delivers_midi = kind == TrackKind::Midi
+            && match self.state.routing.midi_out {
+                RtMidiOutputDest::Device => self.audible,
+                RtMidiOutputDest::Track(_) => self.produces_signal,
+                RtMidiOutputDest::NoOutput => false,
+            };
+        self.output.keeps_channels = self.mpe.is_open;
+        let played = self.active_notes;
+        let flushed_all_notes_off =
+            self.gather_midi(midi, monitoring, recording, delivers_midi, block.frames);
 
         // Recording captures the input before faders and devices, even with `MonitorMode::Off`.
         if kind == TrackKind::Audio && (monitoring || recording) {
@@ -401,14 +450,17 @@ impl TrackNode {
         // - Tracks ramping down keep rendering their audio for the 5ms fade-out.
         let monitor_in = self.state.routing.monitor == MonitorMode::In
             && self.state.routing.has_input(kind);
-        if block.context.is_playing
+        let plays_clips = block.context.is_playing
             && (self.produces_signal
                 || has_devices
                 || self.is_tapped_pre_mixer()
                 || self.is_ramping_out())
             && !monitor_in
             && !recording
-        {
+            && !self.mpe.closes;
+        if self.mpe.is_open {
+            self.play_mpe(&mut midi.events, block, plays_clips);
+        } else if plays_clips {
             match kind {
                 TrackKind::Audio => {
                     has_audio |= mix_audio_clips(
@@ -423,10 +475,7 @@ impl TrackNode {
                     );
                 }
                 TrackKind::Midi => {
-                    if has_devices
-                        || self.resolved.midi_tapped
-                        || self.state.routing.midi_out != RtMidiOutputDest::NoOutput
-                    {
+                    if self.is_midi_heard() {
                         collect_midi_events(
                             self,
                             &mut midi.events,
@@ -454,6 +503,7 @@ impl TrackNode {
             if !cleared {
                 signal.clear();
             }
+            midi.from_device.is_mpe = self.mpe.is_open;
             let midi_replaced = self.devices.process_in_place(
                 signal.left,
                 signal.right,
@@ -464,6 +514,9 @@ impl TrackNode {
             );
             if midi_replaced && kind == TrackKind::Midi && !flushed_all_notes_off {
                 self.follow_notes(&midi.events);
+            }
+            if midi_replaced && self.mpe.closes {
+                end_replaced_notes(&mut midi.events, played, block.frames);
             }
             has_audio = true;
         }
@@ -477,18 +530,22 @@ impl TrackNode {
         }
 
         if kind == TrackKind::Midi {
+            if self.mpe.closes {
+                // All notes have ended one by one, and receivers have others of their own.
+                midi.events.retain(|event| !is_all_notes_off(event.kind));
+            }
+            let is_last = self.mpe.is_open
+                && self.follow_outside(&mut midi.events, delivers_midi, block.frames);
+            midi.last.clear();
             if self.resolved.midi_tapped {
-                self.record_last_midi(&midi.events);
-            } else {
-                self.last_midi_len = 0;
+                midi.last.extend(&midi.events);
             }
-            if self.produces_signal && !midi.events.is_empty() {
-                match self.state.routing.midi_out {
-                    RtMidiOutputDest::Device => self.output.midi_to_device = self.audible,
-                    RtMidiOutputDest::Track(_) => self.output.midi_to_track = true,
-                    RtMidiOutputDest::NoOutput => {}
-                }
+            if (delivers_midi || is_last) && !midi.events.is_empty() {
+                self.deliver_midi();
             }
+        }
+        if self.mpe.closes {
+            self.mpe = MpeZone::new(self.is_mpe());
         }
 
         self.apply_mixer(signal, audio.post_mixer, has_audio, block);
@@ -496,20 +553,32 @@ impl TrackNode {
 
     /// Put together the MIDI of a block, except for that of clips. Returns whether it ends all
     /// notes.
-    fn gather_midi(&mut self, midi: &mut TrackMidi, monitoring: bool, recording: bool) -> bool {
+    fn gather_midi(
+        &mut self,
+        midi: &mut TrackMidi,
+        monitoring: bool,
+        recording: bool,
+        delivers_midi: bool,
+        frames: usize,
+    ) -> bool {
         midi.events.clear();
         midi.recorded.clear();
 
-        let flushed_all_notes_off = self.pending_all_notes_off;
+        let is_mpe = self.mpe.is_open;
+        // With MPE, devices that are bypassed get it once they are back.
+        let flushed_all_notes_off = self.mpe.closes
+            || (self.pending_all_notes_off && (!is_mpe || self.is_midi_heard()));
         if flushed_all_notes_off {
             self.flush_active_notes_to_midi(&mut midi.events);
         }
+        self.set_up_mpe(&mut midi.events, delivers_midi);
+        let first_live = midi.events.len();
 
         let plays_live = self.produces_signal || self.devices.has_active();
         if plays_live || recording {
             self.drain_live_midi_to(&mut midi.recorded);
             if plays_live {
-                push_all_midi(&mut midi.events, &midi.recorded);
+                push_all_midi(&mut midi.events, &midi.recorded, is_mpe);
             }
         } else {
             self.live_midi_len = 0;
@@ -519,41 +588,32 @@ impl TrackNode {
         let plays_routed = plays_live || monitoring;
         if plays_routed || recording {
             let before = midi.recorded.len();
-            self.drain_routed_midi_to(&mut midi.recorded);
+            push_all_midi(&mut midi.recorded, &midi.routed, is_mpe);
             if plays_routed {
-                push_all_midi(&mut midi.events, &midi.recorded[before..]);
+                push_all_midi(&mut midi.events, &midi.recorded[before..], is_mpe);
             }
-        } else {
-            self.routed_midi_len = 0;
         }
+        midi.routed.clear();
 
+        if is_mpe {
+            self.follow_keys(&mut midi.events, &midi.incoming, monitoring);
+        }
         if self.state.kind == TrackKind::Midi && (monitoring || recording) {
             let before = midi.recorded.len();
-            push_all_midi(&mut midi.recorded, &midi.incoming);
+            push_all_midi(&mut midi.recorded, &midi.incoming, is_mpe);
             if monitoring {
-                push_all_midi(&mut midi.events, &midi.recorded[before..]);
+                push_all_midi(&mut midi.events, &midi.recorded[before..], is_mpe);
             }
         }
+        self.follow_live(&mut midi.events, first_live, frames);
         flushed_all_notes_off
     }
 
     /// Keep track of the notes a MIDI effect plays instead of those of the track.
     fn follow_notes(&mut self, events: &[MidiEvent]) {
-        let active = &mut self.active_notes;
+        let is_mpe = self.mpe.is_open;
         for ev in events {
-            match ev.kind {
-                MidiEventKind::NoteOn { note, velocity, .. } if velocity > 0 => {
-                    let p = (note & 0x7F) as usize;
-                    active[p / 64] |= 1u64 << (p % 64);
-                }
-                MidiEventKind::NoteOff { note, .. }
-                | MidiEventKind::NoteOn { note, velocity: 0, .. } => {
-                    let p = (note & 0x7F) as usize;
-                    active[p / 64] &= !(1u64 << (p % 64));
-                }
-                MidiEventKind::ControlChange { controller: 123, .. } => *active = [0, 0],
-                _ => {}
-            }
+            self.active_notes.follow(if is_mpe { ev.kind } else { ev.kind.with_channel(0) });
         }
     }
 

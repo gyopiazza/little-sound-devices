@@ -3,23 +3,23 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use daw_control::limits::NOTES_PAGE;
+use daw_control::limits::{EXPRESSION_PAGE, NOTES_PAGE};
 use daw_control::tools::{
-    AudioImport, AutomationOf, AutomationWrite, ClipAction, ClipEdit, ClipGet, NotesTransform,
-    NotesWrite, ParamRef,
+    AudioImport, AutomationOf, AutomationWrite, ClipAction, ClipEdit, ClipGet, Note,
+    NotesTransform, NotesWrite, ParamRef,
 };
 use daw_control::{ToolError, ToolResult, params};
 use daw_core::{
-    AudioClip, AutomationLane, AutomationPoint, AutomationTarget, Clip, ClipId, ClipKind, DawHost,
-    DeviceId, FocusTarget, MIN_LENGTH_BEATS, MidiClip, MidiNote, MixerParam, PluginInstance,
+    AudioClip, AutomationLane, AutomationPoint, AutomationTarget, Clip, ClipId, ClipKind,
+    DEFAULT_RELEASE_VELOCITY, DawHost, DeviceId, ExpressionKind, FocusTarget, MIN_LENGTH_BEATS, MidiClip, MidiNote, MixerParam, PluginInstance,
     Project, TrackId, TrackKind, db_to_clip_gain, sanitize_transpose_semitones,
 };
 use daw_engine::{is_audio_file, load_audio_file};
 use gpui_kit::{Context, Task};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::project::clip_json;
-use super::{Draft, need, no_clip, no_track, num};
+use super::{Draft, need, no_clip, no_track, num, rounded};
 use crate::app::DawApp;
 use crate::app::automation::mixer_param_label;
 
@@ -58,6 +58,34 @@ impl NoteRange {
         let start = note.start_beat - self.offset;
         start >= self.from - EPS && start < self.to - EPS
     }
+}
+
+fn expression_points(note: &MidiNote) -> usize {
+    let expression = note.expression.iter();
+    expression.flat_map(|e| ExpressionKind::ALL.map(|kind| e.points(kind).len())).sum()
+}
+
+/// `None` for a note without any.
+fn expression_json(note: &MidiNote) -> Option<Value> {
+    let mut out = Map::new();
+    if let Some(expression) = &note.expression {
+        for (name, kind) in [
+            ("pitch_bend", ExpressionKind::PitchBend),
+            ("slide", ExpressionKind::Slide),
+            ("pressure", ExpressionKind::Pressure),
+        ] {
+            let points = expression.points(kind).iter();
+            let points = points.map(|p| json!([num(p.beat), num(p.value.into())]));
+            let points: Vec<_> = points.collect();
+            if !points.is_empty() {
+                out.insert(name.into(), Value::Array(points));
+            }
+        }
+    }
+    if note.release_velocity != DEFAULT_RELEASE_VELOCITY {
+        out.insert("release_velocity".into(), json!(note.release_velocity));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
 /// Clips may not overlap; checked once all edits of a call are done, so that several clips can
@@ -294,12 +322,21 @@ impl<H: DawHost> DawApp<H> {
             let by_start = a.start_beat.total_cmp(&b.start_beat);
             by_start.then(a.pitch.cmp(&b.pitch))
         });
-        if let Some(next) = notes.get(NOTES_PAGE).map(|n| n.start_beat) {
-            out["next_from"] = num(next - range.offset);
-            notes.truncate(NOTES_PAGE);
-            // Do not show half of a chord now and all of it again on the next page.
-            if notes[0].start_beat < next {
-                notes.retain(|n| n.start_beat < next);
+        let mut points = 0;
+        let page = notes.iter().take(NOTES_PAGE).take_while(|n| {
+            let fits_any = points == 0;
+            points += expression_points(n);
+            fits_any || points <= EXPRESSION_PAGE
+        });
+        let page = page.count();
+        if page < notes.len() {
+            // Between notes that start together, a call that goes on there would repeat some.
+            let start = |i: usize| notes[i].start_beat - range.offset;
+            let splits = |&i: &usize| start(i - 1) < rounded(start(i)) - EPS;
+            let next = (1..=page).rev().find(splits);
+            if let Some(next) = next.or_else(|| (page + 1..notes.len()).find(splits)) {
+                out["next_from"] = num(start(next));
+                notes.truncate(next);
             }
         }
         out["notes"] = notes
@@ -314,6 +351,7 @@ impl<H: DawHost> DawApp<H> {
                 if n.probability < 1.0 {
                     note.push(num(n.probability as f64));
                 }
+                note.extend(expression_json(n));
                 Value::Array(note)
             })
             .collect();
@@ -402,11 +440,11 @@ impl<H: DawHost> DawApp<H> {
             let range = NoteRange::new(clip, args.from, args.to);
             let length = clip.loop_length_beats;
             let midi = midi_mut(clip)?;
-            if let Some(note) = args.notes.iter().find(|n| n.start >= length - EPS) {
+            if let Some(note) = args.notes.iter().map(|n| &n.0).find(|n| n.start_beat >= length - EPS) {
                 return Err(format!(
                     "A note starts at beat {}, but the clip ends at {}. Make room first with \
                      clip_edit set, giving both `length` and `loop_length`.",
-                    num(note.start),
+                    num(note.start_beat),
                     num(length)
                 )
                 .into());
@@ -419,12 +457,10 @@ impl<H: DawHost> DawApp<H> {
             }
             midi.notes
                 .make_mut()
-                .extend(args.notes.iter().map(|n| MidiNote {
-                    pitch: n.pitch,
-                    velocity: n.velocity,
-                    start_beat: n.start + range.offset,
-                    duration_beats: n.length.max(MIN_LENGTH_BEATS),
-                    probability: n.probability,
+                .extend(args.notes.iter().map(|Note(note)| MidiNote {
+                    start_beat: note.start_beat + range.offset,
+                    duration_beats: note.duration_beats.max(MIN_LENGTH_BEATS),
+                    ..note.clone()
                 }));
             let count = midi.notes.len();
             draft.edited_notes = Some((ClipId(args.clip), removed));
@@ -465,7 +501,7 @@ impl<H: DawHost> DawApp<H> {
                     .ok_or("This would move notes outside the pitch range 0-127.")?;
                 note.start_beat = start + range.offset;
                 let length = note.duration_beats * args.length_scale.unwrap_or(1.0);
-                note.duration_beats = length.max(MIN_LENGTH_BEATS);
+                note.stretch_to(length.max(MIN_LENGTH_BEATS));
                 let velocity = note.velocity as f64 * args.velocity_scale.unwrap_or(1.0);
                 note.velocity = velocity.round().clamp(1.0, 127.0) as u8;
             }

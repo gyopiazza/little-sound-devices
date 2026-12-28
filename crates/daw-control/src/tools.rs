@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 
+use daw_core::{ExpressionKind, ExpressionPoint, MidiNote};
 use schemars::{JsonSchema, Schema, SchemaGenerator, generate::SchemaSettings, json_schema};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -67,30 +68,75 @@ impl<T: JsonSchema, const MIN: usize, const MAX: usize> JsonSchema for Batch<T, 
     }
 }
 
-/// `[pitch, start, length, velocity?, probability?]`, the compact form notes travel in.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Note {
-    pub pitch: u8,
-    pub start: f64,
-    pub length: f64,
-    pub velocity: u8,
-    pub probability: f32,
+/// `[pitch, start, length, velocity?, probability?, {expression}?]`, the compact form notes travel
+/// in. The expression may also come right after the length or the velocity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note(pub MidiNote);
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a note has numbers and then perhaps {pitch_bend, slide, pressure, \
+                 release_velocity}, with up to 512 points [beat, value] each"
+)]
+enum NoteItem {
+    Number(f64),
+    Expression(Expression),
 }
 
-impl Note {
-    const DEFAULT_VELOCITY: f64 = 100.0;
+/// With beats from the start of the note.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Expression {
+    pitch_bend: Batch<ExpressionPoint, 0, MAX_POINTS_WRITTEN>,
+    slide: Batch<ExpressionPoint, 0, MAX_POINTS_WRITTEN>,
+    pressure: Batch<ExpressionPoint, 0, MAX_POINTS_WRITTEN>,
+    release_velocity: Option<u8>,
+}
+
+impl Expression {
+    fn give_to(self, note: &mut MidiNote) -> Result<(), &'static str> {
+        note.release_velocity = self.release_velocity.unwrap_or(note.release_velocity);
+        let envelopes = [
+            (ExpressionKind::PitchBend, self.pitch_bend),
+            (ExpressionKind::Slide, self.slide),
+            (ExpressionKind::Pressure, self.pressure),
+        ];
+        let is_valid = |(kind, points): &(ExpressionKind, Batch<ExpressionPoint, 0, _>)| {
+            points.iter().all(|p| p.value == kind.clamp(p.value))
+        };
+        if note.release_velocity > 127 || !envelopes.iter().all(is_valid) {
+            return Err("pitch_bend must be -48 to 48, slide and pressure 0-1, \
+                        release_velocity 0-127");
+        }
+        note.edit_expression(|expression| {
+            for (kind, points) in envelopes {
+                expression.set_points(kind, points.0);
+            }
+        });
+        Ok(())
+    }
 }
 
 impl<'de> Deserialize<'de> for Note {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        let v = Vec::<f64>::deserialize(deserializer)?;
+        let mut v = Vec::new();
+        let mut expression = None;
+        for item in Vec::<NoteItem>::deserialize(deserializer)? {
+            match item {
+                NoteItem::Number(number) if expression.is_none() => v.push(number),
+                NoteItem::Expression(last) if expression.is_none() => expression = Some(last),
+                _ => return Err(D::Error::custom("the expression of a note comes last")),
+            }
+        }
         if !(3..=5).contains(&v.len()) {
             return Err(D::Error::custom(
-                "a note is [pitch, start, length, velocity?, probability?]",
+                "a note is [pitch, start, length, velocity?, probability?, {expression}?]",
             ));
         }
-        let velocity = v.get(3).copied().unwrap_or(Self::DEFAULT_VELOCITY);
+        let mut note = MidiNote { start_beat: v[1], duration_beats: v[2], ..Default::default() };
+        let velocity = v.get(3).copied().unwrap_or(note.velocity.into());
         let probability = v.get(4).copied().unwrap_or(1.0);
         if !(0.0..=127.0).contains(&v[0]) || !(1.0..=127.0).contains(&velocity) {
             return Err(D::Error::custom("pitch must be 0-127 and velocity 1-127"));
@@ -100,13 +146,13 @@ impl<'de> Deserialize<'de> for Note {
                 "start must be 0 or more, length above 0, probability 0-1",
             ));
         }
-        Ok(Self {
-            pitch: v[0].round() as u8,
-            start: v[1],
-            length: v[2],
-            velocity: velocity.round() as u8,
-            probability: probability as f32,
-        })
+        note.pitch = v[0].round() as u8;
+        note.velocity = velocity.round() as u8;
+        note.probability = probability as f32;
+        if let Some(expression) = expression {
+            expression.give_to(&mut note).map_err(D::Error::custom)?;
+        }
+        Ok(Self(note))
     }
 }
 
@@ -116,7 +162,12 @@ impl JsonSchema for Note {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({ "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 5 })
+        json_schema!({
+            "type": "array",
+            "items": { "type": ["number", "object"] },
+            "minItems": 3,
+            "maxItems": 6,
+        })
     }
 }
 
@@ -249,6 +300,8 @@ pub struct MixerChange {
     pub pan: Option<f32>,
     pub mute: Option<bool>,
     pub solo: Option<bool>,
+    /// MIDI tracks: play the expression of notes, for instruments with MPE.
+    pub mpe: Option<bool>,
     #[serde(default)]
     pub sends: Batch<SendChange, 0, MAX_EDITS>,
 }
@@ -364,7 +417,9 @@ pub struct AudioImport {
 pub struct NotesWrite {
     pub clip: u64,
     /// Each [pitch, start, length, velocity=100, probability=1]; start is in beats from the
-    /// start of the clip, pitch 60 is middle C.
+    /// start of the clip, pitch 60 is middle C. On tracks with MPE, {pitch_bend, slide, pressure,
+    /// release_velocity=64} may follow, with envelopes as [[beat from note start, value], ...]:
+    /// pitch_bend in semitones, the others 0-1 (slide 0.5 is neutral).
     pub notes: Batch<Note, 0, MAX_NOTES_WRITTEN>,
     /// First remove the notes starting between from and to.
     #[serde(default)]
@@ -598,13 +653,13 @@ tools! {
     TrackEdit(TrackEdits) = "track_edit", edits,
         "Add, duplicate, delete, rename or move tracks. Returns new ids.";
     MixerSet(MixerSet) = "mixer_set", edits,
-        "Set volume, pan, mute, solo and send levels. Omitted fields stay unchanged.";
+        "Set volume, pan, mute, solo, send levels and MPE. Omitted fields stay unchanged.";
     Transport(Transport) = "transport", edits,
         "Play, stop, move the playhead, or change tempo and loop. Returns the resulting state.";
     History(History) = "history", edits,
         "List, undo or redo project steps. The list also contains the user's own edits, so check it before undoing.";
     ClipGet(ClipGet) = "clip_get", reads,
-        "A clip's properties and, for MIDI, its notes as [pitch, start, length, velocity, probability].";
+        "A clip's properties and, for MIDI, its notes as in notes_write.";
     ClipEdit(ClipEdits) = "clip_edit", edits,
         "Add, delete, duplicate, split or change clips. Returns new ids.";
     AudioImport(AudioImport) = "audio_import", edits,
@@ -713,10 +768,12 @@ mod tests {
         let Ok(Command::NotesWrite(args)) = ok else {
             panic!("{ok:?}")
         };
-        assert_eq!((args.notes[0].velocity, args.notes[1].velocity), (100, 90));
+        assert_eq!((args.notes[0].0.velocity, args.notes[1].0.velocity), (100, 90));
 
         let error = |tool, args| Command::parse(tool, args).unwrap_err().0;
         assert!(error("notes_write", json!({"clip": 4, "notes": [[200, 0, 1]]})).contains("0-127"));
+        let bent = json!([60, 0, 1, { "pitch_bend": [[0, 60]] }]);
+        assert!(error("notes_write", json!({"clip": 4, "notes": [bent]})).contains("-48 to 48"));
         assert!(
             error("mixer_set", json!({"changes": [{"track": 2, "volume": 1}]})).contains("`db`")
         );

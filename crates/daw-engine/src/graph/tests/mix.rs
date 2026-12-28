@@ -45,7 +45,7 @@ fn mixes_audio_midi_return_and_master() {
             velocity: 127,
             start_beat: 0.0,
             duration_beats: 2.0,
-            probability: 1.0,
+            ..Default::default()
         }])),
     };
 

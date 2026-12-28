@@ -45,7 +45,7 @@ impl FocusTarget {
     pub fn midi_notes(project: &Project, shown: NoteKey, notes: Vec<NoteKey>) -> Self {
         let NoteKey { track_id, clip_id, .. } = shown;
         match project.midi_note(shown) {
-            Some(MidiNote { pitch, start_beat, .. }) => {
+            Some(&MidiNote { pitch, start_beat, .. }) => {
                 Self::MidiNote { track_id, clip_id, pitch, start_beat, notes }
             }
             None => Self::Clip { track_id, clip_id, start_beat: 0.0 },

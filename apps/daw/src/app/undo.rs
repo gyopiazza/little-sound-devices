@@ -28,14 +28,22 @@ impl<H: DawHost> DawApp<H> {
         self.drop_stale_notes();
     }
 
+    /// Does nothing during a drag, which would go on to change what is no longer there.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.drag.state.is_some() {
+            return;
+        }
         if let Some(restore) = self.history.undo() {
             let removed = self.apply_history_step("Undid", restore, cx);
             self.history.keep_states_for_redo(removed);
         }
     }
 
+    /// Does nothing during a drag, like [`Self::undo`].
     pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.drag.state.is_some() {
+            return;
+        }
         if let Some(restore) = self.history.redo() {
             let removed = self.apply_history_step("Redid", restore, cx);
             self.history.keep_states_for_undo(removed);
@@ -96,6 +104,7 @@ impl<H: DawHost> DawApp<H> {
         self.open_menus.close(cx);
         self.selection.warp_marker = None;
         self.hover.warp_marker = None;
+        self.hover.envelope = None;
         self.transport.bpm = self.project.bpm;
         self.selection.notes.clear();
         self.selection.time = None;

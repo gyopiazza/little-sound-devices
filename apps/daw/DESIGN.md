@@ -22,6 +22,7 @@ colors:
   record: "#E03E3E"
   automation: "#FF5A5A"
   probability: "#6BB5D8"
+  expression: "#D0B0FF"
   selection: "#7CB8FF"
   warning: "#E07A5F"
 typography:
@@ -126,8 +127,8 @@ People look at this app for hours, often in a dark room, and at many tracks at o
 - **Primary** (`accent` in the code) is for what is on, what is dragged and the main button of a dialog. It is not a decoration.
 - **Backgrounds** go from `bg-inset` for wells over `bg-dark`, `bg-panel` and `bg-surface` to `bg-elevated` for what can be pressed. `bg-selected` is what is selected.
 - **Text** is `text-primary`, or `text-muted` for what explains or is off.
-- **States have colours of their own**: `solo-active`, `arm-active`, `record`, `automation`, `probability`, `warning`. Do not use one of them for something else.
-- **`warning`** is for what is broken until the user does something: the title bar of a clip whose audio is missing, and the count of such files in the browser.
+- **States have colours of their own**: `solo-active`, `arm-active`, `record`, `automation`, `probability`, `expression`, `warning`. Do not use one of them for something else.
+- **`warning`** is for what is broken until the user does something: the title bar of a clip whose audio is missing, and the count of such files in the browser, and Note Expression that is shown but not heard. Say it where the user is, with the button that solves it beside it.
 - **Track colours** are the user's. They are saved in projects and stay in `daw-core`. What shows them turns `text-muted` while it cannot be edited, such as the notes of other clips in Focus Mode. A selected note always shows, dimmed if its clip does not play it, so that no command changes a note that cannot be seen.
 
 Name a colour by what it is for, not by how it looks.
@@ -154,6 +155,12 @@ The scales are short on purpose: six gaps, three control heights, two line width
 - What sits inside a small control, such as the icons in a device slot of the mixer, fills its height and touches its ends.
 
 A control is what has a box and can be pressed or dragged. **Text, swatches and badges are not controls**: at the end of a bar they keep its text padding, which is 12 in a panel header and 8 in a track header cap or a card. A bar with a title on the left and a button on the right therefore has different padding at its two ends. In a card whose text sets its height, such as a `SettingRow`, a control keeps the padding of the card.
+
+### Lanes of the Piano Roll
+
+The lanes below the notes take half of the panel at most, and always leave a few rows of notes. If there is no room for all of them, they scroll. What is needed now and then does not get a pill in the header, but an entry in a menu, such as Expression.
+
+An envelope is a line of `stroke.thick` with a dot for every point that can be dragged, like automation. Over notes, it has a dark edge, as it has to be seen on every track colour, and takes the place of the name of the note. In a lane where notes overlap, those that a selected one hides from editing are dimmed. Points closer together than a dot are not drawn.
 
 ## Elevation & Depth
 

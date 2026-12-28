@@ -22,7 +22,7 @@ use crate::audio_unit::{self, AudioUnitRef};
 use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
 use crate::editor::NativeEditorWindow;
 use crate::format::{FormatBackend, ScanTarget, ScannedPlugin};
-use crate::plugin_io::{MAX_BLOCK_EVENTS, ParamRange, ParamTable};
+use crate::plugin_io::{MAX_BLOCK_EVENTS, ParamRange, ParamTable, has_room};
 
 /// Stands for all Audio Units that macOS knows of. It keeps that list itself; reading it does not
 /// load any plugin.
@@ -554,41 +554,12 @@ impl AudioProcessor for AuAudioProcessor {
         self.in_events.clear();
         self.out_events.clear();
         for ev in self.missed_midi.as_slice().iter().chain(midi) {
-            let data = match ev.kind {
-                MidiEventKind::NoteOn {
-                    channel,
-                    note,
-                    velocity,
-                } => MidiData::NoteOn {
-                    channel: channel & 0x0F,
-                    note: note & 0x7F,
-                    velocity: velocity & 0x7F,
-                },
-                MidiEventKind::NoteOff {
-                    channel,
-                    note,
-                    velocity,
-                } => MidiData::NoteOff {
-                    channel: channel & 0x0F,
-                    note: note & 0x7F,
-                    velocity: velocity & 0x7F,
-                },
-                MidiEventKind::ControlChange {
-                    channel,
-                    controller,
-                    value,
-                } => MidiData::ControlChange {
-                    channel: channel & 0x0F,
-                    controller: controller & 0x7F,
-                    value: value & 0x7F,
-                },
-            };
-            if self.in_events.len() >= MAX_BLOCK_EVENTS {
-                break;
+            if !has_room(self.in_events.len(), ev.kind) {
+                continue;
             }
             self.in_events.push(Event {
                 sample_offset: ev.sample_offset.min(frames.saturating_sub(1) as u32),
-                body: EventBody::Midi(data),
+                body: EventBody::Midi(to_au(ev.kind)),
             });
         }
 
@@ -646,43 +617,10 @@ impl AudioProcessor for AuAudioProcessor {
                 // the buffer replaced automatically.
                 for ev in self.out_events.iter() {
                     let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32);
-                    if let EventBody::Midi(data) = ev.body {
-                        let kind = match data {
-                            MidiData::NoteOn {
-                                channel,
-                                note,
-                                velocity,
-                            } => Some(MidiEventKind::NoteOn {
-                                channel: channel & 0x0F,
-                                note: note & 0x7F,
-                                velocity: velocity & 0x7F,
-                            }),
-                            MidiData::NoteOff {
-                                channel,
-                                note,
-                                velocity,
-                            } => Some(MidiEventKind::NoteOff {
-                                channel: channel & 0x0F,
-                                note: note & 0x7F,
-                                velocity: velocity & 0x7F,
-                            }),
-                            MidiData::ControlChange {
-                                channel,
-                                controller,
-                                value,
-                            } => Some(MidiEventKind::ControlChange {
-                                channel: channel & 0x0F,
-                                controller: controller & 0x7F,
-                                value: value & 0x7F,
-                            }),
-                            _ => None,
-                        };
-                        if let Some(kind) = kind {
-                            midi_out.push(MidiEvent {
-                                sample_offset: offset,
-                                kind,
-                            });
-                        }
+                    if let EventBody::Midi(data) = ev.body
+                        && let Some(kind) = from_au(data)
+                    {
+                        midi_out.push(MidiEvent { sample_offset: offset, kind });
                     }
                 }
             }
@@ -698,5 +636,75 @@ impl AudioProcessor for AuAudioProcessor {
         self.out_buf.fill(0.0);
         self.in_events.clear();
         self.out_events.clear();
+    }
+}
+
+fn to_au(kind: MidiEventKind) -> MidiData {
+    let channel = kind.channel() & 0x0F;
+    match kind {
+        MidiEventKind::NoteOn { note, velocity, .. } => {
+            MidiData::NoteOn { channel, note: note & 0x7F, velocity: velocity & 0x7F }
+        }
+        MidiEventKind::NoteOff { note, velocity, .. } => {
+            MidiData::NoteOff { channel, note: note & 0x7F, velocity: velocity & 0x7F }
+        }
+        MidiEventKind::ControlChange { controller, value, .. } => MidiData::ControlChange {
+            channel,
+            controller: controller & 0x7F,
+            value: value & 0x7F,
+        },
+        MidiEventKind::PitchBend { value, .. } => {
+            MidiData::PitchBend { channel, value: value & 0x3FFF }
+        }
+        MidiEventKind::ChannelPressure { value, .. } => {
+            MidiData::ChannelAftertouch { channel, pressure: value & 0x7F }
+        }
+        MidiEventKind::PolyPressure { note, value, .. } => {
+            MidiData::PolyAftertouch { channel, note: note & 0x7F, pressure: value & 0x7F }
+        }
+    }
+}
+
+fn from_au(data: MidiData) -> Option<MidiEventKind> {
+    Some(match data {
+        MidiData::NoteOn { channel, note, velocity } => MidiEventKind::NoteOn {
+            channel: channel & 0x0F,
+            note: note & 0x7F,
+            velocity: velocity & 0x7F,
+        },
+        MidiData::NoteOff { channel, note, velocity } => MidiEventKind::NoteOff {
+            channel: channel & 0x0F,
+            note: note & 0x7F,
+            velocity: velocity & 0x7F,
+        },
+        MidiData::ControlChange { channel, controller, value } => MidiEventKind::ControlChange {
+            channel: channel & 0x0F,
+            controller: controller & 0x7F,
+            value: value & 0x7F,
+        },
+        MidiData::PitchBend { channel, value } => {
+            MidiEventKind::PitchBend { channel: channel & 0x0F, value: value & 0x3FFF }
+        }
+        MidiData::ChannelAftertouch { channel, pressure } => {
+            MidiEventKind::ChannelPressure { channel: channel & 0x0F, value: pressure & 0x7F }
+        }
+        MidiData::PolyAftertouch { channel, note, pressure } => MidiEventKind::PolyPressure {
+            channel: channel & 0x0F,
+            note: note & 0x7F,
+            value: pressure & 0x7F,
+        },
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_survives_the_way_there_and_back() {
+        for kind in crate::plugin_io::every_midi_kind() {
+            assert_eq!(from_au(to_au(kind)), Some(kind));
+        }
     }
 }

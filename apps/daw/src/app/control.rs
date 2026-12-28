@@ -93,9 +93,14 @@ fn need<T>(value: Option<T>, name: &str) -> Result<T, ToolError> {
     value.ok_or_else(|| format!("This action needs `{name}`.").into())
 }
 
+/// To the precision that answers have.
+fn rounded(value: f64) -> f64 {
+    (value * 1e4).round() / 1e4
+}
+
 /// Number without floating-point noise or a needless `.0`.
 fn num(value: f64) -> Value {
-    let rounded = (value * 1e4).round() / 1e4;
+    let rounded = rounded(value);
     if rounded.fract() == 0.0 {
         json!(rounded as i64)
     } else {

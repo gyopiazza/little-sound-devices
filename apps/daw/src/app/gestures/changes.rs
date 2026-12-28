@@ -159,8 +159,13 @@ impl<H: DawHost> DawApp<H> {
             } => {
                 let key = NoteKey { track_id, clip_id, index: note_idx };
                 self.dragged_notes_change(key, before, |a, b| {
-                    a.velocity != b.velocity || (a.probability - b.probability).abs() > 1e-4
+                    a.velocity != b.velocity
+                        || a.release_velocity != b.release_velocity
+                        || (a.probability - b.probability).abs() > 1e-4
                 })
+            }
+            DragState::Envelope { .. } | DragState::DrawEnvelopes { .. } => {
+                self.expression_change(before)
             }
             DragState::DrawMidiLane {
                 track_id, clip_id, ..

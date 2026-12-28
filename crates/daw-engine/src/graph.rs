@@ -7,6 +7,7 @@ mod commands;
 mod devices;
 mod meter;
 mod mix;
+mod mpe;
 mod render;
 mod schedule;
 #[cfg(test)]
@@ -19,11 +20,12 @@ use std::sync::Arc;
 
 use daw_core::{
     AudioChannel, AudioOutputDest, AudioProcessor, AutomationTarget, ClipKind, DeviceId,
-    EngineCommand, MeterLevel, MeterSnapshot, MidiBuffer, MidiEvent, MidiEventKind, MixerParam,
+    EngineCommand, MeterLevel, MeterSnapshot, MidiBuffer, MidiChannelFilter, MidiEvent,
+    MidiEventKind, MixerParam,
     MonitorMode, ProcessContext, Project, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest, RtTrackRouting,
     SharedTransport, TrackId, TrackKind, TrackRouting, TrackRuntimeState, TrackTapPoint,
-    TransportSnapshot, beats_to_samples, samples_to_beats,
+    TransportSnapshot, beats_to_samples, push_midi, samples_to_beats, sort_midi,
 };
 
 use crate::metronome::Metronome;
@@ -37,6 +39,8 @@ use clips::*;
 use commands::*;
 use devices::*;
 use meter::*;
+use mix::send_midi;
+use mpe::*;
 use render::*;
 use schedule::*;
 use track::*;
@@ -102,6 +106,8 @@ pub struct AudioGraph {
     returns: Vec<TrackNode>,
     master: TrackNode,
     saved_tracks: Vec<SavedTrack>,
+    /// What a change of the routing cuts off.
+    cut_midi: Vec<CutMidi>,
     /// Cached topological processing order of `tracks` (recomputed only on `SyncTracks`/`SetTrackRouting`).
     track_order: [usize; MAX_TRACKS],
     track_order_len: usize,
@@ -186,6 +192,7 @@ impl AudioGraph {
             returns: Vec::with_capacity(MAX_RETURNS),
             master: TrackNode::new(master_state),
             saved_tracks: Vec::with_capacity(MAX_TRACKS),
+            cut_midi: Vec::with_capacity(MAX_CUTS),
             track_order: [0; MAX_TRACKS],
             track_order_len: 0,
             schedule: Schedule::new(),
@@ -304,6 +311,7 @@ impl AudioGraph {
         let sr_f64 = sr as f64;
         for t in &mut self.tracks {
             t.devices.prepare_all(sr_f64, block);
+            t.mpe.needs_setup = true;
         }
         for r in &mut self.returns {
             r.devices.prepare_all(sr_f64, block);
@@ -341,6 +349,9 @@ impl AudioGraph {
         self.count_in_left = 0;
         self.midi_rng_generation = self.midi_rng_generation.wrapping_add(1);
         self.idle_zero_meter_publishes = 0;
+        for track in &mut self.tracks {
+            track.mpe.needs_setup = true;
+        }
     }
 
     #[inline]
@@ -391,6 +402,7 @@ impl AudioGraph {
             && !self.preview.is_active()
             && !self.has_any_active_device()
             && !self.has_any_monitoring_track()
+            && !self.tracks.iter().any(|t| t.has_mpe_to_end())
         {
             // Drain any unread external audio/MIDI inputs so ring buffers stay fresh.
             for slot in &mut self.ext_in_slots {
@@ -401,7 +413,7 @@ impl AudioGraph {
             }
             out_interleaved.fill(0.0);
             for t in &mut self.tracks {
-                t.active_notes = [0, 0];
+                t.active_notes = ChannelNotes::default();
                 t.pending_all_notes_off = false;
             }
             if self.idle_zero_meter_publishes < 3 {
@@ -572,6 +584,7 @@ impl AudioGraph {
         };
 
         self.update_audibility();
+        self.update_mpe();
         self.render_tracks_and_returns(block);
 
         // Always in the same order: the sum of many signals depends on it, if only by a bit.

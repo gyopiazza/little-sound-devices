@@ -65,6 +65,7 @@ commands! {
     DuplicateSelection NOT_TYPING ["secondary-d"] => |app, cx| app.duplicate_selection(cx);
     DeleteSelection NOT_TYPING ["backspace", "delete"] => |app, cx| app.delete_selection(cx);
     SelectAllNotes NOT_TYPING ["secondary-a"] => |app, cx| app.select_all_notes(cx);
+    ClearExpression => |app, cx| app.clear_expression(cx);
     SplitClip NOT_TYPING ["secondary-e"] => |app, cx| app.split_at_selection(cx);
     JoinClips NOT_TYPING ["secondary-j"] => |app, cx| app.join_selection(cx);
     RenameTrack NOT_TYPING ["secondary-r"] => |app, cx| app.request_rename_selected_track(cx);
@@ -143,6 +144,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
                 MenuItem::action("Duplicate", DuplicateSelection),
                 MenuItem::action("Delete", DeleteSelection),
                 MenuItem::action("Select All Notes", SelectAllNotes),
+                MenuItem::action("Clear Expression", ClearExpression),
                 MenuItem::separator(),
                 MenuItem::action("Split Clip", SplitClip),
                 MenuItem::action("Join Clips", JoinClips),

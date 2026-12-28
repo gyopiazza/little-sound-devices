@@ -38,7 +38,7 @@ use crate::app::{
 };
 use crate::ui::automation::{LaneView, render_automation_lane, render_track_automation_choosers};
 use crate::ui::widgets::{
-    UNMEASURED_H, append_track_plugin_submenus, arm_pill, mute_pill, solo_pill, track_name,
+    UNMEASURED_H, append_mpe_switch, append_track_plugin_submenus, arm_pill, mute_pill, solo_pill, track_name,
     measured_or, volume_h_slider,
 };
 
@@ -2284,7 +2284,8 @@ fn render_user_track_row<H: DawHost>(
                                     this.duplicate_track(track_id, cx);
                                 });
                             }),
-                        )
+                        );
+                    let m = append_mpe_switch(m, track_id, &app_hdr, cx)
                         .separator()
                         .item(
                             PopupMenuItem::new("Add Audio Track").on_click(move |_, _w, cx| {
@@ -2738,16 +2739,7 @@ fn render_live_recording_clip(
             .into_any_element()
         }
         ActiveTrackRecording::Midi(midi) => {
-            let mut notes = midi.completed_notes.clone();
-            for &(pitch, vel, start_b) in &midi.open_notes {
-                notes.push(daw_core::MidiNote {
-                    pitch,
-                    velocity: vel,
-                    start_beat: start_b,
-                    duration_beats: (len_beats - start_b).max(0.05),
-                    probability: 1.0,
-                });
-            }
+            let notes = midi.notes(len_beats);
             let min_p = notes.iter().map(|n| n.pitch).min().unwrap_or(48).min(60);
             let max_p = notes
                 .iter()

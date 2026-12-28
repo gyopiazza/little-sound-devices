@@ -1,17 +1,17 @@
-//! Editing the notes of a MIDI clip and their velocity and probability.
+//! Editing the notes of a MIDI clip and the values they have in the lanes below them.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use daw_core::{
-    ClipId, DawHost, Edit, EngineCommand, FocusTarget, MidiEventKind, MidiNote, NoteKey, Project,
+    ClipId, DEFAULT_RELEASE_VELOCITY, DawHost, Edit, EngineCommand, ExpressionKind, FocusTarget, MidiEventKind, MidiNote, NoteKey, Project,
     TrackId, nudge_beat_snapped,
 };
 use daw_ui::{snap_to_grid, theme};
 use gpui_kit::*;
 
-use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH};
+use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH, midi_lane_norm_at};
 use super::{ActivePanel, DawApp, DragState, EditedClip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,137 @@ pub enum MidiNoteResizeEdge {
 pub enum MidiLaneKind {
     Velocity,
     Probability,
+    ReleaseVelocity,
+}
+
+impl MidiLaneKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Velocity => "Velocity",
+            Self::Probability => "Probability",
+            Self::ReleaseVelocity => "Release Velocity",
+        }
+    }
+
+    /// Of one note, or of several.
+    fn noun(self, notes: usize) -> &'static str {
+        match self {
+            _ if notes == 1 => self.label(),
+            Self::Velocity => "Velocities",
+            Self::Probability => "Probabilities",
+            Self::ReleaseVelocity => "Release Velocities",
+        }
+    }
+
+    const fn range(self) -> (f32, f32) {
+        match self {
+            Self::Velocity => (1.0, 127.0),
+            Self::Probability => (0.0, 1.0),
+            Self::ReleaseVelocity => (0.0, 127.0),
+        }
+    }
+
+    const fn default_value(self) -> f32 {
+        match self {
+            Self::Velocity => 100.0,
+            Self::Probability => 1.0,
+            Self::ReleaseVelocity => DEFAULT_RELEASE_VELOCITY as f32,
+        }
+    }
+
+    fn value(self, note: &MidiNote) -> f32 {
+        match self {
+            Self::Velocity => note.velocity.into(),
+            Self::Probability => note.probability,
+            Self::ReleaseVelocity => note.release_velocity.into(),
+        }
+    }
+
+    /// From 0 at the bottom of the lane to 1 at its top.
+    pub fn norm(self, note: &MidiNote) -> f32 {
+        let (low, high) = self.range();
+        ((self.value(note) - low) / (high - low)).clamp(0.0, 1.0)
+    }
+
+    pub fn value_of_norm(self, norm: f32) -> f32 {
+        let (low, high) = self.range();
+        low + norm * (high - low)
+    }
+
+    /// Returns whether that changed the note.
+    fn set_value(self, project: &mut Project, key: NoteKey, value: f32) -> bool {
+        let NoteKey { track_id, clip_id, index } = key;
+        let (low, high) = self.range();
+        let value = value.clamp(low, high);
+        match self {
+            Self::Velocity => {
+                project.set_midi_note_velocity(track_id, clip_id, index, value.round() as u8)
+            }
+            Self::Probability => {
+                let value = (value * 100.0).round() / 100.0;
+                project.set_midi_note_probability(track_id, clip_id, index, value)
+            }
+            Self::ReleaseVelocity => {
+                project.set_midi_note_release_velocity(key, value.round() as u8)
+            }
+        }
+    }
+
+    /// Change a note from what it was by a part of the height of the lane.
+    pub(super) fn offset_value(
+        self,
+        project: &mut Project,
+        key: NoteKey,
+        before: &MidiNote,
+        norm: f32,
+    ) -> bool {
+        let (low, high) = self.range();
+        self.set_value(project, key, self.value(before) + norm * (high - low))
+    }
+
+    /// How far randomizing may move a value, `px` after it was `amount`.
+    pub(super) fn drag_amount(self, amount: f32, px: f32) -> f32 {
+        let (per_px, step, max) = match self {
+            Self::Probability => (0.005, 0.05, 1.0),
+            Self::Velocity | Self::ReleaseVelocity => (0.5, 1.0, 127.0),
+        };
+        let steps = ((amount + px * per_px) / step).round();
+        (steps * step).clamp(step, max)
+    }
+}
+
+/// What the Piano Roll can show of the notes besides their pitch and time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiLane {
+    /// One value per note, in a lane below the grid.
+    Values(MidiLaneKind),
+    /// An envelope per note: Pitch Bend over the notes in the grid, the others in a lane.
+    Envelopes(ExpressionKind),
+}
+
+impl MidiLane {
+    /// The lanes below the grid, from top to bottom.
+    pub const BELOW: [Self; 5] = [
+        Self::Values(MidiLaneKind::Velocity),
+        Self::Values(MidiLaneKind::Probability),
+        Self::Envelopes(ExpressionKind::Slide),
+        Self::Envelopes(ExpressionKind::Pressure),
+        Self::Values(MidiLaneKind::ReleaseVelocity),
+    ];
+    /// What only matters with MPE.
+    pub const EXPRESSION: [Self; 4] = [
+        Self::Envelopes(ExpressionKind::PitchBend),
+        Self::Envelopes(ExpressionKind::Slide),
+        Self::Envelopes(ExpressionKind::Pressure),
+        Self::Values(MidiLaneKind::ReleaseVelocity),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Values(kind) => kind.label(),
+            Self::Envelopes(kind) => kind.label(),
+        }
+    }
 }
 
 /// Compute the new `(start_beat, duration_beats)` when resizing a MIDI note from its beginning.
@@ -81,41 +212,97 @@ pub(super) fn move_notes(
     semitones: i32,
 ) -> bool {
     let mut moved = false;
-    for &(key, note) in notes {
-        moved |= project.update_midi_note(
-            key.track_id,
-            key.clip_id,
-            key.index,
-            note.pitch.saturating_add_signed(semitones as i8),
-            note.start_beat + beats,
-            note.duration_beats,
-        );
+    for (key, note) in notes {
+        let pitch = note.pitch.saturating_add_signed(semitones as i8);
+        let start_beat = note.start_beat + beats;
+        moved |= project.set_midi_note(*key, MidiNote { pitch, start_beat, ..note.clone() });
     }
     moved
 }
 
-/// The velocity and probability lanes below the piano roll.
+#[derive(Default)]
+pub struct LaneView {
+    pub shown: bool,
+    /// Where it was painted last. Unused for Pitch Bend, which has no lane.
+    pub bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+/// What the Piano Roll shows of the notes besides their pitch and time.
 pub struct MidiLanes {
-    pub show_velocity: bool,
-    pub show_probability: bool,
-    pub velocity_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub probability_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub velocity: LaneView,
+    pub probability: LaneView,
+    pub release_velocity: LaneView,
+    pub pitch_bend: LaneView,
+    pub slide: LaneView,
+    pub pressure: LaneView,
     /// How far randomizing may move a value.
-    pub velocity_amount: u8,
+    pub velocity_amount: f32,
     pub probability_amount: f32,
+    pub release_velocity_amount: f32,
+    /// Of the lanes, where there is no room for all of them.
+    pub scroll: ScrollHandle,
     pub(super) seed: u64,
 }
 
 impl Default for MidiLanes {
     fn default() -> Self {
         Self {
-            show_velocity: true,
-            show_probability: false,
-            velocity_bounds: Rc::default(),
-            probability_bounds: Rc::default(),
-            velocity_amount: 20,
+            velocity: LaneView { shown: true, ..LaneView::default() },
+            probability: LaneView::default(),
+            release_velocity: LaneView::default(),
+            pitch_bend: LaneView::default(),
+            slide: LaneView::default(),
+            pressure: LaneView::default(),
+            velocity_amount: 20.0,
             probability_amount: 0.25,
+            release_velocity_amount: 20.0,
+            scroll: ScrollHandle::new(),
             seed: 0x5A17_C0DE_1234_5678,
+        }
+    }
+}
+
+impl MidiLanes {
+    pub fn get(&self, lane: MidiLane) -> &LaneView {
+        match lane {
+            MidiLane::Values(MidiLaneKind::Velocity) => &self.velocity,
+            MidiLane::Values(MidiLaneKind::Probability) => &self.probability,
+            MidiLane::Values(MidiLaneKind::ReleaseVelocity) => &self.release_velocity,
+            MidiLane::Envelopes(ExpressionKind::PitchBend) => &self.pitch_bend,
+            MidiLane::Envelopes(ExpressionKind::Slide) => &self.slide,
+            MidiLane::Envelopes(ExpressionKind::Pressure) => &self.pressure,
+        }
+    }
+
+    fn get_mut(&mut self, lane: MidiLane) -> &mut LaneView {
+        match lane {
+            MidiLane::Values(MidiLaneKind::Velocity) => &mut self.velocity,
+            MidiLane::Values(MidiLaneKind::Probability) => &mut self.probability,
+            MidiLane::Values(MidiLaneKind::ReleaseVelocity) => &mut self.release_velocity,
+            MidiLane::Envelopes(ExpressionKind::PitchBend) => &mut self.pitch_bend,
+            MidiLane::Envelopes(ExpressionKind::Slide) => &mut self.slide,
+            MidiLane::Envelopes(ExpressionKind::Pressure) => &mut self.pressure,
+        }
+    }
+
+    /// The lanes shown below the grid, from top to bottom.
+    pub fn below(&self) -> impl Iterator<Item = MidiLane> {
+        MidiLane::BELOW.into_iter().filter(|&lane| self.get(lane).shown)
+    }
+
+    pub fn amount(&self, lane: MidiLaneKind) -> f32 {
+        match lane {
+            MidiLaneKind::Velocity => self.velocity_amount,
+            MidiLaneKind::Probability => self.probability_amount,
+            MidiLaneKind::ReleaseVelocity => self.release_velocity_amount,
+        }
+    }
+
+    pub(super) fn amount_mut(&mut self, lane: MidiLaneKind) -> &mut f32 {
+        match lane {
+            MidiLaneKind::Velocity => &mut self.velocity_amount,
+            MidiLaneKind::Probability => &mut self.probability_amount,
+            MidiLaneKind::ReleaseVelocity => &mut self.release_velocity_amount,
         }
     }
 }
@@ -126,34 +313,28 @@ impl<H: DawHost> DawApp<H> {
         self.notify_clip_detail(cx);
     }
 
-    pub fn toggle_velocity_lane(&mut self, cx: &mut Context<Self>) {
-        self.midi_lanes.show_velocity = !self.midi_lanes.show_velocity;
+    pub fn toggle_midi_lane(&mut self, lane: MidiLane, cx: &mut Context<Self>) {
+        let view = self.midi_lanes.get_mut(lane);
+        view.shown = !view.shown;
+        // Into view, if there is no room for all lanes. Layout keeps it within its limits.
+        if view.shown && let Some(above) = self.midi_lanes.below().position(|shown| shown == lane) {
+            let top = above as f32 * theme().piano_roll.lane_h;
+            self.midi_lanes.scroll.set_offset(point(px(0.0), px(-top)));
+        }
         self.hover.lane_note = None;
-        self.notify_clip_detail(cx);
-    }
-
-    pub fn toggle_probability_lane(&mut self, cx: &mut Context<Self>) {
-        self.midi_lanes.show_probability = !self.midi_lanes.show_probability;
-        self.hover.lane_note = None;
+        self.hover.envelope = None;
         self.notify_clip_detail(cx);
     }
 
     pub fn midi_lane_bounds(&self, lane: MidiLaneKind) -> Bounds<Pixels> {
-        match lane {
-            MidiLaneKind::Velocity => self.midi_lanes.velocity_bounds.get(),
-            MidiLaneKind::Probability => self.midi_lanes.probability_bounds.get(),
-        }
+        self.midi_lanes.get(MidiLane::Values(lane)).bounds.get()
     }
 
     /// Map a window Y coordinate to normalized `[0.0, 1.0]` inside the given MIDI lane
     /// (top pad = `1.0`, bottom pad = `0.0`).
     pub fn midi_lane_norm_at_y(&self, lane: MidiLaneKind, window_y: Pixels) -> f32 {
-        let sizes = &theme().piano_roll;
         let b = self.midi_lane_bounds(lane);
-        let h = f32::from(b.size.height);
-        let usable = (h - 2.0 * sizes.lane_padding).max(1.0);
-        let ly = f32::from(window_y - b.origin.y);
-        (1.0 - (ly - sizes.lane_padding) / usable).clamp(0.0, 1.0)
+        midi_lane_norm_at(f32::from(window_y - b.origin.y), f32::from(b.size.height))
     }
 
     pub fn snapshot_all_notes_for_drag(&mut self, track_id: TrackId, clip_id: ClipId) {
@@ -161,12 +342,12 @@ impl<H: DawHost> DawApp<H> {
         if let Some(midi) = self.project.midi_clip(track_id, clip_id) {
             let notes = midi.notes.iter().enumerate();
             let key = |index| NoteKey { track_id, clip_id, index };
-            self.drag.notes.extend(notes.map(|(i, &n)| (key(i), n)));
+            self.drag.notes.extend(notes.map(|(i, n)| (key(i), n.clone())));
         }
     }
 
     /// Select a note that is about to be dragged, unless it already is, perhaps with others.
-    fn grab_note(&mut self, key: NoteKey) {
+    pub(super) fn grab_note(&mut self, key: NoteKey) {
         if !self.selection.notes.contains(&key) {
             self.selection.notes = [key].into();
         }
@@ -182,7 +363,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Whether a lane edit of a clip is limited to its selected notes.
-    fn has_selected_notes(&self, clip_id: ClipId) -> bool {
+    pub(super) fn has_selected_notes(&self, clip_id: ClipId) -> bool {
         self.selection.notes.iter().any(|n| n.clip_id == clip_id)
     }
 
@@ -199,39 +380,20 @@ impl<H: DawHost> DawApp<H> {
         let Some(orig_note) = self.project.midi_note(key) else {
             return;
         };
+        let orig_norm = lane.norm(orig_note);
 
         self.grab_note(key);
         self.drop_time_selection(cx);
         self.snapshot_selected_notes_for_drag();
         self.drag.notes.retain(|(note, _)| note.clip_id == clip_id);
 
-        let count = self.drag.notes.len();
-        let label = match lane {
-            MidiLaneKind::Velocity => {
-                if count > 1 {
-                    "Edit MIDI Velocities"
-                } else {
-                    "Edit MIDI Velocity"
-                }
-            }
-            MidiLaneKind::Probability => {
-                if count > 1 {
-                    "Edit MIDI Probabilities"
-                } else {
-                    "Edit MIDI Probability"
-                }
-            }
-        };
+        let label = format!("Edit MIDI {}", lane.noun(self.drag.notes.len()));
         let selected = self.selection.notes.iter().copied().collect();
         self.begin_drag_undo(label, FocusTarget::midi_notes(&self.project, key, selected));
 
         let sizes = &theme().piano_roll;
         let b = self.midi_lane_bounds(lane);
         let lane_height = (f32::from(b.size.height) - 2.0 * sizes.lane_padding).max(24.0);
-        let orig_norm = match lane {
-            MidiLaneKind::Velocity => (orig_note.velocity.clamp(1, 127) as f32) / 127.0,
-            MidiLaneKind::Probability => orig_note.probability.clamp(0.0, 1.0),
-        };
         self.drag.state = Some(DragState::EditMidiLaneMarker {
             track_id,
             clip_id,
@@ -256,12 +418,7 @@ impl<H: DawHost> DawApp<H> {
     ) {
         self.drop_time_selection(cx);
         self.snapshot_all_notes_for_drag(track_id, clip_id);
-        let label = match (lane, ramp) {
-            (MidiLaneKind::Velocity, true) => "Ramp MIDI Velocities",
-            (MidiLaneKind::Velocity, false) => "Draw MIDI Velocities",
-            (MidiLaneKind::Probability, true) => "Ramp MIDI Probabilities",
-            (MidiLaneKind::Probability, false) => "Draw MIDI Probabilities",
-        };
+        let label = format!("{} MIDI {}", if ramp { "Ramp" } else { "Draw" }, lane.noun(2));
         self.begin_drag_undo(
             label,
             FocusTarget::Clip {
@@ -297,8 +454,7 @@ impl<H: DawHost> DawApp<H> {
             lane,
             start_x: position.x,
             start_y: position.y,
-            orig_vel_amount: self.midi_lanes.velocity_amount,
-            orig_prob_amount: self.midi_lanes.probability_amount,
+            orig_amount: self.midi_lanes.amount(lane),
         });
     }
 
@@ -322,32 +478,15 @@ impl<H: DawHost> DawApp<H> {
         let offset = self.detail_offset(track_id, clip_id);
         let has_sel = self.has_selected_notes(clip_id);
 
-        let targets: Vec<usize> = self
-            .drag.notes
-            .iter()
-            .filter_map(|&(key, note)| {
-                if has_sel && !self.selection.notes.contains(&key) {
-                    return None;
-                }
-                let nx = ((offset + note.start_beat) as f32) * px_per_beat - scroll_x;
-                (nx >= lo_x && nx <= hi_x).then_some(key.index)
-            })
-            .collect();
-
         let mut changed = false;
-        for idx in targets {
-            let did = match lane {
-                MidiLaneKind::Velocity => {
-                    let v = (norm * 126.0).round() as u8 + 1;
-                    self.project.set_midi_note_velocity(track_id, clip_id, idx, v)
-                }
-                MidiLaneKind::Probability => {
-                    let p = (norm * 100.0).round() / 100.0;
-                    self.project
-                        .set_midi_note_probability(track_id, clip_id, idx, p)
-                }
-            };
-            changed |= did;
+        for &(key, ref note) in &self.drag.notes {
+            if has_sel && !self.selection.notes.contains(&key) {
+                continue;
+            }
+            let nx = ((offset + note.start_beat) as f32) * px_per_beat - scroll_x;
+            if nx >= lo_x && nx <= hi_x {
+                changed |= lane.set_value(&mut self.project, key, lane.value_of_norm(norm));
+            }
         }
         changed
     }
@@ -377,53 +516,29 @@ impl<H: DawHost> DawApp<H> {
         let has_sel = self.has_selected_notes(clip_id);
 
         let mut changed = false;
-        for &(key, orig_note) in &self.drag.notes {
+        for &(key, ref orig_note) in &self.drag.notes {
             if has_sel && !self.selection.notes.contains(&key) {
                 continue;
             }
-            let idx = key.index;
             let nx = ((offset + orig_note.start_beat) as f32) * px_per_beat - scroll_x;
-            let did = if nx >= lo_x && nx <= hi_x {
+            let value = if nx >= lo_x && nx <= hi_x {
                 let t = if span.abs() < 1.0 {
                     1.0
                 } else {
                     ((nx - x0) / span).clamp(0.0, 1.0)
                 };
-                let norm = (start_norm + (end_norm - start_norm) * t).clamp(0.0, 1.0);
-                match lane {
-                    MidiLaneKind::Velocity => {
-                        let v = (norm * 126.0).round() as u8 + 1;
-                        self.project.set_midi_note_velocity(track_id, clip_id, idx, v)
-                    }
-                    MidiLaneKind::Probability => {
-                        let p = (norm * 100.0).round() / 100.0;
-                        self.project
-                            .set_midi_note_probability(track_id, clip_id, idx, p)
-                    }
-                }
+                lane.value_of_norm((start_norm + (end_norm - start_norm) * t).clamp(0.0, 1.0))
             } else {
-                match lane {
-                    MidiLaneKind::Velocity => self.project.set_midi_note_velocity(
-                        track_id,
-                        clip_id,
-                        idx,
-                        orig_note.velocity,
-                    ),
-                    MidiLaneKind::Probability => self.project.set_midi_note_probability(
-                        track_id,
-                        clip_id,
-                        idx,
-                        orig_note.probability,
-                    ),
-                }
+                lane.value(orig_note)
             };
+            let did = lane.set_value(&mut self.project, key, value);
             changed |= did;
         }
         changed
     }
 
-    /// Randomize velocity or probability for selected notes (or all notes in the clip if none selected)
-    /// within `±amount` of each note's current value.
+    /// Randomize the values of selected notes (or all notes in the clip if none selected) by up to
+    /// `±amount`.
     pub fn randomize_midi_lane(
         &mut self,
         track_id: TrackId,
@@ -445,8 +560,7 @@ impl<H: DawHost> DawApp<H> {
         }
 
         let before = self.project.clone();
-        let vel_amt = self.midi_lanes.velocity_amount as i32;
-        let prob_amt = self.midi_lanes.probability_amount;
+        let amount = self.midi_lanes.amount(lane);
         let mut changed = false;
 
         for &idx in &targets {
@@ -460,29 +574,12 @@ impl<H: DawHost> DawApp<H> {
 
             let key = NoteKey { track_id, clip_id, index: idx };
             let Some(note) = self.project.midi_note(key) else { continue };
-            match lane {
-                MidiLaneKind::Velocity => {
-                    let delta = (u * (vel_amt as f32)).round() as i32;
-                    let next_v = (note.velocity as i32 + delta).clamp(1, 127) as u8;
-                    changed |= self
-                        .project
-                        .set_midi_note_velocity(track_id, clip_id, idx, next_v);
-                }
-                MidiLaneKind::Probability => {
-                    let next_p = ((note.probability + u * prob_amt).clamp(0.0, 1.0) * 100.0).round()
-                        / 100.0;
-                    changed |= self
-                        .project
-                        .set_midi_note_probability(track_id, clip_id, idx, next_p);
-                }
-            }
+            let value = lane.value(note) + u * amount;
+            changed |= lane.set_value(&mut self.project, key, value);
         }
 
         if changed {
-            let label = match lane {
-                MidiLaneKind::Velocity => "Randomize MIDI Velocities",
-                MidiLaneKind::Probability => "Randomize MIDI Probabilities",
-            };
+            let label = format!("Randomize MIDI {}", lane.noun(2));
             self.record_undo(Edit::new(
                 label,
                 before,
@@ -497,7 +594,7 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    /// Reset a single note's velocity (to `100`) or probability (to `1.0`) with undo.
+    /// Give a note the value that new ones have.
     pub fn reset_midi_lane_note(
         &mut self,
         track_id: TrackId,
@@ -507,21 +604,10 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         let before = self.project.clone();
-        let changed = match lane {
-            MidiLaneKind::Velocity => {
-                self.project
-                    .set_midi_note_velocity(track_id, clip_id, note_idx, 100)
-            }
-            MidiLaneKind::Probability => {
-                self.project
-                    .set_midi_note_probability(track_id, clip_id, note_idx, 1.0)
-            }
-        };
+        let key = NoteKey { track_id, clip_id, index: note_idx };
+        let changed = lane.set_value(&mut self.project, key, lane.default_value());
         if changed {
-            let label = match lane {
-                MidiLaneKind::Velocity => "Reset MIDI Velocity",
-                MidiLaneKind::Probability => "Reset MIDI Probability",
-            };
+            let label = format!("Reset MIDI {}", lane.label());
             self.record_undo(Edit::new(
                 label,
                 before,
@@ -550,8 +636,8 @@ impl<H: DawHost> DawApp<H> {
         }
         let clips = self.editable_clips();
         let selected = || clips.iter().flat_map(|c| c.selected_notes().map(move |n| (c.offset, n)));
-        let origs: Vec<(NoteKey, MidiNote)> = selected().map(|(_, (key, &note))| (key, note)).collect();
-        let keys: Vec<NoteKey> = origs.iter().map(|&(key, _)| key).collect();
+        let origs: Vec<(NoteKey, MidiNote)> = selected().map(|(_, (key, note))| (key, note.clone())).collect();
+        let keys: Vec<NoteKey> = origs.iter().map(|(key, _)| *key).collect();
         let Some(shown) = self.note_to_show(&keys) else {
             return;
         };
@@ -606,9 +692,10 @@ impl<H: DawHost> DawApp<H> {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(orig) = self.project.midi_note(key) else {
+        let Some(note) = self.project.midi_note(key) else {
             return;
         };
+        let (orig_start_beat, orig_length_beats) = (note.start_beat, note.duration_beats);
         self.activate_clip(key.track_id, key.clip_id, cx);
         if edge.is_none() && shift {
             self.toggle_note(key, cx);
@@ -629,10 +716,17 @@ impl<H: DawHost> DawApp<H> {
         self.begin_drag_undo(label, FocusTarget::midi_notes(&self.project, key, selected));
         let has_dragged = false;
         self.drag.state = Some(match edge {
-            Some(edge) => {
-                DragState::ResizeMidiNote { key, orig, edge, start_x: position.x, has_dragged }
+            Some(edge) => DragState::ResizeMidiNote {
+                key,
+                orig_start_beat,
+                orig_length_beats,
+                edge,
+                start_x: position.x,
+                has_dragged,
+            },
+            None => {
+                DragState::MoveMidiNote { key, orig_start_beat, start: position, has_dragged }
             }
-            None => DragState::MoveMidiNote { key, orig, start: position, has_dragged },
         });
         self.notify_clip_detail(cx);
     }
@@ -681,7 +775,7 @@ impl<H: DawHost> DawApp<H> {
         if let Some(index) = self.project.add_midi_note(track_id, clip_id, note) {
             let key = NoteKey { track_id, clip_id, index };
             self.selection.notes = [key].into();
-            self.drag.state = Some(DragState::DrawMidiNote { key, pitch, start_beat, start_x });
+            self.drag.state = Some(DragState::DrawMidiNote { key, start_x });
             self.notify_clip_detail(cx);
         } else {
             self.drag.undo = None;
@@ -815,6 +909,6 @@ impl<H: DawHost> DawApp<H> {
     pub fn snapshot_selected_notes_for_drag(&mut self) {
         let selected = self.selection.notes.iter();
         self.drag.notes =
-            selected.filter_map(|&key| Some((key, self.project.midi_note(key)?))).collect();
+            selected.filter_map(|&key| Some((key, self.project.midi_note(key)?.clone()))).collect();
     }
 }

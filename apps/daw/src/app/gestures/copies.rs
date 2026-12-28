@@ -101,7 +101,7 @@ impl<H: DawHost> DawApp<H> {
                     return false;
                 };
                 let notes = clip.notes.make_mut();
-                let moved = std::mem::replace(&mut notes[key.index], *orig);
+                let moved = std::mem::replace(&mut notes[key.index], orig.clone());
                 originals.push(*key);
                 key.index = notes.len();
                 notes.push(moved);
@@ -183,8 +183,8 @@ impl<H: DawHost> DawApp<H> {
             clip.is_some_and(|c| (c.start_beat - start).abs() > 1e-4)
         };
         if let Some(DragState::MoveMidiNote { .. }) = self.drag.state {
-            return self.drag.notes.iter().any(|&(key, orig)| {
-                self.project.midi_note(key).is_some_and(|note| {
+            return self.drag.notes.iter().any(|(key, orig)| {
+                self.project.midi_note(*key).is_some_and(|note| {
                     note.pitch != orig.pitch || (note.start_beat - orig.start_beat).abs() > 1e-4
                 })
             });

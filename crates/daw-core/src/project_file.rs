@@ -640,7 +640,8 @@ impl SavedClip {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::MidiNote;
+    use crate::expression::ExpressionKind;
+    use crate::model::{MidiNote, NoteKey};
     use crate::plugin::PluginKind;
 
     #[test]
@@ -705,7 +706,7 @@ mod tests {
                     velocity: 110,
                     start_beat: 0.0,
                     duration_beats: 1.0,
-                    probability: 1.0,
+                    ..Default::default()
                 }])),
             )
             .unwrap();
@@ -747,6 +748,36 @@ mod tests {
             ClipKind::Midi(m) => assert_eq!(m.notes.len(), 1),
             _ => panic!("expected midi clip"),
         }
+    }
+
+    #[test]
+    fn project_file_roundtrip_preserves_expression_and_only_saves_what_there_is() {
+        let mut p = Project::new_default(48_000);
+        let track_id = p.tracks[0].id;
+        let notes = vec![MidiNote::new(60, 100, 0.0, 1.0), MidiNote::new(64, 100, 1.0, 1.0)];
+        let clip_id =
+            p.add_clip(track_id, "Lead", 0.0, 4.0, ClipKind::Midi(MidiClip::new(notes))).unwrap();
+        let save = |p: &Project| {
+            serde_json::to_string(&ProjectFile::from_project(p, &HashMap::new())).unwrap()
+        };
+        let plain = save(&p);
+        for name in ["mpe", "expression", "release_velocity"] {
+            assert!(!plain.contains(name), "{name}");
+        }
+
+        let key = NoteKey { track_id, clip_id, index: 1 };
+        let mut note = MidiNote { release_velocity: 20, ..p.midi_note(key).unwrap().clone() };
+        note.edit_expression(|e| {
+            e.insert_point(ExpressionKind::PitchBend, 0.5, -2.0);
+            e.insert_point(ExpressionKind::Pressure, 0.25, 0.75);
+        });
+        p.set_midi_note(key, note.clone());
+        p.track_mut(track_id).unwrap().routing.mpe = true;
+        let parsed: ProjectFile = serde_json::from_str(&save(&p)).unwrap();
+        let loaded = parsed.into_project(|_| Err("unused".into())).project;
+        assert_eq!(loaded.midi_note(key), Some(&note));
+        assert_eq!(loaded.midi_note(NoteKey { index: 0, ..key }).unwrap().expression, None);
+        assert!(loaded.track(track_id).unwrap().routing.mpe);
     }
 
     #[test]

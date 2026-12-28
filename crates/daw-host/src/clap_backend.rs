@@ -12,18 +12,14 @@ use std::sync::{Arc, OnceLock, Weak};
 use block2::RcBlock;
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui, Window as ClapWindow};
-use clack_extensions::note_ports::PluginNotePorts;
+use clack_extensions::note_ports::{NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_extensions::state::PluginState;
-use clack_host::events::event_types::{
-    MidiEvent as ClapMidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent,
-    TransportFlags,
-};
-use clack_host::events::spaces::CoreEventSpace;
-use clack_host::events::{EventFlags, EventHeader, Match, Pckn};
+use clack_host::events::event_types::{ParamValueEvent, TransportEvent, TransportFlags};
+use clack_host::events::{EventFlags, EventHeader, Pckn};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
-use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, MidiEventKind, ParamChangeQueue, ProcessContext};
+use daw_core::audio::{AudioProcessor, MidiBuffer, MidiEvent, ParamChangeQueue, ProcessContext};
 use daw_core::plugin::{
     EditorWindowId, PluginDescriptor, PluginFormat, PluginInstance as DawPluginInstance, PluginKind,
     PluginParamInfo,
@@ -37,6 +33,7 @@ use dispatch2::{
 use parking_lot::Mutex;
 
 use crate::block_lock::{BlockLock, MISSED_MIDI, keep_midi};
+use crate::clap_notes::{NoteInput, to_midi};
 use crate::editor::{NativeEditorWindow, ResizeHandler};
 use crate::format::{FormatBackend, ScannedPlugin};
 use crate::plugin_io::{
@@ -244,6 +241,7 @@ impl FormatBackend for Clap {
         // and pure note-effect plugins (0-in / 0-out) receive exact port/channel layouts.
         let (in_port_channels, out_port_channels) = query_audio_ports(&mut instance);
         let has_note_output = query_has_note_output(&mut instance);
+        let note_input = query_note_input(&mut instance);
         // Plain ranges for converting normalized automation values on the audio thread.
         let params: ParamTable = query_params(&mut instance)
             .into_iter()
@@ -273,6 +271,7 @@ impl FormatBackend for Clap {
             in_port_channels,
             out_port_channels,
             has_note_output,
+            note_input,
             params.clone(),
             sample_rate,
             max_block,
@@ -385,6 +384,15 @@ fn query_has_note_output(instance: &mut PluginInstance<DawClapHost>) -> bool {
     handle
         .get_extension::<PluginNotePorts>()
         .is_some_and(|ext| ext.count(&mut handle, false) > 0)
+}
+
+fn query_note_input(instance: &mut PluginInstance<DawClapHost>) -> NoteInput {
+    let mut handle = instance.plugin_handle();
+    let mut buffer = NotePortInfoBuffer::new();
+    let port = handle
+        .get_extension::<PluginNotePorts>()
+        .and_then(|ext| ext.get(&mut handle, 0, true, &mut buffer));
+    NoteInput::new(port.map(|port| port.supported_dialects))
 }
 
 struct ClapHostedInstance {
@@ -634,6 +642,7 @@ struct ClapAudioProcessor {
     in_ports: AudioPorts,
     out_ports: AudioPorts,
     has_note_output: bool,
+    note_input: NoteInput,
     in_events: EventBuffer,
     out_events: EventBuffer,
     sample_rate: f64,
@@ -651,6 +660,7 @@ impl ClapAudioProcessor {
         in_port_channels: Vec<usize>,
         out_port_channels: Vec<usize>,
         has_note_output: bool,
+        note_input: NoteInput,
         params: ParamTable,
         sample_rate: f64,
         max_block_size: usize,
@@ -675,6 +685,7 @@ impl ClapAudioProcessor {
             in_buffers,
             out_buffers,
             has_note_output,
+            note_input,
             in_events: EventBuffer::with_capacity(MAX_BLOCK_EVENTS),
             out_events: EventBuffer::with_capacity(MAX_BLOCK_EVENTS),
             sample_rate,
@@ -758,58 +769,8 @@ impl AudioProcessor for ClapAudioProcessor {
         }
         self.param_queue.clear();
         for ev in self.missed_midi.as_slice().iter().chain(midi) {
-            if self.in_events.len() as usize >= MAX_BLOCK_EVENTS {
-                break;
-            }
-            let offset = ev.sample_offset.min(frames.saturating_sub(1) as u32);
-            match ev.kind {
-                MidiEventKind::NoteOn {
-                    channel,
-                    note,
-                    velocity,
-                } => {
-                    let note_ev = NoteOnEvent::new(
-                        offset,
-                        Pckn::new(
-                            0u16,
-                            (channel & 0x0F) as u16,
-                            (note & 0x7F) as u16,
-                            Match::All,
-                        ),
-                        (velocity & 0x7F) as f64 / 127.0,
-                    );
-                    self.in_events.push(&note_ev);
-                }
-                MidiEventKind::NoteOff {
-                    channel,
-                    note,
-                    velocity,
-                } => {
-                    let note_ev = NoteOffEvent::new(
-                        offset,
-                        Pckn::new(
-                            0u16,
-                            (channel & 0x0F) as u16,
-                            (note & 0x7F) as u16,
-                            Match::All,
-                        ),
-                        (velocity & 0x7F) as f64 / 127.0,
-                    );
-                    self.in_events.push(&note_ev);
-                }
-                MidiEventKind::ControlChange {
-                    channel,
-                    controller,
-                    value,
-                } => {
-                    let cc_ev = ClapMidiEvent::new(
-                        offset,
-                        0,
-                        [0xB0 | (channel & 0x0F), controller & 0x7F, value & 0x7F],
-                    );
-                    self.in_events.push(&cc_ev);
-                }
-            }
+            let sample_offset = ev.sample_offset.min(frames.saturating_sub(1) as u32);
+            self.note_input.push(&mut self.in_events, MidiEvent { sample_offset, ..*ev });
         }
 
         self.missed_midi.clear();
@@ -895,51 +856,8 @@ impl AudioProcessor for ClapAudioProcessor {
                 }
                 for ev in self.out_events.iter() {
                     let offset = ev.header().time().min(frames.saturating_sub(1) as u32);
-                    match ev.as_core_event() {
-                        Some(CoreEventSpace::NoteOn(e)) => {
-                            let ch = match e.channel() {
-                                Match::Specific(c) => (c & 0x0F) as u8,
-                                Match::All => 0,
-                            };
-                            if let Match::Specific(key) = e.key() {
-                                let vel = (e.velocity().clamp(0.0, 1.0) * 127.0).round() as u8;
-                                midi_out.push(MidiEvent {
-                                    sample_offset: offset,
-                                    kind: MidiEventKind::NoteOn {
-                                        channel: ch,
-                                        note: (key & 0x7F) as u8,
-                                        velocity: vel.max(1),
-                                    },
-                                });
-                            }
-                        }
-                        Some(CoreEventSpace::NoteOff(e)) => {
-                            let ch = match e.channel() {
-                                Match::Specific(c) => (c & 0x0F) as u8,
-                                Match::All => 0,
-                            };
-                            if let Match::Specific(key) = e.key() {
-                                let vel = (e.velocity().clamp(0.0, 1.0) * 127.0).round() as u8;
-                                midi_out.push(MidiEvent {
-                                    sample_offset: offset,
-                                    kind: MidiEventKind::NoteOff {
-                                        channel: ch,
-                                        note: (key & 0x7F) as u8,
-                                        velocity: vel,
-                                    },
-                                });
-                            }
-                        }
-                        Some(CoreEventSpace::Midi(e)) => {
-                            let kind = MidiEventKind::from_bytes(e.data());
-                            if let Some(kind) = kind {
-                                midi_out.push(MidiEvent {
-                                    sample_offset: offset,
-                                    kind,
-                                });
-                            }
-                        }
-                        _ => {}
+                    if let Some(kind) = to_midi(ev) {
+                        midi_out.push(MidiEvent { sample_offset: offset, kind });
                     }
                 }
             }

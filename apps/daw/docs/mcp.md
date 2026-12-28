@@ -52,7 +52,7 @@ agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
 | --- | --- | --- |
 | `project_get` | Overview, or the details of one track | read |
 | `track_edit` | Add, duplicate, delete, rename, move tracks | edit |
-| `mixer_set` | Volume, pan, mute, solo, sends | edit |
+| `mixer_set` | Volume, pan, mute, solo, sends, MPE | edit |
 | `transport` | Play, stop, seek, tempo, loop | edit |
 | `history` | List, undo, redo project steps | edit |
 | `clip_get` | Clip properties and notes | read |
@@ -75,13 +75,14 @@ agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
 - **Missing audio**: a clip with `missing: true` is silent because its audio file could not be found. It keeps its place and settings, and only the user can locate the file.
 - **Levels** are in dB, where -60 means silent. Pan is -1 to 1. Plugin parameters are 0 to 1, with the plugin's own display text next to them.
 - **Notes** are `[pitch, start, length, velocity, probability]`, **automation points** `[beat, value, curve]`. Trailing values are optional.
+- **Note Expression** is an object at the end of a note, left out if there is none: `{pitch_bend, slide, pressure, release_velocity}`, each envelope as `[beat, value]` points with beats from the start of the note. It is only heard on tracks with `mpe`; tracks without that get only the notes of those that play into them. Notes of clips, held keys and other tracks that meet on one of the 15 channels of a track with `mpe` also share their expression there.
 
 ### Answers
 
 - Compact JSON, sent once as text rather than repeated as structured content.
 - Settings at their default are left out of overviews.
 - Edits return only new ids and resulting values.
-- Long lists are cut and say where to continue (`next_offset`, `next_from`).
+- Long lists are cut and say where to continue (`next_offset`, `next_from`). `clip_get` returns fewer notes where expression is dense, but always all that start together, however many.
 - Errors say what is wrong and what to do instead, for example listing the ids behind an ambiguous parameter name.
 - The tool listing is paid for by every agent session. A test in `tools.rs` caps its size.
 

@@ -6,6 +6,7 @@ mod au_backend;
 mod audio_unit;
 mod block_lock;
 mod clap_backend;
+mod clap_notes;
 mod editor;
 mod format;
 mod host;

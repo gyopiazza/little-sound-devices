@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use daw_core::{
-    ClipId, ClipKind, DawHost, DeviceId, MonitorMode, PluginDescriptor, PluginKind, TrackColor,
+    ClipId, ClipKind, DawHost, DeviceId, ExpressionKind, MonitorMode, PluginDescriptor, PluginKind, TrackColor,
     TrackId, TrackKind,
 };
 use daw_ui::{ModalBackdrop, dialog_card, nested_radius, panel_title, swatch, theme, track_rgb};
@@ -22,13 +22,13 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    CollectAudioFiles, ContinuePlay, CopySelection, CutNotes, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
+    ClearExpression, CollectAudioFiles, ContinuePlay, CopySelection, CutNotes, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
     NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
     PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, SaveProject,
     SaveProjectAs, SearchBrowser, SelectAllNotes, ShowProjectFolder, SplitClip, StopAndRewind, ToggleBrowser, ToggleCollapseAllTracks,
     ToggleFocusMode, ToggleFollow, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
 };
-use crate::app::{ActivePanel, DawApp, MidiLaneKind, SettingsTab, TransportEditField};
+use crate::app::{ActivePanel, DawApp, MidiLane, MidiLaneKind, SettingsTab, TransportEditField};
 
 /// Executable payload for a Command Palette row.
 ///
@@ -41,8 +41,7 @@ pub enum PaletteCommand {
     ActionDispatched,
     // Piano Roll / MIDI Clip
     ToggleDrawMode,
-    ToggleVelocityLane,
-    ToggleProbabilityLane,
+    ToggleMidiLane(MidiLane),
     RandomizeMidiLane(TrackId, ClipId, MidiLaneKind),
     TransposeNotes(i32),
     // Audio Clip
@@ -61,6 +60,7 @@ pub enum PaletteCommand {
     ResetTrackPan(TrackId),
     ToggleTrackAutomation(TrackId),
     SetMonitorMode(TrackId, MonitorMode),
+    ToggleMpe(TrackId),
     AddMidiClip(TrackId),
     ImportFiles(TrackId),
     // Devices on Selected Track
@@ -260,6 +260,9 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
             g.action("Duplicate Notes", &["midi", "note", "copy"], DuplicateSelection);
             g.action("Cut Notes", &["midi", "note", "clipboard"], CutNotes);
             g.action("Copy Notes", &["midi", "note", "clipboard"], CopySelection);
+            if app.has_selected_expression() {
+                g.action("Clear Expression", &["midi", "note", "mpe", "bend"], ClearExpression);
+            }
             g.action("Delete Notes", &["midi", "note", "remove"], DeleteSelection);
         }
         g.action("Select All Notes", &["midi", "note", "piano roll"], SelectAllNotes);
@@ -285,36 +288,30 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
             app.piano_roll_draw_mode,
             PaletteCommand::ToggleDrawMode,
         );
-        g.toggle(
-            if app.midi_lanes.show_velocity {
-                "Hide Velocity Lane"
-            } else {
-                "Show Velocity Lane"
-            },
-            &["piano roll", "midi", "velocity", "lane"],
-            app.midi_lanes.show_velocity,
-            PaletteCommand::ToggleVelocityLane,
-        );
-        g.toggle(
-            if app.midi_lanes.show_probability {
-                "Hide Probability Lane"
-            } else {
-                "Show Probability Lane"
-            },
-            &["piano roll", "midi", "probability", "chance", "lane"],
-            app.midi_lanes.show_probability,
-            PaletteCommand::ToggleProbabilityLane,
-        );
-        g.command(
-            "Randomize Velocity",
-            &["piano roll", "midi", "velocity", "humanize", "random"],
-            PaletteCommand::RandomizeMidiLane(clip_tid, clip_cid, MidiLaneKind::Velocity),
-        );
-        g.command(
-            "Randomize Probability",
-            &["piano roll", "midi", "probability", "chance", "random"],
-            PaletteCommand::RandomizeMidiLane(clip_tid, clip_cid, MidiLaneKind::Probability),
-        );
+        let bend = MidiLane::Envelopes(ExpressionKind::PitchBend);
+        for lane in [bend].into_iter().chain(MidiLane::BELOW) {
+            let is_shown = app.midi_lanes.get(lane).shown;
+            let verb = if is_shown { "Hide" } else { "Show" };
+            let place = if lane == bend { "" } else { " Lane" };
+            let topic = match lane {
+                MidiLane::Values(MidiLaneKind::Velocity) => "loudness",
+                MidiLane::Values(MidiLaneKind::Probability) => "chance",
+                _ => "expression mpe",
+            };
+            g.toggle(
+                format!("{verb} {}{place}", lane.label()),
+                &["piano roll", "midi", topic],
+                is_shown,
+                PaletteCommand::ToggleMidiLane(lane),
+            );
+        }
+        for lane in [MidiLaneKind::Velocity, MidiLaneKind::Probability, MidiLaneKind::ReleaseVelocity] {
+            g.command(
+                format!("Randomize {}", lane.label()),
+                &["piano roll", "midi", "humanize", "random"],
+                PaletteCommand::RandomizeMidiLane(clip_tid, clip_cid, lane),
+            );
+        }
 
         g.finish(&mut groups, &mut commands);
     }
@@ -530,6 +527,14 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                     PaletteCommand::SetMonitorMode(track.id, mode),
                 );
             }
+        }
+        if track.kind == TrackKind::Midi {
+            g.toggle(
+                "MPE",
+                &["polyphonic", "expression", "channel", "midi", "routing", "track"],
+                track.routing.mpe,
+                PaletteCommand::ToggleMpe(track.id),
+            );
         }
 
         g.finish(&mut groups, &mut commands);
@@ -898,8 +903,7 @@ pub fn execute_palette_command<H: DawHost>(
             // Already dispatched by `CommandState::confirm` via `CommandItem::action`.
         }
         PaletteCommand::ToggleDrawMode => app.toggle_piano_roll_draw_mode(cx),
-        PaletteCommand::ToggleVelocityLane => app.toggle_velocity_lane(cx),
-        PaletteCommand::ToggleProbabilityLane => app.toggle_probability_lane(cx),
+        PaletteCommand::ToggleMidiLane(lane) => app.toggle_midi_lane(lane, cx),
         PaletteCommand::RandomizeMidiLane(tid, cid, lane) => {
             app.randomize_midi_lane(tid, cid, lane, cx);
         }
@@ -923,6 +927,7 @@ pub fn execute_palette_command<H: DawHost>(
             app.toggle_track_automation_expanded(tid, cx);
         }
         PaletteCommand::SetMonitorMode(tid, mode) => app.set_monitor_mode(tid, mode, cx),
+        PaletteCommand::ToggleMpe(tid) => app.toggle_mpe(tid, cx),
         PaletteCommand::AddMidiClip(tid) => {
             let beat = app.effective_insert_marker_beat();
             app.add_midi_clip(tid, beat, cx);
