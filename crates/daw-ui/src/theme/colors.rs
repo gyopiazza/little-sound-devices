@@ -61,6 +61,8 @@ pub struct StudioPalette {
     pub bg_drop: u32,
     /// Lines inside an editor that separate less than `border` does.
     pub border_faint: u32,
+    /// Notes and bars of clips that make way for another one.
+    pub clip_receded: u32,
     /// Hints that are read once.
     pub text_faint: u32,
     /// Behind selected text, seen at about half strength.

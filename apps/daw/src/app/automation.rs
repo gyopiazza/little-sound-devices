@@ -217,8 +217,13 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Before the menu of `kind` opens in the header of a track.
-    pub fn prepare_automation_menu(&mut self, track_id: TrackId, kind: AutomationMenuKind) {
-        self.active_panel = ActivePanel::Arrangement;
+    pub fn prepare_automation_menu(
+        &mut self,
+        track_id: TrackId,
+        kind: AutomationMenuKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_panel(ActivePanel::Arrangement, cx);
         if kind == AutomationMenuKind::Parameter
             && let Some(track) = self.project.track(track_id)
             && let AutomationDevice::Device(device_id) = self.automation_pick(track).device

@@ -12,7 +12,7 @@ use super::test_support::{GainDevice, TestToneSynth};
 use super::*;
 use daw_core::{
     AudioBuffer, AudioClip, AutomationLane, Clip, ClipId, MidiClip, MidiNote, RtTrackRouting, SendLevel,
-    SyncTracksPayload, TrackColor,
+    SyncTracksPayload,
 };
 
 fn dc_audio_clip(level: f32, frames: usize, sr: u32) -> Clip {
@@ -23,7 +23,6 @@ fn dc_audio_clip(level: f32, frames: usize, sr: u32) -> Clip {
         length_beats: 64.0,
         loop_length_beats: 64.0,
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(
             Arc::new(AudioBuffer::from_stereo(
                 sr,

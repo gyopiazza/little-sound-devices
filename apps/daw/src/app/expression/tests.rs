@@ -791,7 +791,7 @@ fn the_lanes_leave_room_for_the_notes_and_scroll(cx: &mut TestAppContext) {
         app.midi_lanes.scroll.bounds()
     });
     // The one turned on last is in view.
-    assert_eq!(lane(&app, cx, release).bottom(), strip.bottom());
+    assert_eq!(lane(&app, cx, release).top(), strip.top() + px(theme().stroke.thin));
     assert!(lane(&app, cx, velocity).bottom() < strip.top());
     let notes_at = app.read_with(cx, |app, _| app.detail.scroll_y);
     cx.update_window(handle, |_, window, cx| {

@@ -1,13 +1,13 @@
 //! Dragging notes and what is drawn in the lanes below them.
 
-use daw_core::{DawHost, MidiEventKind, MidiNote, NoteKey, TrackId};
+use daw_core::{ClipId, DawHost, MidiEventKind, MidiNote, NoteKey, TrackId};
 use daw_ui::{min_length, snap_to_grid, snap_to_grid_ceil, theme};
 use gpui_kit::*;
 
 use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH};
 use super::{DRAG_THRESHOLD_PX, DragState};
 use super::super::{
-    DawApp, MidiNoteResizeEdge, TimeSelection, clamp_note_move, move_notes,
+    DawApp, EditedClip, MidiNoteResizeEdge, TimeSelection, clamp_note_move, move_notes,
     resize_midi_note_start, shift_midi_note_start,
 };
 
@@ -107,7 +107,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn drag_new_note(&mut self, drag: DragState, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let DragState::DrawMidiNote { key, start_x } = drag else {
+        let DragState::DrawMidiNote { key, beat, start_x } = drag else {
             return;
         };
         let dx: f32 = (ev.position.x - start_x).into();
@@ -118,13 +118,63 @@ impl<H: DawHost> DawApp<H> {
             let raw_dur = (dx / self.detail.view.px_per_beat.max(1.0)) as f64;
             snap_to_grid_ceil(raw_dur, snap).max(min_length(snap))
         };
-        let Some(note) = self.project.midi_note(key) else {
+        // From the last, so that the others keep their index.
+        for (part, _) in self.drag.notes.drain(..).skip(1).rev() {
+            self.project.remove_midi_note(part.track_id, part.clip_id, part.index);
+        }
+        let Some(note) = self.project.midi_note(key).cloned() else {
             return;
         };
-        let note = MidiNote { duration_beats: new_dur, ..note.clone() };
-        if self.project.set_midi_note(key, note) {
-            self.notify_clip_detail(cx);
+        let mut parts = self.drawn_parts(key, beat, new_dur).into_iter();
+        let Some((.., duration_beats)) = parts.next() else {
+            return;
+        };
+        let note = MidiNote { duration_beats, ..note };
+        self.project.set_midi_note(key, note.clone());
+        self.drag.notes.push((key, note.clone()));
+        for ((track_id, clip_id), start_beat, duration_beats) in parts {
+            let part = MidiNote { start_beat, duration_beats, ..note.clone() };
+            if let Some(index) = self.project.add_midi_note(track_id, clip_id, part.clone()) {
+                self.drag.notes.push((NoteKey { track_id, clip_id, index }, part));
+            }
         }
+        self.selection.notes = self.drag.notes.iter().map(|&(key, _)| key).collect();
+        self.notify_clip_detail(cx);
+    }
+
+    /// What a note drawn from a beat of the Clip Detail is in each clip: where it starts in the
+    /// content, and how long it is. It ends with its own clip and goes on in those that start
+    /// later, on the same track if there is a choice.
+    fn drawn_parts(
+        &self,
+        key: NoteKey,
+        beat: f64,
+        duration: f64,
+    ) -> Vec<((TrackId, ClipId), f64, f64)> {
+        let clips = self.editable_clips();
+        let Some(own) = clips.iter().find(|clip| clip.id() == (key.track_id, key.clip_id)) else {
+            return Vec::new();
+        };
+        let start_beat = self.project.midi_note(key).map_or(0.0, |note| note.start_beat);
+        let (end, mut covered) = (beat + duration, own.span().1);
+        // On its own, a clip also takes notes outside of its region.
+        if clips.len() == 1 || covered <= beat {
+            return vec![(own.id(), start_beat, duration)];
+        }
+        let mut parts = vec![(own.id(), start_beat, end.min(covered) - beat)];
+        let later = |clip: &&EditedClip, from: f64| {
+            (from - 1e-6..end - 1e-6).contains(&clip.span().0)
+        };
+        let order = |clip: &EditedClip| (clip.span().0, clip.track_id != key.track_id);
+        while let Some(next) = clips.iter().filter(|clip| later(clip, covered)).min_by(|a, b| {
+            let ((a, a_other), (b, b_other)) = (order(a), order(b));
+            a.total_cmp(&b).then(a_other.cmp(&b_other))
+        }) {
+            let (start, stop) = next.span();
+            parts.push((next.id(), next.timeline.first_content(), end.min(stop) - start));
+            covered = stop;
+        }
+        parts
     }
 
     pub(super) fn drag_note_marquee(&mut self, drag: DragState, ev: &MouseMoveEvent, cx: &mut Context<Self>) {

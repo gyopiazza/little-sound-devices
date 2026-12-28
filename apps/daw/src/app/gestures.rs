@@ -130,8 +130,11 @@ pub enum DragState {
         anchor_beat: f64,
         lane: Option<AutomationTarget>,
     },
+    /// Drawing a note, which goes on into the clips after its own.
     DrawMidiNote {
         key: NoteKey,
+        /// Where it starts in the Clip Detail.
+        beat: f64,
         start_x: Pixels,
     },
     /// Dragging the value of a note vertically, and with it those of the other selected notes.
@@ -178,11 +181,14 @@ pub enum DragState {
         track_id: TrackId,
         active_pitch: u8,
     },
-    /// Dragging the region of the clip shown in the Clip Detail.
+    /// Dragging the region of a clip in the Clip Detail, and with it those of the other selected
+    /// clip bars.
     ClipRegion {
         track_id: TrackId,
         clip_id: ClipId,
         region: RegionDrag,
+        /// The clip bar that was clicked, unless the mouse moves.
+        click: Option<((TrackId, ClipId), Modifiers)>,
     },
     LoopRegion(RegionDrag),
     /// Dragging (or just-added) automation breakpoint on an Arrangement lane.
@@ -241,6 +247,11 @@ pub enum DragState {
         start_y: Pixels,
         start_h: f32,
     },
+    /// Dragging the edge below the clip bars.
+    ResizeClipBars {
+        start_y: Pixels,
+        start_h: f32,
+    },
     Scroll {
         bar: Scrollbar,
         drag: ScrollbarDrag,
@@ -272,7 +283,8 @@ pub struct Drag {
     pub(super) undo: Option<Edit>,
     /// Dragged clips, or copies of clips, and their place before the drag.
     pub clips: Vec<(TrackId, ClipId, f64)>,
-    /// Dragged notes, or copies of notes, as they were before the drag.
+    /// Dragged notes, or copies of notes, as they were before the drag. While a note is drawn, that
+    /// note and what goes on in other clips.
     pub notes: Vec<(NoteKey, MidiNote)>,
     /// What each of `clips` is a copy of, while copies are dragged.
     copied_clips: Vec<ClipId>,
@@ -413,9 +425,19 @@ impl<H: DawHost> DawApp<H> {
                 track_id,
                 clip_id,
                 region,
+                click,
             } => {
                 let x = ev.position.x;
+                if let Some((_, modifiers)) = click {
+                    if f32::from(x - region.pointer_x).abs() < DRAG_THRESHOLD_PX {
+                        return;
+                    }
+                    self.drag_pressed_clip_bar((track_id, clip_id), &modifiers, cx);
+                }
                 self.drag_clip_region(track_id, clip_id, region, x, cx);
+            }
+            DragState::ResizeClipBars { start_y, start_h } => {
+                self.drag_clip_bars_height(start_y, start_h, ev.position.y, cx);
             }
             DragState::LoopRegion(region) => {
                 let snap = self.arrangement_snap_beats();
@@ -519,6 +541,9 @@ impl<H: DawHost> DawApp<H> {
     /// What a press does that did not become a drag, or that only lasts while the button is down.
     fn finish_click(&mut self, drag: DragState, undo: Option<&mut Edit>, cx: &mut Context<Self>) {
         match drag {
+            DragState::ClipRegion { click: Some((clip, modifiers)), .. } => {
+                self.select_clip_bar(clip, &modifiers, cx);
+            }
             // A plain click on an automation breakpoint deletes it.
             DragState::AutomationPoint {
                 track_id,
@@ -601,14 +626,18 @@ impl<H: DawHost> DawApp<H> {
         let moved_tracks: Vec<TrackId> = self.drag.clips.iter().map(|&(tid, _, _)| tid).collect();
         match drag {
             DragState::ResizeClipRight { track_id, .. }
-            | DragState::ResizeClipLeft { track_id, .. }
-            | DragState::ClipRegion { track_id, .. }
-            | DragState::DrawMidiNote { key: NoteKey { track_id, .. }, .. } => {
+            | DragState::ResizeClipLeft { track_id, .. } => {
                 self.sync_track_clips_only(track_id);
                 self.notify_arrangement(cx);
                 self.notify_clip_detail(cx);
             }
-            DragState::MoveMidiNote {
+            DragState::ClipRegion { .. } => {
+                self.sync_tracks_clips_only(moved_tracks);
+                self.notify_arrangement(cx);
+                self.notify_clip_detail(cx);
+            }
+            DragState::DrawMidiNote { .. }
+            | DragState::MoveMidiNote {
                 has_dragged: true, ..
             }
             | DragState::ResizeMidiNote {
@@ -700,6 +729,7 @@ impl<H: DawHost> DawApp<H> {
             }
             | DragState::MarqueeSelectNotes { .. }
             | DragState::AuditionPianoKey { .. }
+            | DragState::ResizeClipBars { .. }
             | DragState::AdjustMidiLaneRandomAmount { .. } => {
                 self.notify_clip_detail(cx);
             }

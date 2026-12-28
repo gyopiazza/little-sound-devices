@@ -19,7 +19,7 @@ pub(super) fn expression_menu<H: DawHost>(cx: &Context<DawApp<H>>) -> Div {
     value_menu(
         Chooser::new("detail-expression", "Expression"),
         cx,
-        |app, _| app.active_panel = ActivePanel::ClipDetail,
+        |app, cx| app.activate_panel(ActivePanel::ClipDetail, cx),
         |menu, app, entity| {
             menu.group(MidiLane::EXPRESSION.map(|lane| {
                 let entity = entity.clone();
@@ -279,7 +279,7 @@ pub(super) fn render_envelope_lane<H: DawHost>(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                 cx.stop_propagation();
-                this.active_panel = ActivePanel::ClipDetail;
+                this.activate_panel(ActivePanel::ClipDetail, cx);
                 if is_pan_mod(&ev.modifiers) {
                     this.start_pan(ActivePanel::ClipDetail, ev.position, true, cx);
                 } else {

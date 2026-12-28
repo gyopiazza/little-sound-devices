@@ -79,6 +79,9 @@ pub struct Selection {
     /// Notes of the clips that the Piano Roll edits.
     pub notes: BTreeSet<NoteKey>,
     pub time: Option<TimeSelection>,
+    /// Clips whose bars above the Piano Roll are selected. There are none beside selected notes or
+    /// a range of time.
+    pub clip_bars: BTreeSet<(TrackId, ClipId)>,
     /// The selected track itself, and not what is on it, was selected last: delete removes it.
     pub track_active: bool,
     /// The loop brace, for editing it with the keyboard.
@@ -110,7 +113,7 @@ impl<H: DawHost> DawApp<H> {
         additive: bool,
         cx: &mut Context<Self>,
     ) {
-        self.active_panel = ActivePanel::Arrangement;
+        self.activate_panel(ActivePanel::Arrangement, cx);
         self.selection.loop_region = false;
         self.drag.marquee_base = if additive { self.selected_range() } else { None };
         let tracks_b = self.arrangement.bounds.get();
@@ -303,9 +306,9 @@ impl<H: DawHost> DawApp<H> {
         if let Some(sel) = self.selection.time.filter(|s| s.is_range()) {
             return Some((sel.start(), sel.end()));
         }
-        let clips = self.project.selected_clips.iter();
+        let clips = self.clip_selection().into_iter();
         clips
-            .filter_map(|&(tid, cid)| self.project.clip(tid, cid))
+            .filter_map(|(tid, cid)| self.project.clip(tid, cid))
             .map(|c| (c.start_beat, c.start_beat + c.length_beats))
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
             .filter(|(start, end)| end - start > 1e-4)
@@ -361,7 +364,7 @@ impl<H: DawHost> DawApp<H> {
         window_x: Pixels,
         cx: &mut Context<Self>,
     ) {
-        self.active_panel = panel;
+        self.activate_panel(panel, cx);
         self.selection.track_active = false;
         self.selection.loop_region = false;
         self.project.selected_track = track_id;
@@ -460,7 +463,7 @@ impl<H: DawHost> DawApp<H> {
     pub fn select_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
         self.selection.track_active = true;
         let left_clip_detail = self.active_panel != ActivePanel::Arrangement;
-        self.active_panel = ActivePanel::Arrangement;
+        self.activate_panel(ActivePanel::Arrangement, cx);
         let had_notes = !self.selection.notes.is_empty();
         self.selection.notes.clear();
 

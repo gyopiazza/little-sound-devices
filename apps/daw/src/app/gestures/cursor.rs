@@ -55,6 +55,7 @@ impl<H: DawHost> DawApp<H> {
             | DragState::AdjustMidiLaneRandomAmount { .. }
             | DragState::AutomationCurve { .. }
             | DragState::ResizeTrackHeight { .. }
+            | DragState::ResizeClipBars { .. }
             | DragState::DragClipParam { .. }
             | DragState::Envelope {
                 target: EnvelopeTarget { part: EnvelopePart::Segment(_), .. }, ..

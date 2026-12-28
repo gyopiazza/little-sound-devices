@@ -2250,7 +2250,7 @@ fn clips_placed_over_others_crop_them(cx: &mut TestAppContext) {
     use super::DragState;
     use crate::ui::arrangement::collect_visible_paint_clips;
     use daw_core::{AudioBuffer, AudioClip, FocusTarget, TrackKind};
-    use daw_ui::{RegionDrag, RegionHandle};
+    use daw_ui::RegionHandle;
     use gpui_kit::{MouseButton, MouseMoveEvent, point};
 
     let (_handle, app) = open_test_daw(cx);
@@ -2408,12 +2408,9 @@ fn clips_placed_over_others_crop_them(cx: &mut TestAppContext) {
             // The region is changed in the Clip Detail, which leaves the clips in place.
             a.project.move_clip(track, first, 6.0);
             a.project.move_clip(track, second, 10.0);
-            let state = DragState::ClipRegion {
-                track_id: track,
-                clip_id: first,
-                region: RegionDrag::new(RegionHandle::End, 0.0, 4.0, start_x),
-            };
             a.select_clip(track, first, cx);
+            a.start_drag_clip_region(track, first, RegionHandle::End, start_x, cx);
+            let state = a.drag.state.unwrap();
             drag(a, state, 2.0, cx);
             a.handle_mouse_up(cx);
             assert_eq!(spans(a), [(6.0, 4.0, true), (10.0, 8.0, false)]);

@@ -38,12 +38,20 @@ _Avoid_: Console
 The bottom editor workspace showing the **Piano Roll** for the selected **MIDI Clips** or the waveform editor for a selected **Audio Clip**.
 
 **Active Clip**:
-The one **Clip** among those selected that **Clip Detail** is about: its **Clip Region** and the lanes below the **Piano Roll** are shown, and it lies in front of the other **Edited Clips**.
+The one **Clip** among those selected that **Clip Detail** is about: the lanes below the **Piano Roll** are its own, and it lies in front of the other **Edited Clips**.
 _Avoid_: Focused Clip, Primary Clip, Current Clip
 
 **Edited Clips**:
 The selected **MIDI Clips** that the **Piano Roll** shows together, each where it is in the **Arrangement** and on its grid. There are none while the **Active Clip** is an **Audio Clip**.
 _Avoid_: Open Clips, Multi-Clip Selection
+
+**Clip Bar**:
+The bar above the **Piano Roll** that shows where one of several **Edited Clips** is in the **Arrangement**, in the colour of its **Track**, with the ends of its **Clip Region**. Selected **Clip Bars** are dark: commands in the **Piano Roll** apply to their **Clips**, or to none without any, and their **Clip Regions** change together.
+_Avoid_: Loop Bar, Clip Tab, Region Lane
+
+**Title Bar**:
+The name and colour, in the **Scrub Area** below the **Clip Bars**, of the **Active Clip** or of the one whose **Clip Bar** is pointed at. A **Clip** without a name of its own is called like its **Track**.
+_Avoid_: Clip Header
 
 **Piano Roll**:
 The pitch-by-time editor inside **Clip Detail** for creating and editing **MIDI Notes** in the **Edited Clips**.
@@ -68,7 +76,7 @@ The **Piano Roll** editing mode in which dragging creates **MIDI Notes** directl
 _Avoid_: Write, Write Mode
 
 **Focus Mode**:
-The **Piano Roll** mode in which only **MIDI Notes** of the **Active Clip** can be selected and edited, while those of the other **Edited Clips** are gray.
+The **Piano Roll** mode in which only **MIDI Notes** of the **Active Clip** can be selected and edited, while the notes and **Clip Bars** of the other **Edited Clips** are gray. It lasts only as long as its key is held if the mouse is used meanwhile.
 _Avoid_: Solo Clip, Isolate, Lock
 
 **Browser**:

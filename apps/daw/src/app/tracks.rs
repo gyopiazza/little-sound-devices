@@ -111,7 +111,7 @@ impl<H: DawHost> DawApp<H> {
         self.selection.time = None;
         self.selection.notes.clear();
         self.selection.track_active = true;
-        self.active_panel = ActivePanel::Arrangement;
+        self.activate_panel(ActivePanel::Arrangement, cx);
         self.scroll_arrangement_to_track(new_track_id);
         self.scroll_mixer_to_track(new_track_id);
 
@@ -251,7 +251,7 @@ impl<H: DawHost> DawApp<H> {
         let before = self.project.clone();
         let prev_track = self.project.selected_track;
         let new_id = self.project.add_track(kind, None);
-        self.focus_new_track(new_id);
+        self.focus_new_track(new_id, cx);
         self.record_undo(Edit::new(
             "Add Track",
             before,
@@ -265,13 +265,13 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Drop every other selection in favor of the track just added.
-    pub(super) fn focus_new_track(&mut self, new_id: TrackId) {
+    pub(super) fn focus_new_track(&mut self, new_id: TrackId, cx: &mut Context<Self>) {
         self.project.selected_clips.clear();
         self.project.selected_clip = None;
         self.selection.time = None;
         self.selection.notes.clear();
         self.selection.track_active = new_id != Project::MASTER_ID;
-        self.active_panel = ActivePanel::Arrangement;
+        self.activate_panel(ActivePanel::Arrangement, cx);
     }
 
     pub fn delete_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {

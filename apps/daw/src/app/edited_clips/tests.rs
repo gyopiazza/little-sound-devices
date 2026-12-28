@@ -9,6 +9,7 @@ use gpui_kit::{
     px, size, test::TestWindowExt as _,
 };
 
+use crate::app::clip_bars::tests::bar;
 use crate::app::test_support::TestPluginHost;
 use crate::app::tests::{note_keys, open_test_daw};
 use crate::app::{
@@ -505,16 +506,24 @@ fn clicking_a_note_or_the_bar_of_another_clip_makes_it_active(cx: &mut TestAppCo
         assert_eq!(app.project.selected_clips, [a, b].into());
         assert_eq!(app.selection.notes, [key(b, 1)].into());
     });
-    // The two tracks share the region lane, above the scrub area.
-    click(point(px(2.0 * PX_PER_BEAT), px(-1.75 * theme().timeline.lane_h)), cx);
+    let click_bar = |clip: Key, cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let at = bar(app.read(cx), clip).center();
+            window.drag(at, at, cx);
+        })
+        .unwrap();
+    };
+    click_bar(a, cx);
     app.update(cx, |app, cx| {
         assert_eq!(app.project.selected_clip, Some(a));
         app.toggle_focus_mode(cx);
     });
+    // In Focus Mode as well.
     click(note, cx);
     app.read_with(cx, |app, _| {
-        assert_eq!(app.project.selected_clip, Some(a));
-        assert!(app.selection.notes.is_empty());
+        assert_eq!(app.project.selected_clip, Some(b));
+        assert_eq!(app.selection.notes, [key(b, 1)].into());
     });
 }
 
@@ -533,9 +542,8 @@ fn a_clip_under_the_region_of_the_active_one_can_be_clicked(cx: &mut TestAppCont
     });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let grid = app.read(cx).detail.bounds.get().origin;
-        let bar = grid + point(px(6.0 * PX_PER_BEAT), px(-1.5 * theme().timeline.lane_h));
-        window.drag(bar, bar, cx);
+        let at = bar(app.read(cx), next).center();
+        window.drag(at, at, cx);
     })
     .unwrap();
     app.read_with(cx, |app, _| {

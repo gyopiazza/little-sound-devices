@@ -183,7 +183,8 @@ impl<H: DawHost> DawApp<H> {
         Some(before)
     }
 
-    /// Drag the region of the clip shown in the Clip Detail with the pointer at `x`.
+    /// Drag the region of a clip in the Clip Detail with the pointer at `x`. Those of the other
+    /// dragged clips move as far.
     pub(super) fn drag_clip_region(
         &mut self,
         track_id: TrackId,
@@ -201,11 +202,51 @@ impl<H: DawHost> DawApp<H> {
         }
         start = start.max(0.0);
         let bpm = self.project.bpm.max(1.0);
-        let before = self.restore_dragged_clip(track_id, clip_id);
+        let grabbed = (track_id, clip_id);
+        let before = self.drag.undo.as_ref().and_then(|edit| edit.before.clip(track_id, clip_id));
+        let Some(timeline) = before.map(|clip| clip.timeline(bpm)) else {
+            return;
+        };
+        let moved = match region.handle {
+            RegionHandle::End => end - timeline.content_end(),
+            _ => start - timeline.content_start,
+        };
+        let mut changed = false;
+        for i in 0..self.drag.clips.len() {
+            let (track_id, clip_id, _) = self.drag.clips[i];
+            let Some(before) = self.restore_dragged_clip(track_id, clip_id) else {
+                continue;
+            };
+            let (start, end) = if (track_id, clip_id) == grabbed {
+                (start, end)
+            } else {
+                let own = before.timeline(bpm);
+                RegionDrag::new(region.handle, own.content_start, own.content_end(), x)
+                    .moved_by(moved, 0.0)
+            };
+            changed |= self.set_clip_region(track_id, before, region.handle, start, end);
+        }
+        if changed {
+            self.notify_clip_detail(cx);
+            self.notify_arrangement(cx);
+        }
+    }
+
+    /// Give a clip that is as `before` another region.
+    fn set_clip_region(
+        &mut self,
+        track_id: TrackId,
+        before: Clip,
+        handle: RegionHandle,
+        mut start: f64,
+        mut end: f64,
+    ) -> bool {
+        let clip_id = before.id;
+        let bpm = self.project.bpm.max(1.0);
         let changed = match self.project.clip(track_id, clip_id).map(|c| &c.kind) {
             Some(ClipKind::Audio(audio)) => {
                 let secs_per_beat = 60.0 / bpm;
-                if region.handle == RegionHandle::Whole {
+                if handle == RegionHandle::Whole {
                     // Stop at the end of the audio instead of getting shorter there.
                     let length = end - start;
                     let audio_end = (audio.timeline_duration_secs(bpm) / secs_per_beat)
@@ -226,17 +267,14 @@ impl<H: DawHost> DawApp<H> {
             None => false,
         };
         // A clip whose beginning is cut off goes on playing what it does.
-        if region.handle == RegionHandle::Start
-            && let Some(before) = before.filter(|c| c.cut_beats > 0.0)
+        if handle == RegionHandle::Start
+            && before.cut_beats > 0.0
             && let Some(clip) = self.project.clip_mut(track_id, clip_id)
         {
             let first = before.timeline(bpm).first_content();
             clip.set_cut((first - clip.timeline(bpm).content_start).max(0.0));
         }
-        if changed {
-            self.notify_clip_detail(cx);
-            self.notify_arrangement(cx);
-        }
+        changed
     }
 
     pub(super) fn drag_clips(&mut self, drag: DragState, ev: &MouseMoveEvent, cx: &mut Context<Self>) {

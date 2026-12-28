@@ -4,18 +4,24 @@
 //! in the arrangement. For a clip on its own it is a content beat of that clip.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
-use daw_core::{Clip, ClipId, ClipTimeline, DawHost, MidiClip, MidiNote, NoteKey, Project, TrackId};
+use daw_core::{
+    Clip, ClipId, ClipTimeline, DawHost, MIDI_CLIP_NAME, MidiClip, MidiNote, NoteKey, Project, Track,
+    TrackId,
+};
 use daw_ui::{snap_to_grid, theme};
 use gpui_kit::*;
 
 use crate::ui::clip_detail::MAX_PITCH;
 use super::{ActivePanel, DawApp, DragState, TimeSelection};
+use crate::actions::{ToggleFocusMode, is_shortcut_of};
 
 /// A MIDI clip in the Piano Roll.
 #[derive(Clone, Copy)]
 pub struct EditedClip<'a> {
     pub track_id: TrackId,
+    pub track: &'a Track,
     pub clip: &'a Clip,
     pub midi: &'a MidiClip,
     pub timeline: ClipTimeline,
@@ -27,6 +33,29 @@ pub struct EditedClip<'a> {
 }
 
 impl<'a> EditedClip<'a> {
+    pub fn id(&self) -> (TrackId, ClipId) {
+        (self.track_id, self.clip.id)
+    }
+
+    /// The name of its track, if its own tells nothing.
+    pub fn title(&self) -> &'a str {
+        match self.clip.name.trim() {
+            "" | MIDI_CLIP_NAME => &self.track.name,
+            name => name,
+        }
+    }
+
+    /// Start and end in the Clip Detail of what it takes up of the arrangement.
+    pub fn span(&self) -> (f64, f64) {
+        let start = self.offset + self.timeline.first_content();
+        (start, start + self.timeline.length_beats)
+    }
+
+    /// Start and end in the Clip Detail of the region that it plays or repeats.
+    pub fn region(&self) -> (f64, f64) {
+        (self.offset + self.timeline.content_start, self.offset + self.timeline.content_end())
+    }
+
     pub fn key(&self, index: usize) -> NoteKey {
         NoteKey { track_id: self.track_id, clip_id: self.clip.id, index }
     }
@@ -58,6 +87,19 @@ impl<'a> EditedClip<'a> {
         let selected = self.selected.range(self.key(0)..=self.key(usize::MAX));
         selected.filter_map(|&key| Some((key, notes.get(key.index)?)))
     }
+}
+
+/// Longer than a held key takes to repeat.
+pub(super) const KEY_REPEAT: Duration = Duration::from_secs(1);
+
+/// The shortcut of Focus Mode while it is held down.
+pub(super) struct HeldFocusKey {
+    key: String,
+    /// Focus Mode, before the key was pressed.
+    was_on: bool,
+    used_mouse: bool,
+    /// Set once the key may be up without a word of it: when it last repeated since.
+    unsure: Option<Instant>,
 }
 
 /// Where the clips of the Clip Detail were in the arrangement when it was last drawn.
@@ -102,14 +144,17 @@ impl<H: DawHost> DawApp<H> {
         let shown = self.clips_to_show();
         let clips = self.project.edited_clips().enumerate();
         clips
-            .map(|(i, (track_id, clip, midi))| EditedClip {
-                track_id,
-                clip,
-                midi,
-                timeline: clip.timeline(bpm),
-                offset: shown.clips.get(&clip.id).map_or(0.0, |o| o - shown.origin),
-                is_active: i == 0,
-                selected: &self.selection.notes,
+            .filter_map(|(i, (track_id, clip, midi))| {
+                Some(EditedClip {
+                    track_id,
+                    track: self.project.track(track_id)?,
+                    clip,
+                    midi,
+                    timeline: clip.timeline(bpm),
+                    offset: shown.clips.get(&clip.id).map_or(0.0, |o| o - shown.origin),
+                    is_active: i == 0,
+                    selected: &self.selection.notes,
+                })
             })
             .collect()
     }
@@ -174,13 +219,86 @@ impl<H: DawHost> DawApp<H> {
         self.notify_devices(cx);
     }
 
+    fn can_toggle_focus_mode(&self) -> bool {
+        self.active_panel == ActivePanel::ClipDetail && self.project.edited_clips().nth(1).is_some()
+    }
+
+    /// Hear of the shortcut of Focus Mode before its command does, and of what ends it.
+    pub(super) fn watch_focus_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.weak_entity();
+        cx.intercept_keystrokes(move |ev, _, cx| {
+            let is_shortcut = is_shortcut_of(&ToggleFocusMode, ev, cx);
+            // Text is for the field that has the focus.
+            if !is_shortcut && ev.keystroke.key_char.is_some() {
+                return;
+            }
+            let key = &ev.keystroke.key;
+            let is_repeat = app.update(cx, |app, cx| app.press_focus_key(key, is_shortcut, cx));
+            if is_repeat.unwrap_or(false) {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |app, window, cx| {
+            if !window.is_window_active() {
+                app.release_focus_key(None, cx);
+            }
+        })
+        .detach();
+    }
+
+    /// Returns whether `key` is that of Focus Mode and was down already, whatever other keys are.
+    fn press_focus_key(&mut self, key: &str, is_shortcut: bool, cx: &mut Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        if let Some(held) = self.focus_key.as_mut().filter(|held| held.key == key)
+            && held.unsure.is_none_or(|last| now - last < KEY_REPEAT)
+        {
+            held.unsure = held.unsure.map(|_| now);
+            return true;
+        }
+        if is_shortcut && self.can_toggle_focus_mode() {
+            let (key, was_on) = (key.into(), self.focus_mode);
+            self.focus_key = Some(HeldFocusKey { key, was_on, used_mouse: false, unsure: None });
+        }
+        false
+    }
+
+    pub(super) fn use_mouse_with_focus_key(&mut self) {
+        if let Some(held) = &mut self.focus_key {
+            held.used_mouse = true;
+        }
+    }
+
+    /// `key` was released, or can no longer be heard of if `None`.
+    pub(super) fn release_focus_key(&mut self, key: Option<&str>, cx: &mut Context<Self>) {
+        if self.focus_key.as_ref().is_some_and(|held| key.is_none_or(|key| held.key == key)) {
+            self.end_focus_hold(cx);
+            self.focus_key = None;
+        }
+    }
+
+    /// The key of Focus Mode was released, or may have been. If the mouse was used meanwhile, Focus
+    /// Mode was only meant for that.
+    pub(super) fn end_focus_hold(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if let Some(held) = self.focus_key.as_mut().filter(|held| held.unsure.is_none()) {
+            held.unsure = Some(now);
+            if held.used_mouse {
+                let was_on = held.was_on;
+                self.set_focus_mode(was_on, cx);
+            }
+        }
+    }
+
     /// Edit the notes of the active clip only, or of all the edited clips again.
     pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
-        let has_several = self.project.edited_clips().nth(1).is_some();
-        if self.active_panel != ActivePanel::ClipDetail || !has_several {
-            return;
+        if self.can_toggle_focus_mode() {
+            self.set_focus_mode(!self.focus_mode, cx);
         }
-        self.focus_mode = !self.focus_mode;
+    }
+
+    fn set_focus_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.focus_mode = on;
         self.hover.note = None;
         self.hover.envelope = None;
         self.drop_stale_notes();
@@ -239,7 +357,19 @@ impl<H: DawHost> DawApp<H> {
             let view = &mut self.detail.view;
             view.scroll_x = (view.scroll_x + beats as f32 * view.px_per_beat).max(0.0);
         }
+        // The marker of a clip that is not shown cannot be seen to be selected.
+        let active = self.project.selected_clip;
+        let marker = &mut self.selection.warp_marker;
+        *marker = marker.filter(|&(track_id, clip_id, _)| Some((track_id, clip_id)) == active);
         let is_new = held.is_none() || now.clips.len().max(before.clips.len()) < 2;
+        let has_same = now.clips.keys().eq(before.clips.keys());
+        if !has_same {
+            self.hover.clip_bar = None;
+        }
+        let has_range = self.selection.time.is_some_and(|time| time.is_range());
+        if !has_same || has_range || !self.selection.notes.is_empty() {
+            self.selection.clip_bars.clear();
+        }
         self.shown_clips = now;
         is_new
     }

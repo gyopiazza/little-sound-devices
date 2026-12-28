@@ -340,8 +340,8 @@ impl<H: DawHost> DawApp<H> {
         self.arrangement.scroll_to_start();
         self.detail.scroll_to_start();
         self.shown_clips = Default::default();
-        if let Some(DawClipboard::MidiNotes { is_from_this_project, .. }) = &mut self.clipboard {
-            *is_from_this_project = false;
+        if let Some(DawClipboard::MidiNotes { active_clip, .. }) = &mut self.clipboard {
+            *active_clip = None;
         }
         self.mixer.scroll_x = 0.0;
         self.hover = Hover::default();

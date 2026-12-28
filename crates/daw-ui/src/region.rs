@@ -27,7 +27,8 @@ pub struct RegionDrag {
     pub handle: RegionHandle,
     start: f64,
     end: f64,
-    pointer_x: Pixels,
+    /// Where the drag started.
+    pub pointer_x: Pixels,
 }
 
 impl RegionDrag {
@@ -43,7 +44,11 @@ impl RegionDrag {
     /// Start and end of the region with the pointer at `x`, on a grid of `snap` beats if positive.
     /// It keeps the shortest length and never starts before zero.
     pub fn region_at(&self, x: Pixels, px_per_beat: f32, snap: f64) -> (f64, f64) {
-        let moved = f64::from(f32::from(x - self.pointer_x) / px_per_beat.max(1.0));
+        self.moved_by(f64::from(f32::from(x - self.pointer_x) / px_per_beat.max(1.0)), snap)
+    }
+
+    /// Start and end of the region after its handle moved by `moved` beats, like [`Self::region_at`].
+    pub fn moved_by(&self, moved: f64, snap: f64) -> (f64, f64) {
         let min_length = min_length(snap);
         match self.handle {
             RegionHandle::Start => {
@@ -78,6 +83,7 @@ pub struct RegionHandles {
     x0: f32,
     x1: f32,
     lane_w: f32,
+    has_body: bool,
     on_press: PressHandler,
 }
 
@@ -94,8 +100,15 @@ impl RegionHandles {
             x0,
             x1,
             lane_w,
+            has_body: true,
             on_press: Rc::new(on_press),
         }
+    }
+
+    /// Leave what is between the ends to what is below.
+    pub fn ends_only(mut self) -> Self {
+        self.has_body = false;
+        self
     }
 }
 
@@ -132,7 +145,7 @@ impl RenderOnce for RegionHandles {
             .id(self.id.clone())
             .absolute()
             .inset_0()
-            .when(body_w > MIN_BODY_W, |el| {
+            .when(self.has_body && body_w > MIN_BODY_W, |el| {
                 el.child(handle(RegionHandle::Whole, left, body_w))
             })
             .when(visible(self.x0), |el| {

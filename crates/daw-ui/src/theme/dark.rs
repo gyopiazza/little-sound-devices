@@ -49,6 +49,7 @@ pub const DARK: Theme = Theme {
         bg_ruler_hover: 0x232833,
         bg_drop: 0x2D333E,
         border_faint: 0x2A2E37,
+        clip_receded: 0x484C54,
         text_faint: 0x636B7A,
         text_selection: 0x2F92EE,
         warning: 0xE07A5F,
@@ -237,7 +238,17 @@ pub const DARK: Theme = Theme {
         sample_dot: 4.0,
     },
     automation: AutomationMetrics { padding: 4.0, point: 8.0, point_center: 4.0, hit_radius: 6.0 },
-    clip_detail: ClipDetailMetrics { gutter_w: 44.0, warp_grid_beat: 8.0, warp_grid_sub: 4.0 },
+    clip_detail: ClipDetailMetrics {
+        gutter_w: 44.0,
+        bar_h: 12.0,
+        bar_min_h: 8.0,
+        bar_max_h: 32.0,
+        bars_h: 48.0,
+        bars_max: 0.4,
+        bars_edge_h: 4.0,
+        warp_grid_beat: 8.0,
+        warp_grid_sub: 4.0,
+    },
     piano_roll: PianoRollMetrics {
         row_h: 16.0,
         note_min_w: 10.0,
@@ -278,6 +289,29 @@ pub const DARK: Theme = Theme {
 mod tests {
     use super::DARK;
 
+    /// Contrast of two colours as defined by the WCAG.
+    fn contrast(a: u32, b: u32) -> f32 {
+        let luminance = |color: u32| {
+            let [_, rgb @ ..] = color.to_be_bytes();
+            let [r, g, b] = rgb.map(|c| (f32::from(c) / 255.0).powf(2.2));
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn clips_that_make_way_are_near_the_background_but_can_be_seen() {
+        let p = &DARK.colors;
+        for background in [p.bg_lane, p.bg_panel, p.bg_ruler] {
+            let receded = contrast(p.clip_receded, background);
+            assert!((1.5..2.5).contains(&receded), "{receded}");
+        }
+        for daw_core::TrackColor(color) in daw_core::TrackColor::PALETTE {
+            assert!(contrast(color, p.clip_receded) > 1.5, "{color:06X}");
+        }
+    }
+
     #[test]
     fn design_md_has_the_values_of_the_theme() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/daw/DESIGN.md");
@@ -304,6 +338,7 @@ mod tests {
             ("border-strong", p.border_strong),
             ("text-primary", p.text_primary),
             ("text-muted", p.text_muted),
+            ("clip-receded", p.clip_receded),
             ("mute-off", p.mute_off),
             ("solo-active", p.solo_active),
             ("arm-active", p.arm_active),

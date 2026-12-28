@@ -54,7 +54,8 @@ pub use meter::{ChannelLevel, MeterLevel, MeterZone, meter_position, meter_posit
 pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind,
-    DEFAULT_RELEASE_VELOCITY, DeviceId, DeviceSlot, MIDI_CHANNELS, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote,
+    DEFAULT_RELEASE_VELOCITY, DeviceId, DeviceSlot, MIDI_CHANNELS, MIDI_CLIP_NAME,
+    MidiChannelFilter, MidiClip, MidiInputSource, MidiNote,
     MidiNoteStats, MidiOutputDest, MonitorMode, NoteKey, Project, SendLevel, SharedNotes, Track, TrackColor,
     TrackId, TrackKind, TrackRouting, TrackTapPoint, return_track_letter,
 };

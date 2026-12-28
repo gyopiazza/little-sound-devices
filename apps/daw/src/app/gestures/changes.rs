@@ -140,7 +140,8 @@ impl<H: DawHost> DawApp<H> {
                 })
             }
             DragState::DrawMidiNote { key, .. } => {
-                (true, FocusTarget::midi_notes(&self.project, key, vec![key]))
+                let drawn = self.drag.notes.iter().map(|&(key, _)| key).collect();
+                (true, FocusTarget::midi_notes(&self.project, key, drawn))
             }
             DragState::AutomationPoint {
                 track_id, target, ..
@@ -200,6 +201,7 @@ impl<H: DawHost> DawApp<H> {
             | DragState::MarqueeSelectClips { .. }
             | DragState::AuditionPianoKey { .. }
             | DragState::ResizeTrackHeight { .. }
+            | DragState::ResizeClipBars { .. }
             | DragState::Scroll { .. }
             | DragState::AdjustMidiLaneRandomAmount { .. } => (false, FocusTarget::Global),
         }

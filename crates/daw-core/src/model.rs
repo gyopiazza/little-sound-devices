@@ -46,7 +46,7 @@ pub enum TrackKind {
 }
 
 /// Ableton-inspired pastel/vibrant track header colors (0xRRGGBB).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TrackColor(pub u32);
 
 impl TrackColor {
@@ -616,6 +616,9 @@ impl AudioClip {
     }
 }
 
+/// The name of a MIDI clip that got no other.
+pub const MIDI_CLIP_NAME: &str = "MIDI Clip";
+
 /// A MIDI clip on a MIDI track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MidiClip {
@@ -655,7 +658,6 @@ pub struct Clip {
     /// Beats of the first pass that are cut off at the start of the clip, less than
     /// `loop_length_beats`. The region keeps them, so that the clip can be extended again.
     pub cut_beats: f64,
-    pub color: TrackColor,
     pub kind: ClipKind,
 }
 
@@ -1535,7 +1537,6 @@ impl Project {
     ) -> Option<ClipId> {
         let clip_id = ClipId(self.alloc_id());
         let track = self.tracks.iter_mut().find(|t| t.id == track_id)?;
-        let color = track.color;
         let len = length_beats.max(MIN_LENGTH_BEATS);
         track.clips.push(Clip {
             id: clip_id,
@@ -1544,7 +1545,6 @@ impl Project {
             length_beats: len,
             loop_length_beats: len,
             cut_beats: 0.0,
-            color,
             kind,
         });
         self.select_new_clip(track_id, clip_id);
@@ -1566,7 +1566,6 @@ impl Project {
         self.delete_track_range(track_id, start, start + len);
         let clip_id = ClipId(self.alloc_id());
         let track = self.tracks.iter_mut().find(|t| t.id == track_id)?;
-        let color = track.color;
         track.clips.push(Clip {
             id: clip_id,
             name: name.into(),
@@ -1574,7 +1573,6 @@ impl Project {
             length_beats: len,
             loop_length_beats: len,
             cut_beats: 0.0,
-            color,
             kind,
         });
         track
@@ -2297,7 +2295,6 @@ impl Project {
         let sample_rate = self.sample_rate.max(1);
         let track_idx = self.tracks.iter().position(|t| t.id == track_id)?;
         let track_kind = self.tracks[track_idx].kind;
-        let track_color = self.tracks[track_idx].color;
 
         let overlapping = self.extract_track_range(track_id, r0, r1);
         if overlapping.is_empty() {
@@ -2305,7 +2302,6 @@ impl Project {
         }
 
         let joined_name = overlapping[0].name.clone();
-        let joined_color = overlapping[0].color;
         let joined_kind = match track_kind {
             TrackKind::Midi => {
                 let mut notes = Vec::new();
@@ -2371,11 +2367,6 @@ impl Project {
             length_beats: total_len,
             loop_length_beats: total_len,
             cut_beats: 0.0,
-            color: if track_kind == TrackKind::Audio || track_kind == TrackKind::Midi {
-                joined_color
-            } else {
-                track_color
-            },
             kind: joined_kind,
         });
         track
@@ -2505,7 +2496,6 @@ fn slice_clip_segment(
         length_beats: seg_len,
         loop_length_beats: seg_len,
         cut_beats: 0.0,
-        color: clip.color,
         kind,
     }
 }

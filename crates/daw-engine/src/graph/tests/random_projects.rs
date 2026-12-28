@@ -398,7 +398,6 @@ impl Session {
                     length_beats: 0.1 + self.rng.unit() as f64 * 4.0,
                     loop_length_beats: 0.1 + self.rng.unit() as f64 * 2.0,
                     cut_beats: 0.0,
-                    color: TrackColor::PALETTE[0],
                     kind: clip,
                 }
             })

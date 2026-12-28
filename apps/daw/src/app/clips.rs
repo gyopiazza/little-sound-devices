@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use daw_core::{
-    AudioClip, ClipId, ClipKind, DawHost, Edit, FocusTarget, MIN_LENGTH_BEATS, MidiClip, TrackId,
-    TrackKind, nudge_beat_snapped,
+    AudioClip, ClipId, ClipKind, DawHost, Edit, FocusTarget, MIDI_CLIP_NAME, MIN_LENGTH_BEATS,
+    MidiClip, TrackId, TrackKind, nudge_beat_snapped,
 };
 use daw_engine::{
     AUDIO_EXTENSIONS, MIDI_EXTENSIONS, is_audio_file, is_midi_file, load_audio_file, load_midi_file,
@@ -75,7 +75,8 @@ impl<H: DawHost> DawApp<H> {
         self.detail_grid_shift().map_or(0.0, |shift| shift + self.detail_offset(track_id, clip_id))
     }
 
-    /// Begin dragging an audio or MIDI clip's active Clip Region start marker, end marker, or brace.
+    /// Begin dragging an audio or MIDI clip's active Clip Region start marker, end marker, or brace,
+    /// together with those of the other selected clip bars.
     pub fn start_drag_clip_region(
         &mut self,
         track_id: TrackId,
@@ -84,7 +85,8 @@ impl<H: DawHost> DawApp<H> {
         start_x: Pixels,
         cx: &mut Context<Self>,
     ) {
-        self.active_panel = ActivePanel::ClipDetail;
+        self.activate_panel(ActivePanel::ClipDetail, cx);
+        self.selection.track_active = false;
         let bpm = self.project.bpm.max(1.0);
         let Some(clip) = self.project.clip(track_id, clip_id) else {
             return;
@@ -103,6 +105,7 @@ impl<H: DawHost> DawApp<H> {
         };
         let start_beat = clip.start_beat;
         let shift = self.region_grid_shift(track_id, clip_id);
+        self.snapshot_clip_regions_for_drag((track_id, clip_id));
 
         let label = match handle {
             RegionHandle::Start => "Edit Clip Region Start",
@@ -121,8 +124,20 @@ impl<H: DawHost> DawApp<H> {
             track_id,
             clip_id,
             region: RegionDrag::new(handle, start + shift, end + shift, start_x),
+            click: None,
         });
         self.notify_clip_detail(cx);
+    }
+
+    /// The region of `clip` is dragged, with those of the other selected clip bars if its own is
+    /// one of them.
+    pub(super) fn snapshot_clip_regions_for_drag(&mut self, clip: (TrackId, ClipId)) {
+        let mut dragged = self.selected_clip_bars();
+        if !dragged.contains(&clip) {
+            dragged = [clip].into();
+        }
+        let start_of = |(track, id)| Some((track, id, self.project.clip(track, id)?.start_beat));
+        self.drag.clips = dragged.into_iter().filter_map(start_of).collect();
     }
 
     pub fn snapshot_selected_clips_for_drag(&mut self) {
@@ -289,10 +304,11 @@ impl<H: DawHost> DawApp<H> {
 
     /// The beats to join, by track.
     fn join_ranges(&self) -> Vec<(TrackId, f64, f64)> {
-        if let Some(sel) = self.selection.time.filter(|s| s.is_range()) {
+        let range = self.selection.time.filter(|s| s.is_range() && !self.is_about_clip_bars());
+        if let Some(sel) = range {
             return vec![(sel.track_id, sel.start(), sel.end())];
         }
-        let selected = &self.project.selected_clips;
+        let selected = self.clip_selection();
         if selected.len() < 2 {
             // A single clip becomes one without repeats.
             return match (selected.first(), self.selected_span()) {
@@ -437,17 +453,10 @@ impl<H: DawHost> DawApp<H> {
     /// Delete all currently selected clips and the automation under them in a single undoable
     /// action.
     pub fn delete_selected_clips(&mut self, cx: &mut Context<Self>) {
-        let targets: Vec<(TrackId, ClipId)> = if !self.project.selected_clips.is_empty() {
-            self.project.selected_clips.iter().copied().collect()
-        } else if let Some(sel) = self.project.selected_clip {
-            vec![sel]
-        } else {
+        let targets = self.clips_to_edit();
+        let Some(&(first_track, _)) = targets.first() else {
             return;
         };
-        if targets.is_empty() {
-            return;
-        }
-        let first_track = targets[0].0;
         let before = self.project.clone();
         let mut removed = 0usize;
         for (tid, cid) in targets {
@@ -461,7 +470,6 @@ impl<H: DawHost> DawApp<H> {
             }
         }
         if removed > 0 {
-            self.project.selected_clips.clear();
             self.selection.notes.clear();
             let label = if removed == 1 {
                 "Delete Clip"
@@ -508,7 +516,7 @@ impl<H: DawHost> DawApp<H> {
         let clip = ClipKind::Midi(MidiClip::new(Vec::new()));
         if let Some(cid) = self
             .project
-            .add_clip(track_id, "MIDI Clip", start_beat, length, clip)
+            .add_clip(track_id, MIDI_CLIP_NAME, start_beat, length, clip)
         {
             self.project.clear_under_clips(&[(track_id, cid)]);
             self.selection.notes.clear();
@@ -639,7 +647,7 @@ impl<H: DawHost> DawApp<H> {
                     Some(id) => id,
                     None if decoded.iter().any(Result::is_ok) => {
                         let id = app.project.add_track(track_kind, None);
-                        app.focus_new_track(id);
+                        app.focus_new_track(id, cx);
                         id
                     }
                     None => selected_before,

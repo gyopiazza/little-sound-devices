@@ -1,5 +1,7 @@
 //! Copy, paste, duplicate and delete of whatever is selected.
 
+use std::collections::BTreeSet;
+
 use daw_core::{
     AudioFiles, AutomationLane, Clip, ClipId, ClipKind, ClipTimeline, DawHost, Edit, FocusTarget,
     MIN_LENGTH_BEATS, MidiNote, NoteKey, TrackId, TrackKind,
@@ -67,8 +69,10 @@ pub enum DawClipboard {
         /// Where each was copied from, and what. It starts relative to what was copied, before it
         /// if it began before the time selection.
         notes: Vec<(NoteKey, MidiNote)>,
-        /// Other projects use the same clip ids for other clips.
-        is_from_this_project: bool,
+        /// The active clip they were copied beside. Notes of several clips only go back to them as
+        /// long as it stays active. `None` in other projects, which use the same clip ids for other
+        /// clips.
+        active_clip: Option<(TrackId, ClipId)>,
         /// When copied from a Piano Roll timespan selection, preserves the frame duration
         /// (including leading/trailing silence) so Paste stays grid-aligned.
         frame_length_beats: Option<f64>,
@@ -97,7 +101,7 @@ impl<H: DawHost> DawApp<H> {
             });
             self.clipboard = Some(DawClipboard::MidiNotes {
                 notes,
-                is_from_this_project: true,
+                active_clip: self.project.selected_clip,
                 frame_length_beats,
             });
             cx.notify();
@@ -105,7 +109,8 @@ impl<H: DawHost> DawApp<H> {
         }
 
         // 2. Active time-range selection on one or more tracks (or inside one automation lane)
-        if let Some(sel) = self.selection.time.filter(|s| s.is_range()) {
+        let range = self.selection.time.filter(|s| s.is_range() && !self.is_about_clip_bars());
+        if let Some(sel) = range {
             if sel.lane.is_some() {
                 self.copy_lane_selection(sel, cx);
                 return;
@@ -150,13 +155,7 @@ impl<H: DawHost> DawApp<H> {
         }
 
         // 3. Selected clip(s) in Arrangement
-        let clip_keys: Vec<(TrackId, ClipId)> = if !self.project.selected_clips.is_empty() {
-            self.project.selected_clips.iter().copied().collect()
-        } else if let Some(sel) = self.project.selected_clip {
-            vec![sel]
-        } else {
-            Vec::new()
-        };
+        let clip_keys = self.clips_to_edit();
         if !clip_keys.is_empty() {
             let mut min_start = f64::INFINITY;
             let mut max_end = 0.0f64;
@@ -299,7 +298,7 @@ impl<H: DawHost> DawApp<H> {
         match clipboard {
             DawClipboard::MidiNotes {
                 notes,
-                is_from_this_project,
+                active_clip,
                 frame_length_beats,
             } => {
                 let clips = self.editable_clips();
@@ -310,9 +309,10 @@ impl<H: DawHost> DawApp<H> {
                 let track_id = active.track_id;
                 let origin_of = |key: &NoteKey| clips.iter().find(|c| c.clip.id == key.clip_id);
                 let is_from_one = notes.iter().all(|(key, _)| key.clip_id == notes[0].0.clip_id);
-                // Notes of several clips go back to them, if they are all still open.
+                // Notes of several clips go back to them, if they are all still open and the user
+                // did not choose another one.
                 let goes_back = !is_from_one
-                    && is_from_this_project
+                    && active_clip == Some(active.id())
                     && notes.iter().all(|(key, _)| origin_of(key).is_some());
                 let origins = notes.iter().filter_map(|(key, _)| origin_of(key));
                 let first_content = |clip: &EditedClip| clip.offset + clip.timeline.first_content();
@@ -444,7 +444,6 @@ impl<H: DawHost> DawApp<H> {
                             if let Some(c) = self.project.clip_mut(dest_tid, cid) {
                                 c.loop_length_beats = src.loop_length_beats;
                                 c.cut_beats = src.cut_beats;
-                                c.color = src.color;
                             }
                             pasted_ids.push((dest_tid, cid, start));
                         }
@@ -513,6 +512,10 @@ impl<H: DawHost> DawApp<H> {
                 return;
             }
         }
+        if self.is_about_clip_bars() {
+            self.duplicate_clips(&self.clips_to_edit(), cx);
+            return;
+        }
         if let Some(sel) = self
             .selection.time
             .filter(|s| s.is_range() && s.lane.is_some())
@@ -531,15 +534,31 @@ impl<H: DawHost> DawApp<H> {
             self.duplicate_track(self.project.selected_track, cx);
             return;
         }
-        let targets: Vec<(TrackId, ClipId)> = if !self.project.selected_clips.is_empty() {
-            self.project.selected_clips.iter().copied().collect()
-        } else if let Some(sel) = self.project.selected_clip {
-            vec![sel]
-        } else {
+        let targets = self.clips_to_edit();
+        if targets.is_empty() {
             self.duplicate_track(self.project.selected_track, cx);
-            return;
-        };
-        self.duplicate_clips(&targets, cx);
+        } else {
+            self.duplicate_clips(&targets, cx);
+        }
+    }
+
+    /// The selected clips that commands are about: those of the selected clip bars in the Clip
+    /// Detail with several clips.
+    pub(super) fn clip_selection(&self) -> BTreeSet<(TrackId, ClipId)> {
+        if self.is_about_clip_bars() {
+            self.selected_clip_bars()
+        } else {
+            self.project.selected_clips.clone()
+        }
+    }
+
+    /// The clips that commands apply to: the selected ones or, without any, the active one. None
+    /// if it is about clip bars and none is selected.
+    pub fn clips_to_edit(&self) -> Vec<(TrackId, ClipId)> {
+        let clips = self.clip_selection();
+        let falls_back = clips.is_empty() && !self.is_about_clip_bars();
+        let active = self.project.selected_clip.filter(|_| falls_back);
+        clips.into_iter().chain(active).collect()
     }
 
     /// Duplicate an Arrangement time-range selection `[sel.start(), sel.end()]` across all spanned
@@ -576,7 +595,6 @@ impl<H: DawHost> DawApp<H> {
                     if let Some(c) = self.project.clip_mut(tid, new_cid) {
                         c.loop_length_beats = src.loop_length_beats;
                         c.cut_beats = src.cut_beats;
-                        c.color = src.color;
                     }
                     created.push((tid, new_cid, new_start));
                     any_changed = true;
@@ -660,7 +678,7 @@ impl<H: DawHost> DawApp<H> {
 
     /// Duplicate a specific list of `(TrackId, ClipId)` clips immediately after their
     /// combined bounding span, trimming any overlapping clips on each target track and
-    /// selecting the newly created duplicates.
+    /// selecting the newly created duplicates. Those of clip bars are shown beside the others.
     pub fn duplicate_clips(&mut self, targets: &[(TrackId, ClipId)], cx: &mut Context<Self>) {
         if targets.is_empty() {
             return;
@@ -674,6 +692,10 @@ impl<H: DawHost> DawApp<H> {
         if sources.is_empty() {
             return;
         }
+
+        let bars = self.selected_clip_bars();
+        let from_bars =
+            self.is_about_clip_bars() && targets.iter().all(|clip| bars.contains(clip));
 
         let min_start = sources
             .iter()
@@ -723,7 +745,6 @@ impl<H: DawHost> DawApp<H> {
                 if let Some(c) = self.project.clip_mut(tid, new_cid) {
                     c.loop_length_beats = src.loop_length_beats;
                     c.cut_beats = src.cut_beats;
-                    c.color = src.color;
                 }
                 created.push((tid, new_cid, new_start));
             }
@@ -731,14 +752,22 @@ impl<H: DawHost> DawApp<H> {
 
         if let Some(&(first_tid, first_cid, first_start)) = created.first() {
             self.selection.track_active = false;
-            self.project.selected_clips.clear();
-            for &(tid, cid, _) in &created {
-                self.project.selected_clips.insert((tid, cid));
+            let copies: BTreeSet<_> = created.iter().map(|&(tid, cid, _)| (tid, cid)).collect();
+            self.project.selected_clips = copies.clone();
+            if from_bars {
+                let beside = before.edited_clips().map(|(tid, clip, _)| (tid, clip.id));
+                let is_left = |&(tid, cid): &(TrackId, ClipId)| self.project.clip(tid, cid).is_some();
+                let beside: Vec<_> = beside.filter(is_left).collect();
+                self.project.selected_clips.extend(beside);
             }
             self.project.selected_clip = Some((first_tid, first_cid));
             self.project.selected_track = first_tid;
             self.selection.time = None;
             self.selection.notes.clear();
+            if from_bars {
+                self.settle_detail_view();
+                self.selection.clip_bars = copies;
+            }
             let label = if created.len() == 1 {
                 "Duplicate Clip"
             } else {
@@ -780,6 +809,10 @@ impl<H: DawHost> DawApp<H> {
                 self.delete_note_selection(cx);
                 return;
             }
+        }
+        if self.is_about_clip_bars() {
+            self.delete_selected_clips(cx);
+            return;
         }
         if let Some(sel) = self.selection.time.filter(|s| s.is_range()) {
             if sel.lane.is_some() {

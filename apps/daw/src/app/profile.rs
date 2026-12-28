@@ -400,7 +400,7 @@ impl<H: DawHost> DawApp<H> {
             }
             InteractionBenchMode::ZoomArr => {
                 let factor = if step % 2 == 0 { 1.04 } else { 1.0 / 1.04 };
-                self.active_panel = ActivePanel::Arrangement;
+                self.activate_panel(ActivePanel::Arrangement, cx);
                 self.zoom_panel_selection(ActivePanel::Arrangement, factor, cx);
             }
             InteractionBenchMode::DragClip => {

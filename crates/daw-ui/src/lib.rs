@@ -46,7 +46,7 @@ pub use input::{EditableReadout, InlineTextInput};
 pub use menu::{MenuGroup, append_plugin_submenus};
 pub use meter::PeakMeter;
 pub use midi_preview::paint_midi_clip_preview;
-pub use paint::{paint_outside_region, paint_playhead, paint_rect, paint_region_edges};
+pub use paint::{paint_outside_regions, paint_playhead, paint_rect, paint_region_edges};
 pub use parts::{
     control_field, control_frame, drag_preview, end_inset, field_value, fold_arrow,
     header_end_inset, name_label, nested_radius, panel_header, panel_message, panel_title, segment,

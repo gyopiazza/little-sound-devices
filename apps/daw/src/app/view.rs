@@ -40,6 +40,7 @@ pub struct Hover {
     pub envelope: Option<EnvelopeTarget>,
     pub automation: Option<(TrackId, AutomationTarget, LaneHover)>,
     pub warp_marker: Option<(TrackId, ClipId, usize)>,
+    pub clip_bar: Option<(TrackId, ClipId)>,
 }
 
 /// The visible part of a panel along the time axis.
@@ -415,7 +416,10 @@ impl<H: DawHost> DawApp<H> {
         match self.viewport_mut(panel).handle_scroll(ev) {
             ScrollResult::Zoomed => {
                 cx.stop_propagation();
-                self.active_panel = panel;
+                // A drag stays about the panel it began in.
+                if self.drag.state.is_none() {
+                    self.activate_panel(panel, cx);
+                }
                 match panel {
                     ActivePanel::Arrangement => self.notify_arrangement(cx),
                     ActivePanel::ClipDetail => self.notify_clip_detail(cx),
@@ -482,7 +486,7 @@ impl<H: DawHost> DawApp<H> {
         vertical: bool,
         cx: &mut Context<Self>,
     ) {
-        self.active_panel = panel;
+        self.activate_panel(panel, cx);
         let mut pan = match panel {
             ActivePanel::Arrangement => self.arrangement.view.begin_pan(pos, vertical),
             ActivePanel::ClipDetail => self.detail.view.begin_pan(pos, vertical),

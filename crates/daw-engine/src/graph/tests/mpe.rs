@@ -144,7 +144,6 @@ fn mpe_track(id: TrackId, notes: Vec<MidiNote>) -> TrackRuntimeState {
         length_beats: 64.0,
         loop_length_beats: 64.0,
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[0],
         kind: ClipKind::Midi(MidiClip::new(notes)),
     }];
     track

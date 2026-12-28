@@ -16,6 +16,7 @@ colors:
   border-strong: "#565C67"
   text-primary: "#E2E5EA"
   text-muted: "#8E95A0"
+  clip-receded: "#484C54"
   mute-off: "#454A52"
   solo-active: "#4B9CD3"
   arm-active: "#E05A5A"
@@ -129,7 +130,7 @@ People look at this app for hours, often in a dark room, and at many tracks at o
 - **Text** is `text-primary`, or `text-muted` for what explains or is off.
 - **States have colours of their own**: `solo-active`, `arm-active`, `record`, `automation`, `probability`, `expression`, `warning`. Do not use one of them for something else.
 - **`warning`** is for what is broken until the user does something: the title bar of a clip whose audio is missing, and the count of such files in the browser, and Note Expression that is shown but not heard. Say it where the user is, with the button that solves it beside it.
-- **Track colours** are the user's. They are saved in projects and stay in `daw-core`. What shows them turns `text-muted` while it cannot be edited, such as the notes of other clips in Focus Mode. A selected note always shows, dimmed if its clip does not play it, so that no command changes a note that cannot be seen.
+- **Track colours** are the user's. They are saved in projects and stay in `daw-core`. A clip has no colour of its own, but always that of its track. What shows them turns `clip-receded`, a gray not far from the background, while it cannot be edited, such as the notes and bars of other clips in Focus Mode, or while it has to make way for a clip of the same colour that is pointed at. A selected note always shows, dimmed if its clip does not play it, so that no command changes a note that cannot be seen.
 
 Name a colour by what it is for, not by how it looks.
 
@@ -155,6 +156,10 @@ The scales are short on purpose: six gaps, three control heights, two line width
 - What sits inside a small control, such as the icons in a device slot of the mixer, fills its height and touches its ends.
 
 A control is what has a box and can be pressed or dragged. **Text, swatches and badges are not controls**: at the end of a bar they keep its text padding, which is 12 in a panel header and 8 in a track header cap or a card. A bar with a title on the left and a button on the right therefore has different padding at its two ends. In a card whose text sets its height, such as a `SettingRow`, a control keeps the padding of the card.
+
+### Clip bars
+
+With several clips in the Piano Roll, each has a solid bar above the notes, a row for each track, set apart by dark gaps of `stroke.thin`. All are equally prominent, whichever is active: what is selected is `bg-inset` with an edge in its colour, and what is only a repeat is darker. The markers at the ends of a region are `bright` with a dark edge, as they have to be seen on every track colour. In the notes, but not in the lanes below, the ends of a region show while its bar is pointed at, and only what is outside of all clips is dimmed. The bars take less than half of the room they share with the notes and lanes: with many rows or in a low panel they get lower than they can be made by hand.
 
 ### Lanes of the Piano Roll
 

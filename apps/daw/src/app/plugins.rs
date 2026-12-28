@@ -672,7 +672,7 @@ impl<H: DawHost> DawApp<H> {
         let track_id = self.project.add_track(kind, None);
         self.sync_engine();
         if self.insert_plugin_since(before, selected_before, track_id, descriptor, cx) {
-            self.focus_new_track(track_id);
+            self.focus_new_track(track_id, cx);
         } else {
             self.sync_engine();
         }

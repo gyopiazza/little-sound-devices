@@ -112,6 +112,8 @@ pub struct SavedClip {
     pub loop_length_beats: f64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cut_beats: f64,
+    /// That of the track, for versions of the app in which a clip had its own.
+    #[serde(skip_deserializing)]
     pub color: TrackColor,
     pub kind: SavedClipKind,
 }
@@ -466,7 +468,7 @@ impl SavedTrack {
             soloed: track.soloed,
             armed: track.armed,
             routing: Some(track.routing.clone()),
-            clips: track.clips.iter().map(SavedClip::from_clip).collect(),
+            clips: track.clips.iter().map(|clip| SavedClip::from_clip(clip, track.color)).collect(),
             sends: track.sends.clone(),
             devices: track
                 .devices
@@ -553,7 +555,7 @@ impl SavedTrack {
 }
 
 impl SavedClip {
-    fn from_clip(clip: &Clip) -> Self {
+    fn from_clip(clip: &Clip, color: TrackColor) -> Self {
         let kind = match &clip.kind {
             ClipKind::Audio(audio) => SavedClipKind::Audio {
                 file_name: audio.file_name.clone(),
@@ -575,7 +577,7 @@ impl SavedClip {
             length_beats: clip.length_beats,
             loop_length_beats: clip.loop_length_beats,
             cut_beats: clip.cut_beats,
-            color: clip.color,
+            color,
             kind,
         }
     }
@@ -631,7 +633,6 @@ impl SavedClip {
             length_beats: self.length_beats,
             loop_length_beats: self.loop_length_beats,
             cut_beats: self.cut_beats,
-            color: self.color,
             kind,
         }
     }
@@ -694,6 +695,31 @@ mod tests {
         assert!(!loaded.track(resized).unwrap().collapsed);
         assert_eq!(loaded.track(collapsed).unwrap().height, None);
         assert!(loaded.track(collapsed).unwrap().collapsed);
+    }
+
+    /// Files of older versions have clips with other colours than their track.
+    #[test]
+    fn clips_are_saved_in_the_color_of_their_track_whatever_a_file_says() {
+        let mut p = Project::new_default(48_000);
+        let track = p.tracks[0].id;
+        let midi = ClipKind::Midi(crate::model::MidiClip::new(vec![]));
+        p.add_clip(track, "Clip", 0.0, 4.0, midi).unwrap();
+        let color = |json: &serde_json::Value| json["tracks"][0]["clips"][0]["color"].clone();
+        let saved =
+            |p: &Project| serde_json::to_value(ProjectFile::from_project(p, &HashMap::new())).unwrap();
+
+        let mut json = saved(&p);
+        let track_color = serde_json::to_value(p.tracks[0].color).unwrap();
+        assert_eq!(color(&json), track_color);
+        let clip = &mut json["tracks"][0]["clips"][0];
+        clip["color"] = 0x123456.into();
+        let mut without = json.clone();
+        without["tracks"][0]["clips"][0].as_object_mut().unwrap().remove("color");
+        for json in [json, without] {
+            let parsed: ProjectFile = serde_json::from_value(json).unwrap();
+            let loaded = parsed.into_project(|_| Err("unused".into())).project;
+            assert_eq!(color(&saved(&loaded)), track_color);
+        }
     }
 
     #[test]

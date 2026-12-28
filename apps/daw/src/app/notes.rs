@@ -772,10 +772,11 @@ impl<H: DawHost> DawApp<H> {
             FocusTarget::MidiNote { track_id, clip_id, pitch, start_beat, notes: Vec::new() },
         );
         let note = MidiNote::new(pitch, 100, start_beat, note_len);
-        if let Some(index) = self.project.add_midi_note(track_id, clip_id, note) {
+        if let Some(index) = self.project.add_midi_note(track_id, clip_id, note.clone()) {
             let key = NoteKey { track_id, clip_id, index };
             self.selection.notes = [key].into();
-            self.drag.state = Some(DragState::DrawMidiNote { key, start_x });
+            self.drag.notes = vec![(key, note)];
+            self.drag.state = Some(DragState::DrawMidiNote { key, beat, start_x });
             self.notify_clip_detail(cx);
         } else {
             self.drag.undo = None;
@@ -791,7 +792,7 @@ impl<H: DawHost> DawApp<H> {
         additive: bool,
         cx: &mut Context<Self>,
     ) {
-        self.active_panel = ActivePanel::ClipDetail;
+        self.activate_panel(ActivePanel::ClipDetail, cx);
         if additive {
             self.drag.marquee_notes = self.selection.notes.clone();
         } else {
@@ -820,7 +821,7 @@ impl<H: DawHost> DawApp<H> {
 
     /// Press a piano key on the left piano keyboard to audition it via live MIDI (supports glissando drag).
     pub fn start_piano_audition(&mut self, track_id: TrackId, pitch: u8, cx: &mut Context<Self>) {
-        self.active_panel = ActivePanel::ClipDetail;
+        self.activate_panel(ActivePanel::ClipDetail, cx);
         self.send_live_midi(
             track_id,
             MidiEventKind::NoteOn {
@@ -860,6 +861,7 @@ impl<H: DawHost> DawApp<H> {
         }
         self.selection.notes = added.iter().copied().collect();
         if let Some(shown) = self.note_to_show(&added) {
+            self.activate_panel(ActivePanel::ClipDetail, cx);
             let focus_before = FocusTarget::Clip {
                 track_id: shown.track_id,
                 clip_id: shown.clip_id,

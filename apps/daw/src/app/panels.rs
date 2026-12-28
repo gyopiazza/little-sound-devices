@@ -220,6 +220,27 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
+    /// What commands are about.
+    pub fn active_panel(&self) -> ActivePanel {
+        self.active_panel
+    }
+
+    /// Make commands about `panel`. What only the Clip Detail shows as selected does not stay so
+    /// without it, as commands would be about something else.
+    pub fn activate_panel(&mut self, panel: ActivePanel, cx: &mut Context<Self>) {
+        let previous = std::mem::replace(&mut self.active_panel, panel);
+        if previous != ActivePanel::ClipDetail || panel == previous {
+            return;
+        }
+        let selection = &mut self.selection;
+        let has_marker = selection.warp_marker.take().is_some();
+        if has_marker || !selection.notes.is_empty() || !selection.clip_bars.is_empty() {
+            selection.notes.clear();
+            selection.clip_bars.clear();
+            self.notify_clip_detail(cx);
+        }
+    }
+
     pub fn notify_active_panel(&self, cx: &mut Context<Self>) {
         self.notify_panel(self.active_panel, cx);
     }

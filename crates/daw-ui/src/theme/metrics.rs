@@ -160,6 +160,16 @@ pub struct AutomationMetrics {
 pub struct ClipDetailMetrics {
     /// Left of a waveform, and the keys left of the notes.
     pub gutter_w: f32,
+    /// A clip bar above the notes, as it is at first and in the limits it is resized in.
+    pub bar_h: f32,
+    pub bar_min_h: f32,
+    pub bar_max_h: f32,
+    /// The rows of clip bars together, at most, until they are resized.
+    pub bars_h: f32,
+    /// What they take at most of the room they share with the notes and the lanes below.
+    pub bars_max: f32,
+    /// What the clip bars are resized by.
+    pub bars_edge_h: f32,
     pub warp_grid_beat: f32,
     pub warp_grid_sub: f32,
 }

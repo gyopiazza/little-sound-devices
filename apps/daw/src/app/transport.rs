@@ -233,7 +233,7 @@ impl<H: DawHost> DawApp<H> {
         start_x: Pixels,
         cx: &mut Context<Self>,
     ) {
-        self.active_panel = ActivePanel::Arrangement;
+        self.activate_panel(ActivePanel::Arrangement, cx);
         self.selection.loop_region = true;
         self.begin_drag_undo("Edit Loop Region", FocusTarget::Global);
         let (start, end) = (self.project.loop_start_beat, self.project.loop_end_beat());
@@ -512,7 +512,7 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.active_panel = panel;
+        self.activate_panel(panel, cx);
         if is_pan_mod(&ev.modifiers) {
             self.start_pan(panel, ev.position, pans_vertically, cx);
         } else {
@@ -531,7 +531,7 @@ impl<H: DawHost> DawApp<H> {
         modifiers: &Modifiers,
         cx: &mut Context<Self>,
     ) {
-        self.active_panel = panel;
+        self.activate_panel(panel, cx);
         self.update_snap_bypass(modifiers);
         self.resume_follow();
         self.drag.state = Some(DragState::ScrubPlayhead {
@@ -554,7 +554,7 @@ impl<H: DawHost> DawApp<H> {
         modifiers: &Modifiers,
         cx: &mut Context<Self>,
     ) {
-        self.active_panel = ActivePanel::Arrangement;
+        self.activate_panel(ActivePanel::Arrangement, cx);
         self.update_snap_bypass(modifiers);
         if self.transport.is_playing {
             self.stop_playback(cx);
@@ -579,7 +579,7 @@ impl<H: DawHost> DawApp<H> {
         modifiers: &Modifiers,
         cx: &mut Context<Self>,
     ) {
-        self.active_panel = ActivePanel::ClipDetail;
+        self.activate_panel(ActivePanel::ClipDetail, cx);
         self.update_snap_bypass(modifiers);
         self.selection.time = None;
         if self.transport.is_playing {

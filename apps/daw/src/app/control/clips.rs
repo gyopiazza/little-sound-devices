@@ -11,8 +11,9 @@ use daw_control::tools::{
 use daw_control::{ToolError, ToolResult, params};
 use daw_core::{
     AudioClip, AutomationLane, AutomationPoint, AutomationTarget, Clip, ClipId, ClipKind,
-    DEFAULT_RELEASE_VELOCITY, DawHost, DeviceId, ExpressionKind, FocusTarget, MIN_LENGTH_BEATS, MidiClip, MidiNote, MixerParam, PluginInstance,
-    Project, TrackId, TrackKind, db_to_clip_gain, sanitize_transpose_semitones,
+    DEFAULT_RELEASE_VELOCITY, DawHost, DeviceId, ExpressionKind, FocusTarget, MIDI_CLIP_NAME,
+    MIN_LENGTH_BEATS, MidiClip, MidiNote, MixerParam, PluginInstance, Project, TrackId, TrackKind,
+    db_to_clip_gain, sanitize_transpose_semitones,
 };
 use daw_engine::{is_audio_file, load_audio_file};
 use gpui_kit::{Context, Task};
@@ -164,7 +165,7 @@ fn edit_clips(draft: &mut Draft, edits: &[ClipEdit]) -> Result<Vec<ClipId>, Tool
                 .project
                 .add_clip(
                     TrackId(track),
-                    edit.name.clone().unwrap_or_else(|| "MIDI Clip".into()),
+                    edit.name.clone().unwrap_or_else(|| MIDI_CLIP_NAME.into()),
                     start,
                     edit.loop_length.or(edit.length).unwrap_or(bar),
                     ClipKind::Midi(MidiClip::new(Vec::new())),
@@ -224,7 +225,6 @@ fn edit_clips(draft: &mut Draft, edits: &[ClipEdit]) -> Result<Vec<ClipId>, Tool
                     clip.length_beats = source.length_beats;
                     clip.loop_length_beats = source.loop_length_beats;
                     clip.cut_beats = source.cut_beats;
-                    clip.color = source.color;
                 }
                 let (from, at) = before
                     .track_of_clip(clip_id)

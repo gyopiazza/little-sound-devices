@@ -18,7 +18,6 @@ fn resamples_mismatched_audio_clip_sample_rate() {
         length_beats: 1.0,
         loop_length_beats: 1.0,
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(buf, "ramp.wav".into(), None)),
     };
 
@@ -57,7 +56,6 @@ fn loops_audio_and_midi_clips_across_loop_boundaries() {
         length_beats: 0.5,
         loop_length_beats: 0.25,
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(audio_buf, "loop.wav".into(), None)),
     };
 
@@ -68,7 +66,6 @@ fn loops_audio_and_midi_clips_across_loop_boundaries() {
         length_beats: 0.5,
         loop_length_beats: 0.25,
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[1],
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
             pitch: 69,
             velocity: 100,
@@ -136,7 +133,6 @@ fn sync_track_clips_swaps_clips_and_retires_old_vec() {
         length_beats: 4.0,
         loop_length_beats: 4.0,
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(AudioClip::new(
             Arc::new(AudioBuffer::from_stereo(sr, vec![0.4; 256], vec![0.4; 256])),
             "rep.wav".into(),
@@ -172,7 +168,6 @@ fn span_split_looped_audio_mix_matches_one_to_one_and_resampled_across_boundarie
         length_beats: 0.1,
         loop_length_beats: 0.01, // 240 samples @ 48kHz 120 BPM
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio({
             let mut c = AudioClip::new(Arc::clone(&buf_1_to_1), "loop.wav".into(), None);
             c.offset_secs = offset_secs;
@@ -211,7 +206,6 @@ fn span_split_looped_audio_mix_matches_one_to_one_and_resampled_across_boundarie
         length_beats: 0.1,
         loop_length_beats: 0.01,
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio({
             let mut c = AudioClip::new(
                 Arc::new(AudioBuffer::from_stereo(
@@ -284,7 +278,6 @@ fn binary_search_midi_collection_matches_dense_looped_and_long_notes() {
             length_beats: 32.0,
             loop_length_beats: 8.0,
             cut_beats: 0.0,
-            color: TrackColor::PALETTE[0],
             kind: ClipKind::Midi(MidiClip::new(notes)),
         }],
         ..simple_track(TrackId(1), TrackKind::Midi)
@@ -350,7 +343,6 @@ fn midi_clip_region_offset_plays_only_active_region_and_loops_cleanly() {
             length_beats: 4.0, // 2 loops of 2.0 beats
             loop_length_beats: 2.0,
             cut_beats: 0.0,
-            color: TrackColor::PALETTE[0],
             kind: ClipKind::Midi(midi),
         }],
         ..simple_track(TrackId(1), TrackKind::Midi)
@@ -412,7 +404,6 @@ fn midi_note_probability_gates_events_and_pairs_note_on_off_across_blocks() {
             length_beats: 64.0,
             loop_length_beats: 1.0,
             cut_beats: 0.0,
-            color: TrackColor::PALETTE[0],
             kind: ClipKind::Midi(midi),
         }],
         ..simple_track(TrackId(1), TrackKind::Midi)
@@ -484,7 +475,6 @@ fn warped_audio_clip_leading_silence_plays_after_start_beat() {
         length_beats: 4.0,
         loop_length_beats: 4.0,
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[0],
         kind: ClipKind::Audio(audio),
     };
 
@@ -530,7 +520,6 @@ fn cut_audio_clips_sound_like_the_whole_clip() {
             length_beats: 0.25,
             loop_length_beats: 0.0625,
             cut_beats: 0.0,
-            color: TrackColor::PALETTE[0],
             kind: ClipKind::Audio(audio),
         };
         let render = |clip: &Clip| {
@@ -573,7 +562,6 @@ fn cut_midi_clips_play_notes_when_the_whole_clip_does() {
         length_beats: 12.0,
         loop_length_beats: 4.0,
         cut_beats: 0.0,
-        color: TrackColor::PALETTE[0],
         kind: ClipKind::Midi(midi),
     };
     // From the middle of the second note of the second pass into the third pass.
@@ -626,7 +614,6 @@ fn cut_clips_end_with_their_region() {
             length_beats: 1.1,
             loop_length_beats: 1.1,
             cut_beats: 0.0,
-            color: TrackColor::PALETTE[0],
             kind: audio.clone(),
         };
         clip.cut_to(0.02 + i as f64 / 503.0, 1.1);

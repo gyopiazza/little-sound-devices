@@ -34,6 +34,17 @@ pub fn is_shortcut_off_while_typing(key: &Keystroke, window: &Window, cx: &App) 
             .any(|when| Some(&*when) == not_typing.as_ref() && !when.eval(&window.context_stack()))
 }
 
+/// Whether `ev` is a shortcut of `action` that works now.
+pub fn is_shortcut_of(action: &dyn Action, ev: &KeystrokeEvent, cx: &App) -> bool {
+    let bindings = cx.key_bindings();
+    let bindings = bindings.borrow();
+    let works = |binding: &KeyBinding| {
+        binding.match_keystrokes(std::slice::from_ref(&ev.keystroke)) == Some(false)
+            && binding.predicate().is_none_or(|when| when.eval(&ev.context_stack))
+    };
+    bindings.bindings_for_action(action).any(works)
+}
+
 /// Declares an action per command, binds its shortcuts, and runs it on the app.
 macro_rules! commands {
     ($($action:ident $($when:ident [$($keys:expr),+])? => |$app:ident, $cx:ident| $run:expr;)*) => {

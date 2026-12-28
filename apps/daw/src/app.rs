@@ -35,6 +35,7 @@ mod audio_files;
 mod audio_settings;
 mod automation;
 mod browser;
+mod clip_bars;
 mod clipboard;
 mod clips;
 mod control;
@@ -188,7 +189,7 @@ pub struct DawApp<H: DawHost> {
     pub playhead_clock: PlayheadClock,
     pub playhead_samples: f64,
     pub meters: MeterSnapshot,
-    pub active_panel: ActivePanel,
+    active_panel: ActivePanel,
     pub arrangement: TimelinePanel,
     pub detail: TimelinePanel,
     shown_clips: edited_clips::ShownClips,
@@ -205,6 +206,9 @@ pub struct DawApp<H: DawHost> {
     pub piano_roll_draw_mode: bool,
     /// Of several edited clips, only the notes of the active one can be changed.
     pub focus_mode: bool,
+    focus_key: Option<edited_clips::HeldFocusKey>,
+    /// Height of a clip bar, once the user has resized them.
+    clip_bar_h: Option<f32>,
     /// Arrangement Insert Marker beat where normal playback (`Space` / Play) starts.
     pub insert_marker_beat: f64,
     /// Exact sample position where playback last stopped (for `Shift+Space` Continue Play).
@@ -395,6 +399,8 @@ impl<H: DawHost> DawApp<H> {
             snap_bypass: false,
             piano_roll_draw_mode: false,
             focus_mode: false,
+            focus_key: None,
+            clip_bar_h: None,
             insert_marker_beat: 0.0,
             last_stop_sample: None,
             play_selection_stop_sample: None,
@@ -412,6 +418,8 @@ impl<H: DawHost> DawApp<H> {
             control_server: None,
             profile: ProfileState::from_env(audio_load),
         };
+
+        app.watch_focus_key(window, cx);
 
         if enable_hardware {
             // Scan VST3/CLAP/AU plugins on a background thread so window launch is instant.
@@ -576,6 +584,7 @@ impl<H: DawHost> Render for DawApp<H> {
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 this.update_snap_bypass(&ev.modifiers);
                 this.drag.pressed_control = false;
+                this.use_mouse_with_focus_key();
                 // Panels handle clicks without taking focus, which would leave the keyboard
                 // with the browser. A click inside the browser focuses it again.
                 if this.browser.focus_handle.contains_focused(window, cx) {
@@ -585,7 +594,14 @@ impl<H: DawHost> Render for DawApp<H> {
                 let app = cx.entity();
                 cx.defer(move |cx| app.update(cx, |this, cx| this.sync_drag_cursor(cx)));
             }))
+            .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _w, cx| {
+                this.release_focus_key(Some(&ev.keystroke.key), cx);
+            }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _w, cx| {
+                // macOS does not tell which keys are released while Cmd is held.
+                if cfg!(target_os = "macos") && this.snap_bypass && !is_primary_mod(&ev.modifiers) {
+                    this.end_focus_hold(cx);
+                }
                 this.update_snap_bypass(&ev.modifiers);
                 this.set_drag_copies(is_copy_mod(&ev.modifiers), cx);
             }))

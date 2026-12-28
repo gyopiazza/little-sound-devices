@@ -83,7 +83,7 @@ fn automation_chooser<H: DawHost>(
     value_menu(
         Chooser::new(id, label).dot(dot),
         cx,
-        move |app, _| app.prepare_automation_menu(track_id, kind),
+        move |app, cx| app.prepare_automation_menu(track_id, kind, cx),
         move |menu, app, entity| automation_menu(menu, app, entity, track_id, kind),
     )
 }
@@ -291,7 +291,7 @@ pub fn render_automation_lane<H: DawHost>(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
-                        this.active_panel = ActivePanel::Arrangement;
+                        this.activate_panel(ActivePanel::Arrangement, cx);
                         if is_pan_mod(&ev.modifiers) {
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;

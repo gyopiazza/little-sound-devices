@@ -38,18 +38,18 @@ pub fn paint_region_edges(
     }
 }
 
-/// Darken what is before and after a region.
-pub fn paint_outside_region(window: &mut Window, bounds: Bounds<Pixels>, (start, end): (f32, f32)) {
+/// Darken what is outside of all `regions`, which are in order.
+pub fn paint_outside_regions(window: &mut Window, bounds: Bounds<Pixels>, regions: &[(f32, f32)]) {
     let t = theme();
     let shade = tint(t.colors.shade, t.opacity.outside_shade);
     let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    let start = start.clamp(0.0, w);
-    let end = end.clamp(start, w);
-    if start > 0.0 {
-        paint_rect(window, left, top, start, h, shade);
-    }
-    if end < w {
-        paint_rect(window, left + end, top, w - end, h, shade);
+    let mut covered = 0.0;
+    for &(start, end) in regions.iter().chain([&(w, w)]) {
+        let start = start.min(w);
+        if start > covered {
+            paint_rect(window, left + covered, top, start - covered, h, shade);
+        }
+        covered = end.clamp(covered, w);
     }
 }

@@ -66,7 +66,7 @@ impl<H: DawHost> DawApp<H> {
         self.keep_audio_files(&mut project);
         let removed = self.replace_project(project, &restore.device_states, cx);
         self.apply_param_changes(&restore.param_changes, cx);
-        self.reveal_focus_target(&restore.focus);
+        self.reveal_focus_target(&restore.focus, cx);
         self.show_plugin_issues(Some(format!("{verb}: {}", restore.label)));
         self.notify_all(cx);
         removed
@@ -130,7 +130,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Switch selection and scroll Arrangement, Clip Detail, and Mixer to reveal `target`.
-    pub(super) fn reveal_focus_target(&mut self, target: &FocusTarget) {
+    pub(super) fn reveal_focus_target(&mut self, target: &FocusTarget, cx: &mut Context<Self>) {
         match target {
             FocusTarget::Global => {}
             &FocusTarget::Track { track_id } | &FocusTarget::Device { track_id, .. } => {
@@ -185,7 +185,7 @@ impl<H: DawHost> DawApp<H> {
                 }
                 if let Some(clip) = self.project.clip(track_id, clip_id).cloned() {
                     self.show_restored_clip(track_id, clip_id);
-                    self.active_panel = ActivePanel::ClipDetail;
+                    self.activate_panel(ActivePanel::ClipDetail, cx);
                     self.scroll_arrangement_to_beat(clip.start_beat, clip.length_beats);
 
                     // Highlight the undone/redone notes as selected so the user can

@@ -240,7 +240,7 @@ pub fn collect_visible_paint_clips(
         };
         out.push(PaintClipItem {
             name,
-            color: clip.color,
+            color: track.color,
             start_beat: clip.start_beat,
             length_beats: clip.length_beats,
             loop_length_beats: clip.loop_length_beats,
@@ -1008,7 +1008,7 @@ pub fn render_arrangement_panel<H: DawHost>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                this.active_panel = ActivePanel::Arrangement;
+                this.activate_panel(ActivePanel::Arrangement, cx);
                 if is_pan_mod(&ev.modifiers) {
                     cx.stop_propagation();
                     this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
@@ -1108,7 +1108,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                                        this.active_panel = ActivePanel::Arrangement;
+                                        this.activate_panel(ActivePanel::Arrangement, cx);
                                         if is_pan_mod(&ev.modifiers) {
                                             cx.stop_propagation();
                                             this.start_pan(
@@ -1277,7 +1277,7 @@ fn render_arrangement_toolbar<H: DawHost>(
             GridSelect::new("arr-grid", grid, grid_step, beats_per_bar).on_change(
                 move |next, _w, cx| {
                     let _ = app_snap.update(cx, |this, cx| {
-                        this.active_panel = ActivePanel::Arrangement;
+                        this.activate_panel(ActivePanel::Arrangement, cx);
                         this.set_arrangement_grid(next, cx);
                     });
                 },
@@ -1332,7 +1332,7 @@ fn render_loop_region_row<H: DawHost>(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                        this.active_panel = ActivePanel::Arrangement;
+                        this.activate_panel(ActivePanel::Arrangement, cx);
                         if is_pan_mod(&ev.modifiers) {
                             cx.stop_propagation();
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
@@ -1459,7 +1459,7 @@ fn render_loop_region_row<H: DawHost>(
                     MouseButton::Left,
                     cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
-                        this.active_panel = ActivePanel::Arrangement;
+                        this.activate_panel(ActivePanel::Arrangement, cx);
                         this.toggle_loop(cx);
                     }),
                 )
@@ -1529,7 +1529,7 @@ fn render_scrub_area_row<H: DawHost>(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                        this.active_panel = ActivePanel::Arrangement;
+                        this.activate_panel(ActivePanel::Arrangement, cx);
                         if is_pan_mod(&ev.modifiers) {
                             cx.stop_propagation();
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
@@ -1761,7 +1761,7 @@ fn render_user_track_row<H: DawHost>(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
-                        this.active_panel = ActivePanel::Arrangement;
+                        this.activate_panel(ActivePanel::Arrangement, cx);
                         this.last_rename_location = TrackPanel::Arrangement;
                         if is_pan_mod(&ev.modifiers) {
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
@@ -1900,6 +1900,15 @@ fn render_user_track_row<H: DawHost>(
                     let beat = drop_beat(this, window);
                     this.add_browser_item(item, Some(track_id), beat, cx);
                 }))
+                // The commands of the menu are about the arrangement.
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                        if this.drag.state.is_none() {
+                            this.activate_panel(ActivePanel::Arrangement, cx);
+                        }
+                    }),
+                )
                 .context_menu(move |menu, window, cx| {
                     let pos = window.mouse_position();
                     let lb = lane_rect_menu.get();
@@ -2177,7 +2186,7 @@ fn render_user_track_row<H: DawHost>(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                        this.active_panel = ActivePanel::Arrangement;
+                        this.activate_panel(ActivePanel::Arrangement, cx);
                         if is_pan_mod(&ev.modifiers) {
                             cx.stop_propagation();
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
@@ -2369,7 +2378,7 @@ fn render_user_track_row<H: DawHost>(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                                 cx.stop_propagation();
-                                this.active_panel = ActivePanel::Arrangement;
+                                this.activate_panel(ActivePanel::Arrangement, cx);
                                 this.begin_track_height_drag(track_id, ev.position.y, cx);
                             }),
                         ),
@@ -2435,7 +2444,7 @@ fn render_fixed_track_row<H: DawHost>(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                        this.active_panel = ActivePanel::Arrangement;
+                        this.activate_panel(ActivePanel::Arrangement, cx);
                         if is_pan_mod(&ev.modifiers) {
                             cx.stop_propagation();
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
@@ -2507,7 +2516,7 @@ fn render_fixed_track_row<H: DawHost>(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                        this.active_panel = ActivePanel::Arrangement;
+                        this.activate_panel(ActivePanel::Arrangement, cx);
                         if is_pan_mod(&ev.modifiers) {
                             cx.stop_propagation();
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);

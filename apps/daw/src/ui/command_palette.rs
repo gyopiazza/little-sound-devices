@@ -186,7 +186,7 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
     } else {
         0
     };
-    let in_midi_piano_roll = app.active_panel == ActivePanel::ClipDetail
+    let in_midi_piano_roll = app.active_panel() == ActivePanel::ClipDetail
         && matches!(primary_clip.map(|c| &c.kind), Some(ClipKind::Midi(_)));
     let selected_note_count = if in_midi_piano_roll {
         app.selection.notes.len()
@@ -320,12 +320,17 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
 
     // 2. Selected Clip(s)
     if selected_clip_count > 0 {
-        let group_title = if selected_clip_count > 1 {
-            format!("Selected Clips ({selected_clip_count})")
-        } else if let Some(clip) = primary_clip {
+        let clips = app.clips_to_edit();
+        let clip = match clips[..] {
+            [(track_id, clip_id)] => app.project.clip(track_id, clip_id),
+            _ => None,
+        };
+        let group_title = if clips.len() > 1 {
+            format!("Selected Clips ({})", clips.len())
+        } else if let Some(clip) = clip {
             format!("Clip — {}", clip.name)
         } else {
-            "Selected Clip".to_string()
+            "Clips".to_string()
         };
         let mut g = GroupBuilder::new(group_title);
 
@@ -360,11 +365,13 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
         }
 
         g.action("Split Clip", &["cut", "slice", "divide", "clip"], SplitClip);
-        if selected_clip_count > 1 {
+        if clips.len() > 1 {
             g.action("Join Clips", &["merge", "consolidate", "combine", "clips"], JoinClips);
         }
-        g.action("Duplicate", &["clone", "repeat", "clip"], DuplicateSelection);
-        g.action("Copy", &["clipboard", "clip"], CopySelection);
+        if !clips.is_empty() {
+            g.action("Duplicate", &["clone", "repeat", "clip"], DuplicateSelection);
+            g.action("Copy", &["clipboard", "clip"], CopySelection);
+        }
         g.action("Paste", &["clipboard", "clip"], PasteSelection);
         if app.clipboard_has_clip_automation() {
             g.action(
@@ -373,7 +380,9 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                 PasteWithoutAutomation,
             );
         }
-        g.action("Delete", &["remove", "clip"], DeleteSelection);
+        if !clips.is_empty() {
+            g.action("Delete", &["remove", "clip"], DeleteSelection);
+        }
         g.action("Play Selection", &["audition", "transport", "clip"], PlaySelection);
         play_selection_shown = true;
 
@@ -964,7 +973,7 @@ pub fn execute_palette_command<H: DawHost>(
         PaletteCommand::ToggleMixerIo => app.toggle_mixer_io(cx),
         PaletteCommand::ToggleMixerDevices => app.toggle_mixer_devices(cx),
         PaletteCommand::ZoomActivePanel(factor) => {
-            app.zoom_panel_selection(app.active_panel, factor, cx);
+            app.zoom_panel_selection(app.active_panel(), factor, cx);
         }
         PaletteCommand::OpenSettingsTab(tab) => app.open_settings_tab(tab, cx),
     }
