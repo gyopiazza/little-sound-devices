@@ -128,7 +128,7 @@ People look at this app for hours, often in a dark room, and at many tracks at o
 - **Text** is `text-primary`, or `text-muted` for what explains or is off.
 - **States have colours of their own**: `solo-active`, `arm-active`, `record`, `automation`, `probability`, `warning`. Do not use one of them for something else.
 - **`warning`** is for what is broken until the user does something: the title bar of a clip whose audio is missing, and the count of such files in the browser.
-- **Track colours** are the user's. They are saved in projects and stay in `daw-core`.
+- **Track colours** are the user's. They are saved in projects and stay in `daw-core`. What shows them turns `text-muted` while it cannot be edited, such as the notes of other clips in Focus Mode. A selected note always shows, dimmed if its clip does not play it, so that no command changes a note that cannot be seen.
 
 Name a colour by what it is for, not by how it looks.
 

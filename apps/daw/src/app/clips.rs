@@ -1,7 +1,6 @@
 //! Adding, importing, moving, splitting and joining clips.
 
 use std::sync::Arc;
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -71,6 +70,11 @@ impl<H: DawHost> DawApp<H> {
         updated
     }
 
+    /// What content beats of a clip have to be moved by to be on the grid of the Clip Detail.
+    pub(super) fn region_grid_shift(&self, track_id: TrackId, clip_id: ClipId) -> f64 {
+        self.detail_grid_shift().map_or(0.0, |shift| shift + self.detail_offset(track_id, clip_id))
+    }
+
     /// Begin dragging an audio or MIDI clip's active Clip Region start marker, end marker, or brace.
     pub fn start_drag_clip_region(
         &mut self,
@@ -98,6 +102,7 @@ impl<H: DawHost> DawApp<H> {
             }
         };
         let start_beat = clip.start_beat;
+        let shift = self.region_grid_shift(track_id, clip_id);
 
         let label = match handle {
             RegionHandle::Start => "Edit Clip Region Start",
@@ -115,7 +120,7 @@ impl<H: DawHost> DawApp<H> {
         self.drag.state = Some(DragState::ClipRegion {
             track_id,
             clip_id,
-            region: RegionDrag::new(handle, start, end, start_x),
+            region: RegionDrag::new(handle, start + shift, end + shift, start_x),
         });
         self.notify_clip_detail(cx);
     }
@@ -245,8 +250,7 @@ impl<H: DawHost> DawApp<H> {
         let before = self.project.clone();
         if let Some((_l, r)) = self.project.split_clip(track_id, clip_id, split_beat) {
             self.project.selected_clip = Some((track_id, r));
-            self.project.selected_clips.clear();
-            self.project.selected_clips.insert((track_id, r));
+            self.project.selected_clips = [(track_id, r)].into();
             self.selection.notes.clear();
             self.record_undo(Edit::new(
                 "Split Clip",
@@ -335,9 +339,6 @@ impl<H: DawHost> DawApp<H> {
         let Some((track_id, new_cid, start_beat)) = joined else {
             return;
         };
-        self.project.selected_clips.clear();
-        self.project.selected_clips.insert((track_id, new_cid));
-        self.project.selected_clip = Some((track_id, new_cid));
         self.selection.time = None;
         self.selection.notes.clear();
         self.status_message = None;
@@ -510,7 +511,6 @@ impl<H: DawHost> DawApp<H> {
             .add_clip(track_id, "MIDI Clip", start_beat, length, clip)
         {
             self.project.clear_under_clips(&[(track_id, cid)]);
-            self.project.selected_clips = BTreeSet::from([(track_id, cid)]);
             self.selection.notes.clear();
             self.center_piano_roll_on_clip(track_id, cid);
             self.record_undo(Edit::new("Add MIDI Clip", before, FocusTarget::Track { track_id })

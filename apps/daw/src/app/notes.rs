@@ -1,17 +1,18 @@
 //! Editing the notes of a MIDI clip and their velocity and probability.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use daw_core::{
-    ClipId, ClipKind, DawHost, Edit, EngineCommand, FocusTarget, MidiEventKind, MidiNote, TrackId,
-    nudge_beat_snapped,
+    ClipId, DawHost, Edit, EngineCommand, FocusTarget, MidiEventKind, MidiNote, NoteKey, Project,
+    TrackId, nudge_beat_snapped,
 };
 use daw_ui::{snap_to_grid, theme};
 use gpui_kit::*;
 
 use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH};
-use super::{ActivePanel, DawApp, DragState};
+use super::{ActivePanel, DawApp, DragState, EditedClip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiNoteResizeEdge {
@@ -56,6 +57,41 @@ pub(super) fn shift_midi_note_start(
     let new_start = (orig_start_beat + start_shift).clamp(0.0, max_start);
     let new_dur = (orig_end - new_start).max(eff_min_len);
     (new_start, new_dur)
+}
+
+/// Limit how far notes move together, so that none of them leaves the keys or the start of its clip.
+pub(super) fn clamp_note_move(
+    notes: &[(NoteKey, MidiNote)],
+    beats: f64,
+    semitones: i32,
+) -> (f64, i32) {
+    let first = notes.iter().map(|(_, n)| n.start_beat).fold(f64::INFINITY, f64::min);
+    let lowest = notes.iter().map(|(_, n)| n.pitch).min().unwrap_or(MIN_PITCH);
+    let highest = notes.iter().map(|(_, n)| n.pitch).max().unwrap_or(MAX_PITCH);
+    let down = (i32::from(MIN_PITCH) - i32::from(lowest)).min(0);
+    let up = (i32::from(MAX_PITCH) - i32::from(highest)).max(0);
+    (beats.max(-first), semitones.clamp(down, up))
+}
+
+/// Put notes `beats` and `semitones` away from where they were.
+pub(super) fn move_notes(
+    project: &mut Project,
+    notes: &[(NoteKey, MidiNote)],
+    beats: f64,
+    semitones: i32,
+) -> bool {
+    let mut moved = false;
+    for &(key, note) in notes {
+        moved |= project.update_midi_note(
+            key.track_id,
+            key.clip_id,
+            key.index,
+            note.pitch.saturating_add_signed(semitones as i8),
+            note.start_beat + beats,
+            note.duration_beats,
+        );
+    }
+    moved
 }
 
 /// The velocity and probability lanes below the piano roll.
@@ -122,12 +158,32 @@ impl<H: DawHost> DawApp<H> {
 
     pub fn snapshot_all_notes_for_drag(&mut self, track_id: TrackId, clip_id: ClipId) {
         self.drag.notes.clear();
-        if let Some(clip) = self.project.clip(track_id, clip_id) {
-            if let ClipKind::Midi(midi) = &clip.kind {
-                self.drag.notes
-                    .extend(midi.notes.iter().enumerate().map(|(i, &n)| (i, n)));
-            }
+        if let Some(midi) = self.project.midi_clip(track_id, clip_id) {
+            let notes = midi.notes.iter().enumerate();
+            let key = |index| NoteKey { track_id, clip_id, index };
+            self.drag.notes.extend(notes.map(|(i, &n)| (key(i), n)));
         }
+    }
+
+    /// Select a note that is about to be dragged, unless it already is, perhaps with others.
+    fn grab_note(&mut self, key: NoteKey) {
+        if !self.selection.notes.contains(&key) {
+            self.selection.notes = [key].into();
+        }
+    }
+
+    /// Add a note to the selection, or take it out.
+    pub fn toggle_note(&mut self, key: NoteKey, cx: &mut Context<Self>) {
+        if !self.selection.notes.remove(&key) {
+            self.selection.notes.insert(key);
+        }
+        self.drop_time_selection(cx);
+        self.notify_clip_detail(cx);
+    }
+
+    /// Whether a lane edit of a clip is limited to its selected notes.
+    fn has_selected_notes(&self, clip_id: ClipId) -> bool {
+        self.selection.notes.iter().any(|n| n.clip_id == clip_id)
     }
 
     pub fn start_edit_midi_lane_marker(
@@ -139,50 +195,35 @@ impl<H: DawHost> DawApp<H> {
         window_y: Pixels,
         cx: &mut Context<Self>,
     ) {
-        let Some(orig_note) = self.project.clip(track_id, clip_id).and_then(|c| {
-            if let ClipKind::Midi(m) = &c.kind {
-                m.notes.get(note_idx).copied()
-            } else {
-                None
-            }
-        }) else {
+        let key = NoteKey { track_id, clip_id, index: note_idx };
+        let Some(orig_note) = self.project.midi_note(key) else {
             return;
         };
 
-        if !self.selection.notes.contains(&note_idx) {
-            self.selection.notes.clear();
-            self.selection.notes.insert(note_idx);
-        }
+        self.grab_note(key);
         self.drop_time_selection(cx);
-        self.snapshot_selected_notes_for_drag(track_id, clip_id);
+        self.snapshot_selected_notes_for_drag();
+        self.drag.notes.retain(|(note, _)| note.clip_id == clip_id);
 
-        let sel_indices: Vec<usize> = self.selection.notes.iter().copied().collect();
+        let count = self.drag.notes.len();
         let label = match lane {
             MidiLaneKind::Velocity => {
-                if sel_indices.len() > 1 {
+                if count > 1 {
                     "Edit MIDI Velocities"
                 } else {
                     "Edit MIDI Velocity"
                 }
             }
             MidiLaneKind::Probability => {
-                if sel_indices.len() > 1 {
+                if count > 1 {
                     "Edit MIDI Probabilities"
                 } else {
                     "Edit MIDI Probability"
                 }
             }
         };
-        self.begin_drag_undo(
-            label,
-            FocusTarget::MidiNote {
-                track_id,
-                clip_id,
-                pitch: orig_note.pitch,
-                start_beat: orig_note.start_beat,
-                note_indices: sel_indices,
-            },
-        );
+        let selected = self.selection.notes.iter().copied().collect();
+        self.begin_drag_undo(label, FocusTarget::midi_notes(&self.project, key, selected));
 
         let sizes = &theme().piano_roll;
         let b = self.midi_lane_bounds(lane);
@@ -278,17 +319,18 @@ impl<H: DawHost> DawApp<H> {
         let hi_x = f32::from(x_a).max(f32::from(x_b)) - ox + 6.0;
         let px_per_beat = self.detail.view.px_per_beat.max(1.0);
         let scroll_x = self.detail.view.scroll_x;
-        let has_sel = !self.selection.notes.is_empty();
+        let offset = self.detail_offset(track_id, clip_id);
+        let has_sel = self.has_selected_notes(clip_id);
 
         let targets: Vec<usize> = self
             .drag.notes
             .iter()
-            .filter_map(|&(idx, note)| {
-                if has_sel && !self.selection.notes.contains(&idx) {
+            .filter_map(|&(key, note)| {
+                if has_sel && !self.selection.notes.contains(&key) {
                     return None;
                 }
-                let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
-                (nx >= lo_x && nx <= hi_x).then_some(idx)
+                let nx = ((offset + note.start_beat) as f32) * px_per_beat - scroll_x;
+                (nx >= lo_x && nx <= hi_x).then_some(key.index)
             })
             .collect();
 
@@ -331,14 +373,16 @@ impl<H: DawHost> DawApp<H> {
         let span = x1 - x0;
         let px_per_beat = self.detail.view.px_per_beat.max(1.0);
         let scroll_x = self.detail.view.scroll_x;
-        let has_sel = !self.selection.notes.is_empty();
+        let offset = self.detail_offset(track_id, clip_id);
+        let has_sel = self.has_selected_notes(clip_id);
 
         let mut changed = false;
-        for &(idx, orig_note) in &self.drag.notes {
-            if has_sel && !self.selection.notes.contains(&idx) {
+        for &(key, orig_note) in &self.drag.notes {
+            if has_sel && !self.selection.notes.contains(&key) {
                 continue;
             }
-            let nx = (orig_note.start_beat as f32) * px_per_beat - scroll_x;
+            let idx = key.index;
+            let nx = ((offset + orig_note.start_beat) as f32) * px_per_beat - scroll_x;
             let did = if nx >= lo_x && nx <= hi_x {
                 let t = if span.abs() < 1.0 {
                     1.0
@@ -387,22 +431,12 @@ impl<H: DawHost> DawApp<H> {
         lane: MidiLaneKind,
         cx: &mut Context<Self>,
     ) {
-        let note_count = match self.project.clip(track_id, clip_id) {
-            Some(c) => match &c.kind {
-                ClipKind::Midi(m) => m.notes.len(),
-                _ => return,
-            },
-            None => return,
-        };
-        if note_count == 0 {
+        let Some(note_count) = self.project.midi_clip(track_id, clip_id).map(|m| m.notes.len()) else {
             return;
-        }
-        let targets: Vec<usize> = if !self.selection.notes.is_empty() {
-            self.selection.notes
-                .iter()
-                .copied()
-                .filter(|&i| i < note_count)
-                .collect()
+        };
+        let targets: Vec<usize> = if self.has_selected_notes(clip_id) {
+            let selected = self.selection.notes.iter().filter(|n| n.clip_id == clip_id);
+            selected.map(|n| n.index).collect()
         } else {
             (0..note_count).collect()
         };
@@ -424,14 +458,8 @@ impl<H: DawHost> DawApp<H> {
             z ^= z >> 31;
             let u = ((z >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
 
-            let orig = self.project.clip(track_id, clip_id).and_then(|c| {
-                if let ClipKind::Midi(m) = &c.kind {
-                    m.notes.get(idx).copied()
-                } else {
-                    None
-                }
-            });
-            let Some(note) = orig else { continue };
+            let key = NoteKey { track_id, clip_id, index: idx };
+            let Some(note) = self.project.midi_note(key) else { continue };
             match lane {
                 MidiLaneKind::Velocity => {
                     let delta = (u * (vel_amt as f32)).round() as i32;
@@ -520,111 +548,38 @@ impl<H: DawHost> DawApp<H> {
         if beat_direction == 0 && delta_pitch == 0 {
             return;
         }
-        let Some((track_id, clip_id)) = self.project.selected_clip else {
+        let clips = self.editable_clips();
+        let selected = || clips.iter().flat_map(|c| c.selected_notes().map(move |n| (c.offset, n)));
+        let origs: Vec<(NoteKey, MidiNote)> = selected().map(|(_, (key, &note))| (key, note)).collect();
+        let keys: Vec<NoteKey> = origs.iter().map(|&(key, _)| key).collect();
+        let Some(shown) = self.note_to_show(&keys) else {
             return;
         };
-        if self.selection.notes.is_empty() {
-            return;
-        }
-        let origs: Vec<(usize, MidiNote)> = {
-            let Some(clip) = self.project.clip(track_id, clip_id) else {
-                return;
-            };
-            let ClipKind::Midi(midi) = &clip.kind else {
-                return;
-            };
-            self.selection.notes
-                .iter()
-                .filter_map(|&idx| midi.notes.get(idx).copied().map(|n| (idx, n)))
-                .collect()
-        };
-        if origs.is_empty() {
-            return;
-        }
 
-        let applied_beats = if beat_direction != 0 {
-            let min_start = origs
-                .iter()
-                .map(|(_, n)| n.start_beat)
-                .fold(f64::INFINITY, f64::min);
-            let grid = self.detail_grid_step();
-            let target_start = nudge_beat_snapped(min_start, grid, beat_direction);
-            target_start - min_start
-        } else {
+        let beats = if beat_direction == 0 {
             0.0
-        };
-
-        let applied_pitch = if delta_pitch != 0 {
-            let min_p = origs
-                .iter()
-                .map(|(_, n)| n.pitch as i32)
-                .min()
-                .unwrap_or(60);
-            let max_p = origs
-                .iter()
-                .map(|(_, n)| n.pitch as i32)
-                .max()
-                .unwrap_or(60);
-            if delta_pitch > 0 {
-                delta_pitch.min((MAX_PITCH as i32) - max_p).max(0)
-            } else {
-                delta_pitch.max((MIN_PITCH as i32) - min_p).min(0)
-            }
         } else {
-            0
+            let shift = self.detail_grid_shift().unwrap_or(0.0);
+            let starts = selected().map(|(offset, (_, note))| shift + offset + note.start_beat);
+            let first = starts.fold(f64::INFINITY, f64::min);
+            nudge_beat_snapped(first, self.detail_grid_step(), beat_direction) - first
         };
-
-        if applied_beats.abs() < 1e-9 && applied_pitch == 0 {
+        let (beats, semitones) = clamp_note_move(&origs, beats, delta_pitch);
+        if beats.abs() < 1e-9 && semitones == 0 {
             return;
         }
 
         let before = self.project.clone();
-        let (_, first_orig) = origs[0];
-        let affected_indices: Vec<usize> = origs.iter().map(|&(i, _)| i).collect();
-        let mut updated = false;
-        for &(idx, orig) in &origs {
-            let new_pitch =
-                (orig.pitch as i32 + applied_pitch).clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
-            let new_start = (orig.start_beat + applied_beats).max(0.0);
-            if self.project.update_midi_note(
-                track_id,
-                clip_id,
-                idx,
-                new_pitch,
-                new_start,
-                orig.duration_beats,
-            ) {
-                updated = true;
-            }
-        }
-        if updated {
+        if move_notes(&mut self.project, &origs, beats, semitones) {
             let label = if origs.len() == 1 {
                 "Move MIDI Note"
             } else {
                 "Move MIDI Notes"
             };
-            let new_first_pitch = (first_orig.pitch as i32 + applied_pitch)
-                .clamp(MIN_PITCH as i32, MAX_PITCH as i32) as u8;
-            let new_first_start = (first_orig.start_beat + applied_beats).max(0.0);
-            self.record_undo(Edit::new(
-                label,
-                before,
-                FocusTarget::MidiNote {
-                    track_id,
-                    clip_id,
-                    pitch: first_orig.pitch,
-                    start_beat: first_orig.start_beat,
-                    note_indices: affected_indices.clone(),
-                },
-            )
-            .then_focus(FocusTarget::MidiNote {
-                    track_id,
-                    clip_id,
-                    pitch: new_first_pitch,
-                    start_beat: new_first_start,
-                    note_indices: affected_indices,
-                }));
-            self.sync_track_clips_only(track_id);
+            let focus_before = FocusTarget::midi_notes(&before, shown, keys.clone());
+            let focus_after = FocusTarget::midi_notes(&self.project, shown, keys);
+            self.record_undo(Edit::new(label, before, focus_before).then_focus(focus_after));
+            self.sync_tracks_clips_only(origs.iter().map(|(key, _)| key.track_id));
             self.notify_clip_detail(cx);
             self.notify_arrangement(cx);
         }
@@ -641,48 +596,92 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    /// Begin drawing a new MIDI note at `(pitch, start_beat)` and stretching its duration as the user drags.
+    /// Press a note to move it, or an edge of it to resize it, together with the other selected
+    /// notes. Shift adds it to the selection. Its clip becomes the active one.
+    pub fn press_midi_note(
+        &mut self,
+        key: NoteKey,
+        edge: Option<MidiNoteResizeEdge>,
+        position: Point<Pixels>,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(orig) = self.project.midi_note(key) else {
+            return;
+        };
+        self.activate_clip(key.track_id, key.clip_id, cx);
+        if edge.is_none() && shift {
+            self.toggle_note(key, cx);
+            return;
+        }
+        self.grab_note(key);
+        if edge.is_none() {
+            self.drop_time_selection(cx);
+        }
+        self.snapshot_selected_notes_for_drag();
+        let selected: Vec<NoteKey> = self.selection.notes.iter().copied().collect();
+        let label = match (edge, selected.len()) {
+            (Some(_), 1) => "Resize MIDI Note",
+            (Some(_), _) => "Resize MIDI Notes",
+            (None, 1) => "Move MIDI Note",
+            (None, _) => "Move MIDI Notes",
+        };
+        self.begin_drag_undo(label, FocusTarget::midi_notes(&self.project, key, selected));
+        let has_dragged = false;
+        self.drag.state = Some(match edge {
+            Some(edge) => {
+                DragState::ResizeMidiNote { key, orig, edge, start_x: position.x, has_dragged }
+            }
+            None => DragState::MoveMidiNote { key, orig, start: position, has_dragged },
+        });
+        self.notify_clip_detail(cx);
+    }
+
+    /// The clip that a note drawn at a beat of the Clip Detail goes into, and the content beat it
+    /// starts at there. Of several clips, that is one that plays then, the active one first.
+    pub(super) fn draw_target(&self, beat: f64) -> Option<(TrackId, ClipId, f64)> {
+        let clips = self.editable_clips();
+        let at = self.detail_timeline()?.to_arrangement(beat);
+        // Over a repeat, the note goes to where it is repeated from.
+        let playing = |c: &EditedClip| {
+            let elapsed = at - c.clip.start_beat;
+            let content_beat = c.timeline.playing_at(at.max(c.clip.start_beat))?;
+            (elapsed > -1e-6 && elapsed < c.clip.length_beats - 1e-6)
+                .then_some((c.track_id, c.clip.id, content_beat))
+        };
+        if clips.len() > 1
+            && let Some(target) = clips.iter().find_map(playing)
+        {
+            return Some(target);
+        }
+        let active = clips.first()?;
+        let start_beat = beat - active.offset;
+        (start_beat > -1e-6).then_some((active.track_id, active.clip.id, start_beat))
+    }
+
+    /// Begin drawing a new MIDI note at `pitch` and a beat of the Clip Detail, and stretching its
+    /// duration as the user drags.
     pub fn start_draw_midi_note(
         &mut self,
-        track_id: TrackId,
-        clip_id: ClipId,
         pitch: u8,
-        start_beat: f64,
+        beat: f64,
         start_x: Pixels,
         cx: &mut Context<Self>,
     ) {
+        let Some((track_id, clip_id, start_beat)) = self.draw_target(beat) else {
+            return;
+        };
+        self.activate_clip(track_id, clip_id, cx);
         let note_len = self.detail_default_note_len();
         self.begin_drag_undo(
             "Add MIDI Note",
-            FocusTarget::MidiNote {
-                track_id,
-                clip_id,
-                pitch,
-                start_beat,
-                note_indices: Vec::new(),
-            },
+            FocusTarget::MidiNote { track_id, clip_id, pitch, start_beat, notes: Vec::new() },
         );
-        if let Some(idx) = self.project.add_midi_note(
-            track_id,
-            clip_id,
-            MidiNote {
-                pitch,
-                velocity: 100,
-                start_beat,
-                duration_beats: note_len,
-                probability: 1.0,
-            },
-        ) {
-            self.selection.notes.clear();
-            self.selection.notes.insert(idx);
-            self.drag.state = Some(DragState::DrawMidiNote {
-                track_id,
-                clip_id,
-                note_idx: idx,
-                pitch,
-                start_beat,
-                start_x,
-            });
+        let note = MidiNote::new(pitch, 100, start_beat, note_len);
+        if let Some(index) = self.project.add_midi_note(track_id, clip_id, note) {
+            let key = NoteKey { track_id, clip_id, index };
+            self.selection.notes = [key].into();
+            self.drag.state = Some(DragState::DrawMidiNote { key, pitch, start_beat, start_x });
             self.notify_clip_detail(cx);
         } else {
             self.drag.undo = None;
@@ -752,146 +751,70 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn add_midi_note(
+    /// Add notes to their clips as one edit, and select them.
+    pub(super) fn add_midi_notes(
         &mut self,
-        track_id: TrackId,
-        clip_id: ClipId,
-        note: MidiNote,
+        label: &str,
+        notes: Vec<(TrackId, ClipId, MidiNote)>,
         cx: &mut Context<Self>,
     ) {
         let before = self.project.clone();
-        if let Some(idx) = self.project.add_midi_note(track_id, clip_id, note) {
-            self.selection.notes.clear();
-            self.selection.notes.insert(idx);
-            let focus_before = FocusTarget::MidiNote {
-                track_id,
-                clip_id,
-                pitch: note.pitch,
-                start_beat: note.start_beat,
-                note_indices: Vec::new(),
-            };
-            let focus_after = FocusTarget::MidiNote {
-                track_id,
-                clip_id,
-                pitch: note.pitch,
-                start_beat: note.start_beat,
-                note_indices: vec![idx],
-            };
-            self.record_undo(Edit::new("Add MIDI Note", before, focus_before)
-            .then_focus(focus_after));
-            self.sync_track_clips_only(track_id);
-            self.notify_clip_detail(cx);
-            self.notify_arrangement(cx);
+        let mut added = Vec::with_capacity(notes.len());
+        for (track_id, clip_id, note) in notes {
+            let index = self.project.add_midi_note(track_id, clip_id, note);
+            added.extend(index.map(|index| NoteKey { track_id, clip_id, index }));
         }
+        self.selection.notes = added.iter().copied().collect();
+        if let Some(shown) = self.note_to_show(&added) {
+            let focus_before = FocusTarget::Clip {
+                track_id: shown.track_id,
+                clip_id: shown.clip_id,
+                start_beat: 0.0,
+            };
+            self.sync_tracks_clips_only(added.iter().map(|n| n.track_id));
+            let focus_after = FocusTarget::midi_notes(&self.project, shown, added);
+            self.record_undo(Edit::new(label, before, focus_before).then_focus(focus_after));
+        }
+        self.notify_clip_detail(cx);
+        self.notify_arrangement(cx);
     }
 
-    pub fn delete_midi_note(
-        &mut self,
-        track_id: TrackId,
-        clip_id: ClipId,
-        note_idx: usize,
-        cx: &mut Context<Self>,
-    ) {
-        self.delete_midi_notes(track_id, clip_id, &[note_idx], cx);
-    }
-
-    pub fn delete_midi_notes(
-        &mut self,
-        track_id: TrackId,
-        clip_id: ClipId,
-        indices: &[usize],
-        cx: &mut Context<Self>,
-    ) {
-        if indices.is_empty() {
+    pub fn delete_midi_notes(&mut self, notes: &BTreeSet<NoteKey>, cx: &mut Context<Self>) {
+        let notes: Vec<NoteKey> =
+            notes.iter().copied().filter(|&n| self.project.midi_note(n).is_some()).collect();
+        let Some(shown) = self.note_to_show(&notes) else {
             return;
-        }
-        let mut sorted: Vec<usize> = indices.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-
-        let anchor_note = self.project.clip(track_id, clip_id).and_then(|c| {
-            if let ClipKind::Midi(m) = &c.kind {
-                sorted.first().and_then(|&i| m.notes.get(i).copied())
-            } else {
-                None
-            }
-        });
-
+        };
         let before = self.project.clone();
-        let mut removed_any = false;
-        // Remove in descending index order so earlier indices stay valid.
-        for &idx in sorted.iter().rev() {
-            if self.project.remove_midi_note(track_id, clip_id, idx) {
-                removed_any = true;
-            }
+        // From the last, so that the others keep their index.
+        for note in notes.iter().rev() {
+            self.project.remove_midi_note(note.track_id, note.clip_id, note.index);
         }
-        if removed_any {
-            self.selection.notes.clear();
-            let (focus_before, focus_after) = match anchor_note {
-                Some(n) => (
-                    FocusTarget::MidiNote {
-                        track_id,
-                        clip_id,
-                        pitch: n.pitch,
-                        start_beat: n.start_beat,
-                        note_indices: sorted.clone(),
-                    },
-                    FocusTarget::MidiNote {
-                        track_id,
-                        clip_id,
-                        pitch: n.pitch,
-                        start_beat: n.start_beat,
-                        note_indices: Vec::new(),
-                    },
-                ),
-                None => (
-                    FocusTarget::Clip {
-                        track_id,
-                        clip_id,
-                        start_beat: 0.0,
-                    },
-                    FocusTarget::Clip {
-                        track_id,
-                        clip_id,
-                        start_beat: 0.0,
-                    },
-                ),
-            };
-            let label = if sorted.len() == 1 {
-                "Delete MIDI Note"
-            } else {
-                "Delete MIDI Notes"
-            };
-            self.record_undo(Edit::new(label, before, focus_before)
-            .then_focus(focus_after));
-            self.sync_track_clips_only(track_id);
-            self.notify_clip_detail(cx);
-            self.notify_arrangement(cx);
-        }
+        self.selection.notes.clear();
+        self.hover.note = None;
+        let label = if notes.len() == 1 {
+            "Delete MIDI Note"
+        } else {
+            "Delete MIDI Notes"
+        };
+        self.sync_tracks_clips_only(notes.iter().map(|n| n.track_id));
+        let focus_after = FocusTarget::midi_notes(&before, shown, Vec::new());
+        let focus_before = FocusTarget::midi_notes(&before, shown, notes);
+        self.record_undo(Edit::new(label, before, focus_before).then_focus(focus_after));
+        self.notify_clip_detail(cx);
+        self.notify_arrangement(cx);
     }
 
-    pub fn delete_selected_midi_note(&mut self, cx: &mut Context<Self>) {
-        if let Some((track_id, clip_id)) = self.project.selected_clip {
-            if !self.selection.notes.is_empty() {
-                let indices: Vec<usize> = self.selection.notes.iter().copied().collect();
-                self.delete_midi_notes(track_id, clip_id, &indices, cx);
-            }
-        }
+    pub fn delete_selected_midi_notes(&mut self, cx: &mut Context<Self>) {
+        let notes = std::mem::take(&mut self.selection.notes);
+        self.delete_midi_notes(&notes, cx);
     }
 
-    /// Snapshot all currently selected notes in `(track_id, clip_id)` at drag start
-    /// so multi-note moves and resizes preserve relative offsets and durations.
-    pub fn snapshot_selected_notes_for_drag(&mut self, track_id: TrackId, clip_id: ClipId) {
-        self.drag.notes.clear();
-        if let Some(clip) = self.project.clip(track_id, clip_id) {
-            if let ClipKind::Midi(midi) = &clip.kind {
-                for &idx in &self.selection.notes {
-                    if let Some(&note) = midi.notes.get(idx) {
-                        self.drag.notes.push((idx, note));
-                    }
-                }
-            }
-        }
+    /// Remember the selected notes at the start of a drag, so that they keep their relative
+    /// offsets and durations.
+    pub fn snapshot_selected_notes_for_drag(&mut self) {
+        let selected = self.selection.notes.iter();
+        self.drag.notes =
+            selected.filter_map(|&key| Some((key, self.project.midi_note(key)?))).collect();
     }
 }

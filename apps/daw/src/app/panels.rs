@@ -115,6 +115,7 @@ fn clip_detail<H: DawHost>(
     window: &mut Window,
     cx: &mut Context<DawApp<H>>,
 ) -> AnyElement {
+    app.settle_detail_view();
     app.scroll_while_scrubbing(ActivePanel::ClipDetail, window, cx);
     div()
         .size_full()

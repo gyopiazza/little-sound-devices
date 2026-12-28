@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use daw_core::{
-    AutomationTarget, ClipId, DawHost, Edit, MidiEventKind, MidiNote, TrackId, WarpMap,
+    AutomationTarget, ClipId, DawHost, Edit, MidiEventKind, MidiNote, NoteKey, TrackId, WarpMap,
     WarpSettings,
 };
 use daw_ui::{PanSession, RegionDrag, ScrollbarDrag, SliderDrag, is_copy_mod};
@@ -92,23 +92,14 @@ pub enum DragState {
         start_x: Pixels,
     },
     MoveMidiNote {
-        track_id: TrackId,
-        clip_id: ClipId,
-        note_idx: usize,
-        orig_pitch: u8,
-        orig_start_beat: f64,
-        orig_duration_beats: f64,
-        start_x: Pixels,
-        start_y: Pixels,
+        key: NoteKey,
+        orig: MidiNote,
+        start: Point<Pixels>,
         has_dragged: bool,
     },
     ResizeMidiNote {
-        track_id: TrackId,
-        clip_id: ClipId,
-        note_idx: usize,
-        orig_pitch: u8,
-        orig_start_beat: f64,
-        orig_duration_beats: f64,
+        key: NoteKey,
+        orig: MidiNote,
         edge: MidiNoteResizeEdge,
         start_x: Pixels,
         has_dragged: bool,
@@ -132,9 +123,7 @@ pub enum DragState {
         lane: Option<AutomationTarget>,
     },
     DrawMidiNote {
-        track_id: TrackId,
-        clip_id: ClipId,
-        note_idx: usize,
+        key: NoteKey,
         pitch: u8,
         start_beat: f64,
         start_x: Pixels,
@@ -252,15 +241,15 @@ pub struct Drag {
     /// Dragged clips, or copies of clips, and their place before the drag.
     pub clips: Vec<(TrackId, ClipId, f64)>,
     /// Dragged notes, or copies of notes, as they were before the drag.
-    pub notes: Vec<(usize, MidiNote)>,
+    pub notes: Vec<(NoteKey, MidiNote)>,
     /// What each of `clips` is a copy of, while copies are dragged.
     copied_clips: Vec<ClipId>,
     /// What each of `notes` is a copy of, while copies are dragged.
-    copied_notes: Vec<usize>,
+    copied_notes: Vec<NoteKey>,
     /// Selected before the marquee, which extends it.
     pub(super) marquee_base: Option<TimeSelection>,
     /// Selected before the marquee, which adds to it.
-    pub marquee_notes: BTreeSet<usize>,
+    pub marquee_notes: BTreeSet<NoteKey>,
     pub(super) warp: Option<WarpSettings>,
     pub(super) warp_map: Option<WarpMap>,
     pub(super) scrub_scroll_scheduled: bool,
@@ -523,11 +512,10 @@ impl<H: DawHost> DawApp<H> {
             }
             DragState::MarqueeSelectNotes {
                 track_id,
-                clip_id,
                 start_x,
                 has_dragged: false,
                 ..
-            } => self.click_beside_notes(track_id, clip_id, start_x, cx),
+            } => self.click_beside_notes(track_id, start_x, cx),
             DragState::MarqueeSelectClips {
                 anchor_track_id,
                 start_window_x,
@@ -560,22 +548,20 @@ impl<H: DawHost> DawApp<H> {
             DragState::ResizeClipRight { track_id, .. }
             | DragState::ResizeClipLeft { track_id, .. }
             | DragState::ClipRegion { track_id, .. }
-            | DragState::DrawMidiNote { track_id, .. } => {
+            | DragState::DrawMidiNote { key: NoteKey { track_id, .. }, .. } => {
                 self.sync_track_clips_only(track_id);
                 self.notify_arrangement(cx);
                 self.notify_clip_detail(cx);
             }
             DragState::MoveMidiNote {
-                track_id,
-                has_dragged: true,
-                ..
+                has_dragged: true, ..
             }
             | DragState::ResizeMidiNote {
-                track_id,
-                has_dragged: true,
-                ..
+                has_dragged: true, ..
             } => {
-                self.sync_track_clips_only(track_id);
+                let tracks: Vec<TrackId> =
+                    self.drag.notes.iter().map(|(key, _)| key.track_id).collect();
+                self.sync_tracks_clips_only(tracks);
                 self.notify_clip_detail(cx);
                 self.notify_arrangement(cx);
             }

@@ -23,6 +23,14 @@ pub struct TrackId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClipId(pub u64);
 
+/// Where a note is: its clip, and its index there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NoteKey {
+    pub track_id: TrackId,
+    pub clip_id: ClipId,
+    pub index: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeviceId(pub u64);
 
@@ -1387,8 +1395,7 @@ impl Project {
             color,
             kind,
         });
-        self.selected_track = track_id;
-        self.selected_clip = Some((track_id, clip_id));
+        self.select_new_clip(track_id, clip_id);
         Some(clip_id)
     }
 
@@ -1421,9 +1428,14 @@ impl Project {
         track
             .clips
             .sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+        self.select_new_clip(track_id, clip_id);
+        Some(clip_id)
+    }
+
+    fn select_new_clip(&mut self, track_id: TrackId, clip_id: ClipId) {
         self.selected_track = track_id;
         self.selected_clip = Some((track_id, clip_id));
-        Some(clip_id)
+        self.selected_clips = [(track_id, clip_id)].into();
     }
 
     pub fn clip(&self, track_id: TrackId, clip_id: ClipId) -> Option<&Clip> {
@@ -1444,15 +1456,52 @@ impl Project {
             .find(|c| c.id == clip_id)
     }
 
+    pub fn midi_clip(&self, track_id: TrackId, clip_id: ClipId) -> Option<&MidiClip> {
+        match &self.clip(track_id, clip_id)?.kind {
+            ClipKind::Midi(midi) => Some(midi),
+            ClipKind::Audio(_) => None,
+        }
+    }
+
+    pub fn midi_clip_mut(&mut self, track_id: TrackId, clip_id: ClipId) -> Option<&mut MidiClip> {
+        match &mut self.clip_mut(track_id, clip_id)?.kind {
+            ClipKind::Midi(midi) => Some(midi),
+            ClipKind::Audio(_) => None,
+        }
+    }
+
+    pub fn midi_note(&self, key: NoteKey) -> Option<MidiNote> {
+        self.midi_clip(key.track_id, key.clip_id)?.notes.get(key.index).copied()
+    }
+
+    /// The MIDI clips that the Piano Roll edits together: the active clip, and then the others
+    /// that are selected. None if the active clip is an audio clip.
+    pub fn edited_clips(&self) -> impl Iterator<Item = (TrackId, &Clip, &MidiClip)> {
+        let active = self.selected_clip.filter(|&(track, clip)| self.midi_clip(track, clip).is_some());
+        let others = self.selected_clips.iter().copied();
+        let others = others.filter(move |&clip| active.is_some_and(|active| active != clip));
+        active.into_iter().chain(others).filter_map(|(track_id, clip_id)| {
+            let clip = self.clip(track_id, clip_id)?;
+            Some((track_id, clip, self.midi_clip(track_id, clip_id)?))
+        })
+    }
+
+    /// What the Clip Detail shows: the edited clips, or the active clip if it is an audio clip.
+    pub fn detail_clips(&self) -> impl Iterator<Item = (TrackId, &Clip)> {
+        let active = self.selected_clip.and_then(|(track, clip)| Some((track, self.clip(track, clip)?)));
+        let audio = active.filter(|(_, clip)| matches!(clip.kind, ClipKind::Audio(_)));
+        audio.into_iter().chain(self.edited_clips().map(|(track, clip, _)| (track, clip)))
+    }
+
     pub fn remove_clip(&mut self, track_id: TrackId, clip_id: ClipId) -> bool {
         if let Some(track) = self.tracks.iter_mut().find(|t| t.id == track_id) {
             let before = track.clips.len();
             track.clips.retain(|c| c.id != clip_id);
             if track.clips.len() != before {
-                if self.selected_clip == Some((track_id, clip_id)) {
-                    self.selected_clip = None;
-                }
                 self.selected_clips.remove(&(track_id, clip_id));
+                if self.selected_clip == Some((track_id, clip_id)) {
+                    self.selected_clip = self.selected_clips.last().copied();
+                }
                 return true;
             }
         }
@@ -2192,8 +2241,7 @@ impl Project {
         track
             .clips
             .sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
-        self.selected_track = track_id;
-        self.selected_clip = Some((track_id, new_id));
+        self.select_new_clip(track_id, new_id);
         Some(new_id)
     }
 
@@ -2464,6 +2512,21 @@ mod tests {
             kind: crate::plugin::PluginKind::Effect,
             uri: String::new(),
         }
+    }
+
+    #[test]
+    fn a_new_clip_is_the_only_selected_one() {
+        let mut project = Project::new_default(48_000);
+        let track = project.add_track(TrackKind::Midi, None);
+        let midi = || ClipKind::Midi(MidiClip::new(Vec::new()));
+        let first = project.add_clip(track, "First", 0.0, 4.0, midi()).unwrap();
+        let second = project.add_clip(track, "Second", 4.0, 4.0, midi()).unwrap();
+        assert_eq!(project.selected_clips, [(track, second)].into());
+        let take = project.commit_recorded_clip(track, "Take", 8.0, 4.0, midi()).unwrap();
+        assert_eq!(project.selected_clips, [(track, take)].into());
+        let joined = project.join_selected_clips(track, &[first, second]).unwrap();
+        assert_eq!(project.selected_clips, [(track, joined)].into());
+        assert_eq!(project.selected_clip, Some((track, joined)));
     }
 
     #[test]

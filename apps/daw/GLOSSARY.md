@@ -35,22 +35,34 @@ The vertical channel-strip workspace controlling **Track** **Volume**, **Pan**, 
 _Avoid_: Console
 
 **Clip Detail**:
-The bottom editor workspace showing the **Piano Roll** for a selected **MIDI Clip** or the waveform editor for a selected **Audio Clip**.
+The bottom editor workspace showing the **Piano Roll** for the selected **MIDI Clips** or the waveform editor for a selected **Audio Clip**.
+
+**Active Clip**:
+The one **Clip** among those selected that **Clip Detail** is about: its **Clip Region**, **Velocity Lane** and **Probability Lane** are shown, and it lies in front of the other **Edited Clips**.
+_Avoid_: Focused Clip, Primary Clip, Current Clip
+
+**Edited Clips**:
+The selected **MIDI Clips** that the **Piano Roll** shows together, each where it is in the **Arrangement** and on its grid. There are none while the **Active Clip** is an **Audio Clip**.
+_Avoid_: Open Clips, Multi-Clip Selection
 
 **Piano Roll**:
-The pitch-by-time editor inside **Clip Detail** for creating and editing **MIDI Notes** in a **MIDI Clip**.
+The pitch-by-time editor inside **Clip Detail** for creating and editing **MIDI Notes** in the **Edited Clips**.
 _Avoid_: MIDI Editor
 
 **Velocity Lane**:
-The strip below the **Piano Roll** for editing the velocity of each **MIDI Note**.
+The strip below the **Piano Roll** for editing the velocity of each **MIDI Note** of the **Active Clip**.
 
 **Probability Lane**:
-The strip below the **Piano Roll** for editing the **Probability** of each **MIDI Note**.
+The strip below the **Piano Roll** for editing the **Probability** of each **MIDI Note** of the **Active Clip**.
 _Avoid_: Chance Lane
 
 **Draw Mode**:
 The **Piano Roll** editing mode in which dragging creates **MIDI Notes** directly instead of box-selecting them.
 _Avoid_: Write, Write Mode
+
+**Focus Mode**:
+The **Piano Roll** mode in which only **MIDI Notes** of the **Active Clip** can be selected and edited, while those of the other **Edited Clips** are gray.
+_Avoid_: Solo Clip, Isolate, Lock
 
 **Browser**:
 The side panel for finding **Plugins**, **Samples**, and MIDI files and adding them to the **Project**.

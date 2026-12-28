@@ -10,7 +10,7 @@ use crate::app::test_support::{
     LEVEL, PARAM_COUNT, TestPluginHost, finish_device_loads, synth_descriptor,
     unlabelled_synth_descriptor,
 };
-use crate::app::tests::open_test_daw;
+use crate::app::tests::{note_keys, open_test_daw};
 
 type TestApp = Entity<DawApp<TestPluginHost>>;
 
@@ -421,11 +421,11 @@ fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
         let key = (TrackId(first), ClipId(clip));
         a.project.selected_clip = Some(key);
         a.project.selected_clips = [key].into();
-        a.selection.notes = [0, 2].into();
+        a.selection.notes = note_keys(key.0, key.1, [0, 2]);
     });
     let selected = |cx: &mut TestAppContext| {
         app.read_with(cx, |a, _| {
-            a.selection.notes.iter().copied().collect::<Vec<_>>()
+            a.selection.notes.iter().map(|n| n.index).collect::<Vec<_>>()
         })
     };
 
@@ -441,7 +441,9 @@ fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
     ok(&app, "clip_edit", other_track, cx);
     assert_eq!(selected(cx), [1]);
     // Stored as 63, 65, 66 and 48; the left half has 48 and 63, in the order they play.
-    app.update(cx, |a, _| a.selection.notes = [0, 1].into());
+    app.update(cx, |a, _| {
+        a.selection.notes = note_keys(TrackId(second), ClipId(clip), [0, 1]);
+    });
     let split = json!({ "edits": [{ "action": "split", "clip": clip, "start": 2 }] });
     ok(&app, "clip_edit", split, cx);
     let left = ok(&app, "clip_get", json!({ "clip": clip }), cx);
@@ -452,6 +454,50 @@ fn edits_keep_selections_that_still_exist(cx: &mut TestAppContext) {
         assert_eq!(a.project.selected_clip, Some(key));
         assert!(a.project.selected_clips.iter().eq([&key]));
     });
+}
+
+#[gpui_kit::test]
+fn edits_of_one_clip_keep_the_notes_selected_in_another(cx: &mut TestAppContext) {
+    let app = open(cx);
+    let track = track_id(&app, 0, cx);
+    let clips = [0.0, 4.0].map(|start| add_clip(&app, track, start, 4.0, cx));
+    for clip in clips {
+        let notes = json!({ "clip": clip, "notes": [[60, 0, 1], [62, 1, 1], [64, 2, 1]] });
+        ok(&app, "notes_write", notes, cx);
+    }
+    let keys = clips.map(|clip| (TrackId(track), ClipId(clip)));
+    let selected = |first: &[usize], second: &[usize]| {
+        let notes = [(keys[0], first), (keys[1], second)].into_iter();
+        notes
+            .flat_map(|((track, clip), notes)| {
+                note_keys::<Vec<_>>(track, clip, notes.iter().copied())
+            })
+            .collect()
+    };
+    app.update(cx, |a, _| {
+        a.project.selected_clip = Some(keys[0]);
+        a.project.selected_clips = keys.into();
+        a.selection.notes = selected(&[0, 2], &[0, 2]);
+    });
+    // The first note is replaced, so the third becomes the second.
+    let replace = json!({ "clip": clips[1], "notes": [[48, 0, 1]], "replace": true, "to": 1 });
+    ok(&app, "notes_write", replace, cx);
+    app.read_with(cx, |a, _| assert_eq!(a.selection.notes, selected(&[0, 2], &[1])));
+
+    let delete = json!({ "edits": [{ "action": "delete", "clip": clips[1] }] });
+    ok(&app, "clip_edit", delete, cx);
+    app.read_with(cx, |a, _| {
+        assert_eq!(a.selection.notes, selected(&[0, 2], &[]));
+        assert_eq!(a.project.selected_clips, [keys[0]].into());
+    });
+
+    // Without the active clip, another selected one is active.
+    let third = add_clip(&app, track, 8.0, 4.0, cx);
+    let other = (TrackId(track), ClipId(third));
+    app.update(cx, |a, _| a.project.selected_clips = [keys[0], other].into());
+    let delete = json!({ "edits": [{ "action": "delete", "clip": clips[0] }] });
+    ok(&app, "clip_edit", delete, cx);
+    app.read_with(cx, |a, _| assert_eq!(a.project.selected_clip, Some(other)));
 }
 
 #[gpui_kit::test]

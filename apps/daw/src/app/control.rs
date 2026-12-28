@@ -15,7 +15,8 @@ use daw_control::server::{Call, ControlServer};
 use daw_control::{Command, ToolError, ToolResult};
 use daw_core::{
     AudioClip, Clip, ClipId, ClipKind, DawHost, DeviceId, DeviceStates, Edit, EngineCommand,
-    FocusTarget, MIN_CLIP_GAIN_DB, PluginInstance as _, Project, Track, TrackId, clip_gain_to_db,
+    FocusTarget, MIN_CLIP_GAIN_DB, MidiClip, NoteKey, PluginInstance as _, Project, Track, TrackId,
+    clip_gain_to_db,
 };
 use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
 use serde_json::{Value, json};
@@ -108,19 +109,12 @@ fn db(gain: f32) -> Value {
     num((db * 100.0).round() / 100.0)
 }
 
-/// Pitch and start of the notes in the selected clip, counted from where the clip starts.
-fn selected_clip_notes(project: &Project) -> Vec<(u8, f64)> {
-    let selected = project.selected_clip;
-    match selected.and_then(|(track, clip)| Some(&project.clip(track, clip)?.kind)) {
-        Some(ClipKind::Midi(midi)) => {
-            let notes = midi.notes.iter();
-            notes.map(|n| (n.pitch, n.start_beat - midi.offset_beats)).collect()
-        }
-        _ => Vec::new(),
-    }
+/// Pitch and start of the notes in a clip, counted from where the clip starts.
+fn notes_from_start(midi: &MidiClip) -> impl Iterator<Item = (u8, f64)> {
+    midi.notes.iter().map(|n| (n.pitch, n.start_beat - midi.offset_beats))
 }
 
-fn is_same_note(a: &(u8, f64), b: &(u8, f64)) -> bool {
+fn is_same_note(a: (u8, f64), b: (u8, f64)) -> bool {
     a.0 == b.0 && (a.1 - b.1).abs() < 1e-6
 }
 
@@ -269,14 +263,15 @@ impl<H: DawHost> DawApp<H> {
         if project.track(self.project.selected_track).is_some() {
             project.selected_track = self.project.selected_track;
         }
-        project.selected_clip = self
-            .project
-            .selected_clip
-            .and_then(|(_, clip)| Some((project.track_of_clip(clip)?.id, clip)));
         let selected_clips = self.project.selected_clips.iter();
         project.selected_clips = selected_clips
             .filter_map(|&(_, clip)| Some((project.track_of_clip(clip)?.id, clip)))
             .collect();
+        project.selected_clip = self.project.selected_clip.and_then(|(_, clip)| {
+            let track = project.track_of_clip(clip);
+            // As in `Project::remove_clip`.
+            track.map(|t| (t.id, clip)).or(project.selected_clips.last().copied())
+        });
 
         // Everything that can fail comes first.
         let mut copied_states = DeviceStates::new();
@@ -397,33 +392,30 @@ impl<H: DawHost> DawApp<H> {
         // A clip may be on another track now.
         let track_of = |clip: ClipId| Some(project.track_of_clip(clip)?.id);
 
-        let notes = |project: &Project| {
-            let (track, clip) = project.selected_clip?;
-            match &project.clip(track, clip)?.kind {
-                ClipKind::Midi(midi) => Some((clip, midi.notes.id())),
-                ClipKind::Audio(_) => None,
-            }
-        };
-        if notes(before) != notes(project) {
-            let selected = std::mem::take(&mut self.selection.notes);
-            self.selection.notes = match edited_notes {
-                Some((_, removed)) => selected
-                    .into_iter()
-                    .filter(|index| !removed.contains(index))
-                    .map(|index| index - removed.iter().filter(|r| **r < index).count())
-                    .collect(),
-                // Splitting builds the notes anew.
-                None => {
-                    let was = selected_clip_notes(before);
-                    let is_selected = |note: &(u8, f64)| {
-                        let same = |i: &usize| was.get(*i).is_some_and(|w| is_same_note(w, note));
-                        selected.iter().any(same)
-                    };
-                    let now = selected_clip_notes(project).into_iter().enumerate();
-                    now.filter(|(_, note)| is_selected(note)).map(|(i, _)| i).collect()
-                }
-            };
-        }
+        let selected = std::mem::take(&mut self.selection.notes);
+        self.selection.notes = selected
+            .into_iter()
+            .filter_map(|key| {
+                let track_id = track_of(key.clip_id)?;
+                let was = before.midi_clip(key.track_id, key.clip_id)?;
+                let now = project.midi_clip(track_id, key.clip_id)?;
+                let index = match &edited_notes {
+                    _ if was.notes.id() == now.notes.id() => key.index,
+                    Some((clip, removed)) if *clip == key.clip_id => {
+                        if removed.contains(&key.index) {
+                            return None;
+                        }
+                        key.index - removed.iter().filter(|r| **r < key.index).count()
+                    }
+                    // Splitting builds the notes anew.
+                    _ => {
+                        let note = notes_from_start(was).nth(key.index)?;
+                        notes_from_start(now).position(|n| is_same_note(n, note))?
+                    }
+                };
+                Some(NoteKey { track_id, index, ..key })
+            })
+            .collect();
         self.selection.time = self
             .selection.time
             .filter(|s| has_track(s.track_id) && has_track(s.end_track_id));

@@ -102,6 +102,7 @@ impl<H: DawHost> DawApp<H> {
         if self.arrangement.view.follow_x(x, f32::INFINITY) {
             self.notify_arrangement(cx);
         }
+        self.settle_detail_view();
         if let Some((x, content_w)) = self.detail_playhead_x(beat)
             && self.detail.view.follow_x(x, content_w)
         {
@@ -109,16 +110,16 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    /// Position of the playhead in the clip shown in Clip Detail, and the width of its content.
+    /// Position of the playhead in what the Clip Detail shows, and the width of its content.
     fn detail_playhead_x(&self, beat: f64) -> Option<(f32, f32)> {
         let (track_id, clip_id) = self.project.selected_clip?;
         let clip = self.project.clip(track_id, clip_id)?;
         let bpm = self.project.bpm.max(1.0);
-        let timeline = clip.timeline(bpm);
+        let timeline = self.detail_timeline()?;
         let content_beat = timeline.playing_at(beat)?;
         let content_end = timeline.content_end().max(match &clip.kind {
             ClipKind::Audio(audio) => audio.timeline_end_beat(bpm),
-            ClipKind::Midi(_) => clip.length_beats,
+            ClipKind::Midi(_) => timeline.length_beats,
         });
         let px_per_beat = self.detail.view.px_per_beat;
         Some((

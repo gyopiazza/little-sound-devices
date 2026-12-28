@@ -166,7 +166,13 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         let snap = self.detail_snap_beats();
-        let (mut start, mut end) = region.region_at(x, self.detail.view.px_per_beat, snap);
+        let (start, end) = region.region_at(x, self.detail.view.px_per_beat, snap);
+        let shift = self.region_grid_shift(track_id, clip_id);
+        let (mut start, mut end) = (start - shift, end - shift);
+        if region.handle == RegionHandle::Whole {
+            end -= start.min(0.0);
+        }
+        start = start.max(0.0);
         let bpm = self.project.bpm.max(1.0);
         let before = self.restore_dragged_clip(track_id, clip_id);
         let changed = match self.project.clip(track_id, clip_id).map(|c| &c.kind) {
@@ -368,10 +374,7 @@ impl<H: DawHost> DawApp<H> {
             }
             ActivePanel::ClipDetail => {
                 let lx = self.detail.view.local_x(ev.position.x);
-                let rel = Self::snap_beat(
-                    self.detail.view.beat_at_local_x(lx),
-                    self.detail_snap_beats(),
-                );
+                let rel = self.snap_detail_beat(self.detail.view.beat_at_local_x(lx));
                 (clip_start_beat + rel).max(0.0)
             }
         };
@@ -426,11 +429,7 @@ impl<H: DawHost> DawApp<H> {
                     })
                     .map(|c| c.id)
             }) {
-                let changed = self.project.selected_clip != Some((tid, cid));
-                self.project.selected_clip = Some((tid, cid));
-                if changed {
-                    self.focus_detail_on_selected_clip(tid, cid);
-                }
+                self.choose_clip((tid, cid));
             }
             self.selection.time = Some(TimeSelection::point(tid, snapped));
             self.set_insert_marker_beat(snapped, cx);

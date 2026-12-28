@@ -50,7 +50,7 @@ pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{
     AudioChannel, AudioClip, AudioInputSource, AudioOutputDest, Clip, ClipId, ClipKind, DeviceId,
     DeviceSlot, MIDI_CHANNELS, MidiChannelFilter, MidiClip, MidiInputSource, MidiNote,
-    MidiNoteStats, MidiOutputDest, MonitorMode, Project, SendLevel, SharedNotes, Track, TrackColor,
+    MidiNoteStats, MidiOutputDest, MonitorMode, NoteKey, Project, SendLevel, SharedNotes, Track, TrackColor,
     TrackId, TrackKind, TrackRouting, TrackTapPoint, return_track_letter,
 };
 pub use plugin::{

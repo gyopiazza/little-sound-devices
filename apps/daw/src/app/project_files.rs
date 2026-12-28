@@ -7,7 +7,7 @@ use daw_engine::load_audio_file;
 use gpui_kit::*;
 
 use super::missing_audio::LocatedAudio;
-use super::{DawApp, Hover, ProjectAudioList, Selection, SettingsTab};
+use super::{DawApp, DawClipboard, Hover, ProjectAudioList, Selection, SettingsTab};
 
 /// Action deferred while waiting for the user to respond to the Unsaved Changes dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +339,10 @@ impl<H: DawHost> DawApp<H> {
         self.history.clear();
         self.arrangement.scroll_to_start();
         self.detail.scroll_to_start();
+        self.shown_clips = Default::default();
+        if let Some(DawClipboard::MidiNotes { is_from_this_project, .. }) = &mut self.clipboard {
+            *is_from_this_project = false;
+        }
         self.mixer.scroll_x = 0.0;
         self.hover = Hover::default();
         self.notify_all(cx);

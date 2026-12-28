@@ -1,7 +1,7 @@
 //! Undo, redo, and showing what they changed.
 
 use daw_core::{
-    ClipId, ClipKind, DawHost, DeviceStates, Edit, FocusTarget, HistoryRestore, Project, TrackId,
+    ClipId, DawHost, DeviceStates, Edit, FocusTarget, HistoryRestore, Project, TrackId,
 };
 use gpui_kit::*;
 
@@ -25,6 +25,7 @@ impl<H: DawHost> DawApp<H> {
     /// edits), which leave the views following the playhead.
     pub(super) fn record_background_undo(&mut self, edit: Edit) {
         self.history.push(edit, self.project.clone());
+        self.drop_stale_notes();
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
@@ -149,7 +150,7 @@ impl<H: DawHost> DawApp<H> {
                     self.show_restored_clip(track_id, clip_id);
                     self.scroll_arrangement_to_beat(clip_start, clip_len);
                     if switched_clip {
-                        self.focus_detail_on_selected_clip(track_id, clip_id);
+                        self.show_chosen_clip();
                     }
                 } else {
                     self.scroll_arrangement_to_beat(start_beat, 4.0);
@@ -160,7 +161,7 @@ impl<H: DawHost> DawApp<H> {
                 clip_id,
                 pitch,
                 start_beat,
-                note_indices,
+                notes,
             } => {
                 let track_id = *track_id;
                 let clip_id = *clip_id;
@@ -180,18 +181,14 @@ impl<H: DawHost> DawApp<H> {
 
                     // Highlight the undone/redone notes as selected so the user can
                     // immediately see which notes were affected.
-                    self.selection.notes.clear();
-                    if let ClipKind::Midi(ref midi) = clip.kind {
-                        for &idx in note_indices {
-                            if idx < midi.notes.len() {
-                                self.selection.notes.insert(idx);
-                            }
-                        }
-                    }
+                    self.selection.notes = notes.iter().copied().collect();
+                    self.drop_stale_notes();
 
                     // Only scroll the piano roll if the note is actually outside the
-                    // current viewport (or if we just switched from a different clip).
-                    self.scroll_detail_to_note_if_needed(pitch, start_beat, switched_clip);
+                    // current viewport (or if we just switched to a clip that was not shown).
+                    let is_new = self.settle_detail_view() && switched_clip;
+                    let beat = self.detail_offset(track_id, clip_id) + start_beat;
+                    self.scroll_detail_to_note_if_needed(pitch, beat, is_new);
                 }
             }
         }

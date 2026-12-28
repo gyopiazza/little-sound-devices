@@ -3,13 +3,24 @@
 use super::test_support::TestPluginHost;
 use super::{ActivePanel, DawApp, DawShell, TimeSelection};
 use crate::actions::{run_commands_on, setup_menus_and_keybindings};
-use daw_core::{ClipKind, MidiChannelFilter, MidiClip, Project, SharedNotes, TrackKind};
+use daw_core::{
+    ClipId, ClipKind, MidiChannelFilter, MidiClip, NoteKey, Project, SharedNotes, TrackId, TrackKind,
+};
 use gpui_kit::{
     AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions,
     px, size,
     test::TestWindowExt as _,
 };
 use std::sync::Arc;
+
+/// Keys of the notes `indices` of a clip.
+pub(super) fn note_keys<T: FromIterator<NoteKey>>(
+    track_id: TrackId,
+    clip_id: ClipId,
+    indices: impl IntoIterator<Item = usize>,
+) -> T {
+    indices.into_iter().map(|index| NoteKey { track_id, clip_id, index }).collect()
+}
 
 pub(super) fn open_test_daw(
     cx: &mut TestAppContext,
@@ -139,7 +150,7 @@ fn backspace_and_delete_keys_remove_selected_tracks_and_respect_clip_priority(
         a.select_track(tid, cx);
         // Suppose user had selected MIDI notes earlier; clicking track header must clear that.
         a.active_panel = ActivePanel::ClipDetail;
-        a.selection.notes.insert(0);
+        a.selection.notes = note_keys(tid, cid, [0]);
         a.select_track(tid, cx);
         assert_eq!(a.active_panel, ActivePanel::Arrangement);
         assert!(a.selection.notes.is_empty());
@@ -721,7 +732,7 @@ fn notes_keep_their_place_in_a_clip_without_its_beginning(cx: &mut TestAppContex
         );
         a.handle_mouse_up(cx);
         assert_eq!(range(a), Some((4.0, 6.0)));
-        assert_eq!(a.selection.notes.iter().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(a.selection.notes, note_keys(tid, cid, [1]));
 
         // Enter finds the time of the selected note again.
         a.selection.time = None;
@@ -892,7 +903,7 @@ fn resize_midi_note_start_keeps_end_pinned_and_respects_bounds() {
 
 #[gpui_kit::test]
 fn resize_midi_notes_from_start_and_end_works_in_both_modes(cx: &mut TestAppContext) {
-    use super::{DragState, MidiNoteResizeEdge};
+    use super::MidiNoteResizeEdge;
     use daw_core::{ClipKind, MidiClip, MidiNote};
     use daw_ui::{FixedGrid, GridMode, GridSettings};
     use gpui_kit::{Modifiers, MouseButton, MouseMoveEvent, point};
@@ -941,21 +952,10 @@ fn resize_midi_notes_from_start_and_end_works_in_both_modes(cx: &mut TestAppCont
         };
 
         // 1. Resize note 0 from the beginning with draw_mode = false.
+        let key = NoteKey { track_id: t0, clip_id: c0, index: 0 };
         a.piano_roll_draw_mode = false;
-        a.selection.notes.clear();
-        a.selection.notes.insert(0);
-        a.snapshot_selected_notes_for_drag(t0, c0);
-        a.drag.state = Some(DragState::ResizeMidiNote {
-            track_id: t0,
-            clip_id: c0,
-            note_idx: 0,
-            orig_pitch: 60,
-            orig_start_beat: 1.0,
-            orig_duration_beats: 1.0,
-            edge: MidiNoteResizeEdge::Start,
-            start_x: px(100.0),
-            has_dragged: false,
-        });
+        a.selection.notes = note_keys(t0, c0, [0]);
+        a.press_midi_note(key, Some(MidiNoteResizeEdge::Start), point(px(100.0), px(100.0)), false, cx);
         // Drag left by 32px = -0.5 beats -> start 0.5, duration 1.5 (end pinned at 2.0)
         a.handle_mouse_move(&make_move(68.0), cx);
         a.handle_mouse_up(cx);
@@ -968,21 +968,8 @@ fn resize_midi_notes_from_start_and_end_works_in_both_modes(cx: &mut TestAppCont
 
         // 2. Multi-note resize from the beginning with draw_mode = true.
         a.piano_roll_draw_mode = true;
-        a.selection.notes.clear();
-        a.selection.notes.insert(0);
-        a.selection.notes.insert(1);
-        a.snapshot_selected_notes_for_drag(t0, c0);
-        a.drag.state = Some(DragState::ResizeMidiNote {
-            track_id: t0,
-            clip_id: c0,
-            note_idx: 0,
-            orig_pitch: 60,
-            orig_start_beat: 0.5,
-            orig_duration_beats: 1.5,
-            edge: MidiNoteResizeEdge::Start,
-            start_x: px(100.0),
-            has_dragged: false,
-        });
+        a.selection.notes = note_keys(t0, c0, 0..2);
+        a.press_midi_note(key, Some(MidiNoteResizeEdge::Start), point(px(100.0), px(100.0)), false, cx);
         // Drag left by 32px = -0.5 beats:
         // note 0: [0.5, 2.0] -> [0.0, 2.0] (dur 2.0)
         // note 1: [0.25, 1.0] -> clamped to [0.0, 1.0] (dur 1.0)
@@ -998,20 +985,8 @@ fn resize_midi_notes_from_start_and_end_works_in_both_modes(cx: &mut TestAppCont
         }
 
         // 3. Resize note 0 from the end with draw_mode = true.
-        a.selection.notes.clear();
-        a.selection.notes.insert(0);
-        a.snapshot_selected_notes_for_drag(t0, c0);
-        a.drag.state = Some(DragState::ResizeMidiNote {
-            track_id: t0,
-            clip_id: c0,
-            note_idx: 0,
-            orig_pitch: 60,
-            orig_start_beat: 0.0,
-            orig_duration_beats: 2.0,
-            edge: MidiNoteResizeEdge::End,
-            start_x: px(100.0),
-            has_dragged: false,
-        });
+        a.selection.notes = note_keys(t0, c0, [0]);
+        a.press_midi_note(key, Some(MidiNoteResizeEdge::End), point(px(100.0), px(100.0)), false, cx);
         // Drag right by 64px = +1.0 beat -> start stays 0.0, duration 3.0
         a.handle_mouse_move(&make_move(164.0), cx);
         a.handle_mouse_up(cx);
@@ -1082,8 +1057,7 @@ fn midi_velocity_and_probability_ramp_randomize_and_reset(cx: &mut gpui_kit::Tes
         }
 
         // Randomize probability only for selected note 1
-        a.selection.notes.clear();
-        a.selection.notes.insert(1);
+        a.selection.notes = note_keys(t0, c0, [1]);
         a.midi_lanes.probability_amount = 0.5;
         a.randomize_midi_lane(t0, c0, MidiLaneKind::Probability, cx);
         if let ClipKind::Midi(m) = &a.project.clip(t0, c0).unwrap().kind {
@@ -1239,7 +1213,7 @@ fn command_palette_smart_prioritization_and_plugin_ordering(
         a.project.selected_clip = Some((midi_id, clip_id));
         a.project.selected_clips.insert((midi_id, clip_id));
         a.active_panel = ActivePanel::ClipDetail;
-        a.selection.notes.insert(0);
+        a.selection.notes = note_keys(midi_id, clip_id, [0]);
 
         let model = build_palette_model(a);
         assert!(
@@ -1642,7 +1616,7 @@ fn an_opened_project_looks_as_it_was_saved(cx: &mut TestAppContext) {
         assert_eq!(a.project.tracks[0].id, id);
         a.project.tracks[0].height = Some(150.0);
         a.project.tracks[1].collapsed = true;
-        a.selection.notes.insert(3);
+        a.selection.notes = note_keys(id, ClipId(1), [3]);
         let rate = a.engine_sample_rate();
 
         a.show_project(daw_core::LoadedProject::from(saved), None, cx);
@@ -2327,7 +2301,6 @@ fn clips_placed_over_others_crop_them(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn dragging_notes_with_alt_copies_them(cx: &mut TestAppContext) {
-    use super::DragState;
     use daw_core::MidiNote;
     use gpui_kit::{MouseButton, MouseMoveEvent, point};
 
@@ -2348,21 +2321,10 @@ fn dragging_notes_with_alt_copies_them(cx: &mut TestAppContext) {
             ClipKind::Midi(midi) => midi.notes.as_slice().to_vec(),
             ClipKind::Audio(_) => unreachable!(),
         };
-        let press = |a: &mut DawApp<TestPluginHost>| {
-            a.selection.notes = [0, 1].into();
-            a.snapshot_selected_notes_for_drag(track, clip);
-            a.begin_drag_undo("Move MIDI Notes", daw_core::FocusTarget::Global);
-            a.drag.state = Some(DragState::MoveMidiNote {
-                track_id: track,
-                clip_id: clip,
-                note_idx: 0,
-                orig_pitch: 60,
-                orig_start_beat: 0.0,
-                orig_duration_beats: 1.0,
-                start_x: px(100.0),
-                start_y: px(100.0),
-                has_dragged: false,
-            });
+        let press = |a: &mut DawApp<TestPluginHost>, cx: &mut gpui_kit::Context<_>| {
+            a.selection.notes = note_keys(track, clip, [0, 1]);
+            let key = NoteKey { track_id: track, clip_id: clip, index: 0 };
+            a.press_midi_note(key, None, point(px(100.0), px(100.0)), false, cx);
         };
         let row = daw_ui::theme().piano_roll.row_h;
         let to = |beats: f32, up: f32, copy: bool| MouseMoveEvent {
@@ -2377,7 +2339,7 @@ fn dragging_notes_with_alt_copies_them(cx: &mut TestAppContext) {
         };
 
         // Back where they were made, copies go away.
-        press(a);
+        press(a, cx);
         a.handle_mouse_move(&to(4.0, 2.0, true), cx);
         assert_eq!(notes(a).len(), 5);
         a.handle_mouse_move(&to(0.0, 0.0, true), cx);
@@ -2386,27 +2348,27 @@ fn dragging_notes_with_alt_copies_them(cx: &mut TestAppContext) {
         assert_ne!(a.history.undo_label().as_deref(), Some("Copy MIDI Notes"));
 
         // Letting go of Alt moves the notes after all.
-        press(a);
+        press(a, cx);
         a.handle_mouse_move(&to(4.0, 2.0, true), cx);
         a.handle_mouse_move(&to(4.0, 2.0, false), cx);
         a.handle_mouse_up(cx);
         assert_eq!(notes(a), [moved(before[0]), moved(before[1]), before[2]]);
-        assert_eq!(a.selection.notes, [0, 1].into());
+        assert_eq!(a.selection.notes, note_keys(track, clip, [0, 1]));
         a.undo(cx);
 
-        press(a);
+        press(a, cx);
         a.handle_mouse_move(&to(2.0, 0.0, false), cx);
         a.handle_mouse_move(&to(4.0, 2.0, true), cx);
         a.handle_mouse_up(cx);
         let copied = [&before[..], &[moved(before[0]), moved(before[1])]].concat();
         assert_eq!(notes(a), copied);
-        assert_eq!(a.selection.notes, [3, 4].into());
+        assert_eq!(a.selection.notes, note_keys(track, clip, [3, 4]));
         assert_eq!(a.history.undo_label().as_deref(), Some("Copy MIDI Notes"));
         a.undo(cx);
         assert_eq!(notes(a), before);
         a.redo(cx);
         assert_eq!(notes(a), copied);
-        assert_eq!(a.selection.notes, [3, 4].into());
+        assert_eq!(a.selection.notes, note_keys(track, clip, [3, 4]));
     });
 }
 

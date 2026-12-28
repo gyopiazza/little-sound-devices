@@ -39,6 +39,7 @@ mod clipboard;
 mod clips;
 mod control;
 mod device_loads;
+mod edited_clips;
 mod engine_link;
 mod follow;
 mod gestures;
@@ -66,11 +67,11 @@ mod test_support;
 pub(crate) mod tests;
 
 pub use clipboard::{AutomationSection, DawClipboard};
-use clipboard::notes_span;
+pub use edited_clips::EditedClip;
 use gestures::DragCursor;
 pub use gestures::{Drag, DragState, Scrollbar};
 pub use notes::{MidiLaneKind, MidiLanes, MidiNoteResizeEdge};
-use notes::{resize_midi_note_start, shift_midi_note_start};
+use notes::{clamp_note_move, move_notes, resize_midi_note_start, shift_midi_note_start};
 pub use panels::{OpenMenus, PanelView, PanelWaveforms};
 use panels::{Panels, filling};
 pub use project_files::PendingUnsavedAction;
@@ -187,6 +188,7 @@ pub struct DawApp<H: DawHost> {
     pub active_panel: ActivePanel,
     pub arrangement: TimelinePanel,
     pub detail: TimelinePanel,
+    shown_clips: edited_clips::ShownClips,
     pub midi_lanes: MidiLanes,
     pub mixer: MixerPanel,
     pub detail_vscroll_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -198,6 +200,8 @@ pub struct DawApp<H: DawHost> {
     /// Snap-inversion modifier (`Cmd` on macOS, `Ctrl` elsewhere) currently held.
     pub snap_bypass: bool,
     pub piano_roll_draw_mode: bool,
+    /// Of several edited clips, only the notes of the active one can be changed.
+    pub focus_mode: bool,
     /// Arrangement Insert Marker beat where normal playback (`Space` / Play) starts.
     pub insert_marker_beat: f64,
     /// Exact sample position where playback last stopped (for `Shift+Space` Continue Play).
@@ -375,6 +379,7 @@ impl<H: DawHost> DawApp<H> {
             active_panel: ActivePanel::Arrangement,
             arrangement: TimelinePanel::new(TimelineViewport::new(36.0, 8.0, 320.0)),
             detail: TimelinePanel::new(TimelineViewport::new(64.0, 16.0, 480.0)),
+            shown_clips: Default::default(),
             midi_lanes: MidiLanes::default(),
             mixer: MixerPanel::default(),
             detail_vscroll_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -386,6 +391,7 @@ impl<H: DawHost> DawApp<H> {
             waveforms: PanelWaveforms::default(),
             snap_bypass: false,
             piano_roll_draw_mode: false,
+            focus_mode: false,
             insert_marker_beat: 0.0,
             last_stop_sample: None,
             play_selection_stop_sample: None,

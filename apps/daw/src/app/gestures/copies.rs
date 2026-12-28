@@ -5,10 +5,9 @@
 
 use std::time::Duration;
 
-use daw_core::{ClipId, ClipKind, DawHost, FocusTarget, TrackId};
+use daw_core::{ClipId, DawHost, FocusTarget, NoteKey, TrackId};
 use gpui_kit::Context;
 
-use super::changes::note_at;
 use super::{Drag, DragState};
 use super::super::DawApp;
 
@@ -34,12 +33,9 @@ impl<H: DawHost> DawApp<H> {
                 }
                 self.carry_dragged_automation();
             }
-            Some(DragState::MoveMidiNote {
-                track_id,
-                clip_id,
-                has_dragged: true,
-                ..
-            }) => self.swap_notes_and_copies(track_id, clip_id, copy),
+            Some(DragState::MoveMidiNote { has_dragged: true, .. }) => {
+                self.swap_notes_and_copies(copy);
+            }
             _ => return,
         }
         self.sync_drag_cursor(cx);
@@ -75,7 +71,7 @@ impl<H: DawHost> DawApp<H> {
         self.drag.clips = clips;
     }
 
-    /// Select and hover the clip `to` if `from` is.
+    /// Select and hover the clip `to`, with the same notes, if `from` is.
     fn select_instead(&mut self, track_id: TrackId, from: ClipId, to: ClipId) {
         if self.project.selected_clips.remove(&(track_id, from)) {
             self.project.selected_clips.insert((track_id, to));
@@ -88,42 +84,46 @@ impl<H: DawHost> DawApp<H> {
         {
             *hovered = to;
         }
+        let notes = std::mem::take(&mut self.selection.notes).into_iter();
+        self.selection.notes = notes
+            .map(|note| if note.clip_id == from { NoteKey { clip_id: to, ..note } } else { note })
+            .collect();
     }
 
-    fn swap_notes_and_copies(&mut self, track_id: TrackId, clip_id: ClipId, copy: bool) {
-        let clip = self.project.clip_mut(track_id, clip_id);
-        let Some(ClipKind::Midi(midi)) = clip.map(|c| &mut c.kind) else {
-            return;
-        };
-        let notes = midi.notes.make_mut();
-        let grabbed = self.hover.note.map(|(_, _, idx, _)| idx);
-        let grabbed = self.drag.notes.iter().position(|&(idx, _)| Some(idx) == grabbed);
+    fn swap_notes_and_copies(&mut self, copy: bool) {
+        let grabbed = self.hover.note.map(|(key, _)| key);
+        let grabbed = self.drag.notes.iter().position(|&(key, _)| Some(key) == grabbed);
         if copy {
             let originals = &mut self.drag.copied_notes;
-            self.drag.notes.retain_mut(|(idx, orig)| {
-                let Some(note) = notes.get_mut(*idx) else {
+            self.drag.notes.retain_mut(|(key, orig)| {
+                let clip = self.project.midi_clip_mut(key.track_id, key.clip_id);
+                let Some(clip) = clip.filter(|clip| key.index < clip.notes.len()) else {
                     return false;
                 };
-                let moved = std::mem::replace(note, *orig);
-                originals.push(std::mem::replace(idx, notes.len()));
+                let notes = clip.notes.make_mut();
+                let moved = std::mem::replace(&mut notes[key.index], *orig);
+                originals.push(*key);
+                key.index = notes.len();
                 notes.push(moved);
                 true
             });
         } else {
             let originals = std::mem::take(&mut self.drag.copied_notes);
-            // The copies are the last notes of the clip, in this order.
-            for ((idx, _), original) in self.drag.notes.iter_mut().zip(originals).rev() {
-                let copy = std::mem::replace(idx, original);
-                if copy < notes.len() {
-                    notes[original] = notes.remove(copy);
+            // The copies are the last notes of their clip, in this order.
+            for ((key, _), original) in self.drag.notes.iter_mut().zip(originals).rev() {
+                let copy = std::mem::replace(key, original).index;
+                let clip = self.project.midi_clip_mut(key.track_id, key.clip_id);
+                if let Some(clip) = clip.filter(|clip| copy < clip.notes.len()) {
+                    let notes = clip.notes.make_mut();
+                    notes[original.index] = notes.remove(copy);
                 }
             }
         }
-        self.selection.notes = self.drag.notes.iter().map(|&(idx, _)| idx).collect();
+        self.selection.notes = self.drag.notes.iter().map(|&(key, _)| key).collect();
         if let (Some(hover), Some(i)) = (&mut self.hover.note, grabbed)
-            && let Some(&(idx, _)) = self.drag.notes.get(i)
+            && let Some(&(key, _)) = self.drag.notes.get(i)
         {
-            hover.2 = idx;
+            hover.0 = key;
         }
     }
 
@@ -182,9 +182,9 @@ impl<H: DawHost> DawApp<H> {
             let clip = self.project.clip(track_id, clip_id);
             clip.is_some_and(|c| (c.start_beat - start).abs() > 1e-4)
         };
-        if let Some(DragState::MoveMidiNote { track_id, clip_id, .. }) = self.drag.state {
-            return self.drag.notes.iter().any(|&(idx, orig)| {
-                note_at(&self.project, track_id, clip_id, idx).is_some_and(|note| {
+        if let Some(DragState::MoveMidiNote { .. }) = self.drag.state {
+            return self.drag.notes.iter().any(|&(key, orig)| {
+                self.project.midi_note(key).is_some_and(|note| {
                     note.pitch != orig.pitch || (note.start_beat - orig.start_beat).abs() > 1e-4
                 })
             });
@@ -201,17 +201,11 @@ impl<H: DawHost> DawApp<H> {
                 let start_beat = self.project.clip(track_id, clip_id)?.start_beat;
                 Some(FocusTarget::Clip { track_id, clip_id, start_beat })
             }
-            DragState::MoveMidiNote { track_id, clip_id, note_idx, .. } => {
-                let grabbed = self.drag.copied_notes.iter().position(|&n| n == note_idx)?;
-                let &(idx, _) = self.drag.notes.get(grabbed)?;
-                let note = note_at(&self.project, track_id, clip_id, idx)?;
-                Some(FocusTarget::MidiNote {
-                    track_id,
-                    clip_id,
-                    pitch: note.pitch,
-                    start_beat: note.start_beat,
-                    note_indices: self.drag.notes.iter().map(|&(idx, _)| idx).collect(),
-                })
+            DragState::MoveMidiNote { key, .. } => {
+                let grabbed = self.drag.copied_notes.iter().position(|&n| n == key)?;
+                let &(shown, _) = self.drag.notes.get(grabbed)?;
+                let copies = self.drag.notes.iter().map(|&(key, _)| key).collect();
+                Some(FocusTarget::midi_notes(&self.project, shown, copies))
             }
             _ => None,
         }

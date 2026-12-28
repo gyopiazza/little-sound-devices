@@ -286,7 +286,7 @@ impl<H: DawHost> DawApp<H> {
             Some(engine) if !audio_tracks.is_empty() => engine.finish_takes(audio_tracks),
             _ => Vec::new(),
         };
-        takes
+        let committed = takes
             .into_iter()
             .filter_map(|take| match take {
                 ActiveTrackRecording::Audio(rec) => {
@@ -295,7 +295,10 @@ impl<H: DawHost> DawApp<H> {
                 }
                 ActiveTrackRecording::Midi(rec) => self.commit_midi_take(rec, end_beat),
             })
-            .collect()
+            .collect();
+        // The takes are selected now.
+        self.drop_stale_notes();
+        committed
     }
 
     fn commit_audio_take(&mut self, take: RecordedTake) -> Option<(TrackId, ClipId, f64)> {
@@ -385,10 +388,6 @@ impl<H: DawHost> DawApp<H> {
 
         if session.committed_any {
             if let Some((tid, cid, start_beat)) = last_committed {
-                self.project.selected_clips.clear();
-                self.project.selected_clips.insert((tid, cid));
-                self.project.selected_track = tid;
-                self.project.selected_clip = Some((tid, cid));
                 let focus_after = FocusTarget::Clip {
                     track_id: tid,
                     clip_id: cid,

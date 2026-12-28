@@ -56,6 +56,7 @@ commands! {
 
     Undo NOT_TYPING ["secondary-z"] => |app, cx| app.undo(cx);
     Redo NOT_TYPING ["secondary-shift-z"] => |app, cx| app.redo(cx);
+    CutNotes NOT_TYPING ["secondary-x"] => |app, cx| app.cut_notes(cx);
     CopySelection NOT_TYPING ["secondary-c"] => |app, cx| app.copy_selection(cx);
     PasteSelection NOT_TYPING ["secondary-v"] => |app, cx| app.paste_selection(cx);
     PasteWithoutAutomation NOT_TYPING ["secondary-shift-v"] => |app, cx| {
@@ -63,6 +64,7 @@ commands! {
     };
     DuplicateSelection NOT_TYPING ["secondary-d"] => |app, cx| app.duplicate_selection(cx);
     DeleteSelection NOT_TYPING ["backspace", "delete"] => |app, cx| app.delete_selection(cx);
+    SelectAllNotes NOT_TYPING ["secondary-a"] => |app, cx| app.select_all_notes(cx);
     SplitClip NOT_TYPING ["secondary-e"] => |app, cx| app.split_at_selection(cx);
     JoinClips NOT_TYPING ["secondary-j"] => |app, cx| app.join_selection(cx);
     RenameTrack NOT_TYPING ["secondary-r"] => |app, cx| app.request_rename_selected_track(cx);
@@ -77,6 +79,7 @@ commands! {
     ToggleLoop NOT_TYPING ["secondary-l"] => |app, cx| app.toggle_loop(cx);
     ToggleFollow NOT_TYPING [FOLLOW] => |app, cx| app.toggle_follow(cx);
 
+    ToggleFocusMode NOT_TYPING ["n"] => |app, cx| app.toggle_focus_mode(cx);
     ToggleSnapToGrid => |app, cx| app.toggle_snap_to_grid(cx);
     NarrowGrid => |app, cx| app.narrow_grid(cx);
     WidenGrid => |app, cx| app.widen_grid(cx);
@@ -133,11 +136,13 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
                 MenuItem::action("Undo", Undo),
                 MenuItem::action("Redo", Redo),
                 MenuItem::separator(),
+                MenuItem::action("Cut Notes", CutNotes),
                 MenuItem::action("Copy", CopySelection),
                 MenuItem::action("Paste", PasteSelection),
                 MenuItem::action("Paste Without Automation", PasteWithoutAutomation),
                 MenuItem::action("Duplicate", DuplicateSelection),
                 MenuItem::action("Delete", DeleteSelection),
+                MenuItem::action("Select All Notes", SelectAllNotes),
                 MenuItem::separator(),
                 MenuItem::action("Split Clip", SplitClip),
                 MenuItem::action("Join Clips", JoinClips),
@@ -160,6 +165,8 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
             disabled: false,
             items: vec![
                 MenuItem::action("Follow Playback", ToggleFollow),
+                MenuItem::separator(),
+                MenuItem::action("Focus Mode", ToggleFocusMode),
                 MenuItem::separator(),
                 MenuItem::action("Snap to Grid", ToggleSnapToGrid),
                 MenuItem::separator(),

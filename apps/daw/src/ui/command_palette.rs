@@ -22,11 +22,11 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    CollectAudioFiles, ContinuePlay, CopySelection, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
+    CollectAudioFiles, ContinuePlay, CopySelection, CutNotes, DeleteSelection, DuplicateSelection, JoinClips, NarrowGrid,
     NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
     PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, SaveProject,
-    SaveProjectAs, SearchBrowser, ShowProjectFolder, SplitClip, StopAndRewind, ToggleBrowser, ToggleCollapseAllTracks,
-    ToggleFollow, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
+    SaveProjectAs, SearchBrowser, SelectAllNotes, ShowProjectFolder, SplitClip, StopAndRewind, ToggleBrowser, ToggleCollapseAllTracks,
+    ToggleFocusMode, ToggleFollow, ToggleLoop, TogglePlay, ToggleRecord, ToggleSnapToGrid, Undo, WidenGrid,
 };
 use crate::app::{ActivePanel, DawApp, MidiLaneKind, SettingsTab, TransportEditField};
 
@@ -258,8 +258,21 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                 PaletteCommand::TransposeNotes(-12),
             );
             g.action("Duplicate Notes", &["midi", "note", "copy"], DuplicateSelection);
+            g.action("Cut Notes", &["midi", "note", "clipboard"], CutNotes);
             g.action("Copy Notes", &["midi", "note", "clipboard"], CopySelection);
             g.action("Delete Notes", &["midi", "note", "remove"], DeleteSelection);
+        }
+        g.action("Select All Notes", &["midi", "note", "piano roll"], SelectAllNotes);
+        if app.project.edited_clips().nth(1).is_some() {
+            g.action(
+                if app.focus_mode {
+                    "Disable Focus Mode"
+                } else {
+                    "Enable Focus Mode"
+                },
+                &["piano roll", "midi", "clips", "active", "notes"],
+                ToggleFocusMode,
+            );
         }
 
         g.toggle(

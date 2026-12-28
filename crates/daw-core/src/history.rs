@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::device_history::ParamChange;
-use crate::model::{ClipId, DeviceId, Project, TrackId};
+use crate::model::{ClipId, DeviceId, MidiNote, NoteKey, Project, TrackId};
 
 /// Maximum number of undo steps retained in memory.
 pub const DEFAULT_MAX_HISTORY: usize = 128;
@@ -24,19 +24,33 @@ pub enum FocusTarget {
         clip_id: ClipId,
         start_beat: f64,
     },
-    /// A MIDI note (or set of notes) inside a clip was added, deleted, moved, or resized.
+    /// MIDI notes, possibly of several clips, were added, deleted, moved, or resized. The clip,
+    /// pitch and start are those of the note to show.
     MidiNote {
         track_id: TrackId,
         clip_id: ClipId,
         pitch: u8,
         start_beat: f64,
-        note_indices: Vec<usize>,
+        notes: Vec<NoteKey>,
     },
     /// A device/plugin on a track was inserted, removed, or bypassed.
     Device {
         track_id: TrackId,
         device_id: DeviceId,
     },
+}
+
+impl FocusTarget {
+    /// Show the note `shown` of `project`, and select `notes`.
+    pub fn midi_notes(project: &Project, shown: NoteKey, notes: Vec<NoteKey>) -> Self {
+        let NoteKey { track_id, clip_id, .. } = shown;
+        match project.midi_note(shown) {
+            Some(MidiNote { pitch, start_beat, .. }) => {
+                Self::MidiNote { track_id, clip_id, pitch, start_beat, notes }
+            }
+            None => Self::Clip { track_id, clip_id, start_beat: 0.0 },
+        }
+    }
 }
 
 /// Serialized plugin settings by device.

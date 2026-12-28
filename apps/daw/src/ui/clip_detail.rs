@@ -7,12 +7,12 @@
 //!   progressive zoom (`+`/`-` or `Ctrl/Cmd + scroll`), and pan (`Ctrl+Alt` / `Cmd+Option + drag`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use daw_core::{
-    AudioBuffer, AudioClip, Clip, ClipId, ClipKind, DawHost, MIN_LENGTH_BEATS, MidiClip, TrackColor,
-    TrackId, WarpMap, WarpMarker, WarpMode, format_clip_gain_db, format_transpose_semitones,
+    AudioBuffer, AudioClip, Clip, ClipId, ClipKind, ClipTimeline, DawHost, MIN_LENGTH_BEATS,
+    MidiClip, MidiNote, NoteKey, TrackColor, TrackId, WarpMap, WarpMarker, WarpMode,
+    format_clip_gain_db, format_transpose_semitones,
 };
 use daw_host::{OverlayLayout, OverlayRect};
 use daw_ui::{
@@ -35,12 +35,17 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    ActivePanel, ClipParamDragKind, DawApp, DragState, MidiLaneKind, MidiNoteResizeEdge, Scrollbar,
+    ActivePanel, ClipParamDragKind, DawApp, DragState, EditedClip, MidiLaneKind, MidiNoteResizeEdge,
+    Scrollbar,
 };
 use crate::ui::widgets::{UNMEASURED_W, measured_or, value_menu};
 
 pub const MIN_PITCH: u8 = 24; // C1
 pub const MAX_PITCH: u8 = 96; // C7
+
+/// Two tracks share the height of a lane, so that the notes keep their room. With clips on more
+/// tracks than this, the rows get thinner instead of the region lane higher.
+const MAX_REGION_ROWS: usize = 4;
 
 #[inline]
 fn is_black_key(pitch: u8) -> bool {
@@ -84,37 +89,28 @@ impl PianoNoteHoverZone {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct HitPianoNote {
-    idx: usize,
-    pitch: u8,
-    start_beat: f64,
-    duration_beats: f64,
-    zone: PianoNoteHoverZone,
-}
-
 fn hit_test_piano_roll_note(
-    midi: &MidiClip,
+    clip: &EditedClip,
     local_x: f32,
     content_y: f32,
     px_per_beat: f32,
     scroll_x: f32,
-) -> Option<HitPianoNote> {
+) -> Option<(NoteKey, PianoNoteHoverZone)> {
     if content_y < 0.0 || px_per_beat <= 0.0 {
         return None;
     }
     let hit_row = (content_y / theme().piano_roll.row_h).floor() as i32;
-    let hit_pitch_i = MAX_PITCH as i32 - hit_row;
-    if hit_pitch_i < MIN_PITCH as i32 || hit_pitch_i > MAX_PITCH as i32 {
+    let hit_pitch = MAX_PITCH as i32 - hit_row;
+    if hit_pitch < MIN_PITCH as i32 {
         return None;
     }
-    let hit_pitch = hit_pitch_i as u8;
-    for (idx, note) in midi.notes.iter().enumerate().rev() {
-        if note.pitch != hit_pitch {
+    for (idx, note) in clip.midi.notes.iter().enumerate().rev() {
+        if i32::from(note.pitch) != hit_pitch {
             continue;
         }
-        let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
-        let nw = ((note.duration_beats as f32) * px_per_beat).max(theme().piano_roll.note_min_w);
+        let Some((start, end)) = clip.span_at(idx, note) else { continue };
+        let nx = (start as f32) * px_per_beat - scroll_x;
+        let nw = (((end - start) as f32) * px_per_beat).max(theme().piano_roll.note_min_w);
         if local_x >= nx && local_x <= nx + nw {
             let edge_w = 6.0_f32.min(nw * 0.3);
             let zone = if local_x <= nx + edge_w {
@@ -124,16 +120,23 @@ fn hit_test_piano_roll_note(
             } else {
                 PianoNoteHoverZone::Body
             };
-            return Some(HitPianoNote {
-                idx,
-                pitch: note.pitch,
-                start_beat: note.start_beat,
-                duration_beats: note.duration_beats,
-                zone,
-            });
+            return Some((clip.key(idx), zone));
         }
     }
     None
+}
+
+/// The note at a position in the window. The active clip is in front of the others.
+fn note_under<H: DawHost>(
+    app: &DawApp<H>,
+    position: Point<Pixels>,
+) -> Option<(NoteKey, PianoNoteHoverZone)> {
+    let local_x = f32::from(position.x - app.detail.bounds.get().origin.x);
+    let content_y = app.detail_content_y(position.y);
+    let view = &app.detail.view;
+    app.editable_clips().iter().find_map(|clip| {
+        hit_test_piano_roll_note(clip, local_x, content_y, view.px_per_beat, view.scroll_x)
+    })
 }
 
 fn piano_roll_grid_cursor(
@@ -161,9 +164,10 @@ pub fn render_clip_detail_panel<H: DawHost>(
     let selected = app
         .project
         .selected_clip
-        .and_then(|(tid, cid)| app.project.clip(tid, cid).map(|c| (tid, c)));
+        .and_then(|(tid, cid)| app.project.clip(tid, cid).map(|c| (tid, c)))
+        .zip(app.detail_timeline());
 
-    let Some((track_id, clip)) = selected else {
+    let Some(((track_id, clip), timeline)) = selected else {
         {
             let mut ov = overlay_layout.borrow_mut();
             ov.detail_open = false;
@@ -203,7 +207,7 @@ pub fn render_clip_detail_panel<H: DawHost>(
             .into_any_element();
     };
 
-    let timeline = clip.timeline(app.project.bpm);
+    let edited_clips = app.edited_clips();
     let playhead_beat = timeline.playing_at(app.current_playhead_beat());
 
     let px_per_beat = app.detail.view.px_per_beat;
@@ -216,11 +220,10 @@ pub fn render_clip_detail_panel<H: DawHost>(
     let grid_lines = (grid.line_step_beats(px_per_beat, bpb), bpb);
     let draw_mode = app.piano_roll_draw_mode;
     let bpm = app.project.bpm.max(1.0);
-    let selected_note_indices = &app.selection.notes;
     let is_midi = matches!(clip.kind, ClipKind::Midi(_));
     let clip_time_sel = app
-        .selection.time
-        .filter(|s| app.time_selection_includes_track(s, track_id) && s.end() >= clip.start_beat - 1e-4)
+        .detail_time_selection()
+        .filter(|s| s.end() >= timeline.start_beat - 1e-4)
         .map(|s| {
             let s0 = timeline.to_content(s.start()).max(0.0);
             let s1 = timeline.to_content(s.end()).max(0.0);
@@ -254,12 +257,12 @@ pub fn render_clip_detail_panel<H: DawHost>(
     let audition_pitch = app.active_audition_pitch();
     let hovered_piano_zone = app
         .hover.note
-        .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
-        .map(|(_, _, _, zone)| zone);
+        .filter(|(key, _)| edited_clips.iter().any(|c| c.clip.id == key.clip_id))
+        .map(|(_, zone)| zone);
     let hovered_piano_note_idx = app
         .hover.note
-        .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
-        .map(|(_, _, idx, _)| idx);
+        .filter(|(key, _)| key.clip_id == clip.id)
+        .map(|(key, _)| key.index);
     let hovered_lane_note = app
         .hover.lane_note
         .filter(|&(tid, cid, _, _)| tid == track_id && cid == clip.id)
@@ -308,7 +311,9 @@ pub fn render_clip_detail_panel<H: DawHost>(
 
     let header = render_detail_header(
         clip,
+        edited_clips.len(),
         is_midi,
+        app.focus_mode,
         draw_mode,
         show_velocity_lane,
         show_probability_lane,
@@ -376,19 +381,25 @@ pub fn render_clip_detail_panel<H: DawHost>(
             .into_any_element()
         }
         ClipKind::Midi(midi) => {
+            let tracks = app.project.tracks.iter().map(|t| t.id);
+            let rows = tracks.filter(|&id| edited_clips.iter().any(|c| c.track_id == id)).collect();
             render_midi_piano_roll(
                 track_id,
                 clip,
                 midi,
+                &edited_clips,
+                app.focus_mode,
+                rows,
+                timeline,
                 bpm,
                 px_per_beat,
                 scroll_x,
                 app.detail.scroll_y,
                 view_w,
                 grid_lines,
+                app.detail_grid_shift().unwrap_or(0.0),
                 piano_roll_grid_cursor(hovered_piano_zone, draw_mode),
                 audition_pitch,
-                selected_note_indices,
                 hovered_piano_note_idx,
                 hovered_lane_note,
                 show_velocity_lane,
@@ -440,7 +451,9 @@ pub fn render_clip_detail_panel<H: DawHost>(
 #[allow(clippy::too_many_arguments)]
 fn render_detail_header<H: DawHost>(
     clip: &Clip,
+    edited_count: usize,
     is_midi: bool,
+    focus_mode: bool,
     draw_mode: bool,
     show_velocity_lane: bool,
     show_probability_lane: bool,
@@ -478,6 +491,15 @@ fn render_detail_header<H: DawHost>(
                 .child(swatch(track_rgb(clip.color)))
                 .child(panel_title(clip.name.clone()).truncate())
                 .child(KindLabel::new(badge_text))
+                .when(edited_count > 1, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(t.text.label))
+                            .text_color(rgb(p.text_primary))
+                            .child(format!("{edited_count} clips")),
+                    )
+                })
                 .child(
                     div()
                         .truncate()
@@ -505,6 +527,16 @@ fn render_detail_header<H: DawHost>(
                                 "Drag: select · Alt+Drag: draw note · Right-click: delete"
                             }),
                     )
+                    .when(edited_count > 1, |el| {
+                        el.child(
+                            TogglePill::new("detail-focus-mode", "Focus", focus_mode)
+                                .quiet()
+                                .on_click(cx.listener(|this, _, _w, cx| {
+                                    this.active_panel = ActivePanel::ClipDetail;
+                                    this.toggle_focus_mode(cx);
+                                })),
+                        )
+                    })
                     .child(
                         TogglePill::new("detail-vel-lane", "Vel", show_velocity_lane)
                             .quiet()
@@ -572,6 +604,46 @@ fn render_detail_time_ruler<H: DawHost>(
         )))
 }
 
+/// Another edited clip in the region lane, from `x0` to `x1`.
+struct ClipBar {
+    track_id: TrackId,
+    clip_id: ClipId,
+    color: TrackColor,
+    row: usize,
+    x0: f32,
+    x1: f32,
+}
+
+/// The region lane, with a row for each track that has an edited clip.
+struct RegionLane {
+    rows: usize,
+    /// Of the active clip.
+    row: usize,
+    others: Vec<ClipBar>,
+}
+
+impl RegionLane {
+    /// For a clip on its own.
+    fn single() -> Self {
+        Self { rows: 1, row: 0, others: Vec::new() }
+    }
+
+    fn height(&self) -> f32 {
+        theme().timeline.lane_h * (self.rows.min(MAX_REGION_ROWS) as f32 / 2.0).max(1.0)
+    }
+
+    /// Where the row of the active clip ends.
+    fn row_bottom(&self) -> f32 {
+        self.height() * (self.row + 1) as f32 / self.rows as f32
+    }
+
+    /// Lay `el` over a row.
+    fn place(&self, el: Div, row: usize) -> Div {
+        let row_h = 1.0 / self.rows as f32;
+        el.absolute().top(relative(row as f32 * row_h)).h(relative(row_h))
+    }
+}
+
 /// Shared Clip Region marker lane (start/end region markers + draggable slide brace) for both
 /// Audio and MIDI clips.
 #[allow(clippy::too_many_arguments)]
@@ -583,16 +655,51 @@ fn render_detail_clip_region_lane<H: DawHost>(
     region_x0: f32,
     region_x1: f32,
     view_w: f32,
+    lane: RegionLane,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let t = theme();
     let eff_view_w = measured_or(view_w, UNMEASURED_W);
+    let (rows, row, lane_h) = (lane.rows as f32, lane.row as f32, lane.height());
+    let handles = lane.place(div(), lane.row).left_0().right_0();
+    let bars: Vec<_> = lane
+        .others
+        .iter()
+        .filter(|bar| bar.x1 > 0.0 && bar.x0 < eff_view_w)
+        .map(|bar| {
+            let (track_id, clip_id, TrackColor(hex)) = (bar.track_id, bar.clip_id, bar.color);
+            let (x0, x1) = (bar.x0.max(0.0), bar.x1.min(eff_view_w));
+            lane.place(div(), bar.row)
+                .id(("edited-clip", clip_id.0))
+                .left(px(x0))
+                .w(px(x1 - x0))
+                .rounded(px(t.radius.small))
+                .bg(tint(hex, t.opacity.mirror_content))
+                .border_t(px(t.stroke.thick))
+                .border_color(rgb(hex))
+                .cursor_pointer()
+                .hover(move |s| s.bg(tint(hex, t.opacity.region_edge)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.active_panel = ActivePanel::ClipDetail;
+                        if is_pan_mod(&ev.modifiers) {
+                            this.start_pan(ActivePanel::ClipDetail, ev.position, is_midi, cx);
+                            return;
+                        }
+                        this.activate_clip(track_id, clip_id, cx);
+                    }),
+                )
+        })
+        .collect();
+    let beside: Vec<_> = lane.others.into_iter().filter(|bar| bar.row == lane.row).collect();
 
     div()
         .id("clip-region-marker-lane")
         .flex_none()
         .relative()
-        .h(px(t.timeline.lane_h))
+        .h(px(lane_h))
         .w_full()
         .overflow_hidden()
         .bg(rgb(t.colors.bg_ruler))
@@ -603,9 +710,10 @@ fn render_detail_clip_region_lane<H: DawHost>(
                 |_, _, _| {},
                 move |bounds, _, window, _cx| {
                     let ox = f32::from(bounds.origin.x);
-                    let oy = f32::from(bounds.origin.y);
                     let w = f32::from(bounds.size.width).max(1.0);
-                    let bh = f32::from(bounds.size.height).max(1.0);
+                    let bh = (f32::from(bounds.size.height) / rows).max(1.0);
+                    let oy = f32::from(bounds.origin.y) + row * bh;
+                    let marker_h = (bh - 2.0 * t.space.s2).max(1.0);
                     let active_left = region_x0.clamp(0.0, w);
                     let active_right = region_x1.clamp(active_left, w);
                     if active_right > active_left {
@@ -630,7 +738,7 @@ fn render_detail_clip_region_lane<H: DawHost>(
                             ox + region_x0,
                             oy + t.space.s2,
                             t.timeline.handle_w,
-                            bh - 2.0 * t.space.s2,
+                            marker_h,
                             true,
                             marker_color,
                             window,
@@ -641,7 +749,7 @@ fn render_detail_clip_region_lane<H: DawHost>(
                             ox + region_x1,
                             oy + t.space.s2,
                             t.timeline.handle_w,
-                            bh - 2.0 * t.space.s2,
+                            marker_h,
                             false,
                             marker_color,
                             window,
@@ -651,7 +759,8 @@ fn render_detail_clip_region_lane<H: DawHost>(
             )
             .size_full(),
         )
-        .child(RegionHandles::new(
+        .children(bars)
+        .child(handles.child(RegionHandles::new(
             ("clip-region", clip_id.0),
             (region_x0, region_x1),
             eff_view_w,
@@ -661,9 +770,17 @@ fn render_detail_clip_region_lane<H: DawHost>(
                     this.start_pan(ActivePanel::ClipDetail, ev.position, is_midi, cx);
                     return;
                 }
+                // The region may reach over other clips on the track.
+                let x = f32::from(ev.position.x - this.detail.bounds.get().origin.x);
+                let covered = beside.iter().find(|bar| (bar.x0..bar.x1).contains(&x));
+                if let Some(bar) = covered.filter(|_| press.handle == RegionHandle::Whole) {
+                    this.active_panel = ActivePanel::ClipDetail;
+                    this.activate_clip(bar.track_id, bar.clip_id, cx);
+                    return;
+                }
                 this.start_drag_clip_region(track_id, clip_id, press.handle, ev.position.x, cx);
             }),
-        ))
+        )))
 }
 
 /// Shared Clip Detail Scrub Area below the Clip Region lane (click/drag to jump & launch playback,
@@ -743,7 +860,11 @@ fn render_detail_scrub_area<H: DawHost>(
 
 /// Shared uninterrupted vertical Clip Region boundary lines running from the `▶`/`◀` region
 /// markers continuously through the Scrub Area and into the Waveform / Piano Roll content.
-fn render_detail_clip_region_lines(region_x0: f32, region_x1: f32) -> impl IntoElement {
+fn render_detail_clip_region_lines(
+    region_x0: f32,
+    region_x1: f32,
+    row_bottom: f32,
+) -> impl IntoElement {
     let t = theme();
     canvas(
         |_, _, _| {},
@@ -760,7 +881,7 @@ fn render_detail_clip_region_lines(region_x0: f32, region_x1: f32) -> impl IntoE
         },
     )
     .absolute()
-    .top(px(t.timeline.ruler_h + t.timeline.lane_h - t.space.s4))
+    .top(px(t.timeline.ruler_h + row_bottom - t.space.s4))
     .bottom_0()
     .left_0()
     .right_0()
@@ -974,6 +1095,7 @@ fn render_audio_waveform_detail<H: DawHost>(
                             region_x0,
                             region_x1,
                             view_w,
+                            RegionLane::single(),
                             cx,
                         ))
                         .child(render_detail_scrub_area(
@@ -1059,7 +1181,11 @@ fn render_audio_waveform_detail<H: DawHost>(
                                     .size_full(),
                                 ),
                         )
-                        .child(render_detail_clip_region_lines(region_x0, region_x1)),
+                        .child(render_detail_clip_region_lines(
+                            region_x0,
+                            region_x1,
+                            t.timeline.lane_h,
+                        )),
                 ),
         )
 }
@@ -1316,7 +1442,9 @@ struct PianoPaintNote {
     w: f32,
     velocity: u8,
     probability: f32,
-    in_region: bool,
+    color: Hsla,
+    /// Not played, or a repeat.
+    faint: bool,
     label: Option<SharedString>,
 }
 
@@ -1335,21 +1463,20 @@ fn midi_lane_y_for_norm(norm: f32, lane_h: f32) -> f32 {
 }
 
 fn hit_test_midi_lane_marker(
-    midi: &MidiClip,
+    clip: &EditedClip,
     lane: MidiLaneKind,
     local_x: f32,
     local_y: f32,
     lane_h: f32,
     px_per_beat: f32,
     scroll_x: f32,
-    selected_note_indices: &BTreeSet<usize>,
 ) -> Option<usize> {
     if px_per_beat <= 0.0 || lane_h <= 1.0 {
         return None;
     }
     let mut best: Option<(usize, f32, bool)> = None; // (idx, score, is_selected)
-    for (idx, note) in midi.notes.iter().enumerate() {
-        let nx = (note.start_beat as f32) * px_per_beat - scroll_x;
+    for (idx, note) in clip.midi.notes.iter().enumerate() {
+        let nx = ((clip.offset + note.start_beat) as f32) * px_per_beat - scroll_x;
         let dx = (local_x - nx).abs();
         if dx > 8.0 {
             continue;
@@ -1370,7 +1497,7 @@ fn hit_test_midi_lane_marker(
         } else {
             10.0 + dx + (local_y - ny).abs() * 0.1
         };
-        let is_sel = selected_note_indices.contains(&idx);
+        let is_sel = clip.selected.contains(&clip.key(idx));
         let better = match best {
             None => true,
             Some((_, best_dist, best_sel)) => {
@@ -1390,15 +1517,19 @@ fn render_midi_piano_roll<H: DawHost>(
     track_id: TrackId,
     clip: &Clip,
     midi: &MidiClip,
+    clips: &[EditedClip],
+    focus_mode: bool,
+    rows: Vec<TrackId>,
+    timeline: ClipTimeline,
     bpm: f64,
     px_per_beat: f32,
     scroll_x: f32,
     scroll_y: f32,
     view_w: f32,
     grid_lines: (f64, u32),
+    grid_shift: f64,
     grid_cursor: Option<CursorStyle>,
     audition_pitch: Option<u8>,
-    selected_note_indices: &BTreeSet<usize>,
     hovered_piano_note_idx: Option<usize>,
     hovered_lane_note: Option<(MidiLaneKind, usize)>,
     show_velocity_lane: bool,
@@ -1425,9 +1556,15 @@ fn render_midi_piano_roll<H: DawHost>(
     let beats_per_bar = grid_lines.1.max(1);
     let bpm = bpm.max(1.0);
     let px_per_sec = (px_per_beat as f64) * bpm / 60.0;
-    let timeline = clip.timeline(bpm);
-    let (region_start_beat, region_end_beat) = (timeline.content_start, timeline.content_end());
     let clip_origin_beat = timeline.origin();
+    let offset = clips.first().map_or(0.0, |active| active.offset);
+    let grid_scroll_x = scroll_x + (grid_shift as f32) * px_per_beat;
+    // The bars of several clips are those of the arrangement.
+    let first_bar_beat = if clips.len() > 1 { clip_origin_beat } else { 0.0 };
+    let bars_scroll_x = scroll_x + (first_bar_beat as f32) * px_per_beat;
+    let own_timeline = clip.timeline(bpm);
+    let region_start_beat = offset + own_timeline.content_start;
+    let region_end_beat = offset + own_timeline.content_end();
     let region_x0 = (region_start_beat as f32) * px_per_beat - scroll_x;
     let region_x1 = (region_end_beat as f32) * px_per_beat - scroll_x;
     let total_rows = (MAX_PITCH - MIN_PITCH) as usize + 1;
@@ -1449,54 +1586,80 @@ fn render_midi_piano_roll<H: DawHost>(
     let last_row = (((clamped_scroll_y + eff_view_h) / t.piano_roll.row_h).ceil().max(0.0) as usize + 1)
         .min(total_rows);
 
-    let grid_bounds_paint = grid_bounds_cell.clone();
-    let grid_bounds_hover = grid_bounds_cell.clone();
-    let grid_bounds_click = grid_bounds_cell;
-
     let eff_view_w = measured_or(view_w, UNMEASURED_W);
     let vis_start_beat = (scroll_x / px_per_beat).max(0.0) as f64;
     let vis_end_beat = ((scroll_x + eff_view_w + 48.0) / px_per_beat).max(0.0) as f64;
 
-    // O(log N) horizontally + vertically culled notes (dimmed outside active Clip Region)
-    let stats = midi.notes.stats();
-    let max_dur = stats.max_duration_beats.max(0.0);
-    let rel_lo = (vis_start_beat - max_dur).max(0.0);
-    let p_start = stats.sorted.partition_point(|n| n.start_beat < rel_lo);
-    let mut primary_notes: Vec<PianoPaintNote> = Vec::new();
-    for note in &stats.sorted[p_start..] {
-        if note.start_beat >= vis_end_beat {
-            break;
+    // Where a note is on screen, if it is.
+    let note_rect = |pitch: u8, (start, end): (f64, f64)| -> Option<(f32, f32, f32)> {
+        let row = (MIN_PITCH..=MAX_PITCH).contains(&pitch).then(|| (MAX_PITCH - pitch) as usize)?;
+        if row < first_row || row >= last_row || end < vis_start_beat || start >= vis_end_beat {
+            return None;
         }
-        if note.pitch < MIN_PITCH || note.pitch > MAX_PITCH {
-            continue;
-        }
-        let row = (MAX_PITCH - note.pitch) as usize;
-        if row < first_row || row >= last_row {
-            continue;
-        }
-        let end_b = note.start_beat + note.duration_beats;
-        if end_b < vis_start_beat {
-            continue;
-        }
-        let x = (note.start_beat as f32) * px_per_beat - scroll_x;
-        let w = ((note.duration_beats as f32) * px_per_beat).max(t.piano_roll.note_min_w);
+        let x = (start as f32) * px_per_beat - scroll_x;
+        let w = (((end - start) as f32) * px_per_beat).max(t.piano_roll.note_min_w);
         let y = (row as f32) * t.piano_roll.row_h - clamped_scroll_y + t.stroke.thin;
-        let in_region =
-            note.start_beat >= region_start_beat - 1e-6 && note.start_beat < region_end_beat - 1e-6;
-        let label = if w >= t.piano_roll.note_named_w {
-            Some(note_name(note.pitch))
+        Some((x, y, w))
+    };
+
+    // O(log N) horizontally + vertically culled notes. Those of the active clip come last, in
+    // front of the others.
+    let mut notes: Vec<PianoPaintNote> = Vec::new();
+    for edited in clips.iter().rev() {
+        let color = if focus_mode && !edited.is_active {
+            rgb(p.text_muted)
         } else {
-            None
+            track_rgb(edited.clip.color)
         };
-        primary_notes.push(PianoPaintNote {
-            x,
-            y,
-            w,
-            velocity: note.velocity,
-            probability: note.probability,
-            in_region,
-            label,
-        });
+        let mut push = |note: &MidiNote, span: (f64, f64), faint: bool| {
+            notes.extend(note_rect(note.pitch, span).map(|(x, y, w)| PianoPaintNote {
+                x,
+                y,
+                w,
+                velocity: note.velocity,
+                probability: note.probability,
+                color: color.into(),
+                faint,
+                label: (w >= t.piano_roll.note_named_w).then(|| note_name(note.pitch)),
+            }));
+        };
+        let stats = edited.midi.notes.stats();
+        let max_dur = stats.max_duration_beats.max(0.0);
+        // Notes that start between two beats of the clip.
+        let starting = |from: f64, to: f64| {
+            let first = stats.sorted.partition_point(|n| n.start_beat < from);
+            stats.sorted[first..].iter().take_while(move |n| n.start_beat < to)
+        };
+        let own = edited.timeline;
+        let region = own.content_start - 1e-6..own.content_end() - 1e-6;
+
+        if clips.len() > 1 && own.repeats() {
+            let region_start = edited.offset + own.content_start;
+            let clip_end = edited.offset + own.first_content() + own.length_beats;
+            let first_pass = ((vis_start_beat - region_start) / own.loop_beats).floor().max(1.0);
+            let passes = (first_pass as usize..).map(|pass| pass as f64 * own.loop_beats);
+            for shift in passes.take_while(|s| region_start + s < clip_end.min(vis_end_beat)) {
+                let shift = edited.offset + shift;
+                let from = region.start.max(vis_start_beat - shift - max_dur);
+                let to = region.end.min(vis_end_beat.min(clip_end) - shift);
+                for note in starting(from, to) {
+                    let end = (note.start_beat + note.duration_beats).min(own.content_end());
+                    push(note, (shift + note.start_beat, (shift + end).min(clip_end)), true);
+                }
+            }
+        }
+        let from = vis_start_beat - edited.offset - max_dur;
+        for note in starting(from, vis_end_beat - edited.offset) {
+            if let Some(span) = edited.span_of(note) {
+                push(note, span, !region.contains(&note.start_beat));
+            }
+        }
+        // What only shows because it is selected.
+        for (key, note) in edited.selected_notes().filter(|(_, note)| edited.span_of(note).is_none()) {
+            if let Some(span) = edited.span_at(key.index, note) {
+                push(note, span, true);
+            }
+        }
     }
 
     // Cross-hover highlight when hovering a Velocity/Probability marker
@@ -1506,23 +1669,9 @@ fn render_midi_piano_roll<H: DawHost>(
             Some(ActiveLaneDrag::Marker { note_idx, .. }) => Some(note_idx),
             _ => None,
         })
-        .and_then(|idx| midi.notes.get(idx))
-        .and_then(|note| {
-            if note.pitch < MIN_PITCH || note.pitch > MAX_PITCH {
-                return None;
-            }
-            let row = (MAX_PITCH - note.pitch) as usize;
-            if row < first_row || row >= last_row {
-                return None;
-            }
-            let end_b = note.start_beat + note.duration_beats;
-            if end_b < vis_start_beat || note.start_beat >= vis_end_beat {
-                return None;
-            }
-            let x = (note.start_beat as f32) * px_per_beat - scroll_x;
-            let w = ((note.duration_beats as f32) * px_per_beat).max(t.piano_roll.note_min_w);
-            let y = (row as f32) * t.piano_roll.row_h - clamped_scroll_y + t.stroke.thin;
-            Some((x, y, w))
+        .and_then(|idx| {
+            let note = midi.notes.get(idx)?;
+            note_rect(note.pitch, clips.first()?.span_at(idx, note)?)
         });
 
     let lane_h = t.piano_roll.lane_h;
@@ -1536,21 +1685,22 @@ fn render_midi_piano_roll<H: DawHost>(
     let build_lane_markers = |lane: MidiLaneKind| -> Vec<MidiLaneMarker> {
         let mut markers = Vec::new();
         for (idx, note) in midi.notes.iter().enumerate() {
-            if note.start_beat < vis_start_beat - 0.1 || note.start_beat >= vis_end_beat {
+            let start = offset + note.start_beat;
+            if start < vis_start_beat - 0.1 || start >= vis_end_beat {
                 continue;
             }
-            let x = (note.start_beat as f32) * px_per_beat - scroll_x;
+            let x = (start as f32) * px_per_beat - scroll_x;
             let norm = match lane {
                 MidiLaneKind::Velocity => (note.velocity.clamp(1, 127) as f32) / 127.0,
                 MidiLaneKind::Probability => note.probability.clamp(0.0, 1.0),
             };
-            let in_region = note.start_beat >= region_start_beat - 1e-6
-                && note.start_beat < region_end_beat - 1e-6;
+            let in_region =
+                start >= region_start_beat - 1e-6 && start < region_end_beat - 1e-6;
             markers.push(MidiLaneMarker {
                 x,
                 norm,
                 in_region,
-                selected: selected_note_indices.contains(&idx),
+                selected: clips.first().is_some_and(|c| c.selected.contains(&c.key(idx))),
                 hovered: cross_hovered_idx == Some(idx),
             });
         }
@@ -1609,28 +1759,34 @@ fn render_midi_piano_roll<H: DawHost>(
         None
     };
 
-    // Selected note highlights in O(|selected|) directly by index on `midi.notes`
-    let mut selected_notes: Vec<(f32, f32, f32)> = Vec::new();
-    for &idx in selected_note_indices {
-        let Some(note) = midi.notes.get(idx) else {
-            continue;
-        };
-        if note.pitch < MIN_PITCH || note.pitch > MAX_PITCH {
-            continue;
-        }
-        let row = (MAX_PITCH - note.pitch) as usize;
-        if row < first_row || row >= last_row {
-            continue;
-        }
-        let end_b = note.start_beat + note.duration_beats;
-        if end_b < vis_start_beat || note.start_beat >= vis_end_beat {
-            continue;
-        }
-        let x = (note.start_beat as f32) * px_per_beat - scroll_x;
-        let w = ((note.duration_beats as f32) * px_per_beat).max(t.piano_roll.note_min_w);
-        let y = (row as f32) * t.piano_roll.row_h - clamped_scroll_y + t.stroke.thin;
-        selected_notes.push((x, y, w));
-    }
+    // Selected note highlights in O(|selected|)
+    let selected_notes: Vec<(f32, f32, f32)> = clips
+        .iter()
+        .flat_map(|edited| edited.selected_notes().map(move |note| (edited, note)))
+        .filter_map(|(edited, (key, note))| note_rect(note.pitch, edited.span_at(key.index, note)?))
+        .collect();
+
+    let row_of = |id: TrackId| rows.iter().position(|&row| row == id).unwrap_or(0);
+    let others = clips.iter().filter(|c| !c.is_active);
+    let region_lane = RegionLane {
+        rows: rows.len().max(1),
+        row: row_of(track_id),
+        others: others
+            .map(|c| {
+                let start = c.offset + c.timeline.first_content();
+                let x_of = |beat: f64| (beat as f32) * px_per_beat - scroll_x;
+                ClipBar {
+                    track_id: c.track_id,
+                    clip_id: c.clip.id,
+                    color: c.clip.color,
+                    row: row_of(c.track_id),
+                    x0: x_of(start),
+                    x1: x_of(start + c.timeline.length_beats),
+                }
+            })
+            .collect(),
+    };
+    let (region_lane_h, region_row_bottom) = (region_lane.height(), region_lane.row_bottom());
 
     let overlay_detail_clip = overlay_layout;
 
@@ -1665,7 +1821,7 @@ fn render_midi_piano_roll<H: DawHost>(
                 .child(
                     div()
                         .flex_none()
-                        .h(px(t.timeline.lane_h))
+                        .h(px(region_lane_h))
                         .w_full()
                         .bg(rgb(t.colors.bg_ruler))
                         .border_r(px(t.stroke.thin))
@@ -1783,7 +1939,7 @@ fn render_midi_piano_roll<H: DawHost>(
                     px_per_beat,
                     px_per_sec,
                     beats_per_bar,
-                    scroll_x,
+                    bars_scroll_x,
                     view_w,
                     playhead_x,
                     cx,
@@ -1796,6 +1952,7 @@ fn render_midi_piano_roll<H: DawHost>(
                     region_x0,
                     region_x1,
                     view_w,
+                    region_lane,
                     cx,
                 ))
                 .child(render_detail_scrub_area(
@@ -1804,9 +1961,11 @@ fn render_midi_piano_roll<H: DawHost>(
                     clip_origin_beat,
                     beats_per_bar,
                     px_per_beat,
-                    scroll_x,
-                    clip_time_sel,
-                    detail_insert_marker_beat,
+                    bars_scroll_x,
+                    clip_time_sel.map(|(s0, s1, is_range)| {
+                        (first_bar_beat + s0, first_bar_beat + s1, is_range)
+                    }),
+                    first_bar_beat + detail_insert_marker_beat,
                     cx,
                 ))
                 .child(
@@ -1839,23 +1998,7 @@ fn render_midi_piano_roll<H: DawHost>(
                                     if this.drag.state.is_some() {
                                         return;
                                     }
-                                    let b = grid_bounds_hover.get();
-                                    let lx_vis = f32::from(ev.position.x - b.origin.x);
-                                    let content_y = this.detail_content_y(ev.position.y);
-                                    let next = this
-                                        .project
-                                        .clip(track_id, clip_id)
-                                        .and_then(|c| match &c.kind {
-                                            ClipKind::Midi(m) => hit_test_piano_roll_note(
-                                                m,
-                                                lx_vis,
-                                                content_y,
-                                                this.detail.view.px_per_beat,
-                                                this.detail.view.scroll_x,
-                                            ),
-                                            _ => None,
-                                        })
-                                        .map(|hit| (track_id, clip_id, hit.idx, hit.zone));
+                                    let next = note_under(this, ev.position);
                                     if this.hover.note != next {
                                         this.hover.note = next;
                                         this.notify_clip_detail(cx);
@@ -1881,126 +2024,35 @@ fn render_midi_piano_roll<H: DawHost>(
                                             );
                                             return;
                                         }
-                                        let b = grid_bounds_click.get();
-                                        let lx_vis = f32::from(ev.position.x - b.origin.x);
-                                        let content_y = this.detail_content_y(ev.position.y);
-                                        let hit = this
-                                            .project
-                                            .clip(track_id, clip_id)
-                                            .and_then(|c| match &c.kind {
-                                                ClipKind::Midi(m) => hit_test_piano_roll_note(
-                                                    m,
-                                                    lx_vis,
-                                                    content_y,
-                                                    this.detail.view.px_per_beat,
-                                                    this.detail.view.scroll_x,
-                                                ),
-                                                _ => None,
-                                            });
-
-                                        if let Some(hit) = hit {
-                                            let idx = hit.idx;
-                                            if let Some(edge) = hit.zone.resize_edge() {
-                                                if !this.selection.notes.contains(&idx) {
-                                                    this.selection.notes.clear();
-                                                    this.selection.notes.insert(idx);
-                                                }
-                                                this.snapshot_selected_notes_for_drag(track_id, clip_id);
-                                                let sel_indices: Vec<usize> =
-                                                    this.selection.notes.iter().copied().collect();
-                                                let label = if sel_indices.len() > 1 {
-                                                    "Resize MIDI Notes"
-                                                } else {
-                                                    "Resize MIDI Note"
-                                                };
-                                                this.begin_drag_undo(
-                                                    label,
-                                                    daw_core::FocusTarget::MidiNote {
-                                                        track_id,
-                                                        clip_id,
-                                                        pitch: hit.pitch,
-                                                        start_beat: hit.start_beat,
-                                                        note_indices: sel_indices,
-                                                    },
-                                                );
-                                                this.drag.state = Some(DragState::ResizeMidiNote {
-                                                    track_id,
-                                                    clip_id,
-                                                    note_idx: idx,
-                                                    orig_pitch: hit.pitch,
-                                                    orig_start_beat: hit.start_beat,
-                                                    orig_duration_beats: hit.duration_beats,
-                                                    edge,
-                                                    start_x: ev.position.x,
-                                                    has_dragged: false,
-                                                });
-                                                this.notify_clip_detail(cx);
-                                                return;
-                                            }
-
-                                            if ev.modifiers.shift {
-                                                if this.selection.notes.contains(&idx) {
-                                                    this.selection.notes.remove(&idx);
-                                                } else {
-                                                    this.selection.notes.insert(idx);
-                                                }
-                                                this.selection.time = None;
-                                                this.notify_clip_detail(cx);
-                                                this.notify_arrangement(cx);
-                                                return;
-                                            }
-                                            if !this.selection.notes.contains(&idx) {
-                                                this.selection.notes.clear();
-                                                this.selection.notes.insert(idx);
-                                            }
-                                            this.drop_time_selection(cx);
-                                            this.snapshot_selected_notes_for_drag(track_id, clip_id);
-                                            let sel_indices: Vec<usize> =
-                                                this.selection.notes.iter().copied().collect();
-                                            let label = if sel_indices.len() > 1 {
-                                                "Move MIDI Notes"
-                                            } else {
-                                                "Move MIDI Note"
-                                            };
-                                            this.begin_drag_undo(
-                                                label,
-                                                daw_core::FocusTarget::MidiNote {
-                                                    track_id,
-                                                    clip_id,
-                                                    pitch: hit.pitch,
-                                                    start_beat: hit.start_beat,
-                                                    note_indices: sel_indices,
-                                                },
+                                        let hit = note_under(this, ev.position);
+                                        if let Some((key, zone)) = hit {
+                                            this.press_midi_note(
+                                                key,
+                                                zone.resize_edge(),
+                                                ev.position,
+                                                ev.modifiers.shift,
+                                                cx,
                                             );
-                                            this.drag.state = Some(DragState::MoveMidiNote {
-                                                track_id,
-                                                clip_id,
-                                                note_idx: idx,
-                                                orig_pitch: hit.pitch,
-                                                orig_start_beat: hit.start_beat,
-                                                orig_duration_beats: hit.duration_beats,
-                                                start_x: ev.position.x,
-                                                start_y: ev.position.y,
-                                                has_dragged: false,
-                                            });
-                                            this.notify_clip_detail(cx);
                                             return;
                                         }
 
                                         let effective_write = this.piano_roll_draw_mode ^ ev.modifiers.alt;
                                         if effective_write {
+                                            let b = this.detail.bounds.get();
+                                            let lx_vis = f32::from(ev.position.x - b.origin.x);
+                                            let content_y = this.detail_content_y(ev.position.y);
                                             let lx = lx_vis.max(0.0) + this.detail.view.scroll_x;
                                             let raw_beat = (lx / px_per_beat.max(1.0)) as f64;
-                                            let snapped_beat =
-                                                snap_to_grid_floor(raw_beat, this.detail_snap_beats())
-                                                    .max(0.0);
+                                            let snapped_beat = (snap_to_grid_floor(
+                                                raw_beat + grid_shift,
+                                                this.detail_snap_beats(),
+                                            ) - grid_shift)
+                                                .max(0.0);
                                             let row_idx = (content_y / t.piano_roll.row_h).floor() as i32;
                                             let pitch = (MAX_PITCH as i32 - row_idx)
                                                 .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
                                                 as u8;
                                             this.start_draw_midi_note(
-                                                track_id,
-                                                clip_id,
                                                 pitch,
                                                 snapped_beat,
                                                 ev.position.x,
@@ -2022,24 +2074,9 @@ fn render_midi_piano_roll<H: DawHost>(
                                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                                         cx.stop_propagation();
                                         this.active_panel = ActivePanel::ClipDetail;
-                                        let b = grid_bounds_click_r(&this.detail.bounds);
-                                        let lx_vis = f32::from(ev.position.x - b.origin.x);
-                                        let content_y = this.detail_content_y(ev.position.y);
-                                        let hit = this
-                                            .project
-                                            .clip(track_id, clip_id)
-                                            .and_then(|c| match &c.kind {
-                                                ClipKind::Midi(m) => hit_test_piano_roll_note(
-                                                    m,
-                                                    lx_vis,
-                                                    content_y,
-                                                    this.detail.view.px_per_beat,
-                                                    this.detail.view.scroll_x,
-                                                ),
-                                                _ => None,
-                                            });
-                                        if let Some(hit) = hit {
-                                            this.delete_midi_note(track_id, clip_id, hit.idx, cx);
+                                        if let Some((key, _)) = note_under(this, ev.position)
+                                        {
+                                            this.delete_midi_notes(&[key].into(), cx);
                                         }
                                     }),
                                 )
@@ -2048,7 +2085,7 @@ fn render_midi_piano_roll<H: DawHost>(
                                     canvas(
                                         move |bounds, _window, _cx| {
                                             view_bounds_cell.set(bounds);
-                                            grid_bounds_paint.set(bounds);
+                                            grid_bounds_cell.set(bounds);
                                         },
                                         move |bounds, _, window, cx| {
                                             paint_piano_roll_canvas(
@@ -2058,11 +2095,11 @@ fn render_midi_piano_roll<H: DawHost>(
                                                 clamped_scroll_y,
                                                 px_per_beat,
                                                 scroll_x,
+                                                grid_scroll_x,
                                                 grid_lines,
                                                 region_x0,
                                                 region_x1,
-                                                clip_color,
-                                                &primary_notes,
+                                                &notes,
                                                 &selected_notes,
                                                 hovered_note_rect,
                                                 marquee_rect,
@@ -2100,7 +2137,7 @@ fn render_midi_piano_roll<H: DawHost>(
                         MidiLaneKind::Velocity,
                         lane_h,
                         px_per_beat,
-                        scroll_x,
+                        grid_scroll_x,
                         grid_lines,
                         region_x0,
                         region_x1,
@@ -2120,7 +2157,7 @@ fn render_midi_piano_roll<H: DawHost>(
                         MidiLaneKind::Probability,
                         lane_h,
                         px_per_beat,
-                        scroll_x,
+                        grid_scroll_x,
                         grid_lines,
                         region_x0,
                         region_x1,
@@ -2133,7 +2170,7 @@ fn render_midi_piano_roll<H: DawHost>(
                         cx,
                     ))
                 })
-                .child(render_detail_clip_region_lines(region_x0, region_x1)),
+                .child(render_detail_clip_region_lines(region_x0, region_x1, region_row_bottom)),
         )
 }
 
@@ -2231,7 +2268,7 @@ fn render_midi_lane_canvas<H: DawHost>(
     lane: MidiLaneKind,
     lane_h: f32,
     px_per_beat: f32,
-    scroll_x: f32,
+    grid_scroll_x: f32,
     grid_lines: (f64, u32),
     region_x0: f32,
     region_x1: f32,
@@ -2284,20 +2321,18 @@ fn render_midi_lane_canvas<H: DawHost>(
             let ly = f32::from(ev.position.y - b.origin.y);
             let h = f32::from(b.size.height);
             let next = this
-                .project
-                .clip(track_id, clip_id)
-                .and_then(|c| match &c.kind {
-                    ClipKind::Midi(m) => hit_test_midi_lane_marker(
-                        m,
+                .edited_clips()
+                .first()
+                .and_then(|clip| {
+                    hit_test_midi_lane_marker(
+                        clip,
                         lane,
                         lx,
                         ly,
                         h,
                         this.detail.view.px_per_beat,
                         this.detail.view.scroll_x,
-                        &this.selection.notes,
-                    ),
-                    _ => None,
+                    )
                 })
                 .map(|idx| (track_id, clip_id, lane, idx));
             if this.hover.lane_note != next {
@@ -2332,22 +2367,17 @@ fn render_midi_lane_canvas<H: DawHost>(
                 let lx = f32::from(ev.position.x - b.origin.x);
                 let ly = f32::from(ev.position.y - b.origin.y);
                 let h = f32::from(b.size.height);
-                let hit = this
-                    .project
-                    .clip(track_id, clip_id)
-                    .and_then(|c| match &c.kind {
-                        ClipKind::Midi(m) => hit_test_midi_lane_marker(
-                            m,
-                            lane,
-                            lx,
-                            ly,
-                            h,
-                            this.detail.view.px_per_beat,
-                            this.detail.view.scroll_x,
-                            &this.selection.notes,
-                        ),
-                        _ => None,
-                    });
+                let hit = this.edited_clips().first().and_then(|clip| {
+                    hit_test_midi_lane_marker(
+                        clip,
+                        lane,
+                        lx,
+                        ly,
+                        h,
+                        this.detail.view.px_per_beat,
+                        this.detail.view.scroll_x,
+                    )
+                });
 
                 if let Some(idx) = hit {
                     if ev.click_count >= 2 {
@@ -2356,13 +2386,7 @@ fn render_midi_lane_canvas<H: DawHost>(
                     }
                     if !this.piano_roll_draw_mode {
                         if ev.modifiers.shift {
-                            if this.selection.notes.contains(&idx) {
-                                this.selection.notes.remove(&idx);
-                            } else {
-                                this.selection.notes.insert(idx);
-                            }
-                            this.drop_time_selection(cx);
-                            this.notify_clip_detail(cx);
+                            this.toggle_note(NoteKey { track_id, clip_id, index: idx }, cx);
                             return;
                         }
                         this.start_edit_midi_lane_marker(
@@ -2389,7 +2413,7 @@ fn render_midi_lane_canvas<H: DawHost>(
                         bounds,
                         lane,
                         px_per_beat,
-                        scroll_x,
+                        grid_scroll_x,
                         grid_lines,
                         region_x0,
                         region_x1,
@@ -2412,7 +2436,7 @@ fn paint_midi_lane_canvas(
     bounds: Bounds<Pixels>,
     lane: MidiLaneKind,
     px_per_beat: f32,
-    scroll_x: f32,
+    grid_scroll_x: f32,
     grid_lines: (f64, u32),
     region_x0: f32,
     region_x1: f32,
@@ -2434,7 +2458,7 @@ fn paint_midi_lane_canvas(
         // 1. Beat grid + horizontal reference guides (25%, 50%, 75%)
         let (step_beats, bpb) = grid_lines;
         paint_timeline_grid(
-            window, bounds, None, px_per_beat, bpb, scroll_x, step_beats,
+            window, bounds, None, px_per_beat, bpb, grid_scroll_x, step_beats,
         );
         for &ref_norm in &[0.25f32, 0.5, 0.75] {
             let gy = oy + midi_lane_y_for_norm(ref_norm, h);
@@ -2574,11 +2598,6 @@ fn paint_midi_lane_canvas(
     });
 }
 
-#[inline]
-fn grid_bounds_click_r(cell: &Rc<Cell<Bounds<Pixels>>>) -> Bounds<Pixels> {
-    cell.get()
-}
-
 fn paint_piano_keys_canvas(
     bounds: Bounds<Pixels>,
     first_row: usize,
@@ -2660,11 +2679,11 @@ fn paint_piano_roll_canvas(
     scroll_y: f32,
     px_per_beat: f32,
     scroll_x: f32,
+    grid_scroll_x: f32,
     grid_lines: (f64, u32),
     region_x0: f32,
     region_x1: f32,
-    clip_color: TrackColor,
-    primary_notes: &[PianoPaintNote],
+    notes: &[PianoPaintNote],
     selected_notes: &[(f32, f32, f32)],
     hovered_note_rect: Option<(f32, f32, f32)>,
     marquee_rect: Option<(f32, f32, f32, f32)>,
@@ -2710,7 +2729,7 @@ fn paint_piano_roll_canvas(
         // 2. Zebra bar columns + grid lines
         let (step_beats, bpb) = grid_lines;
         paint_timeline_grid(
-            window, bounds, None, px_per_beat, bpb, scroll_x, step_beats,
+            window, bounds, None, px_per_beat, bpb, grid_scroll_x, step_beats,
         );
 
         // 3. Dim outside the active Clip Region (matches Audio Clip Detail)
@@ -2718,22 +2737,21 @@ fn paint_piano_roll_canvas(
 
         // 4. MIDI notes (velocity-shaded inside Clip Region, dimmed outside, with probability dog-ear)
         let note_h = (t.piano_roll.row_h - 2.0 * t.stroke.thin).max(2.0);
-        let note_bg: Hsla = track_rgb(clip_color).into();
-        let mut dim_note_bg = note_bg;
-        dim_note_bg.a *= t.opacity.outside_note;
         let note_border: Hsla = rgb(t.colors.bg_inset).into();
         let mut dim_note_border = note_border;
         dim_note_border.a *= t.opacity.outside_note_edge;
         let dog_ear_col: Hsla = rgb(t.colors.bg_inset).into();
         let text_hsla: Hsla = rgb(t.colors.bg_dark).into();
-        for note in primary_notes {
+        for note in notes {
             let vel_norm = (note.velocity.clamp(1, 127) as f32) / 127.0;
-            let mut fill_col = if note.in_region { note_bg } else { dim_note_bg };
-            if note.in_region {
+            let mut fill_col = note.color;
+            fill_col.a *= if note.faint {
+                t.opacity.outside_note
+            } else {
                 // Subtle Ableton-style velocity opacity shading (soft notes look visibly gentler)
                 let softest = t.opacity.note_softest;
-                fill_col.a *= softest + (1.0 - softest) * vel_norm;
-            }
+                softest + (1.0 - softest) * vel_norm
+            };
             let mut q = fill(
                 Bounds::new(
                     point(px(ox + note.x), px(oy + note.y)),
@@ -2743,10 +2761,10 @@ fn paint_piano_roll_canvas(
             );
             q.corner_radii = Corners::all(px(t.radius.small));
             q.border_widths = Edges::all(px(t.stroke.thin));
-            q.border_color = if note.in_region {
-                note_border
-            } else {
+            q.border_color = if note.faint {
                 dim_note_border
+            } else {
+                note_border
             };
             window.paint_quad(q);
             // Upper-left dog-ear triangle when probability < 100% (Ableton Live 12 §11.5.13)
@@ -2763,7 +2781,7 @@ fn paint_piano_roll_canvas(
                     window.paint_path(path, dog_ear_col);
                 }
             }
-            if note.in_region {
+            if !note.faint {
                 if let Some(ref label) = note.label {
                     let left = (ox + note.x + t.space.s4).max(ox);
                     let right = (ox + note.x + note.w - t.space.s2).min(ox + w);
@@ -3397,12 +3415,31 @@ fn warp_mode_menu<H: DawHost>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::{
-        MAX_PITCH, PianoNoteHoverZone, hit_test_piano_roll_note, piano_roll_grid_cursor,
+        EditedClip, MAX_PITCH, PianoNoteHoverZone, hit_test_piano_roll_note, piano_roll_grid_cursor,
     };
-    use daw_core::{MidiClip, MidiNote};
+    use daw_core::{ClipKind, MidiClip, MidiNote, NoteKey, Project};
     use daw_ui::theme;
     use gpui_kit::CursorStyle;
+
+    /// A project with a clip of these notes on its first track.
+    fn project_with(notes: Vec<MidiNote>) -> Project {
+        let mut project = Project::new_default(48_000);
+        let track = project.tracks[0].id;
+        let midi = ClipKind::Midi(MidiClip::new(notes));
+        let clip = project.add_clip(track, "Clip", 0.0, 4.0, midi).unwrap();
+        project.selected_clip = Some((track, clip));
+        project
+    }
+
+    fn active_clip(project: &Project) -> EditedClip<'_> {
+        static NONE: BTreeSet<NoteKey> = BTreeSet::new();
+        let (track_id, clip, midi) = project.edited_clips().next().unwrap();
+        let timeline = clip.timeline(project.bpm);
+        EditedClip { track_id, clip, midi, timeline, offset: 0.0, is_active: true, selected: &NONE }
+    }
 
     fn row_center_y(pitch: u8) -> f32 {
         ((MAX_PITCH - pitch) as f32) * theme().piano_roll.row_h + theme().piano_roll.row_h * 0.5
@@ -3410,63 +3447,65 @@ mod tests {
 
     #[test]
     fn hit_test_piano_roll_note_detects_left_body_and_right_edges() {
-        let midi = MidiClip::new(vec![MidiNote {
+        let project = project_with(vec![MidiNote {
             pitch: 60,
             start_beat: 1.0,
             duration_beats: 1.0,
             velocity: 100,
             probability: 1.0,
         }]);
+        let clip = active_clip(&project);
         let px_per_beat = 64.0;
         let y = row_center_y(60);
 
         // Note spans x in [64.0, 128.0], edge_w = 6.0.
-        assert_eq!(hit_test_piano_roll_note(&midi, 63.0, y, px_per_beat, 0.0), None);
+        assert_eq!(hit_test_piano_roll_note(&clip, 63.0, y, px_per_beat, 0.0), None);
         assert_eq!(
-            hit_test_piano_roll_note(&midi, 65.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            hit_test_piano_roll_note(&clip, 65.0, y, px_per_beat, 0.0).map(|h| h.1),
             Some(PianoNoteHoverZone::ResizeLeft)
         );
         assert_eq!(
-            hit_test_piano_roll_note(&midi, 96.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            hit_test_piano_roll_note(&clip, 96.0, y, px_per_beat, 0.0).map(|h| h.1),
             Some(PianoNoteHoverZone::Body)
         );
         assert_eq!(
-            hit_test_piano_roll_note(&midi, 126.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            hit_test_piano_roll_note(&clip, 126.0, y, px_per_beat, 0.0).map(|h| h.1),
             Some(PianoNoteHoverZone::ResizeRight)
         );
-        assert_eq!(hit_test_piano_roll_note(&midi, 129.0, y, px_per_beat, 0.0), None);
+        assert_eq!(hit_test_piano_roll_note(&clip, 129.0, y, px_per_beat, 0.0), None);
     }
 
     #[test]
     fn hit_test_narrow_note_preserves_left_body_and_right_zones() {
         // Duration 0.0625 * 64 = 4px, clamped to visual min width 10px -> edge_w = 3px.
-        let midi = MidiClip::new(vec![MidiNote {
+        let project = project_with(vec![MidiNote {
             pitch: 64,
             start_beat: 1.0,
             duration_beats: 0.0625,
             velocity: 100,
             probability: 1.0,
         }]);
+        let clip = active_clip(&project);
         let px_per_beat = 64.0;
         let y = row_center_y(64);
 
         assert_eq!(
-            hit_test_piano_roll_note(&midi, 65.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            hit_test_piano_roll_note(&clip, 65.0, y, px_per_beat, 0.0).map(|h| h.1),
             Some(PianoNoteHoverZone::ResizeLeft)
         );
         assert_eq!(
-            hit_test_piano_roll_note(&midi, 69.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            hit_test_piano_roll_note(&clip, 69.0, y, px_per_beat, 0.0).map(|h| h.1),
             Some(PianoNoteHoverZone::Body)
         );
         assert_eq!(
-            hit_test_piano_roll_note(&midi, 73.0, y, px_per_beat, 0.0).map(|h| h.zone),
+            hit_test_piano_roll_note(&clip, 73.0, y, px_per_beat, 0.0).map(|h| h.1),
             Some(PianoNoteHoverZone::ResizeRight)
         );
     }
 
     #[test]
     fn hit_test_touching_adjacent_notes_resolves_right_and_left_edges() {
-        let midi = MidiClip::new(vec![
+        let project = project_with(vec![
             MidiNote {
                 pitch: 60,
                 start_beat: 0.0,
@@ -3482,16 +3521,17 @@ mod tests {
                 probability: 1.0,
             },
         ]);
+        let clip = active_clip(&project);
         let px_per_beat = 64.0;
         let y = row_center_y(60);
 
-        let left_hit = hit_test_piano_roll_note(&midi, 62.0, y, px_per_beat, 0.0).unwrap();
-        assert_eq!(left_hit.idx, 0);
-        assert_eq!(left_hit.zone, PianoNoteHoverZone::ResizeRight);
+        let left_hit = hit_test_piano_roll_note(&clip, 62.0, y, px_per_beat, 0.0).unwrap();
+        assert_eq!(left_hit.0.index, 0);
+        assert_eq!(left_hit.1, PianoNoteHoverZone::ResizeRight);
 
-        let right_hit = hit_test_piano_roll_note(&midi, 66.0, y, px_per_beat, 0.0).unwrap();
-        assert_eq!(right_hit.idx, 1);
-        assert_eq!(right_hit.zone, PianoNoteHoverZone::ResizeLeft);
+        let right_hit = hit_test_piano_roll_note(&clip, 66.0, y, px_per_beat, 0.0).unwrap();
+        assert_eq!(right_hit.0.index, 1);
+        assert_eq!(right_hit.1, PianoNoteHoverZone::ResizeLeft);
     }
 
     #[test]
@@ -3514,9 +3554,8 @@ mod tests {
     #[test]
     fn hit_test_midi_lane_marker_disambiguates_stacked_chord_notes_by_y() {
         use super::{MidiLaneKind, hit_test_midi_lane_marker, midi_lane_y_for_norm};
-        use std::collections::BTreeSet;
 
-        let midi = MidiClip::new(vec![
+        let project = project_with(vec![
             MidiNote {
                 pitch: 60,
                 start_beat: 1.0,
@@ -3532,36 +3571,34 @@ mod tests {
                 probability: 0.90,
             },
         ]);
+        let clip = active_clip(&project);
         let lane_h = 76.0;
         let px_per_beat = 64.0;
         let x = 64.0; // beat 1.0
-        let empty = BTreeSet::new();
 
         let y_low_vel = midi_lane_y_for_norm(40.0 / 127.0, lane_h);
         let y_high_vel = midi_lane_y_for_norm(115.0 / 127.0, lane_h);
         assert_eq!(
             hit_test_midi_lane_marker(
-                &midi,
+                &clip,
                 MidiLaneKind::Velocity,
                 x,
                 y_low_vel,
                 lane_h,
                 px_per_beat,
                 0.0,
-                &empty
             ),
             Some(0)
         );
         assert_eq!(
             hit_test_midi_lane_marker(
-                &midi,
+                &clip,
                 MidiLaneKind::Velocity,
                 x,
                 y_high_vel,
                 lane_h,
                 px_per_beat,
                 0.0,
-                &empty
             ),
             Some(1)
         );
@@ -3570,55 +3607,51 @@ mod tests {
         let y_high_prob = midi_lane_y_for_norm(0.90, lane_h);
         assert_eq!(
             hit_test_midi_lane_marker(
-                &midi,
+                &clip,
                 MidiLaneKind::Probability,
                 x,
                 y_low_prob,
                 lane_h,
                 px_per_beat,
                 0.0,
-                &empty
             ),
             Some(0)
         );
         assert_eq!(
             hit_test_midi_lane_marker(
-                &midi,
+                &clip,
                 MidiLaneKind::Probability,
                 x,
                 y_high_prob,
                 lane_h,
                 px_per_beat,
                 0.0,
-                &empty
             ),
             Some(1)
         );
         // The stem reaches the bottom edge of the lane
         assert_eq!(
             hit_test_midi_lane_marker(
-                &midi,
+                &clip,
                 MidiLaneKind::Velocity,
                 x,
                 lane_h,
                 lane_h,
                 px_per_beat,
                 0.0,
-                &empty
             ),
             Some(0)
         );
         // Far horizontally -> miss
         assert_eq!(
             hit_test_midi_lane_marker(
-                &midi,
+                &clip,
                 MidiLaneKind::Velocity,
                 x + 30.0,
                 y_low_vel,
                 lane_h,
                 px_per_beat,
                 0.0,
-                &empty
             ),
             None
         );

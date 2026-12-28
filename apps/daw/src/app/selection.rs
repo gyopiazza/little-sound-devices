@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use daw_core::{AutomationTarget, ClipId, ClipKind, DawHost, MidiNote, Track, TrackId};
+use daw_core::{AutomationTarget, ClipId, DawHost, NoteKey, Track, TrackId};
 use gpui_kit::*;
 
 use crate::ui::arrangement::{track_main_height, track_total_height};
-use super::{ActivePanel, DawApp, DragState, RenameLocation, notes_span};
+use super::clipboard::NoteSelection;
+use super::{ActivePanel, DawApp, DragState, RenameLocation};
 
 /// Snapped vertical highlight line (`anchor_beat == head_beat`) or dragged time-range
 /// selection (`start() < end()`) spanning one or more tracks in Arrangement beats.
@@ -75,8 +76,8 @@ impl TimeSelection {
 /// What the user has selected. The selected track and clips are part of the project.
 #[derive(Default)]
 pub struct Selection {
-    /// Notes of the clip shown in the Clip Detail, by index.
-    pub notes: BTreeSet<usize>,
+    /// Notes of the clips that the Piano Roll edits.
+    pub notes: BTreeSet<NoteKey>,
     pub time: Option<TimeSelection>,
     /// The selected track itself, and not what is on it, was selected last: delete removes it.
     pub track_active: bool,
@@ -325,28 +326,14 @@ impl<H: DawHost> DawApp<H> {
                 }
             } else {
                 self.project.selected_clips.insert(key);
-                let changed = self.project.selected_clip != Some(key);
-                self.project.selected_clip = Some(key);
-                if changed {
-                    self.selection.notes.clear();
-                    self.focus_detail_on_selected_clip(track_id, clip_id);
-                }
             }
-            self.notify_arrangement(cx);
-            self.notify_clip_detail(cx);
-            self.notify_mixer(cx);
-            self.notify_devices(cx);
-            return;
+        } else {
+            self.project.selected_clips = [key].into();
         }
-
-        self.project.selected_clips.clear();
-        self.project.selected_clips.insert(key);
-        let changed = self.project.selected_clip != Some(key);
-        if changed {
-            self.project.selected_clip = Some(key);
-            self.selection.notes.clear();
-            self.focus_detail_on_selected_clip(track_id, clip_id);
+        if self.project.selected_clips.contains(&key) {
+            self.choose_clip(key);
         }
+        self.drop_stale_notes();
         self.notify_arrangement(cx);
         self.notify_clip_detail(cx);
         self.notify_mixer(cx);
@@ -375,10 +362,7 @@ impl<H: DawHost> DawApp<H> {
             }
             ActivePanel::ClipDetail => {
                 let lx = self.detail.view.local_x(window_x);
-                let rel = Self::snap_beat(
-                    self.detail.view.beat_at_local_x(lx),
-                    self.detail_snap_beats(),
-                );
+                let rel = self.snap_detail_beat(self.detail.view.beat_at_local_x(lx));
                 (clip_start_beat + rel).max(0.0)
             }
         };
@@ -395,13 +379,9 @@ impl<H: DawHost> DawApp<H> {
                     })
                     .map(|c| c.id)
             }) {
-                let changed = self.project.selected_clip != Some((track_id, clip_id));
-                self.project.selected_clip = Some((track_id, clip_id));
-                if changed {
-                    self.selection.notes.clear();
-                    self.focus_detail_on_selected_clip(track_id, clip_id);
-                }
+                self.choose_clip((track_id, clip_id));
             }
+            self.drop_stale_notes();
         }
         self.selection.time = Some(TimeSelection::point(track_id, snapped_beat));
         self.set_insert_marker_beat(snapped_beat, cx);
@@ -430,15 +410,11 @@ impl<H: DawHost> DawApp<H> {
         let Some((track_id, clip_id)) = self.project.selected_clip else {
             return false;
         };
-        let Some(clip) = self.project.clip(track_id, clip_id) else {
+        if self.project.midi_clip(track_id, clip_id).is_none() {
             return false;
-        };
-        let ClipKind::Midi(midi) = &clip.kind else {
-            return false;
-        };
-        if let Some(sel) = self
-            .selection.time
-            .filter(|s| s.is_range() && s.lane.is_none() && s.track_id == track_id)
+        }
+        if let Some(sel) =
+            self.detail_time_selection().filter(|s| s.is_range() && s.lane.is_none())
         {
             self.selection.last_midi_timespan = Some((track_id, clip_id, sel.start(), sel.end()));
             self.selection.time = None;
@@ -455,12 +431,9 @@ impl<H: DawHost> DawApp<H> {
                 return true;
             }
         }
-        let selected = self.selection.notes.iter();
-        let notes: Vec<MidiNote> = selected.filter_map(|&i| midi.notes.get(i).copied()).collect();
-        if let Some((start, end)) = notes_span(&notes) {
-            let timeline = clip.timeline(self.project.bpm);
+        if let Some(NoteSelection { timeline, start, length, .. }) = self.note_selection() {
             let s0 = timeline.to_arrangement(start).max(0.0);
-            let s1 = timeline.to_arrangement(end).max(0.0);
+            let s1 = timeline.to_arrangement(start + length).max(0.0);
             if s1 > s0 + 1e-4 {
                 self.selection.time = Some(TimeSelection::range(track_id, track_id, s0, s1));
                 self.insert_marker_beat = s0;

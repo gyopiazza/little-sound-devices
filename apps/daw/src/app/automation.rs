@@ -558,6 +558,7 @@ impl<H: DawHost> DawApp<H> {
     ) {
         let beat = Self::snap_beat(raw_beat, self.arrangement_snap_beats());
         self.project.selected_clips.clear();
+        self.drop_stale_notes();
         self.selection.track_active = false;
         self.selection.time = Some(TimeSelection {
             track_id,

@@ -1,105 +1,42 @@
 //! Dragging notes and what is drawn in the lanes below them.
 
-use std::collections::BTreeSet;
-
-use daw_core::{ClipId, ClipKind, DawHost, MidiEventKind, TrackId};
+use daw_core::{DawHost, MidiEventKind, NoteKey, TrackId};
 use daw_ui::{min_length, snap_to_grid, snap_to_grid_ceil, theme};
 use gpui_kit::*;
 
 use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH};
 use super::{DRAG_THRESHOLD_PX, DragState};
 use super::super::{
-    DawApp, MidiLaneKind, MidiNoteResizeEdge, TimeSelection, resize_midi_note_start,
-    shift_midi_note_start,
+    DawApp, MidiLaneKind, MidiNoteResizeEdge, TimeSelection, clamp_note_move, move_notes,
+    resize_midi_note_start, shift_midi_note_start,
 };
 
 impl<H: DawHost> DawApp<H> {
     pub(super) fn drag_notes(&mut self, drag: DragState, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let DragState::MoveMidiNote {
-            track_id,
-            clip_id,
-            note_idx,
-            orig_pitch,
-            orig_start_beat,
-            orig_duration_beats,
-            start_x,
-            start_y,
-            has_dragged,
-        } = drag else {
+        let DragState::MoveMidiNote { key, orig, start, has_dragged } = drag else {
             return;
         };
-        let dx: f32 = (ev.position.x - start_x).into();
-        let dy: f32 = (ev.position.y - start_y).into();
+        let dx: f32 = (ev.position.x - start.x).into();
+        let dy: f32 = (ev.position.y - start.y).into();
         if !has_dragged {
             if dx.abs() < DRAG_THRESHOLD_PX && dy.abs() < DRAG_THRESHOLD_PX {
                 return;
             }
-            self.drag.state = Some(DragState::MoveMidiNote {
-                track_id,
-                clip_id,
-                note_idx,
-                orig_pitch,
-                orig_start_beat,
-                orig_duration_beats,
-                start_x,
-                start_y,
-                has_dragged: true,
-            });
+            self.drag.state =
+                Some(DragState::MoveMidiNote { key, orig, start, has_dragged: true });
         }
-        let snap = self.detail_snap_beats();
         let delta_beats = (dx / self.detail.view.px_per_beat.max(1.0)) as f64;
-        let snapped_anchor = snap_to_grid(orig_start_beat + delta_beats, snap).max(0.0);
-        let beat_shift = snapped_anchor - orig_start_beat;
         let delta_rows = (dy / theme().piano_roll.row_h).round() as i32;
-
-        let mut updated = false;
-        if self.drag.notes.is_empty() {
-            let new_pitch = (orig_pitch as i32 - delta_rows)
-                .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
-                as u8;
-            updated = self.project.update_midi_note(
-                track_id,
-                clip_id,
-                note_idx,
-                new_pitch,
-                snapped_anchor,
-                orig_duration_beats,
-            );
-        } else {
-            for &(idx, orig) in &self.drag.notes {
-                let new_pitch = (orig.pitch as i32 - delta_rows)
-                    .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
-                    as u8;
-                let new_start = (orig.start_beat + beat_shift).max(0.0);
-                if self.project.update_midi_note(
-                    track_id,
-                    clip_id,
-                    idx,
-                    new_pitch,
-                    new_start,
-                    orig.duration_beats,
-                ) {
-                    updated = true;
-                }
-            }
-        }
-        if updated {
+        let grabbed = self.detail_offset(key.track_id, key.clip_id) + orig.start_beat;
+        let beats = self.snap_detail_beat(grabbed + delta_beats) - grabbed;
+        let (beats, semitones) = clamp_note_move(&self.drag.notes, beats, -delta_rows);
+        if move_notes(&mut self.project, &self.drag.notes, beats, semitones) {
             self.notify_clip_detail(cx);
         }
     }
 
     pub(super) fn drag_note_edge(&mut self, drag: DragState, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let DragState::ResizeMidiNote {
-            track_id,
-            clip_id,
-            note_idx,
-            orig_pitch,
-            orig_start_beat,
-            orig_duration_beats,
-            edge,
-            start_x,
-            has_dragged,
-        } = drag else {
+        let DragState::ResizeMidiNote { key, orig, edge, start_x, has_dragged } = drag else {
             return;
         };
         let dx: f32 = (ev.position.x - start_x).into();
@@ -107,92 +44,49 @@ impl<H: DawHost> DawApp<H> {
             if dx.abs() < DRAG_THRESHOLD_PX {
                 return;
             }
-            self.drag.state = Some(DragState::ResizeMidiNote {
-                track_id,
-                clip_id,
-                note_idx,
-                orig_pitch,
-                orig_start_beat,
-                orig_duration_beats,
-                edge,
-                start_x,
-                has_dragged: true,
-            });
+            self.drag.state =
+                Some(DragState::ResizeMidiNote { key, orig, edge, start_x, has_dragged: true });
         }
         let snap = self.detail_snap_beats();
         let min_len = min_length(snap);
         let delta_beats = (dx / self.detail.view.px_per_beat.max(1.0)) as f64;
-
-        let mut updated = false;
-        match edge {
+        let offset = self.detail_offset(key.track_id, key.clip_id);
+        // Start of the grabbed note on the grid of several clips.
+        let on_grid = self.detail_grid_shift().map(|shift| shift + offset + orig.start_beat);
+        // How far the edge of the grabbed note moves.
+        let shift = match edge {
             MidiNoteResizeEdge::End => {
-                let new_anchor_dur =
-                    snap_to_grid(orig_duration_beats + delta_beats, snap).max(min_len);
-                let dur_shift = new_anchor_dur - orig_duration_beats;
-                if self.drag.notes.is_empty() {
-                    updated = self.project.update_midi_note(
-                        track_id,
-                        clip_id,
-                        note_idx,
-                        orig_pitch,
-                        orig_start_beat,
-                        new_anchor_dur,
-                    );
-                } else {
-                    for &(idx, orig) in &self.drag.notes {
-                        let new_dur = (orig.duration_beats + dur_shift).max(min_len);
-                        if self.project.update_midi_note(
-                            track_id,
-                            clip_id,
-                            idx,
-                            orig.pitch,
-                            orig.start_beat,
-                            new_dur,
-                        ) {
-                            updated = true;
-                        }
-                    }
-                }
+                // On its own grid, the length of a note is snapped, wherever the note starts.
+                let from = on_grid.unwrap_or(0.0);
+                let end = snap_to_grid(from + orig.duration_beats + delta_beats, snap);
+                (end - from).max(min_len) - orig.duration_beats
             }
             MidiNoteResizeEdge::Start => {
-                let (new_anchor_start, new_anchor_dur) = resize_midi_note_start(
-                    orig_start_beat,
-                    orig_duration_beats,
-                    delta_beats,
-                    snap,
-                    min_len,
-                );
-                let start_shift = new_anchor_start - orig_start_beat;
-                if self.drag.notes.is_empty() {
-                    updated = self.project.update_midi_note(
-                        track_id,
-                        clip_id,
-                        note_idx,
-                        orig_pitch,
-                        new_anchor_start,
-                        new_anchor_dur,
-                    );
-                } else {
-                    for &(idx, orig) in &self.drag.notes {
-                        let (new_start, new_dur) = shift_midi_note_start(
-                            orig.start_beat,
-                            orig.duration_beats,
-                            start_shift,
-                            min_len,
-                        );
-                        if self.project.update_midi_note(
-                            track_id,
-                            clip_id,
-                            idx,
-                            orig.pitch,
-                            new_start,
-                            new_dur,
-                        ) {
-                            updated = true;
-                        }
-                    }
-                }
+                let start = on_grid.unwrap_or(orig.start_beat);
+                let (new_start, _) =
+                    resize_midi_note_start(start, orig.duration_beats, delta_beats, snap, min_len);
+                new_start - start
             }
+        };
+
+        let mut updated = false;
+        for &(key, orig) in &self.drag.notes {
+            let (start_beat, duration_beats) = match edge {
+                MidiNoteResizeEdge::End => {
+                    (orig.start_beat, (orig.duration_beats + shift).max(min_len))
+                }
+                MidiNoteResizeEdge::Start => {
+                    shift_midi_note_start(orig.start_beat, orig.duration_beats, shift, min_len)
+                }
+            };
+            updated |= self.project.update_midi_note(
+                key.track_id,
+                key.clip_id,
+                key.index,
+                orig.pitch,
+                start_beat,
+                duration_beats,
+            );
         }
         if updated {
             self.notify_clip_detail(cx);
@@ -200,14 +94,7 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn drag_new_note(&mut self, drag: DragState, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let DragState::DrawMidiNote {
-            track_id,
-            clip_id,
-            note_idx,
-            pitch,
-            start_beat,
-            start_x,
-        } = drag else {
+        let DragState::DrawMidiNote { key, pitch, start_beat, start_x } = drag else {
             return;
         };
         let dx: f32 = (ev.position.x - start_x).into();
@@ -218,10 +105,14 @@ impl<H: DawHost> DawApp<H> {
             let raw_dur = (dx / self.detail.view.px_per_beat.max(1.0)) as f64;
             snap_to_grid_ceil(raw_dur, snap).max(min_length(snap))
         };
-        if self
-            .project
-            .update_midi_note(track_id, clip_id, note_idx, pitch, start_beat, new_dur)
-        {
+        if self.project.update_midi_note(
+            key.track_id,
+            key.clip_id,
+            key.index,
+            pitch,
+            start_beat,
+            new_dur,
+        ) {
             self.notify_clip_detail(cx);
         }
     }
@@ -263,9 +154,8 @@ impl<H: DawHost> DawApp<H> {
 
             let raw_start = (lx0 / ppb).max(0.0) as f64;
             let raw_cur = (lx1 / ppb).max(0.0) as f64;
-            let snap = self.detail_snap_beats();
-            let snapped_start = Self::snap_beat(raw_start, snap);
-            let snapped_cur = Self::snap_beat(raw_cur, snap);
+            let snapped_start = self.snap_detail_beat(raw_start);
+            let snapped_cur = self.snap_detail_beat(raw_cur);
             let sel_min = snapped_start.min(snapped_cur);
             let sel_max = snapped_start.max(snapped_cur);
             let has_time_frame = sel_max - sel_min > 1e-4;
@@ -284,25 +174,14 @@ impl<H: DawHost> DawApp<H> {
                 .clamp(MIN_PITCH as i32, MAX_PITCH as i32)
                 as u8;
 
-            self.selection.notes = if additive {
-                self.drag.marquee_notes.clone()
-            } else {
-                BTreeSet::new()
-            };
-            let mut origin = 0.0;
-            if let Some(clip) = self.project.clip(track_id, clip_id) {
-                origin = clip.timeline(self.project.bpm).origin();
-                if let ClipKind::Midi(midi) = &clip.kind {
-                    for (idx, note) in midi.notes.iter().enumerate() {
-                        let n_end = note.start_beat + note.duration_beats;
-                        let time_hit = n_end > beat_min && note.start_beat < beat_max;
-                        let pitch_hit = note.pitch >= pitch_lo && note.pitch <= pitch_hi;
-                        if time_hit && pitch_hit {
-                            self.selection.notes.insert(idx);
-                        }
-                    }
-                }
-            }
+            let touched = self.editable_notes().filter(|(_, note, (start, end))| {
+                *end > beat_min && *start < beat_max && (pitch_lo..=pitch_hi).contains(&note.pitch)
+            });
+            let touched: Vec<NoteKey> = touched.map(|(key, ..)| key).collect();
+            // Empty unless the marquee adds to it.
+            self.selection.notes = self.drag.marquee_notes.clone();
+            self.selection.notes.extend(touched);
+            let origin = self.detail_timeline().map_or(0.0, |timeline| timeline.origin());
             if has_time_frame {
                 let abs_start = (origin + snapped_start).max(0.0);
                 let abs_cur = (origin + snapped_cur).max(0.0);
@@ -389,7 +268,7 @@ impl<H: DawHost> DawApp<H> {
         });
 
         let mut changed = false;
-        for &(idx, orig_note) in &self.drag.notes {
+        for &(NoteKey { index: idx, .. }, orig_note) in &self.drag.notes {
             match lane {
                 MidiLaneKind::Velocity => {
                     let delta_vel = (delta_norm * 126.0).round() as i32;
@@ -505,22 +384,15 @@ impl<H: DawHost> DawApp<H> {
     pub(super) fn click_beside_notes(
         &mut self,
         track_id: TrackId,
-        clip_id: ClipId,
         start_x: Pixels,
         cx: &mut Context<Self>,
     ) {
         let b = self.detail.bounds.get();
         let lx = f32::from(start_x - b.origin.x).max(0.0) + self.detail.view.scroll_x;
-        let rel_beat = Self::snap_beat(
-            (lx / self.detail.view.px_per_beat.max(1.0)) as f64,
-            self.detail_snap_beats(),
-        );
-        let clip_origin = self
-            .project
-            .clip(track_id, clip_id)
-            .map(|c| c.timeline(self.project.bpm).origin())
-            .unwrap_or(0.0);
-        let arr_beat = (clip_origin + rel_beat).max(0.0);
+        let rel_beat =
+            self.snap_detail_beat((lx / self.detail.view.px_per_beat.max(1.0)) as f64);
+        let origin = self.detail_timeline().map_or(0.0, |timeline| timeline.origin());
+        let arr_beat = (origin + rel_beat).max(0.0);
         self.selection.time = Some(TimeSelection::point(track_id, arr_beat));
         self.set_insert_marker_beat(arr_beat, cx);
     }

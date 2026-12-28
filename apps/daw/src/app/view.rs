@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use daw_core::{
-    AutomationTarget, ClipId, ClipKind, DawHost, MIN_LENGTH_BEATS, TrackId, samples_to_beats,
+    AutomationTarget, ClipId, ClipKind, DawHost, MIN_LENGTH_BEATS, NoteKey, TrackId, samples_to_beats,
 };
 use daw_ui::{GridSettings, ScrollResult, TimelineViewport, is_primary_mod, theme};
 use gpui_kit::*;
@@ -35,7 +35,7 @@ pub enum ActivePanel {
 #[derive(Default)]
 pub struct Hover {
     pub clip: Option<(TrackId, ClipId, ArrHoverZone)>,
-    pub note: Option<(TrackId, ClipId, usize, PianoNoteHoverZone)>,
+    pub note: Option<(NoteKey, PianoNoteHoverZone)>,
     pub lane_note: Option<(TrackId, ClipId, MidiLaneKind, usize)>,
     pub automation: Option<(TrackId, AutomationTarget, LaneHover)>,
     pub warp_marker: Option<(TrackId, ClipId, usize)>,
@@ -170,10 +170,12 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
+    pub(super) fn piano_roll_view_h(&self) -> f32 {
+        f32::from(self.detail_vscroll_bounds.get().size.height).max(theme().piano_roll.row_h * 6.0)
+    }
+
     pub fn max_piano_roll_scroll_y(&self) -> f32 {
-        let view_h =
-            f32::from(self.detail_vscroll_bounds.get().size.height).max(theme().piano_roll.row_h * 6.0);
-        (piano_content_h() - view_h).max(0.0)
+        (piano_content_h() - self.piano_roll_view_h()).max(0.0)
     }
 
     pub fn set_piano_roll_scroll_y(&mut self, y: f32) -> bool {
@@ -240,12 +242,12 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    pub(super) fn scroll_detail_to_note_if_needed(&mut self, pitch: u8, start_beat: f64, force_center: bool) {
+    /// `beat` is one of the Clip Detail.
+    pub(super) fn scroll_detail_to_note_if_needed(&mut self, pitch: u8, beat: f64, force_center: bool) {
         let row = (MAX_PITCH.saturating_sub(pitch.clamp(MIN_PITCH, MAX_PITCH))) as f32;
         let row_top = row * theme().piano_roll.row_h;
         let row_bottom = row_top + theme().piano_roll.row_h;
-        let view_h =
-            f32::from(self.detail_vscroll_bounds.get().size.height).max(theme().piano_roll.row_h * 6.0);
+        let view_h = self.piano_roll_view_h();
         let current_top = self.detail.scroll_y;
         let current_bottom = current_top + view_h;
 
@@ -259,7 +261,7 @@ impl<H: DawHost> DawApp<H> {
 
         let ppb = self.detail.view.px_per_beat.max(1.0);
         let view_w = self.detail.view.width();
-        let note_x = (start_beat as f32) * ppb;
+        let note_x = (beat as f32) * ppb;
         let vis_left = self.detail.view.scroll_x;
         let vis_right = vis_left + view_w;
         if force_center || note_x < vis_left + 16.0 || note_x > vis_right - 24.0 {
@@ -327,7 +329,8 @@ impl<H: DawHost> DawApp<H> {
                 }
             }
             ClipKind::Midi(midi) => {
-                let region_start = midi.offset_beats.max(0.0);
+                let region_start =
+                    self.detail_offset(track_id, clip_id) + midi.offset_beats.max(0.0);
                 let ppb = self.detail.view.px_per_beat.max(1.0);
                 self.detail.view.scroll_x = if region_start > 0.0 {
                     ((region_start as f32) * ppb - 32.0).max(0.0)
@@ -373,19 +376,15 @@ impl<H: DawHost> DawApp<H> {
                 .map(|c| (c.start_beat + c.length_beats * 0.5) as f32)
                 .unwrap_or(playhead_beat as f32),
             ActivePanel::ClipDetail => self
-                .project
-                .selected_clip
-                .and_then(|(tid, cid)| self.project.clip(tid, cid))
-                .and_then(|clip| {
-                    if let (ClipKind::Midi(midi), Some(&idx)) =
-                        (&clip.kind, self.selection.notes.iter().next())
-                    {
-                        if let Some(note) = midi.notes.get(idx) {
-                            return Some((note.start_beat + note.duration_beats * 0.5) as f32);
-                        }
-                    }
-                    Some(clip.timeline(bpm).playing_at(playhead_beat)? as f32)
+                .selection.notes
+                .first()
+                .and_then(|&key| {
+                    let note = self.project.midi_note(key)?;
+                    let offset = self.detail_offset(key.track_id, key.clip_id);
+                    Some(offset + note.start_beat + note.duration_beats * 0.5)
                 })
+                .or_else(|| self.detail_timeline()?.playing_at(playhead_beat))
+                .map(|beat| beat as f32)
                 .unwrap_or_else(|| self.detail.view.center_beat()),
         }
     }

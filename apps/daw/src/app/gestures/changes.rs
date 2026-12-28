@@ -1,17 +1,9 @@
 //! Whether a drag changed the project.
 
-use daw_core::{ClipId, ClipKind, DawHost, FocusTarget, MidiNote, Project, TrackId};
+use daw_core::{ClipKind, DawHost, FocusTarget, MidiNote, NoteKey, Project};
 
 use super::DragState;
 use super::super::DawApp;
-
-/// The note `index` of a clip.
-pub(super) fn note_at(project: &Project, track_id: TrackId, clip_id: ClipId, index: usize) -> Option<MidiNote> {
-    match &project.clip(track_id, clip_id)?.kind {
-        ClipKind::Midi(midi) => midi.notes.get(index).copied(),
-        ClipKind::Audio(_) => None,
-    }
-}
 
 impl<H: DawHost> DawApp<H> {
     pub(super) fn evaluate_drag_change(&self, drag: DragState, before: &Project) -> (bool, FocusTarget) {
@@ -136,46 +128,20 @@ impl<H: DawHost> DawApp<H> {
                     _ => (false, FocusTarget::Track { track_id }),
                 }
             }
-            DragState::MoveMidiNote {
-                track_id,
-                clip_id,
-                note_idx,
-                has_dragged,
-                ..
-            }
-            | DragState::ResizeMidiNote {
-                track_id,
-                clip_id,
-                note_idx,
-                has_dragged,
-                ..
-            } => {
+            DragState::MoveMidiNote { key, has_dragged, .. }
+            | DragState::ResizeMidiNote { key, has_dragged, .. } => {
                 if !has_dragged {
                     return (false, FocusTarget::Global);
                 }
-                self.dragged_notes_change(track_id, clip_id, note_idx, before, |a, b| {
+                self.dragged_notes_change(key, before, |a, b| {
                     a.pitch != b.pitch
                         || (a.start_beat - b.start_beat).abs() > 1e-4
                         || (a.duration_beats - b.duration_beats).abs() > 1e-4
                 })
             }
-            DragState::DrawMidiNote {
-                track_id,
-                clip_id,
-                note_idx,
-                pitch,
-                start_beat,
-                ..
-            } => (
-                true,
-                FocusTarget::MidiNote {
-                    track_id,
-                    clip_id,
-                    pitch,
-                    start_beat,
-                    note_indices: vec![note_idx],
-                },
-            ),
+            DragState::DrawMidiNote { key, .. } => {
+                (true, FocusTarget::midi_notes(&self.project, key, vec![key]))
+            }
             DragState::AutomationPoint {
                 track_id, target, ..
             }
@@ -190,9 +156,12 @@ impl<H: DawHost> DawApp<H> {
                 clip_id,
                 note_idx,
                 ..
-            } => self.dragged_notes_change(track_id, clip_id, note_idx, before, |a, b| {
-                a.velocity != b.velocity || (a.probability - b.probability).abs() > 1e-4
-            }),
+            } => {
+                let key = NoteKey { track_id, clip_id, index: note_idx };
+                self.dragged_notes_change(key, before, |a, b| {
+                    a.velocity != b.velocity || (a.probability - b.probability).abs() > 1e-4
+                })
+            }
             DragState::DrawMidiLane {
                 track_id, clip_id, ..
             } => {
@@ -229,35 +198,18 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    /// Whether any dragged note, `note_idx` among them, `differs` from before, and how to show it.
+    /// Whether any dragged note, `grabbed` among them, `differs` from before, and how to show it.
     fn dragged_notes_change(
         &self,
-        track_id: TrackId,
-        clip_id: ClipId,
-        note_idx: usize,
+        grabbed: NoteKey,
         before: &Project,
         differs: impl Fn(&MidiNote, &MidiNote) -> bool,
     ) -> (bool, FocusTarget) {
-        let note_indices: Vec<usize> = if self.drag.notes.is_empty() {
-            vec![note_idx]
-        } else {
-            self.drag.notes.iter().map(|&(i, _)| i).collect()
-        };
-        let Some(note) = note_at(&self.project, track_id, clip_id, note_idx) else {
-            return (false, FocusTarget::Track { track_id });
-        };
-        let changed = note_indices.iter().any(|&i| {
-            let old = note_at(before, track_id, clip_id, i);
-            let new = note_at(&self.project, track_id, clip_id, i);
+        let notes: Vec<NoteKey> = self.drag.notes.iter().map(|&(key, _)| key).collect();
+        let changed = notes.iter().any(|&key| {
+            let (old, new) = (before.midi_note(key), self.project.midi_note(key));
             matches!((old, new), (Some(old), Some(new)) if differs(&old, &new))
         });
-        let focus = FocusTarget::MidiNote {
-            track_id,
-            clip_id,
-            pitch: note.pitch,
-            start_beat: note.start_beat,
-            note_indices,
-        };
-        (changed, focus)
+        (changed, FocusTarget::midi_notes(&self.project, grabbed, notes))
     }
 }
