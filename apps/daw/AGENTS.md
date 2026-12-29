@@ -31,6 +31,7 @@ Use the terms in [GLOSSARY.md](GLOSSARY.md) for names in code and UI text. A cha
 - `app/saving.rs` saves in the background: the UI thread only collects plugin settings, one plugin at a time, and a copy of the project, which shares its audio. Whatever changes meanwhile stays unsaved. Keep file access out of the UI thread, also for new kinds of files.
 - VST3 plugins and Audio Units cannot play while they are asked for their settings. During playback a save reuses the last known settings; call `plugin_settings_may_change` wherever something can change them.
 - Warped, pitched and resampled clips play a render made in the background (`daw-engine/src/render.rs`). Renders are told apart by the ID and version of the audio file and the settings, and those that stay in use are kept in the cache folder of the system (`render_files.rs`), never in the project. After changing how a clip renders, bump `RENDER_VERSION`, or old renders are played.
+- What only changes the view is not an undo step and does not count as unsaved, but is saved along: of a track in `Project`, which lanes the Piano Roll shows in `ProjectFile::midi_lanes`.
 - Write user files with `daw_core::write_atomic`, never `fs::write`, so a crash cannot leave half a file.
 
 ## Real-Time Audio Thread (`crates/daw-engine`)

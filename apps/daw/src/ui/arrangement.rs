@@ -33,13 +33,13 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    ActivePanel, ActiveTrackRecording, BrowserItem, DawApp, DragState, Scrollbar, TimeSelection,
-    TrackPanel,
+    ActivePanel, ActiveTrackRecording, BrowserItem, DawApp, DragState, MidiNoteResizeEdge, Scrollbar,
+    TimeSelection, TrackPanel,
 };
 use crate::ui::automation::{LaneView, render_automation_lane, render_track_automation_choosers};
 use crate::ui::widgets::{
-    UNMEASURED_H, append_mpe_switch, append_track_moves, append_track_plugin_submenus,
-    arm_pill, measured_or, mute_pill, solo_pill, track_controls, track_drop_line, track_name,
+    ResizableSpan, UNMEASURED_H, append_mpe_switch, append_track_moves, append_track_plugin_submenus,
+    arm_pill, measured_or, mute_pill, selected_edge_at, solo_pill, track_controls, track_drop_line, track_name,
     volume_h_slider,
 };
 
@@ -569,6 +569,65 @@ pub fn paint_track_clips_in_canvas(
     });
 }
 
+/// Left and right of a clip in its lane.
+fn clip_extent(clip: &Clip, px_per_beat: f32, scroll_x: f32) -> (f32, f32) {
+    let left = (clip.start_beat as f32) * px_per_beat - scroll_x;
+    let width = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(theme().clip.min_w);
+    (left, left + width)
+}
+
+/// Width of the zones at the start and end of a clip that resize it, if it has room for them.
+fn clip_edges(width: f32) -> Option<(f32, f32)> {
+    (width >= 8.0).then(|| (6.0_f32.min(width * 0.4), 7.0_f32.min(width * 0.4)))
+}
+
+/// What a press at a position in the lane of a track is about. Where clips meet, that is the edge
+/// of the selected one.
+fn clip_to_press<H: DawHost>(
+    app: &DawApp<H>,
+    track_id: TrackId,
+    local: Point<Pixels>,
+    row_h: f32,
+) -> Option<ClipLaneHit> {
+    let track = app.project.track(track_id)?;
+    let (x, y) = (f32::from(local.x), f32::from(local.y));
+    let view = &app.arrangement.view;
+    let is_selected = |clip: &Clip| {
+        let clip = (track_id, clip.id);
+        app.project.selected_clips.contains(&clip) || app.project.selected_clip == Some(clip)
+    };
+    hit_test_selected_first(track, x, y, row_h, view.px_per_beat, view.scroll_x, is_selected)
+}
+
+fn hit_test_selected_first(
+    track: &Track,
+    local_x: f32,
+    local_y: f32,
+    row_h: f32,
+    px_per_beat: f32,
+    scroll_x: f32,
+    is_selected: impl Fn(&Clip) -> bool,
+) -> Option<ClipLaneHit> {
+    let hit = hit_test_track_lane(track, local_x, local_y, row_h, px_per_beat, scroll_x)?;
+    let selected = track.clips.iter().filter(|clip| is_selected(clip)).filter_map(|clip| {
+        let (left, right) = clip_extent(clip, px_per_beat, scroll_x);
+        Some(ResizableSpan { item: clip, left, right, edges: clip_edges(right - left)? })
+    });
+    let on_edge = matches!(hit.zone, ArrHoverZone::ResizeLeft | ArrHoverZone::ResizeRight);
+    let Some((clip, edge)) = selected_edge_at(selected, local_x, on_edge) else {
+        return Some(hit);
+    };
+    Some(ClipLaneHit {
+        clip_id: clip.id,
+        start_beat: clip.start_beat,
+        length_beats: clip.length_beats,
+        zone: match edge {
+            MidiNoteResizeEdge::Start => ArrHoverZone::ResizeLeft,
+            MidiNoteResizeEdge::End => ArrHoverZone::ResizeRight,
+        },
+    })
+}
+
 fn hit_test_track_lane(
     track: &Track,
     local_x: f32,
@@ -582,16 +641,14 @@ fn hit_test_track_lane(
         return None;
     }
     for clip in track.clips.iter().rev() {
-        let clip_x = (clip.start_beat as f32) * px_per_beat - scroll_x;
-        let clip_w = ((clip.length_beats.max(0.01) as f32) * px_per_beat).max(sizes.min_w);
-        if local_x < clip_x || local_x > clip_x + clip_w {
+        let (left, right) = clip_extent(clip, px_per_beat, scroll_x);
+        if local_x < left || local_x > right {
             continue;
         }
-        let right_thresh = (clip_x + clip_w - 7.0).max(clip_x + clip_w * 0.6);
-        let left_thresh = (clip_x + 6.0).min(clip_x + clip_w * 0.4);
-        let zone = if clip_w >= 8.0 && local_x >= right_thresh {
+        let edges = clip_edges(right - left);
+        let zone = if edges.is_some_and(|(_, end)| local_x >= right - end) {
             ArrHoverZone::ResizeRight
-        } else if clip_w >= 8.0 && local_x <= left_thresh {
+        } else if edges.is_some_and(|(start, _)| local_x <= left + start) {
             ArrHoverZone::ResizeLeft
         } else if local_y <= sizes.gap + theme().control.small {
             ArrHoverZone::Title
@@ -1735,22 +1792,8 @@ fn render_user_track_row<H: DawHost>(
                     if this.drag.state.is_some() {
                         return;
                     }
-                    let lb = lane_rect_hover.get();
-                    let lx = f32::from(ev.position.x - lb.origin.x);
-                    let ly = f32::from(ev.position.y - lb.origin.y);
-                    let next = this
-                        .project
-                        .track(track_id)
-                        .and_then(|t| {
-                            hit_test_track_lane(
-                                t,
-                                lx,
-                                ly,
-                                row_h,
-                                this.arrangement.view.px_per_beat,
-                                this.arrangement.view.scroll_x,
-                            )
-                        })
+                    let local = ev.position - lane_rect_hover.get().origin;
+                    let next = clip_to_press(this, track_id, local, row_h)
                         .map(|hit| (track_id, hit.clip_id, hit.zone));
                     if this.hover.clip != next {
                         this.hover.clip = next;
@@ -1767,20 +1810,8 @@ fn render_user_track_row<H: DawHost>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        let lb = lane_rect_down.get();
-                        let lx = f32::from(ev.position.x - lb.origin.x);
-                        let ly = f32::from(ev.position.y - lb.origin.y);
-                        let hit = this.project.track(track_id).and_then(|t| {
-                            hit_test_track_lane(
-                                t,
-                                lx,
-                                ly,
-                                row_h,
-                                this.arrangement.view.px_per_beat,
-                                this.arrangement.view.scroll_x,
-                            )
-                        });
-                        if let Some(hit) = hit {
+                        let local = ev.position - lane_rect_down.get().origin;
+                        if let Some(hit) = clip_to_press(this, track_id, local, row_h) {
                             let clip_id = hit.clip_id;
                             let start_beat = hit.start_beat;
                             let length_beats = hit.length_beats;
@@ -2764,14 +2795,53 @@ fn render_live_recording_clip(
 
 #[cfg(test)]
 mod tests {
-    use daw_core::{AutomationLane, AutomationTarget, MixerParam, Project};
+    use daw_core::{
+        AutomationLane, AutomationTarget, ClipKind, MidiClip, MixerParam, Project,
+    };
     use gpui_kit::{Bounds, Edges, point, px, size};
 
     use super::{
-        ArrRowKind, ClipShapes, apply_track_row_height, arrangement_natural_content_height,
+        ArrHoverZone, ArrRowKind, ClipShapes, apply_track_row_height, arrangement_natural_content_height,
         arrangement_track_y_range, automation_choosers_h, build_arrangement_rows,
-        cut_outline, optimized_track_row_height, theme, track_main_height, track_total_height,
+        cut_outline, hit_test_selected_first, optimized_track_row_height, theme, track_main_height, track_total_height,
     };
+
+    #[::core::prelude::v1::test]
+    fn where_clips_meet_the_selected_one_is_resized() {
+        use ArrHoverZone::{ResizeLeft, ResizeRight, Title};
+        let mut project = Project::new_default(48_000);
+        let track = project.tracks[0].id;
+        let mut add = |start| {
+            let midi = ClipKind::Midi(MidiClip::new(Vec::new()));
+            project.add_clip(track, "Clip", start, 4.0, midi).unwrap()
+        };
+        let (first, second) = (add(0.0), add(4.0));
+        let hit = |x: f32, selected: &[_]| {
+            let is_selected = |clip: &daw_core::Clip| selected.contains(&clip.id);
+            let track = project.track(track).unwrap();
+            let y = theme().clip.gap + 1.0;
+            hit_test_selected_first(track, x, y, 80.0, 25.0, 0.0, is_selected)
+                .map(|hit| (hit.clip_id, hit.zone))
+        };
+        // They meet at 100.
+        for (x, none, with_first, with_second) in [
+            (96.0, (first, ResizeRight), (first, ResizeRight), (second, ResizeLeft)),
+            (100.0, (second, ResizeLeft), (first, ResizeRight), (second, ResizeLeft)),
+            (104.0, (second, ResizeLeft), (first, ResizeRight), (second, ResizeLeft)),
+            // The rest of the other one stays in reach, to select it.
+            (90.0, (first, Title), (first, Title), (first, Title)),
+            (110.0, (second, Title), (second, Title), (second, Title)),
+        ] {
+            assert_eq!(hit(x, &[]), Some(none), "{x}");
+            assert_eq!(hit(x, &[first]), Some(with_first), "{x}");
+            assert_eq!(hit(x, &[second]), Some(with_second), "{x}");
+        }
+        // With both, each has its own side.
+        assert_eq!(hit(96.0, &[first, second]), Some((first, ResizeRight)));
+        assert_eq!(hit(104.0, &[first, second]), Some((second, ResizeLeft)));
+        // Beside a clip, there is nothing to resize.
+        assert_eq!(hit(202.0, &[second]), None);
+    }
 
     #[test]
     fn an_outline_of_a_part_ends_in_straight_lines() {

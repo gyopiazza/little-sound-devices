@@ -319,6 +319,7 @@ impl<H: DawHost> DawApp<H> {
         self.stop_and_rewind(cx);
         self.discard_all_plugins();
         self.selection = Selection::default();
+        self.midi_lanes.show_only(loaded.midi_lanes);
         self.pending_join = None;
         self.opening = None;
         // Goes on in the background, but is not about this project.

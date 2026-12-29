@@ -195,6 +195,9 @@ pub struct PianoRollMetrics {
     pub head_active: f32,
     /// Width of the value shown while it is dragged.
     pub value_w: f32,
+    /// A Pitch Bend and its points, which have to stand out from the notes.
+    pub bend_line: f32,
+    pub bend_point: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -16,8 +16,8 @@ use super::{DawApp, MidiLane};
 const LINE_HIT_PX: f32 = 3.0;
 /// A press this close to the line, but not on it, moves the segment.
 const SEGMENT_HIT_PX: f32 = 8.0;
-/// Within a note, less of it is given to a point.
-const POINT_IN_NOTE_HIT_PX: f32 = 4.0;
+/// Within a note, no more of it is given to a point than its dot covers.
+const POINT_IN_NOTE_HIT_PX: f32 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopePart {
@@ -49,9 +49,26 @@ pub struct EnvelopeScale {
     pub scroll_y: f32,
 }
 
+/// Diameter of the dot for a point.
+pub fn point_size(kind: ExpressionKind) -> f32 {
+    match kind {
+        ExpressionKind::PitchBend => theme().piano_roll.bend_point,
+        ExpressionKind::Slide | ExpressionKind::Pressure => theme().automation.point,
+    }
+}
+
 impl EnvelopeScale {
     pub fn x_of(&self, detail_beat: f64) -> f32 {
         f32::from(self.bounds.origin.x) + detail_beat as f32 * self.px_per_beat - self.scroll_x
+    }
+
+    /// Where a point is drawn. At the left and right of the view, it is moved in as a whole, clear of
+    /// the line at the end of a region. `None` if it is out of view.
+    pub fn point_x(&self, detail_beat: f64) -> Option<f32> {
+        let x = self.x_of(detail_beat);
+        let (left, right) = (f32::from(self.bounds.left()), f32::from(self.bounds.right()));
+        let inset = point_size(self.kind) * 0.5 + theme().stroke.thick;
+        (left..=right).contains(&x).then(|| x.min(right - inset).max(left + inset))
     }
 
     /// The beat of the Clip Detail at `x`.
@@ -113,7 +130,7 @@ pub fn has_envelope(note: &MidiNote, kind: ExpressionKind) -> bool {
 /// as in a recording: then the envelope moves as a whole.
 pub fn editable_points(note: &MidiNote, kind: ExpressionKind, px_per_beat: f32) -> Range<usize> {
     let inside = points_inside(note, kind);
-    if is_dense(note, &inside, px_per_beat) { inside.start..inside.start } else { inside }
+    if is_dense(note, kind, &inside, px_per_beat) { inside.start..inside.start } else { inside }
 }
 
 /// The points that are not before the start nor after the end of a note.
@@ -123,9 +140,14 @@ fn points_inside(note: &MidiNote, kind: ExpressionKind) -> Range<usize> {
         ..points.partition_point(|p| p.beat <= note.duration_beats)
 }
 
-fn is_dense(note: &MidiNote, inside: &Range<usize>, px_per_beat: f32) -> bool {
+/// Whether a note has points that are too dense to be shown.
+pub(super) fn has_dense_points(note: &MidiNote, kind: ExpressionKind, px_per_beat: f32) -> bool {
+    is_dense(note, kind, &points_inside(note, kind), px_per_beat)
+}
+
+fn is_dense(note: &MidiNote, kind: ExpressionKind, inside: &Range<usize>, px_per_beat: f32) -> bool {
     let width = note.duration_beats as f32 * px_per_beat;
-    inside.len() > 4 && inside.len() as f32 * theme().automation.point > width
+    inside.len() > 4 && inside.len() as f32 * point_size(kind) > width
 }
 
 /// Move the segment that leads to the point `next` of `note` by `change`: its ends, or all points of
@@ -141,7 +163,7 @@ pub(super) fn move_segment(
     let end = note.duration_beats;
     let points = note.expression_points(kind);
     let inside = points_inside(note, kind);
-    let ends = if is_dense(note, &inside, px_per_beat) {
+    let ends = if is_dense(note, kind, &inside, px_per_beat) {
         0..points.len()
     } else {
         next.saturating_sub(1)..(next + 1).min(points.len())
@@ -163,7 +185,8 @@ pub(super) fn move_segment(
         }
         moving.fold(false, |has_moved, index| {
             let ExpressionPoint { beat, value } = expression.points(kind)[index];
-            expression.move_point(kind, index, beat, value + change) || has_moved
+            expression.move_point(kind, index, beat, value + change);
+            expression.points(kind)[index].value != value || has_moved
         })
     });
     if has_moved {
@@ -224,21 +247,26 @@ impl<H: DawHost> DawApp<H> {
         notes
     }
 
-    /// The part of an envelope at a position in the window. `zone` is where on a note of the grid
-    /// that is: a note keeps most of itself for being moved, and its edges for being resized.
+    /// The part of an envelope at a position in the window. `note` is the one of the grid that this
+    /// is on, and where: a note keeps most of itself for being moved, and of its edges for being
+    /// resized. Close to an end of a note, also beside it, the line is hit right at that end.
     pub fn envelope_under(
         &self,
         kind: ExpressionKind,
         position: Point<Pixels>,
-        zone: Option<PianoNoteHoverZone>,
+        note: Option<(NoteKey, PianoNoteHoverZone)>,
     ) -> Option<EnvelopeTarget> {
         const NEVER: f32 = -1.0;
         let radius = theme().automation.hit_radius;
-        let (point_px, line_px, segment_px) = match zone {
-            None => (radius, LINE_HIT_PX, SEGMENT_HIT_PX),
-            Some(PianoNoteHoverZone::Body) => (POINT_IN_NOTE_HIT_PX, LINE_HIT_PX, LINE_HIT_PX),
-            Some(_) => (POINT_IN_NOTE_HIT_PX, NEVER, NEVER),
+        let (point_px, segment_px) = match note {
+            None => (radius, SEGMENT_HIT_PX),
+            Some((_, PianoNoteHoverZone::Body)) => (POINT_IN_NOTE_HIT_PX, LINE_HIT_PX),
+            Some(_) => (POINT_IN_NOTE_HIT_PX, NEVER),
         };
+        // The lines of other notes that cross the edge of one must not get in the way of resizing.
+        let resized = note.filter(|(_, zone)| zone.resize_edge().is_some()).map(|(key, _)| key);
+        // In Draw Mode, a new note may start right there.
+        let beside_px = if self.piano_roll_draw_mode { 0.0 } else { point_px };
         let scale = self.envelope_scale(kind);
         let at = scale.beat_at(position.x);
         // The first and last point of a note reach beyond it. In a lane, the next note is there.
@@ -253,11 +281,15 @@ impl<H: DawHost> DawApp<H> {
                 let target = |part, beat| EnvelopeTarget { key, kind, part, beat };
                 let points = note.expression_points(kind);
                 let editable = editable_points(note, kind, scale.px_per_beat);
-                let is_dense = is_dense(note, &points_inside(note, kind), scale.px_per_beat);
+                let is_dense = has_dense_points(note, kind, scale.px_per_beat);
                 let closest = editable
                     .map(|index| {
                         let ExpressionPoint { beat, value } = points[index];
-                        let dx = f32::from(position.x) - scale.x_of(start + beat);
+                        // Both where it is and where it is drawn.
+                        let x = scale.x_of(start + beat);
+                        let drawn = scale.point_x(start + beat).unwrap_or(x);
+                        let pointer = f32::from(position.x);
+                        let dx = pointer - pointer.clamp(x.min(drawn), x.max(drawn));
                         let dy = f32::from(position.y) - scale.y_of(note.pitch, value);
                         (dx.hypot(dy), target(EnvelopePart::Point(index), beat))
                     })
@@ -265,19 +297,29 @@ impl<H: DawHost> DawApp<H> {
                 if let Some(hit) = closest.filter(|&(distance, _)| distance <= point_px) {
                     return Some((0, hit));
                 }
-                if !(start..=start + note.duration_beats).contains(&at) {
+                let distance = scale.distance(note, start, position);
+                let from_x = |beat: f64| (f32::from(position.x) - scale.x_of(start + beat)).abs();
+                let is_beside = !(start..=start + note.duration_beats).contains(&at);
+                let beside = if is_beside { from_x(beat) } else { 0.0 };
+                let is_in_way = resized.is_some_and(|resized| resized != key);
+                if distance <= LINE_HIT_PX && beside <= beside_px && !is_dense && !is_in_way {
+                    let is_free = |end: &f64| !points.iter().any(|p| (p.beat - end).abs() < 1e-6);
+                    let ends = [0.0, note.duration_beats].into_iter();
+                    let end = ends
+                        .filter(|&end| from_x(end) <= point_px)
+                        .min_by(|&a, &b| from_x(a).total_cmp(&from_x(b)))
+                        .filter(is_free);
+                    if is_beside && end.is_none() {
+                        return None;
+                    }
+                    let line = target(EnvelopePart::Line, end.unwrap_or(beat));
+                    return Some((1, (distance.hypot(beside), line)));
+                }
+                if is_beside || distance > segment_px {
                     return None;
                 }
-                let distance = scale.distance(note, start, position);
                 let segment = EnvelopePart::Segment(points.partition_point(|p| p.beat <= beat));
-                let (rank, part) = if distance <= line_px && !is_dense {
-                    (1, EnvelopePart::Line)
-                } else if distance <= segment_px {
-                    (2, segment)
-                } else {
-                    return None;
-                };
-                Some((rank, (distance, target(part, beat))))
+                Some((2, (distance, target(segment, beat))))
             },
         );
         let is_other = |target: &EnvelopeTarget| !self.selection.notes.contains(&target.key);

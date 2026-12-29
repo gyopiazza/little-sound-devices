@@ -10,9 +10,9 @@ use gpui_kit::{component::menu::PopupMenuItem, *};
 use super::{LaneBackdrop, lane_frame, note_name, paint_lane_readout, paint_value_pill};
 use crate::app::{
     ActivePanel, DawApp, EnvelopePart, EnvelopeScale, EnvelopeTarget, MidiLane, editable_points,
-    envelope_label, has_envelope,
+    envelope_label, has_envelope, point_size,
 };
-use crate::ui::widgets::value_menu;
+use crate::ui::widgets::{UNMEASURED_W, measured_or, value_menu};
 
 /// The menu that shows and hides what MPE adds to the notes.
 pub(super) fn expression_menu<H: DawHost>(cx: &Context<DawApp<H>>) -> Div {
@@ -40,8 +40,8 @@ pub(super) fn envelope_cursor<H: DawHost>(
 ) -> Option<CursorStyle> {
     let target = app.hover.envelope.filter(|target| target.kind == kind)?;
     Some(match target.part {
-        _ if app.piano_roll_draw_mode => CursorStyle::Crosshair,
         EnvelopePart::Point(_) => CursorStyle::OpenHand,
+        _ if app.is_drawing() => CursorStyle::Crosshair,
         EnvelopePart::Line => CursorStyle::Crosshair,
         EnvelopePart::Segment(_) => CursorStyle::ResizeUpDown,
     })
@@ -70,7 +70,9 @@ impl Envelopes {
     pub fn new<H: DawHost>(app: &DawApp<H>, kind: ExpressionKind) -> Self {
         let scale = app.envelope_scale(kind);
         let from = f64::from(scale.scroll_x / scale.px_per_beat);
-        let to = from + f64::from(f32::from(scale.bounds.size.width) / scale.px_per_beat);
+        // A project may open with envelopes shown, before anything has a size.
+        let width = measured_or(f32::from(scale.bounds.size.width), UNMEASURED_W);
+        let to = from + f64::from(width / scale.px_per_beat);
         let is_in_view = |(start, end): (f64, f64)| end >= from && start <= to;
         let shown = || {
             let notes = app.envelope_notes(kind);
@@ -127,9 +129,10 @@ impl Envelopes {
             self.paint_links(&scale, window);
         }
         // Its edge keeps it apart from notes of any color, which still show where it is dense.
-        let edge_w = t.stroke.thick + 2.0 * t.stroke.thin;
-        let edge = in_grid.then_some((edge_w, inside.opacity(t.opacity.outside_values), false));
-        let lines = [(t.stroke.thick, behind, true), (t.stroke.thick, color, false)];
+        let line_w = if in_grid { t.piano_roll.bend_line } else { t.stroke.thick };
+        let edge_color = inside.opacity(t.opacity.bend_edge);
+        let edge = in_grid.then_some((line_w + 2.0 * t.stroke.thin, edge_color, false));
+        let lines = [(line_w, behind, true), (line_w, color, false)];
         for (width, color, is_behind) in edge.into_iter().chain(lines) {
             let mut line = Line::new(px(width), color);
             for shown in self.notes.iter().filter(|shown| shown.is_behind == is_behind) {
@@ -144,9 +147,16 @@ impl Envelopes {
                 editable_points(note, scale.kind, scale.px_per_beat).map(|index| points[index])
             {
                 let at = start + beat;
-                let center = point(px(scale.x_of(at)), px(scale.y_of(note.pitch, value)));
+                let Some(x) = scale.point_x(at) else { continue };
+                let center = point(px(x), px(scale.y_of(note.pitch, value)));
                 if at <= *end && bounds.contains(&center) {
-                    paint_envelope_point(window, center, color, inside);
+                    let size = point_size(scale.kind);
+                    if in_grid && !is_behind {
+                        let ring = px(size * 0.5 + t.stroke.thin);
+                        let bounds = Bounds::centered_at(center, gpui_kit::size(ring * 2.0, ring * 2.0));
+                        window.paint_quad(fill(bounds, edge_color).corner_radii(ring));
+                    }
+                    paint_envelope_point(window, center, size, color, inside);
                 }
             }
         }
@@ -341,7 +351,7 @@ pub(super) fn render_envelope_lane<H: DawHost>(
 ) -> impl IntoElement + use<H> {
     let envelopes = Envelopes::new(app, kind);
     let cursor = envelope_cursor(app, kind)
-        .unwrap_or(if app.piano_roll_draw_mode { CursorStyle::Crosshair } else { CursorStyle::Arrow });
+        .unwrap_or(if app.is_drawing() { CursorStyle::Crosshair } else { CursorStyle::Arrow });
     lane_frame(kind.label())
         .cursor(cursor)
         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
@@ -390,7 +400,28 @@ mod tests {
     use daw_ui::theme;
     use gpui_kit::{PathBuilder, point, px};
 
-    use super::{Line, decimate};
+    use daw_core::{ClipKind, ExpressionKind, MidiClip, MidiNote};
+    use gpui_kit::TestAppContext;
+
+    use super::{Envelopes, Line, decimate};
+    use crate::app::tests::open_test_daw;
+
+    #[gpui_kit::test]
+    fn envelopes_show_before_the_grid_has_a_size(cx: &mut TestAppContext) {
+        let (_window, app) = open_test_daw(cx);
+        app.update(cx, |app, _| {
+            let mut note = MidiNote::new(60, 100, 2.0, 1.0);
+            note.edit_expression(|e| {
+                e.insert_point(ExpressionKind::PitchBend, 0.0, 1.0);
+            });
+            let track = app.project.tracks[0].id;
+            let midi = ClipKind::Midi(MidiClip::new(vec![note]));
+            let clip = app.project.add_clip(track, "Clip", 0.0, 4.0, midi).unwrap();
+            app.project.selected_clip = Some((track, clip));
+            app.detail.bounds.set(Default::default());
+            assert_eq!(Envelopes::new(app, ExpressionKind::PitchBend).notes.len(), 1);
+        });
+    }
 
     fn decimated(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
         let mut kept = Vec::new();
@@ -413,7 +444,7 @@ mod tests {
     #[test]
     fn a_path_has_room_for_the_points_of_a_line() {
         let stroke = &theme().stroke;
-        let mut path = PathBuilder::stroke(px(stroke.thick + 2.0 * stroke.thin));
+        let mut path = PathBuilder::stroke(px(theme().piano_roll.bend_line + 2.0 * stroke.thin));
         path.move_to(point(px(0.0), px(0.0)));
         for i in 1..Line::MAX_POINTS {
             path.line_to(point(px(i as f32 * 0.25), px((i % 2) as f32 * 90.0)));

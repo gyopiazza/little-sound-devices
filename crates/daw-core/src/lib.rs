@@ -63,7 +63,9 @@ pub use plugin::{
     DawHost, EditorWindowId, PluginDescriptor, PluginFormat, PluginHost, PluginInstance, PluginKind,
     PluginParamInfo, PluginScanConfig, looks_bipolar,
 };
-pub use project_file::{LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile};
+pub use project_file::{
+    LoadedProject, PROJECT_FILE_EXTENSION, PROJECT_FORMAT_VERSION, ProjectFile, ShownMidiLanes,
+};
 pub use transport::SharedTransport;
 pub use settings::{
     BrowserConfig, ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES,

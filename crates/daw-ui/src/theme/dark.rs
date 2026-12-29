@@ -131,6 +131,7 @@ pub const DARK: Theme = Theme {
         outside_shade: 0.35,
         outside_wave: 0.35,
         outside_values: 0.35,
+        bend_edge: 0.8,
         outside_note: 0.38,
         outside_note_edge: 0.55,
         mirror_fill: 0.10,
@@ -261,6 +262,8 @@ pub const DARK: Theme = Theme {
         head: 3.0,
         head_active: 4.0,
         value_w: 56.0,
+        bend_line: 3.0,
+        bend_point: 10.0,
     },
     mixer: MixerMetrics {
         strip_w: 84.0,

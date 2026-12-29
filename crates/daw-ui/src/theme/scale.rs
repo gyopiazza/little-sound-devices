@@ -101,6 +101,8 @@ pub struct Opacities {
     pub outside_shade: f32,
     pub outside_wave: f32,
     pub outside_values: f32,
+    /// The dark edge of a line over the notes.
+    pub bend_edge: f32,
     pub outside_note: f32,
     pub outside_note_edge: f32,
 

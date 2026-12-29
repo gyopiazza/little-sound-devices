@@ -22,7 +22,7 @@ pub(super) fn note_keys<T: FromIterator<NoteKey>>(
     indices.into_iter().map(|index| NoteKey { track_id, clip_id, index }).collect()
 }
 
-pub(super) fn open_test_daw(
+pub(crate) fn open_test_daw(
     cx: &mut TestAppContext,
 ) -> (
     gpui_kit::AnyWindowHandle,

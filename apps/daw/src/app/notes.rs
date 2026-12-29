@@ -5,14 +5,14 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use daw_core::{
-    ClipId, DEFAULT_RELEASE_VELOCITY, DawHost, Edit, EngineCommand, ExpressionKind, FocusTarget, MidiEventKind, MidiNote, NoteKey, Project,
-    TrackId, nudge_beat_snapped,
+    ClipId, DEFAULT_RELEASE_VELOCITY, DawHost, Edit, EngineCommand, ExpressionKind, FocusTarget,
+    MidiEventKind, MidiNote, NoteKey, Project, ShownMidiLanes, TrackId, nudge_beat_snapped,
 };
-use daw_ui::{snap_to_grid, theme};
+use daw_ui::{is_pan_mod, snap_to_grid, theme};
 use gpui_kit::*;
 
 use crate::ui::clip_detail::{MAX_PITCH, MIN_PITCH, midi_lane_norm_at};
-use super::{ActivePanel, DawApp, DragState, EditedClip};
+use super::{ActivePanel, DawApp, DragState, EditedClip, EnvelopeTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiNoteResizeEdge {
@@ -285,6 +285,29 @@ impl MidiLanes {
         }
     }
 
+    pub fn shown(&self) -> ShownMidiLanes {
+        ShownMidiLanes {
+            velocity: self.velocity.shown,
+            probability: self.probability.shown,
+            release_velocity: self.release_velocity.shown,
+            pitch_bend: self.pitch_bend.shown,
+            slide: self.slide.shown,
+            pressure: self.pressure.shown,
+        }
+    }
+
+    pub(super) fn show_only(&mut self, lanes: ShownMidiLanes) {
+        let ShownMidiLanes { velocity, probability, release_velocity, pitch_bend, slide, pressure } =
+            lanes;
+        self.velocity.shown = velocity;
+        self.probability.shown = probability;
+        self.release_velocity.shown = release_velocity;
+        self.pitch_bend.shown = pitch_bend;
+        self.slide.shown = slide;
+        self.pressure.shown = pressure;
+        self.scroll.set_offset(Point::default());
+    }
+
     /// The lanes shown below the grid, from top to bottom.
     pub fn below(&self) -> impl Iterator<Item = MidiLane> {
         MidiLane::BELOW.into_iter().filter(|&lane| self.get(lane).shown)
@@ -310,6 +333,28 @@ impl MidiLanes {
 impl<H: DawHost> DawApp<H> {
     pub fn toggle_piano_roll_draw_mode(&mut self, cx: &mut Context<Self>) {
         self.piano_roll_draw_mode = !self.piano_roll_draw_mode;
+        self.notify_clip_detail(cx);
+    }
+
+    /// Alt turns Draw Mode around while it is held.
+    pub fn is_drawing(&self) -> bool {
+        self.piano_roll_draw_mode ^ self.draw_inverted
+    }
+
+    pub fn is_draw_inverted(&self) -> bool {
+        self.draw_inverted
+    }
+
+    pub fn update_draw_inversion(&mut self, modifiers: &Modifiers, cx: &mut Context<Self>) {
+        let inverted = modifiers.alt && !is_pan_mod(modifiers);
+        if std::mem::replace(&mut self.draw_inverted, inverted) == inverted {
+            return;
+        }
+        // Then, a press in the grid is about the notes only.
+        if inverted && self.drag.state.is_none() {
+            let is_lane = |target: &EnvelopeTarget| target.kind != ExpressionKind::PitchBend;
+            self.hover.envelope = self.hover.envelope.filter(is_lane);
+        }
         self.notify_clip_detail(cx);
     }
 

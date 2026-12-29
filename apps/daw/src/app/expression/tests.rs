@@ -1,6 +1,6 @@
 use daw_core::ExpressionKind::{self, PitchBend, Pressure, Slide};
 use daw_core::{ExpressionPoint, NoteKey};
-use daw_ui::theme;
+use daw_ui::{FixedGrid, GridMode, theme};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Context, Entity, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, TestAppContext, point, px, size,
@@ -146,17 +146,36 @@ fn a_click_deletes_a_point_and_a_double_click_does_no_more(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn a_point_stays_between_its_neighbors_and_in_its_note(cx: &mut TestAppContext) {
+fn a_point_moves_past_others_but_stays_in_its_note(cx: &mut TestAppContext) {
     let (_, app) = open_test_daw(cx);
     app.update(cx, |app, cx| {
         let [note, ..] = edit_expression(app);
         // Off the grid.
         app.detail.grid.snap = false;
         set(app, note, Slide, &[(0.0, 0.5), (0.5, 0.5), (0.8, 0.5)]);
-        drag(app, Slide, &[lane(0.5, 0.5), lane(1.9, 1.5)], plain(), cx);
-        assert_eq!(points(app, note, Slide)[1], (0.8, 1.0));
+        // Past the last one and most of the way back, in one drag.
+        assert!(press(app, Slide, lane(0.5, 0.5), cx));
+        move_with(app, lane(1.9, 1.5), plain(), cx);
+        assert_eq!(points(app, note, Slide), [(0.0, 0.5), (0.8, 0.5), (1.9, 1.0)]);
+        assert_eq!(app.hover.envelope.map(|target| target.part), Some(EnvelopePart::Point(2)));
+        move_with(app, lane(0.6, 0.5), plain(), cx);
+        app.handle_mouse_up(cx);
+        assert_eq!(points(app, note, Slide), [(0.0, 0.5), (0.6, 0.5), (0.8, 0.5)]);
         assert_eq!(app.history.undo_label(), Some("Move Slide Point"));
         app.undo(cx);
+        // One that was put on top of another goes both ways from there.
+        let both = [(0.0, 0.5), (0.8, 0.5), (0.8, 0.5)];
+        for (to, after) in [
+            (0.4, [(0.0, 0.5), (0.4, 0.5), (0.8, 0.5)]),
+            (1.6, [(0.0, 0.5), (0.8, 0.5), (1.6, 0.5)]),
+        ] {
+            drag(app, Slide, &[lane(0.5, 0.5), lane(0.8, 0.5)], plain(), cx);
+            assert_eq!(points(app, note, Slide), both);
+            drag(app, Slide, &[lane(0.8, 0.5), lane(to, 0.5)], plain(), cx);
+            assert_eq!(points(app, note, Slide), after);
+            app.undo(cx);
+            app.undo(cx);
+        }
         drag(app, Slide, &[lane(0.8, 0.5), lane(9.0, 0.5)], plain(), cx);
         assert_eq!(points(app, note, Slide)[2], (2.0, 0.5));
     });
@@ -326,9 +345,14 @@ fn drawing_goes_across_notes_in_steps_of_the_grid(cx: &mut TestAppContext) {
 
         // All that are selected, and no others.
         app.selection.notes = [first, second].into();
-        drag(app, Slide, &[lane(1.5, 0.7)], plain(), cx);
+        drag(app, Slide, &[lane(1.5, 0.7), lane(1.7, 0.7)], plain(), cx);
         assert_eq!(points(app, first, Slide), [(1.0, 0.5), (1.0, 0.7), (2.0, 0.7)]);
         assert_eq!(points(app, second, Slide), [(0.0, 0.7), (1.0, 0.7), (1.0, 0.5)]);
+        app.undo(cx);
+        // A click gives each a point.
+        drag(app, Slide, &[lane(1.4, 0.7)], plain(), cx);
+        assert_eq!(points(app, first, Slide), [(1.0, 0.7)]);
+        assert_eq!(points(app, second, Slide), [(0.0, 0.7)]);
         app.undo(cx);
         assert_eq!(app.selection.notes, [first, second].into());
         app.selection.notes = [second].into();
@@ -344,12 +368,77 @@ fn drawing_freehand_keeps_few_points(cx: &mut TestAppContext) {
         let [note, ..] = edit_expression(app);
         app.detail.grid.snap = false;
         app.piano_roll_draw_mode = true;
-        // A click has no length.
-        drag(app, Slide, &[lane(0.5, 0.9)], plain(), cx);
-        assert!(app.project.midi_note(note).unwrap().expression.is_none());
         let path: Vec<_> = (0..=40).map(|i| lane(0.5 + i as f32 * 0.025, i as f32 / 40.0)).collect();
         drag(app, Slide, &path, plain(), cx);
         assert_eq!(points(app, note, Slide), [(0.5, 0.5), (0.5, 0.0), (1.5, 1.0), (1.5, 0.5)]);
+    });
+}
+
+#[gpui_kit::test]
+fn points_are_edited_as_usual_in_draw_mode(cx: &mut TestAppContext) {
+    let (_, app) = open_test_daw(cx);
+    app.update(cx, |app, cx| {
+        let [note, ..] = edit_expression(app);
+        app.piano_roll_draw_mode = true;
+        let click = |app: &mut App, position, count, cx: &mut Context<App>| {
+            let hit = Some((note, PianoNoteHoverZone::Body));
+            let ev = MouseDownEvent { position, click_count: count, ..Default::default() };
+            assert!(app.press_envelope(PitchBend, hit, &ev, cx));
+            app.handle_mouse_up(cx);
+        };
+        // As without it, a double-click gives a note a bend.
+        let ev = MouseDownEvent { position: at(1.1, 60), click_count: 1, ..Default::default() };
+        assert!(!app.press_envelope(PitchBend, Some((note, PianoNoteHoverZone::Body)), &ev, cx));
+        click(app, at(1.1, 60), 2, cx);
+        assert_eq!(points(app, note, PitchBend), [(1.0, 0.0)]);
+        assert_eq!(app.history.undo_label(), Some("Add Pitch Bend Point"));
+        // The second click of a double-click neither adds nor deletes one.
+        click(app, at(1.1, 60), 2, cx);
+        click(app, at(1.3, 60), 2, cx);
+        assert_eq!(points(app, note, PitchBend), [(1.0, 0.0)]);
+
+        // It is dragged, and deleted by a click.
+        drag(app, PitchBend, &[at(1.0, 60), at(2.0, 62)], plain(), cx);
+        assert_eq!(points(app, note, PitchBend), [(2.0, 2.0)]);
+        assert_eq!(app.history.undo_label(), Some("Move Pitch Bend Point"));
+        drag(app, PitchBend, &[at(2.0, 62)], plain(), cx);
+        assert!(points(app, note, PitchBend).is_empty());
+        assert_eq!(app.history.undo_label(), Some("Delete Pitch Bend Point"));
+        app.undo(cx);
+
+        // On the line, a click adds one point, which does not change how it sounds.
+        app.detail.grid.snap = false;
+        let near = point(px(0.0), px(2.0));
+        drag(app, PitchBend, &[at(0.5, 62) + near, at(0.5, 62)], plain(), cx);
+        assert_eq!(points(app, note, PitchBend), [(0.5, 2.0), (2.0, 2.0)]);
+        app.undo(cx);
+        // Drawing leaves nothing of the point of a click.
+        drag(app, PitchBend, &[at(0.5, 62), at(1.0, 62), at(1.5, 62)], plain(), cx);
+        let drawn = [(0.5, 2.0), (1.0, 2.0), (1.5, 2.0), (2.0, 2.0)];
+        assert_eq!(points(app, note, PitchBend), drawn);
+        assert_eq!(app.history.undo_label(), Some("Draw Pitch Bend"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_point_at_the_edge_of_the_view_shows_as_a_whole(cx: &mut TestAppContext) {
+    let (_, app) = open_test_daw(cx);
+    app.update(cx, |app, _| {
+        let [note, ..] = edit_expression(app);
+        set(app, note, PitchBend, &[(0.0, 0.0)]);
+        let scale = app.envelope_scale(PitchBend);
+        let x = scale.point_x(0.0).unwrap();
+        assert!(x >= theme().automation.point * 0.5);
+        // The others are where they belong, or out of view.
+        assert_eq!(scale.point_x(1.0), Some(PX_PER_BEAT));
+        assert_eq!(scale.point_x(-0.01), None);
+        // It is hit where it is and where it is drawn.
+        let body = Some((note, PianoNoteHoverZone::Body));
+        for x in [0.0, x, x + 3.0] {
+            let position = at(0.0, 60) + point(px(x), px(1.0));
+            let target = app.envelope_under(PitchBend, position, body).unwrap();
+            assert_eq!(target.part, EnvelopePart::Point(0));
+        }
     });
 }
 
@@ -367,6 +456,31 @@ fn end_to_end(app: &mut App) -> [NoteKey; 2] {
 }
 
 #[gpui_kit::test]
+fn points_seen_while_drawing_stay(cx: &mut TestAppContext) {
+    let (_, app) = open_test_daw(cx);
+    app.update(cx, |app, cx| {
+        let [note, ..] = edit_expression(app);
+        app.piano_roll_draw_mode = true;
+        app.detail.view.px_per_beat = 4.0 * PX_PER_BEAT;
+        app.detail.grid.mode = GridMode::Fixed(FixedGrid::Eighth);
+        set(app, note, PitchBend, &[(0.0, 0.0)]);
+        // A level line and a freehand one that is just as straight, at four times the zoom.
+        for snap in [true, false] {
+            app.detail.grid.snap = snap;
+            let path: Vec<_> = (0..=6).map(|i| at(1.0 + i as f32, 60)).collect();
+            let (&from, rest) = path.split_first().unwrap();
+            assert!(press(app, PitchBend, from, cx));
+            rest.iter().for_each(|&to| move_with(app, to, plain(), cx));
+            let seen = points(app, note, PitchBend);
+            assert!(seen.len() >= 4, "{seen:?}");
+            app.handle_mouse_up(cx);
+            assert_eq!(points(app, note, PitchBend), seen);
+            app.undo(cx);
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn a_line_drawn_across_notes_leaves_no_gap_between_them(cx: &mut TestAppContext) {
     let (_, app) = open_test_daw(cx);
     app.update(cx, |app, cx| {
@@ -379,10 +493,16 @@ fn a_line_drawn_across_notes_leaves_no_gap_between_them(cx: &mut TestAppContext)
             for _ in 0..2 {
                 let drawn: Vec<_> = path.iter().map(|&beat| lane(beat, 0.9)).collect();
                 drag(app, Slide, &drawn, plain(), cx);
+                // Besides those that were drawn on the way.
+                let ends = |app: &App, key, (from, to): (f64, f64)| {
+                    let mut points = points(app, key, Slide);
+                    points.retain(|&(beat, value)| value != 0.9 || beat <= from || beat >= to);
+                    points
+                };
                 let expected = [(0.1, 0.5), (0.1, 0.9), (1.0, 0.9)];
-                assert_eq!(points(app, first, Slide), expected, "{px_per_move}");
+                assert_eq!(ends(app, first, (0.1, 1.0)), expected, "{px_per_move}");
                 let expected = [(0.0, 0.9), (0.9, 0.9), (0.9, 0.5)];
-                assert_eq!(points(app, second, Slide), expected, "{px_per_move}");
+                assert_eq!(ends(app, second, (0.0, 0.9)), expected, "{px_per_move}");
                 app.undo(cx);
                 path.reverse();
             }
@@ -424,7 +544,7 @@ fn a_note_that_looks_longer_than_it_is_can_be_moved_there(cx: &mut TestAppContex
     app.update(cx, |app, cx| {
         let [note, _] = end_to_end(app);
         let mut short = app.project.midi_note(note).unwrap().clone();
-        short.duration_beats = 0.0625;
+        (short.start_beat, short.duration_beats) = (1.0, 0.0625);
         app.project.set_midi_note(note, short);
         let mut press = |app: &mut App, beat| {
             let ev = MouseDownEvent { position: at(beat, 60), click_count: 1, ..Default::default() };
@@ -433,12 +553,11 @@ fn a_note_that_looks_longer_than_it_is_can_be_moved_there(cx: &mut TestAppContex
             app.handle_mouse_up(cx);
             is_taken
         };
-        assert!(press(app, 0.02));
-        assert!(!press(app, 0.15));
-        // A step of the grid reaches it.
-        app.detail.grid.snap = true;
-        assert!(press(app, 0.15));
-        assert_eq!(points(app, note, PitchBend), [(0.0, 0.0), (0.063, 0.0)]);
+        set(app, note, PitchBend, &[(0.0, 5.0)]);
+        for snap in [false, true] {
+            app.detail.grid.snap = snap;
+            assert!(!press(app, 1.02) && !press(app, 1.15));
+        }
     });
 }
 
@@ -754,7 +873,7 @@ fn a_note_keeps_most_of_itself_for_moving_and_resizing(cx: &mut TestAppContext) 
     app.update(cx, |app, _| {
         let [note, ..] = edit_expression(app);
         let part = |app: &App, position, zone| {
-            app.envelope_under(PitchBend, position, Some(zone)).map(|target| target.part)
+            app.envelope_under(PitchBend, position, Some((note, zone))).map(|target| target.part)
         };
         let body = PianoNoteHoverZone::Body;
         let up = |y: f32| point(px(0.0), px(-y));
@@ -765,11 +884,55 @@ fn a_note_keeps_most_of_itself_for_moving_and_resizing(cx: &mut TestAppContext) 
         assert_eq!(part(app, at(0.8, 60) + up(4.0), body), None);
         let edge = PianoNoteHoverZone::ResizeLeft;
         assert_eq!(part(app, at(0.0, 60), edge), Some(EnvelopePart::Point(0)));
-        assert_eq!(part(app, at(0.0, 60) + up(5.0), edge), None);
-        assert_eq!(part(app, at(1.97, 60), PianoNoteHoverZone::ResizeRight), None);
+        assert_eq!(part(app, at(0.0, 60) + up(6.0), edge), None);
+        // On the line, a point is added also at the edges, and beside it the note is resized.
+        assert_eq!(part(app, at(1.97, 60), PianoNoteHoverZone::ResizeRight), Some(EnvelopePart::Line));
+        assert_eq!(part(app, at(1.97, 60) + up(5.0), PianoNoteHoverZone::ResizeRight), None);
         // Beside the note, there is more room.
         let beside = app.envelope_under(PitchBend, at(0.8, 60) + up(7.0), None);
         assert_eq!(beside.map(|target| target.part), Some(EnvelopePart::Segment(1)));
+    });
+}
+
+#[gpui_kit::test]
+fn a_point_is_easily_added_at_the_ends_of_a_note(cx: &mut TestAppContext) {
+    let (_, app) = open_test_daw(cx);
+    app.update(cx, |app, cx| {
+        let [note, other, _] = edit_expression(app);
+        app.detail.grid.snap = false;
+        let bend = [(1.0, 0.0)];
+        set(app, note, PitchBend, &bend);
+        let px_right = |x: f32| point(px(x), px(0.0));
+        let edges = [
+            (0.0, PianoNoteHoverZone::ResizeLeft, 1.0),
+            (2.0, PianoNoteHoverZone::ResizeRight, -1.0),
+        ];
+        for (end, zone, inwards) in edges {
+            let end_at = at(end, 60);
+            // Within the note and beside it, the point is right at the end, also without snapping.
+            for (x, hit) in [(3.0, Some((note, zone))), (-4.0, None)] {
+                let position = end_at + px_right(x * inwards);
+                let target = app.envelope_under(PitchBend, position, hit).unwrap();
+                assert_eq!((target.part, target.beat), (EnvelopePart::Line, f64::from(end)));
+                let ev = MouseDownEvent { position, click_count: 1, ..Default::default() };
+                assert!(app.press_envelope(PitchBend, hit, &ev, cx));
+                app.handle_mouse_up(cx);
+                assert!(points(app, note, PitchBend).contains(&(f64::from(end), 0.0)));
+                assert_eq!(points(app, note, PitchBend).len(), 2);
+                app.undo(cx);
+                assert_eq!(points(app, note, PitchBend), bend);
+            }
+            // Not far from it, nor where the edge of another note is.
+            let hit = |app: &App, x: f32, hit| {
+                app.envelope_under(PitchBend, end_at + px_right(x * inwards), hit)
+            };
+            assert_eq!(hit(app, -8.0, None), None);
+            assert_eq!(hit(app, 3.0, Some((other, zone))), None);
+            // In Draw Mode, a note can be drawn there.
+            app.piano_roll_draw_mode = true;
+            assert_eq!(hit(app, -4.0, None), None);
+            app.piano_roll_draw_mode = false;
+        }
     });
 }
 
@@ -834,6 +997,78 @@ fn a_press_on_a_note_edits_what_is_under_the_pointer(cx: &mut TestAppContext) {
     assert_eq!(shape(&app, cx), (61, 0.0, 3.0, vec![(0.0, 0.0), (1.0, 1.0)]));
     drag(at(2.0, 61), rows(-1.0), 1, &app, cx);
     assert_eq!(shape(&app, cx), (60, 0.0, 3.0, vec![(0.0, 0.0), (1.0, 1.0)]));
+}
+
+/// Through the window: Pitch Bend adds its line to what can be pressed, and changes nothing else.
+#[gpui_kit::test]
+fn notes_are_dragged_the_same_with_and_without_pitch_bend_in_draw_mode(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let [note, ..] = app.update(cx, |app, cx| {
+        let keys = edit_expression(app);
+        for lane in [&mut app.midi_lanes.velocity, &mut app.midi_lanes.slide, &mut app.midi_lanes.pressure] {
+            lane.shown = false;
+        }
+        app.piano_roll_draw_mode = true;
+        app.notify_all(cx);
+        keys
+    });
+    // Whatever a drag does is undone again.
+    let drag = |bend: Option<&[(f64, f32)]>, from: Point<Pixels>, to, clicks, alt, cx: &mut TestAppContext| {
+        // Only a few rows are in view.
+        let first_row = (f32::from(from.y) / theme().piano_roll.row_h).floor() - 1.0;
+        // So that the window has settled.
+        for _ in 0..2 {
+            app.update(cx, |app, cx| {
+                app.midi_lanes.pitch_bend.shown = bend.is_some();
+                set(app, note, PitchBend, bend.unwrap_or_default());
+                app.detail.view.scroll_x = 0.0;
+                app.detail.scroll_y = first_row * theme().piano_roll.row_h;
+                app.notify_all(cx);
+            });
+            render(handle, cx);
+        }
+        cx.update_window(handle, |_, window, cx| {
+            let grid = app.read(cx).detail.bounds.get().origin;
+            let place = |at: Point<Pixels>| grid + at + rows(first_row);
+            let (button, modifiers) = (MouseButton::Left, Modifiers { alt, ..plain() });
+            for click_count in 1..=clicks {
+                let position = place(from);
+                let down = MouseDownEvent { button, position, modifiers, click_count, first_mouse: false };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                if click_count == clicks {
+                    for position in [place(from) + rows(0.5), place(to)] {
+                        let to = MouseMoveEvent { position, modifiers, pressed_button: Some(button) };
+                        window.dispatch_event(PlatformInput::MouseMove(to), cx);
+                    }
+                }
+                let up = MouseUpEvent { button, position, modifiers, click_count };
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            }
+        })
+        .unwrap();
+        app.update(cx, |app, cx| {
+            let done = app.history.undo_label().map(str::to_string);
+            let bent = points(app, note, PitchBend);
+            app.undo(cx);
+            (done.unwrap_or_default(), bent)
+        })
+    };
+    let away = [(0.0, 5.0)];
+    for bend in [None, Some(&[][..]), Some(&away[..])] {
+        for (from, to, alt, done) in [
+            (at(1.0, 60), at(1.0, 62), false, "Move MIDI Note"),
+            (at(1.0, 60), at(1.0, 62), true, "Copy MIDI Note"),
+            (at(1.95, 60), at(2.95, 60), false, "Resize MIDI Note"),
+        ] {
+            assert_eq!(drag(bend, from, to, 1, alt, cx).0, done, "{bend:?}");
+        }
+    }
+    // Its line is for drawing.
+    let (done, bent) = drag(Some(&away), at(1.0, 65), at(1.6, 67), 1, false, cx);
+    assert_eq!((done.as_str(), bent.last()), ("Draw Pitch Bend", Some(&(2.0, 7.0))));
+    // A note without one is bent by a double-click, which also draws.
+    let (done, bent) = drag(Some(&[]), at(1.0, 60), at(1.6, 62), 2, false, cx);
+    assert_eq!((done.as_str(), bent.last()), ("Draw Pitch Bend", Some(&(2.0, 2.0))));
 }
 
 /// All lanes at once in the lowest panel.

@@ -165,7 +165,7 @@ With several clips in the Piano Roll, each has a solid bar above the notes, a ro
 
 The lanes below the notes take half of the panel at most, and always leave a few rows of notes. If there is no room for all of them, they scroll. What is needed now and then does not get a pill in the header, but an entry in a menu, such as Expression.
 
-An envelope is a line of `stroke.thick` with a dot for every point that can be dragged, like automation. Over notes, it has a dark edge, as it has to be seen on every track colour, and takes the place of the name of the note. In a lane where notes overlap, those that a selected one hides from editing are dimmed. Over notes, a stem joins a line that starts away from its note to that note. The bend that is pointed at, dragged or drawn is tied to its note by a faint fill and an outline in its colour, and all others are dimmed, as they are beside those of selected notes. Points closer together than a dot are not drawn.
+An envelope is a line of `stroke.thick` with a dot for every point that can be dragged, like automation. Over notes, its line and dots are bigger and have a dark edge, as they have to be seen on every track colour, and it takes the place of the name of the note. In a lane where notes overlap, those that a selected one hides from editing are dimmed. Over notes, a stem joins a line that starts away from its note to that note. The bend that is pointed at, dragged or drawn is tied to its note by a faint fill and an outline in its colour, and all others are dimmed, as they are beside those of selected notes. Points closer together than a dot are not drawn, and at the left and right of the view a dot is moved in, so that all of it shows beside the line of the region.
 
 ## Elevation & Depth
 

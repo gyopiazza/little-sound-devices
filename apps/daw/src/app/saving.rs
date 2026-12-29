@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use daw_core::{
-    AudioFile, AudioFileId, DawHost, DeviceId, DeviceStates, Project, ProjectFile,
+    AudioFile, AudioFileId, DawHost, DeviceId, DeviceStates, Project, ProjectFile, ShownMidiLanes,
 };
 use gpui_kit::*;
 
@@ -35,6 +35,7 @@ type NewFiles = Vec<(AudioFileId, Option<AudioFile>, AudioFile)>;
 struct Snapshot {
     project: Project,
     states: DeviceStates,
+    midi_lanes: ShownMidiLanes,
     /// Where the project was saved before.
     old_path: Option<PathBuf>,
     /// Takes that nothing else can refer to yet.
@@ -53,7 +54,9 @@ impl Snapshot {
         let old_files = self.project.audio_files.clone();
         // Must succeed first, or that audio would be lost.
         let new = bring_audio(&mut self.project, self.old_path.as_deref(), path)?;
-        ProjectFile::from_project(&self.project, &self.states).save_to_path(path)?;
+        let mut file = ProjectFile::from_project(&self.project, &self.states);
+        file.midi_lanes = self.midi_lanes;
+        file.save_to_path(path)?;
         let new = new.into_iter().map(|(id, file)| (id, old_files.get(id).cloned(), file));
         let new: NewFiles = new.collect();
         for (_, old, new) in &new {
@@ -157,6 +160,7 @@ impl<H: DawHost> DawApp<H> {
         Snapshot {
             project,
             states,
+            midi_lanes: self.midi_lanes.shown(),
             old_path: self.project_path.clone(),
             unsaved_takes: self.unsaved_takes.clone(),
             located_audio: self.located_audio.changes,
@@ -220,11 +224,12 @@ impl<H: DawHost> DawApp<H> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use daw_core::{ProjectFile, TrackKind};
+    use daw_core::{ExpressionKind, ProjectFile, ShownMidiLanes, TrackKind};
     use daw_engine::load_audio_file;
     use gpui_kit::TestAppContext;
 
-    use crate::app::PendingUnsavedAction;
+    use crate::app::project_files::load_project;
+    use crate::app::{MidiLane, MidiLaneKind, PendingUnsavedAction};
     use crate::app::tests::open_test_daw;
 
     struct Folder(PathBuf);
@@ -276,6 +281,32 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(tracks(&path), before + 1);
         app.update(cx, |a, _| assert!(!a.has_unsaved_changes()));
+    }
+
+    #[gpui_kit::test]
+    fn a_project_opens_with_the_lanes_it_was_saved_with(cx: &mut TestAppContext) {
+        let (_window, app) = open_test_daw(cx);
+        let folder = Folder::new("save-lanes");
+        let path = folder.file("song.daw");
+        let shown = app.update(cx, |a, cx| {
+            let bend = MidiLane::Envelopes(ExpressionKind::PitchBend);
+            for lane in [bend, MidiLane::Values(MidiLaneKind::Probability)] {
+                a.toggle_midi_lane(lane, cx);
+            }
+            a.toggle_midi_lane(MidiLane::Values(MidiLaneKind::Velocity), cx);
+            // Only a change of the view, which there is no need to ask about.
+            assert!(!a.has_unsaved_changes());
+            a.save_to(path.clone(), None, None, cx);
+            a.midi_lanes.shown()
+        });
+        cx.run_until_parked();
+        assert!(shown.pitch_bend && shown.probability && !shown.velocity);
+        app.update(cx, |a, cx| {
+            a.reset_to_new_project_state(cx);
+            assert_eq!(a.midi_lanes.shown(), ShownMidiLanes::default());
+            a.show_project(load_project(&path).unwrap(), Some(path.clone()), cx);
+            assert_eq!(a.midi_lanes.shown(), shown);
+        });
     }
 
     #[gpui_kit::test]

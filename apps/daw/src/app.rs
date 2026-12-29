@@ -70,7 +70,10 @@ pub(crate) mod tests;
 
 pub use clipboard::{AutomationSection, DawClipboard};
 pub use edited_clips::EditedClip;
-pub use expression::{EnvelopePart, EnvelopeScale, EnvelopeTarget, editable_points, envelope_label, has_envelope};
+pub use expression::{
+    EnvelopePart, EnvelopeScale, EnvelopeTarget, editable_points, envelope_label, has_envelope,
+    point_size,
+};
 use gestures::DragCursor;
 pub use gestures::{Drag, DragState, Scrollbar};
 pub use notes::{MidiLane, MidiLaneKind, MidiLanes, MidiNoteResizeEdge};
@@ -204,6 +207,8 @@ pub struct DawApp<H: DawHost> {
     /// Snap-inversion modifier (`Cmd` on macOS, `Ctrl` elsewhere) currently held.
     pub snap_bypass: bool,
     pub piano_roll_draw_mode: bool,
+    /// While Alt is held.
+    draw_inverted: bool,
     /// Of several edited clips, only the notes of the active one can be changed.
     pub focus_mode: bool,
     focus_key: Option<edited_clips::HeldFocusKey>,
@@ -398,6 +403,7 @@ impl<H: DawHost> DawApp<H> {
             waveforms: PanelWaveforms::default(),
             snap_bypass: false,
             piano_roll_draw_mode: false,
+            draw_inverted: false,
             focus_mode: false,
             focus_key: None,
             clip_bar_h: None,
@@ -603,6 +609,7 @@ impl<H: DawHost> Render for DawApp<H> {
                     this.end_focus_hold(cx);
                 }
                 this.update_snap_bypass(&ev.modifiers);
+                this.update_draw_inversion(&ev.modifiers, cx);
                 this.set_drag_copies(is_copy_mod(&ev.modifiers), cx);
             }))
             // Window-level pointer capture while any drag is active (mounted unconditionally so

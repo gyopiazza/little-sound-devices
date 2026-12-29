@@ -183,14 +183,19 @@ pub fn paint_automation_lane(
 
     for p in &points[start..idx] {
         let center = point(px(x_of(p.beat).clamp(left, right)), px(y_of(p.value)));
-        paint_envelope_point(window, center, style.line, style.point_center);
+        paint_envelope_point(window, center, theme().automation.point, style.line, style.point_center);
     }
 }
 
 /// A point of an envelope that can be dragged.
-pub fn paint_envelope_point(window: &mut Window, center: Point<Pixels>, edge: Hsla, inside: Hsla) {
-    let m = &theme().automation;
-    for (diameter, color) in [(m.point, edge), (m.point_center, inside)] {
+pub fn paint_envelope_point(
+    window: &mut Window,
+    center: Point<Pixels>,
+    diameter: f32,
+    edge: Hsla,
+    inside: Hsla,
+) {
+    for (diameter, color) in [(diameter, edge), (theme().automation.point_center, inside)] {
         let radius = px(diameter * 0.5);
         let bounds = Bounds::new(center - point(radius, radius), size(px(diameter), px(diameter)));
         window.paint_quad(fill(bounds, color).corner_radii(radius));

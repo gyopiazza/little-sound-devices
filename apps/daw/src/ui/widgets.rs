@@ -13,7 +13,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::{DawApp, DragState, TrackMove, TrackPanel};
+use crate::app::{DawApp, DragState, MidiNoteResizeEdge, TrackMove, TrackPanel};
 
 /// What a view is taken to measure before its first layout, so that it has content in it.
 pub const UNMEASURED_W: f32 = 1600.0;
@@ -354,4 +354,40 @@ pub fn value_menu<H: DawHost>(
         });
     // The menu lays its field out as wide as it needs to be, not as wide as there is room.
     div().min_w_0().flex().flex_col().child(menu)
+}
+
+/// Something on a timeline whose edges can be dragged, in pixels.
+pub struct ResizableSpan<T> {
+    pub item: T,
+    pub left: f32,
+    pub right: f32,
+    /// Width of the zones at its start and end that resize it.
+    pub edges: (f32, f32),
+}
+
+/// Which of the `selected` spans a press at `x` resizes, whatever lies over it. `on_other_edge` is
+/// whether the press is where something else is resized: there, a selected edge right beside it is
+/// meant.
+pub fn selected_edge_at<T>(
+    selected: impl IntoIterator<Item = ResizableSpan<T>>,
+    x: f32,
+    on_other_edge: bool,
+) -> Option<(T, MidiNoteResizeEdge)> {
+    let mut closest: Option<((bool, f32), T, MidiNoteResizeEdge)> = None;
+    for ResizableSpan { item, left, right, edges } in selected {
+        let start = (x - left, edges.0, MidiNoteResizeEdge::Start);
+        let end = (right - x, edges.1, MidiNoteResizeEdge::End);
+        // How far inside of the edge that is.
+        let hit = [start, end]
+            .into_iter()
+            .filter(|&(inside, width, _)| inside.abs() <= width && (inside >= 0.0 || on_other_edge))
+            .map(|(inside, _, edge)| ((inside < 0.0, inside.abs()), edge))
+            .min_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        if let Some((rank, edge)) = hit
+            && closest.as_ref().is_none_or(|(best, ..)| rank < *best)
+        {
+            closest = Some((rank, item, edge));
+        }
+    }
+    closest.map(|(_, item, edge)| (item, edge))
 }

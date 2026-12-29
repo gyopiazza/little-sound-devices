@@ -72,7 +72,7 @@ The strips below the **Piano Roll** that show and edit the **Slide** or **Pressu
 _Avoid_: Expression Lane (for one of them), Pitch Bend Lane
 
 **Draw Mode**:
-The **Piano Roll** editing mode in which dragging creates **MIDI Notes** directly instead of box-selecting them, and draws values and **Note Expression** over the notes it passes. In a lane with selected notes, it draws over those only.
+The **Piano Roll** editing mode in which dragging creates **MIDI Notes** directly instead of box-selecting them, and draws values and **Note Expression** over the notes it passes. In a lane with selected notes, it draws over those only. Notes are moved and resized as without it, and **Pitch Bend** is drawn from its line.
 _Avoid_: Write, Write Mode
 
 **Focus Mode**:

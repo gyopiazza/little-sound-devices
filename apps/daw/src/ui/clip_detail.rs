@@ -41,7 +41,9 @@ use crate::app::{
     ActivePanel, ClipParamDragKind, DawApp, DragState, EditedClip, EnvelopeTarget, MPE_ON, MidiLane,
     MidiLaneKind, MidiNoteResizeEdge, Scrollbar, has_envelope,
 };
-use crate::ui::widgets::{UNMEASURED_W, measured_or, value_menu};
+use crate::ui::widgets::{
+    ResizableSpan, UNMEASURED_W, measured_or, selected_edge_at, value_menu,
+};
 use clip_bars::{
     is_over_clip_bars, render_clip_bars, render_clip_bars_edge,
     render_clip_bars_gutter, render_title_bar,
@@ -82,6 +84,15 @@ pub enum PianoNoteHoverZone {
     Body,
 }
 
+impl From<MidiNoteResizeEdge> for PianoNoteHoverZone {
+    fn from(edge: MidiNoteResizeEdge) -> Self {
+        match edge {
+            MidiNoteResizeEdge::Start => Self::ResizeLeft,
+            MidiNoteResizeEdge::End => Self::ResizeRight,
+        }
+    }
+}
+
 impl PianoNoteHoverZone {
     #[inline]
     pub fn resize_edge(self) -> Option<MidiNoteResizeEdge> {
@@ -91,6 +102,17 @@ impl PianoNoteHoverZone {
             Self::Body => None,
         }
     }
+}
+
+/// Left and right of a note in the grid.
+fn note_extent((start, end): (f64, f64), px_per_beat: f32, scroll_x: f32) -> (f32, f32) {
+    let left = (start as f32) * px_per_beat - scroll_x;
+    (left, left + (((end - start) as f32) * px_per_beat).max(theme().piano_roll.note_min_w))
+}
+
+/// Width of the zones at both ends of a note that resize it.
+fn note_edge_w(width: f32) -> f32 {
+    6.0_f32.min(width * 0.3)
 }
 
 fn hit_test_piano_roll_note(
@@ -112,14 +134,13 @@ fn hit_test_piano_roll_note(
         if i32::from(note.pitch) != hit_pitch {
             continue;
         }
-        let Some((start, end)) = clip.span_at(idx, note) else { continue };
-        let nx = (start as f32) * px_per_beat - scroll_x;
-        let nw = (((end - start) as f32) * px_per_beat).max(theme().piano_roll.note_min_w);
-        if local_x >= nx && local_x <= nx + nw {
-            let edge_w = 6.0_f32.min(nw * 0.3);
-            let zone = if local_x <= nx + edge_w {
+        let Some(span) = clip.span_at(idx, note) else { continue };
+        let (left, right) = note_extent(span, px_per_beat, scroll_x);
+        if local_x >= left && local_x <= right {
+            let edge_w = note_edge_w(right - left);
+            let zone = if local_x <= left + edge_w {
                 PianoNoteHoverZone::ResizeLeft
-            } else if local_x >= nx + nw - edge_w {
+            } else if local_x >= right - edge_w {
                 PianoNoteHoverZone::ResizeRight
             } else {
                 PianoNoteHoverZone::Body
@@ -128,6 +149,45 @@ fn hit_test_piano_roll_note(
         }
     }
     None
+}
+
+/// The note of `clips` that a press resizes or moves. Where notes overlap or meet, that is the
+/// selected one at its edges.
+fn hit_test_selected_first(
+    clips: &[EditedClip],
+    local_x: f32,
+    content_y: f32,
+    px_per_beat: f32,
+    scroll_x: f32,
+) -> Option<(NoteKey, PianoNoteHoverZone)> {
+    let (key, zone) = clips.iter().find_map(|clip| {
+        hit_test_piano_roll_note(clip, local_x, content_y, px_per_beat, scroll_x)
+    })?;
+    let clip = clips.iter().find(|clip| clip.id() == (key.track_id, key.clip_id))?;
+    let pitch = clip.midi.notes.get(key.index)?.pitch;
+    let selected = clips.iter().flat_map(|clip| {
+        let in_row = clip.selected_notes().filter(|(_, note)| note.pitch == pitch);
+        in_row.filter_map(|(key, note)| {
+            let span = clip.span_at(key.index, note)?;
+            let (left, right) = note_extent(span, px_per_beat, scroll_x);
+            let edge_w = note_edge_w(right - left);
+            Some(ResizableSpan { item: key, left, right, edges: (edge_w, edge_w) })
+        })
+    });
+    let on_edge = zone.resize_edge().is_some();
+    let edge = selected_edge_at(selected, local_x, on_edge);
+    Some(edge.map_or((key, zone), |(key, edge)| (key, edge.into())))
+}
+
+/// What a press at a position in the window is about, if that is an editable note.
+fn note_to_press<H: DawHost>(
+    app: &DawApp<H>,
+    position: Point<Pixels>,
+) -> Option<(NoteKey, PianoNoteHoverZone)> {
+    let local_x = f32::from(position.x - app.detail.bounds.get().origin.x);
+    let content_y = app.detail_content_y(position.y);
+    let view = &app.detail.view;
+    hit_test_selected_first(&app.editable_clips(), local_x, content_y, view.px_per_beat, view.scroll_x)
 }
 
 /// The editable note at a position in the window. The active clip is in front of the others.
@@ -157,21 +217,21 @@ fn bend_under<H: DawHost>(
     position: Point<Pixels>,
     note: Option<(NoteKey, PianoNoteHoverZone)>,
 ) -> Option<EnvelopeTarget> {
-    let zone = note.map(|(_, zone)| zone);
-    let is_shown = app.midi_lanes.pitch_bend.shown;
-    is_shown.then(|| app.envelope_under(ExpressionKind::PitchBend, position, zone)).flatten()
+    // With Alt, a press is about the note.
+    let is_shown = app.midi_lanes.pitch_bend.shown && !app.is_draw_inverted();
+    is_shown.then(|| app.envelope_under(ExpressionKind::PitchBend, position, note)).flatten()
 }
 
 fn piano_roll_grid_cursor(
     hovered_zone: Option<PianoNoteHoverZone>,
-    draw_mode: bool,
+    is_drawing: bool,
 ) -> Option<CursorStyle> {
     match hovered_zone {
         Some(PianoNoteHoverZone::ResizeLeft | PianoNoteHoverZone::ResizeRight) => {
             Some(CursorStyle::ResizeLeftRight)
         }
         Some(PianoNoteHoverZone::Body) => Some(CursorStyle::OpenHand),
-        None => draw_mode.then_some(CursorStyle::Crosshair),
+        None => is_drawing.then_some(CursorStyle::Crosshair),
     }
 }
 
@@ -242,7 +302,6 @@ pub fn render_clip_detail_panel<H: DawHost>(
     let grid_step = app.detail_grid_step();
     // (visible line spacing in beats, beats per bar) for grid painting.
     let grid_lines = (grid.line_step_beats(px_per_beat, bpb), bpb);
-    let draw_mode = app.piano_roll_draw_mode;
     let bpm = app.project.bpm.max(1.0);
     let is_midi = matches!(clip.kind, ClipKind::Midi(_));
     let clip_time_sel = app
@@ -416,7 +475,7 @@ pub fn render_clip_detail_panel<H: DawHost>(
                 grid_lines,
                 app.detail_grid_shift().unwrap_or(0.0),
                 envelope_cursor(app, ExpressionKind::PitchBend)
-                    .or(piano_roll_grid_cursor(hovered_piano_zone, draw_mode)),
+                    .or(piano_roll_grid_cursor(hovered_piano_zone, app.is_drawing())),
                 audition_pitch,
                 hovered_piano_note_idx,
                 hovered_lane_note,
@@ -538,7 +597,7 @@ fn render_detail_header<H: DawHost>(
                             .child(match (without_mpe, draw_mode) {
                                 (Some(_), _) => "Expression is not heard without MPE",
                                 (_, true) if app.midi_lanes.pitch_bend.shown => {
-                                    "Drag over a note: bend it · Alt+Drag: select"
+                                    "Double-click a note: bend it · Drag its line: draw · Alt+Drag: select"
                                 }
                                 (_, false) if app.midi_lanes.pitch_bend.shown => {
                                     "Double-click a note: bend it · Shift+Drag: between semitones"
@@ -1987,7 +2046,8 @@ fn render_midi_piano_roll<H: DawHost>(
                                     if this.drag.state.is_some() {
                                         return;
                                     }
-                                    let next = note_under(this, ev.position);
+                                    this.update_draw_inversion(&ev.modifiers, cx);
+                                    let next = note_to_press(this, ev.position);
                                     let bend = bend_under(this, ev.position, next);
                                     if this.hover.note != next || this.hover.envelope != bend {
                                         this.hover.note = next;
@@ -2017,7 +2077,7 @@ fn render_midi_piano_roll<H: DawHost>(
                                             );
                                             return;
                                         }
-                                        let hit = note_under(this, ev.position);
+                                        let hit = note_to_press(this, ev.position);
                                         if this.midi_lanes.pitch_bend.shown
                                             && this.press_envelope(ExpressionKind::PitchBend, hit, ev, cx)
                                         {
@@ -3403,7 +3463,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        EditedClip, MAX_PITCH, PianoNoteHoverZone, hit_test_piano_roll_note, piano_roll_grid_cursor,
+        EditedClip, MAX_PITCH, PianoNoteHoverZone, hit_test_piano_roll_note, hit_test_selected_first,
+        piano_roll_grid_cursor,
     };
     use daw_core::{ClipKind, MidiClip, MidiNote, NoteKey, Project};
     use daw_ui::theme;
@@ -3525,6 +3586,38 @@ mod tests {
         let right_hit = hit_test_piano_roll_note(&clip, 66.0, y, px_per_beat, 0.0).unwrap();
         assert_eq!(right_hit.0.index, 1);
         assert_eq!(right_hit.1, PianoNoteHoverZone::ResizeLeft);
+    }
+
+    #[test]
+    fn where_notes_overlap_the_selected_one_is_resized() {
+        use PianoNoteHoverZone::{Body, ResizeLeft, ResizeRight};
+        let note = |start, length| MidiNote {
+            duration_beats: length,
+            ..MidiNote::new(60, 100, start, 1.0)
+        };
+        // From 64 to 192, from 128 to 256, and from there to 320.
+        let project = project_with(vec![note(1.0, 2.0), note(2.0, 2.0), note(4.0, 1.0)]);
+        let clip = active_clip(&project);
+        let hit = |x: f32, selected: &[usize]| {
+            let selected = selected.iter().map(|&index| clip.key(index)).collect();
+            let clips = [EditedClip { selected: &selected, ..clip }];
+            hit_test_selected_first(&clips, x, row_center_y(60), 64.0, 0.0)
+                .map(|(key, zone)| (key.index, zone))
+        };
+        // The end of the first is under the second.
+        assert_eq!(hit(190.0, &[]), Some((1, Body)));
+        assert_eq!(hit(190.0, &[0]), Some((0, ResizeRight)));
+        // Only its edges are in front, so that the other one can still be selected.
+        assert_eq!(hit(180.0, &[0]), Some((1, Body)));
+        assert_eq!(hit(194.0, &[0]), Some((1, Body)));
+        // Where two notes meet, the edge of the selected one reaches over the other.
+        assert_eq!(hit(258.0, &[]), Some((2, ResizeLeft)));
+        assert_eq!(hit(258.0, &[1]), Some((1, ResizeRight)));
+        assert_eq!(hit(254.0, &[2]), Some((2, ResizeLeft)));
+        assert_eq!(hit(258.0, &[1, 2]), Some((2, ResizeLeft)));
+        assert_eq!(hit(270.0, &[1]), Some((2, Body)));
+        // There is nothing to resize beside a note.
+        assert_eq!(hit(322.0, &[2]), None);
     }
 
     #[test]

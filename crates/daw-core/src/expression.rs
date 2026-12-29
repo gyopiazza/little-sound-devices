@@ -231,22 +231,27 @@ impl NoteExpression {
         index
     }
 
-    /// Move a point, no further than to its neighbors. Returns whether it did.
+    /// Move a point, also past others. Where it meets one at the same beat, it stays on the side it
+    /// comes from. Returns its new index, if there is such a point.
     pub fn move_point(
         &mut self,
         kind: ExpressionKind,
         index: usize,
         beat: f64,
         value: f32,
-    ) -> bool {
+    ) -> Option<usize> {
         let points = self.points_mut(kind);
-        let from = index.checked_sub(1).and_then(|i| points.get(i)).map_or(f64::MIN, |p| p.beat);
-        let to = points.get(index + 1).map_or(f64::MAX, |p| p.beat);
-        let Some(point) = points.get_mut(index) else {
-            return false;
+        let from = points.get(index)?.beat;
+        points.remove(index);
+        let index = if beat > from {
+            points.partition_point(|p| p.beat < beat)
+        } else if beat < from {
+            points.partition_point(|p| p.beat <= beat)
+        } else {
+            index
         };
-        let moved = ExpressionPoint { beat: beat.clamp(from, to), value: kind.clamp(value) };
-        std::mem::replace(point, moved) != moved
+        points.insert(index, ExpressionPoint { beat, value: kind.clamp(value) });
+        Some(index)
     }
 
     /// Returns whether there was such a point.
@@ -453,10 +458,15 @@ mod tests {
         let mut e = bend(&[(0.0, 0.0), (2.0, 2.0)]);
         assert_eq!(e.insert_point(PitchBend, 1.0, 60.0), 1);
         assert_eq!(e.points(PitchBend)[1], (1.0, 48.0).into());
-        assert!(e.move_point(PitchBend, 1, 7.0, 3.0));
-        assert_eq!(e.points(PitchBend)[1], (2.0, 3.0).into());
-        assert!(!e.move_point(PitchBend, 1, 7.0, 3.0));
-        assert!(!e.move_point(PitchBend, 3, 0.0, 0.0));
+        // Up to the next one, past it, and back to it.
+        assert_eq!(e.move_point(PitchBend, 1, 2.0, 3.0), Some(1));
+        assert_eq!(e.points(PitchBend), points(&[(0.0, 0.0), (2.0, 3.0), (2.0, 2.0)]));
+        assert_eq!(e.move_point(PitchBend, 1, 7.0, 3.0), Some(2));
+        assert_eq!(e.move_point(PitchBend, 2, 7.0, 99.0), Some(2));
+        assert_eq!(e.points(PitchBend), points(&[(0.0, 0.0), (2.0, 2.0), (7.0, 48.0)]));
+        assert_eq!(e.move_point(PitchBend, 2, 2.0, 3.0), Some(2));
+        assert_eq!(e.points(PitchBend), points(&[(0.0, 0.0), (2.0, 2.0), (2.0, 3.0)]));
+        assert_eq!(e.move_point(PitchBend, 3, 0.0, 0.0), None);
         assert!(e.remove_point(PitchBend, 0) && !e.remove_point(PitchBend, 2));
         e.replace_range(PitchBend, 1.5, 2.0, &points(&[(1.75, 1.0), (1.5, 0.0)]));
         assert_eq!(e.points(PitchBend), points(&[(1.5, 0.0), (1.75, 1.0)]));

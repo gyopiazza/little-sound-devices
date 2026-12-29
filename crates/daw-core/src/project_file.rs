@@ -60,6 +60,40 @@ pub struct ProjectFile {
     pub master: SavedTrack,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_files: Vec<SavedAudioFile>,
+    #[serde(default, skip_serializing_if = "ShownMidiLanes::is_default")]
+    pub midi_lanes: ShownMidiLanes,
+}
+
+/// Which values and envelopes of the notes the Piano Roll shows. Like all of the view, that is not
+/// subject to undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShownMidiLanes {
+    pub velocity: bool,
+    pub probability: bool,
+    pub release_velocity: bool,
+    pub pitch_bend: bool,
+    pub slide: bool,
+    pub pressure: bool,
+}
+
+impl ShownMidiLanes {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for ShownMidiLanes {
+    fn default() -> Self {
+        Self {
+            velocity: true,
+            probability: false,
+            release_velocity: false,
+            pitch_bend: false,
+            slide: false,
+            pressure: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +194,7 @@ pub struct LoadedProject {
     pub device_states: HashMap<DeviceId, Vec<u8>>,
     /// Non-fatal warnings (e.g., missing external audio files).
     pub warnings: Vec<String>,
+    pub midi_lanes: ShownMidiLanes,
 }
 
 impl From<Project> for LoadedProject {
@@ -168,6 +203,7 @@ impl From<Project> for LoadedProject {
             project,
             device_states: HashMap::new(),
             warnings: Vec::new(),
+            midi_lanes: ShownMidiLanes::default(),
         }
     }
 }
@@ -213,6 +249,7 @@ impl ProjectFile {
                 });
                 files.collect()
             },
+            midi_lanes: ShownMidiLanes::default(),
         }
     }
 
@@ -322,6 +359,7 @@ impl ProjectFile {
             project,
             device_states,
             warnings,
+            midi_lanes: self.midi_lanes,
         }
     }
 }
@@ -1031,6 +1069,22 @@ mod tests {
         assert_eq!(reopen(&files, "/song", &[("/loops/b.wav", 7, 0.9)]), [0.9]);
         let own = [("/song/Media/a.wav", 100)];
         assert_eq!(reopen(&own, "/new", &[("/new/Media/a.wav", 7, 0.9)]), [0.9]);
+    }
+
+    #[test]
+    fn shown_midi_lanes_are_saved_and_older_files_have_the_default() {
+        let project = Project::new_default(48_000);
+        let mut file = ProjectFile::from_project(&project, &HashMap::new());
+        let shown = ShownMidiLanes { velocity: false, pitch_bend: true, ..Default::default() };
+        file.midi_lanes = shown;
+        let mut json = serde_json::to_value(file).unwrap();
+        let open = |json: &serde_json::Value| {
+            let file: ProjectFile = serde_json::from_value(json.clone()).unwrap();
+            file.into_project(|_| Err("missing".into())).midi_lanes
+        };
+        assert_eq!(open(&json), shown);
+        json.as_object_mut().unwrap().remove("midi_lanes");
+        assert_eq!(open(&json), ShownMidiLanes::default());
     }
 
     #[test]

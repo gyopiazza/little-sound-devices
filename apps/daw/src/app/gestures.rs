@@ -231,6 +231,8 @@ pub enum DragState {
         from: Point<Pixels>,
         /// The beats of the Clip Detail drawn over so far.
         drawn: (f64, f64),
+        /// `false` while the press may still be a click, which adds a point.
+        has_dragged: bool,
     },
     /// Dragging a track to another place in a panel.
     MoveTrack {
@@ -571,9 +573,14 @@ impl<H: DawHost> DawApp<H> {
                     }
                 }
             }
-            DragState::DrawEnvelopes { kind, drawn, .. } => {
-                self.thin_drawn_envelopes(kind, drawn);
+            DragState::DrawEnvelopes { kind, drawn, has_dragged, .. } => {
+                if has_dragged {
+                    self.thin_drawn_envelopes(kind, drawn);
+                }
                 if let Some(edit) = undo {
+                    if !has_dragged {
+                        edit.label = format!("Add {} Point", kind.label());
+                    }
                     edit.focus_before = self.expression_change(&edit.before).1;
                 }
             }

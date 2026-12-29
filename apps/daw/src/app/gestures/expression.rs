@@ -5,7 +5,7 @@ use daw_ui::snap_to_grid_floor;
 use gpui_kit::*;
 
 use crate::ui::clip_detail::PianoNoteHoverZone;
-use super::super::expression::move_segment;
+use super::super::expression::{has_dense_points, move_segment};
 use super::super::{DawApp, EnvelopePart, EnvelopeTarget};
 use super::{DRAG_THRESHOLD_PX, DragState};
 
@@ -15,8 +15,10 @@ impl<H: DawHost> DawApp<H> {
     /// - adds a point on the line and drags it,
     /// - adds one where a double-click misses the line, or in a note without Pitch Bend.
     ///
-    /// Beside the line, it drags the segment. In Draw Mode, it draws. `note` is the one of the grid
-    /// that the press is in. Returns whether the press was about an envelope.
+    /// Beside the line, it drags the segment. In Draw Mode, dragging what is not a point draws, and
+    /// a click adds a point. In the grid that is only so on the line and after a double-click: the
+    /// rest of a note moves and resizes it, as always. `note` is the one of the grid that the press
+    /// is in. Returns whether the press was about an envelope.
     pub fn press_envelope(
         &mut self,
         kind: ExpressionKind,
@@ -34,19 +36,26 @@ impl<H: DawHost> DawApp<H> {
         if in_grid && (ev.modifiers.alt || ev.modifiers.shift && body.is_some()) {
             return false;
         }
-        let hit = self.envelope_under(kind, ev.position, note.map(|(_, zone)| zone));
+        let hit = self.envelope_under(kind, ev.position, note);
         let scale = self.envelope_scale(kind);
         let at = scale.beat_at(ev.position.x);
-        if (self.piano_roll_draw_mode ^ ev.modifiers.alt)
-            && (!in_grid || hit.is_some() || body.is_some_and(|key| self.is_drawn_at(key, at)))
-        {
-            self.start_draw_envelopes(kind, ev.position, cx);
+        let is_on = |target: &EnvelopeTarget| matches!(target.part, EnvelopePart::Point(_));
+        let is_drawing = self.piano_roll_draw_mode ^ ev.modifiers.alt;
+        if is_drawing && !hit.as_ref().is_some_and(is_on) && (!in_grid || hit.is_some()) {
+            let line = hit.filter(|target| target.part == EnvelopePart::Line);
+            // The first press of a double-click added a point already.
+            let adds_point = ev.click_count < 2;
+            self.start_draw_envelopes(kind, line.map(|target| target.key), adds_point, ev.position, cx);
             return true;
         }
         if let Some(target) = hit {
             // The first press of a double-click added a point already.
             if target.part != EnvelopePart::Line || ev.click_count < 2 {
                 self.grab_envelope(target, None, ev.position, cx);
+            }
+            // Nor should the second one delete it.
+            if let Some(DragState::Envelope { has_dragged, .. }) = &mut self.drag.state {
+                *has_dragged |= ev.click_count >= 2;
             }
             return true;
         }
@@ -63,6 +72,10 @@ impl<H: DawHost> DawApp<H> {
         };
         if in_grid && !note.expression_points(kind).is_empty() {
             return false;
+        }
+        if is_drawing {
+            self.start_draw_envelopes(kind, Some(key), true, ev.position, cx);
+            return true;
         }
         let value = (!in_grid).then(|| scale.value_at(note.pitch, f32::from(ev.position.y)));
         let beat = at - self.note_start(key, note);
@@ -96,6 +109,26 @@ impl<H: DawHost> DawApp<H> {
         kind == ExpressionKind::PitchBend && self.detail_snap_beats() > 0.0
     }
 
+    /// Add a point close to `beat` in a note, at `value` or else on the line. Returns its index and
+    /// its beat.
+    fn add_point(
+        &self,
+        key: NoteKey,
+        note: &mut MidiNote,
+        kind: ExpressionKind,
+        beat: f64,
+        value: Option<f32>,
+    ) -> (usize, f64) {
+        let snapped = self.snap_in_note(key, note, beat);
+        // On top of another point it would be of no use.
+        let is_taken = note.expression_points(kind).iter().any(|p| (p.beat - snapped).abs() < 1e-6);
+        let beat = if is_taken { beat.clamp(0.0, note.duration_beats) } else { snapped };
+        let value = value.unwrap_or_else(|| note.expression_at(kind, beat));
+        let mut index = 0;
+        note.edit_expression(|expression| index = expression.insert_point(kind, beat, value));
+        (index, beat)
+    }
+
     /// Start to drag a part of an envelope. On the line, that is a new point, at `value` if given.
     fn grab_envelope(
         &mut self,
@@ -118,16 +151,8 @@ impl<H: DawHost> DawApp<H> {
         };
         self.begin_drag_undo(label, self.focus_on_selected(key));
         if part == EnvelopePart::Line {
-            let snapped = self.snap_in_note(key, &note, beat);
-            // On top of another point it would be of no use.
-            let is_taken =
-                note.expression_points(kind).iter().any(|p| (p.beat - snapped).abs() < 1e-6);
-            target.beat = if is_taken { beat.clamp(0.0, note.duration_beats) } else { snapped };
-            let value = value.unwrap_or_else(|| note.expression_at(kind, target.beat));
-            note.edit_expression(|expression| {
-                let index = expression.insert_point(kind, target.beat, value);
-                target.part = EnvelopePart::Point(index);
-            });
+            let (index, beat) = self.add_point(key, &mut note, kind, beat, value);
+            (target.part, target.beat) = (EnvelopePart::Point(index), beat);
             self.project.set_midi_note(key, note.clone());
         }
         self.drag.notes = vec![(key, note)];
@@ -143,9 +168,11 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub(super) fn drag_envelope(&mut self, drag: DragState, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let DragState::Envelope { mut target, start, has_dragged } = drag else {
+        let DragState::Envelope { target, start, has_dragged } = drag else {
             return;
         };
+        // It may move past other points, but `target` is about the note as it was before.
+        let mut moved_target = target;
         let moved = ev.position - start;
         let (dx, dy) = (f32::from(moved.x), f32::from(moved.y));
         if !has_dragged && dx.abs() < DRAG_THRESHOLD_PX && dy.abs() < DRAG_THRESHOLD_PX {
@@ -182,8 +209,9 @@ impl<H: DawHost> DawApp<H> {
                     point.value + change
                 };
                 note.edit_expression(|expression| {
-                    expression.move_point(kind, index, beat, value);
-                    target.beat = expression.points(kind)[index].beat;
+                    if let Some(index) = expression.move_point(kind, index, beat, value) {
+                        (moved_target.part, moved_target.beat) = (EnvelopePart::Point(index), beat);
+                    }
                 });
             }
             EnvelopePart::Line => return,
@@ -200,7 +228,7 @@ impl<H: DawHost> DawApp<H> {
             }
         }
         self.drag.state = Some(DragState::Envelope { target, start, has_dragged: true });
-        self.hover.envelope = Some(target);
+        self.hover.envelope = Some(moved_target);
         self.project.set_midi_note(key, note);
         self.notify_clip_detail(cx);
     }
@@ -216,30 +244,56 @@ impl<H: DawHost> DawApp<H> {
         (start, start + step)
     }
 
-    /// Whether drawing at a beat of the Clip Detail reaches a note. A very short one looks longer
-    /// than it is.
-    fn is_drawn_at(&self, key: NoteKey, at: f64) -> bool {
-        let (from, to) = self.draw_step(at);
-        self.project.midi_note(key).is_some_and(|note| {
-            let start = self.note_start(key, note);
-            start <= to && start + note.duration_beats >= from
-        })
-    }
-
+    /// Start to draw, if `adds_point` with a point that stays if the pointer doesn't move. `on_line`
+    /// is the note whose line was pressed, if one was.
     fn start_draw_envelopes(
         &mut self,
         kind: ExpressionKind,
+        on_line: Option<NoteKey>,
+        adds_point: bool,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let at = self.envelope_scale(kind).beat_at(position.x);
-        let key = self.closest_envelope(kind, position, self.notes_to_draw(kind, at, at));
+        let scale = self.envelope_scale(kind);
+        let at = scale.beat_at(position.x);
+        let closest = |from, to| self.closest_envelope(kind, position, self.notes_to_draw(kind, from, to));
+        let key = on_line.or_else(|| closest(at, at));
+        let (from, to) = self.draw_step(at);
+        let clicked: Vec<NoteKey> = if !adds_point {
+            Vec::new()
+        } else if self.draws_over_selected(kind) {
+            self.notes_to_draw(kind, from, to).iter().map(|&(key, ..)| key).collect()
+        } else {
+            key.or_else(|| closest(from, to)).into_iter().collect()
+        };
         self.drop_time_selection(cx);
         self.drag.notes.clear();
         // What is shown is set when it is known what was drawn over.
         self.begin_drag_undo(format!("Draw {}", kind.label()), FocusTarget::Global);
-        let drag = DragState::DrawEnvelopes { kind, key, from: position, drawn: (at, at) };
-        self.draw_envelopes(drag, position, cx);
+        self.hover.envelope = None;
+        for clicked in clicked {
+            let Some(before) = self.project.midi_note(clicked).cloned() else { continue };
+            let mut note = before.clone();
+            let value = scale.value_at(note.pitch, f32::from(position.y));
+            let value = if self.snaps_to_semitones(kind) { value.round() } else { value };
+            let value = (on_line != Some(clicked)).then_some(value);
+            let beat = at - self.note_start(clicked, &note);
+            let (index, beat) = self.add_point(clicked, &mut note, kind, beat, value);
+            self.drag.notes.push((clicked, before));
+            self.project.set_midi_note(clicked, note);
+            if key.is_none_or(|key| key == clicked) {
+                let part = EnvelopePart::Point(index);
+                self.hover.envelope = Some(EnvelopeTarget { key: clicked, kind, part, beat });
+            }
+        }
+        self.drag.state = Some(DragState::DrawEnvelopes {
+            kind,
+            key,
+            from: position,
+            drawn: (at, at),
+            has_dragged: false,
+        });
+        self.notify_clip_detail(cx);
     }
 
     /// Whether drawing changes all selected notes and no others, as in the Velocity Lane.
@@ -265,9 +319,19 @@ impl<H: DawHost> DawApp<H> {
         to: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let DragState::DrawEnvelopes { kind, mut key, from, drawn } = drag else {
+        let DragState::DrawEnvelopes { kind, mut key, from, drawn, has_dragged } = drag else {
             return;
         };
+        if !has_dragged {
+            let moved = to - from;
+            if f32::from(moved.x).abs() < DRAG_THRESHOLD_PX && f32::from(moved.y).abs() < DRAG_THRESHOLD_PX {
+                return;
+            }
+            // Drawing takes the place of the point of a click.
+            for (key, before) in std::mem::take(&mut self.drag.notes) {
+                self.project.set_midi_note(key, before);
+            }
+        }
         let scale = self.envelope_scale(kind);
         let (from_beat, to_beat) = (scale.beat_at(from.x), scale.beat_at(to.x));
         let step = self.detail_snap_beats();
@@ -297,6 +361,7 @@ impl<H: DawHost> DawApp<H> {
             key,
             from: to,
             drawn: (drawn.0.min(first.0).min(last.0), drawn.1.max(first.1).max(last.1)),
+            has_dragged: true,
         });
         self.hover.envelope = key.and_then(|key| {
             let note = self.project.midi_note(key)?;
@@ -385,11 +450,14 @@ impl<H: DawHost> DawApp<H> {
         self.project.set_midi_note(key, note);
     }
 
-    /// Of a line drawn freehand, keep the points that make a difference.
+    /// Where a line was drawn with more points than can be shown, keep those that make a difference.
+    /// Points that were seen while drawing stay.
     pub(super) fn thin_drawn_envelopes(&mut self, kind: ExpressionKind, (from, to): (f64, f64)) {
+        let px_per_beat = self.envelope_scale(kind).px_per_beat;
         for i in 0..self.drag.notes.len() {
             let key = self.drag.notes[i].0;
-            if let Some(mut note) = self.project.midi_note(key).cloned() {
+            let note = self.project.midi_note(key);
+            if let Some(mut note) = note.filter(|n| has_dense_points(n, kind, px_per_beat)).cloned() {
                 let start = self.note_start(key, &note);
                 // What is outside of the note was not drawn over.
                 let (from, to) = ((from - start).max(0.0), (to - start).min(note.duration_beats));
