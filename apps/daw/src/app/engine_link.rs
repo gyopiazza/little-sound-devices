@@ -135,6 +135,7 @@ impl<H: DawHost> DawApp<H> {
         let (tx, rx) = async_channel::bounded::<OverlayTick>(2);
         let transport = eng.shared_transport();
         let meters = eng.shared_meters();
+        let scopes = eng.shared_scopes();
         let knob = KnobRadii::new(t.slider.knob);
         let style = OverlayStyle {
             playhead: t.colors.accent,
@@ -158,6 +159,8 @@ impl<H: DawHost> DawApp<H> {
             meter_peak_opacity: t.opacity.meter_peak,
             meter_gap: t.meter.channel_gap,
             meter_held_h: t.stroke.thin,
+            scope: t.colors.accent,
+            scope_w: t.stroke.thin,
             knob: KnobStyle {
                 lit: t.colors.automation,
                 hand: t.colors.text_primary,
@@ -177,7 +180,7 @@ impl<H: DawHost> DawApp<H> {
             },
         };
         if let Some(overlay) =
-            LiveOverlay::attach(window, transport, meters, &style, ticks, commits, Some(tx))
+            LiveOverlay::attach(window, transport, meters, scopes, &style, ticks, commits, Some(tx))
         {
             overlay.set_monitoring_active(self.has_any_monitoring_track());
             *self.overlay.borrow_mut() = Some(overlay);

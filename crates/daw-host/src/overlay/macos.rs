@@ -7,6 +7,7 @@ mod live;
 mod meters;
 mod playhead;
 mod plugin_windows;
+mod scopes;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use block2::RcBlock;
-use daw_core::{AutomationLane, DeviceId, MeterLevel, MeterSnapshot, SharedTransport, TransportSnapshot};
+use daw_core::{AutomationLane, DeviceId, MeterLevel, MeterSnapshot, SCOPE_FRAMES, Scopes, SharedTransport, TransportSnapshot};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
@@ -54,6 +55,7 @@ use live::*;
 use meters::*;
 use playhead::*;
 use plugin_windows::*;
+use scopes::*;
 
 struct OverlayInner {
     self_weak: Weak<RefCell<OverlayInner>>,
@@ -128,6 +130,7 @@ impl LiveOverlay {
         window: &W,
         transport: Arc<SharedTransport>,
         meters: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
+        scopes: Arc<Scopes>,
         style: &OverlayStyle,
         ticks: Arc<AtomicU64>,
         commits: Arc<AtomicU64>,
@@ -169,7 +172,10 @@ impl LiveOverlay {
         let time = Readout::new(&root, TIME_SLOTS, time_atlas);
         let bars = Readout::new(&root, BARS_SLOTS, bars_atlas);
         let automated = AutomatedControls::new(&root, style);
-        let mut live = LiveViews(vec![Box::new(Meters::new(&root, style, meters))]);
+        let mut live = LiveViews(vec![
+            Box::new(Meters::new(&root, style, meters)),
+            Box::new(DeviceScopes::new(&root, style, scopes)),
+        ]);
         if let Some(tx) = &ui_tick_tx {
             live.0.push(Box::new(PluginWindows::new(tx.clone())));
         }

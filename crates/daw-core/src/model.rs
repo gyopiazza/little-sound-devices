@@ -684,6 +684,9 @@ pub struct DeviceSlot {
     /// shows [`automatic_controls`](crate::automatic_controls).
     #[serde(default)]
     pub controls: Option<Vec<DeviceControl>>,
+    /// Show the waveform of what the device puts out on its card.
+    #[serde(default)]
+    pub has_scope: bool,
 }
 
 /// Input monitoring mode for Audio and MIDI tracks (Ableton Live model).
@@ -1915,6 +1918,7 @@ impl Project {
             bypassed: false,
             editor_open: false,
             controls,
+            has_scope: false,
         });
         Some(device_id)
     }

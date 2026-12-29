@@ -7,7 +7,7 @@
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use daw_core::{ControlKind, DawHost, DeviceId, DeviceSlot, DevicesConfig, PluginKind, TrackColor, TrackId};
-use daw_host::{AutomatedControl, AutomatedLook, MeterSlot, MeterSource, OverlayLayout, OverlayRect};
+use daw_host::{AutomatedControl, AutomatedLook, MeterSlot, MeterSource, OverlayLayout, OverlayRect, ScopeSlot};
 use daw_ui::{
     Chooser, FormatBadge, Knob, PeakMeter, TogglePill, VerticalFader, WrenchIcon, button, header_end_inset, icon_button,
     nested_radius, panel_header, panel_message, panel_title, stack, swatch, theme, track_rgb,
@@ -205,6 +205,7 @@ fn devices_view(layout: &Rc<RefCell<OverlayLayout>>) -> impl IntoElement + use<>
             layout.devices_clip = overlay_rect(bounds);
             layout.automated_controls.clear();
             layout.device_meters.clear();
+            layout.device_scopes.clear();
         },
         |_, _, _, _| {},
     );
@@ -383,7 +384,8 @@ fn render_device_card<H: DawHost>(
                 .flex_row()
                 .child(render_card_body(app, &slot, status, cx))
                 .when(is_ready && slot.descriptor.kind != PluginKind::NoteEffect, |el| {
-                    el.child(device_meter(app, device_id))
+                    el.when(slot.has_scope, |el| el.child(device_scope(app, device_id)))
+                        .child(device_meter(app, device_id))
                 }),
         )
         // The outline is as thick as that of a selected clip. What the border lacks is drawn over
@@ -398,6 +400,28 @@ fn render_device_card<H: DawHost>(
                     .border_color(rgb(p.bright)),
             )
         })
+}
+
+/// The waveform of what the device puts out, which the overlay draws.
+fn device_scope<H: DawHost>(app: &DawApp<H>, device_id: DeviceId) -> impl IntoElement + use<H> {
+    let t = theme();
+    let layout = Rc::clone(&app.overlay_layout);
+    let place = canvas(
+        |_, _, _| {},
+        move |bounds, _, _, _| {
+            let bounds = overlay_rect(bounds);
+            layout.borrow_mut().device_scopes.push(ScopeSlot { device_id, bounds });
+        },
+    );
+    div().flex_none().py(px(t.space.s8)).pr(px(t.space.s8)).child(
+        div()
+            .w(px(t.devices.scope_w))
+            .h_full()
+            .p(px(t.stroke.thin))
+            .rounded(px(t.radius.small))
+            .bg(rgb(t.colors.bg_dark))
+            .child(place.size_full()),
+    )
 }
 
 /// The level of what the device puts out, at the right of its card.
@@ -674,8 +698,14 @@ fn append_control_commands<H: DawHost>(
         }
         None => menu,
     };
-    menu.item(item("Reset Controls", DawApp::reset_controls))
-        .item(item("Save as Default Controls", DawApp::save_default_controls))
+    let menu = menu
+        .item(item("Reset Controls", DawApp::reset_controls))
+        .item(item("Save as Default Controls", DawApp::save_default_controls));
+    // Only the overlay draws scopes.
+    if slot.descriptor.kind == PluginKind::NoteEffect || !daw.overlay_active() {
+        return menu;
+    }
+    menu.separator().item(item("Show Scope", DawApp::toggle_scope).checked(slot.has_scope))
 }
 
 #[cfg(test)]

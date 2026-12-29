@@ -421,3 +421,20 @@ fn cards_have_a_meter_in_view_of_the_overlay(cx: &mut TestAppContext) {
         assert!(a.overlay_layout.borrow().device_meters.is_empty());
     });
 }
+
+#[gpui_kit::test]
+fn a_scope_is_shown_and_hidden_with_undo(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (_, device) = add(&app, small_synth_descriptor(), cx);
+    let scopes = |cx: &mut TestAppContext| {
+        draw(cx, handle);
+        app.read_with(cx, |a, _| a.overlay_layout.borrow().device_scopes.clone())
+    };
+    assert!(scopes(cx).is_empty());
+    app.update(cx, |a, cx| a.toggle_scope(device, cx));
+    let shown = scopes(cx);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].device_id == device && shown[0].bounds.w > 100.0 && shown[0].bounds.h > 40.0);
+    app.update(cx, |a, cx| a.undo(cx));
+    assert!(scopes(cx).is_empty());
+}

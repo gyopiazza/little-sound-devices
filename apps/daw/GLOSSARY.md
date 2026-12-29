@@ -265,6 +265,10 @@ _Avoid_: Macro, Mapping
 The **Peak Meter** at the right of a device card, with the level of what that **Device** puts out. A bypassed **Device** has none.
 _Avoid_: Output Meter
 
+**Scope**:
+The waveform of what a **Device** puts out right now, on its card. Off until **Show Scope** in the card's menu, and saved with the project. Quiet sound is enlarged, as the **Device Meter** shows the level.
+_Avoid_: Oscilloscope, Waveform View
+
 **Default Controls**:
 The **Controls** that new **Devices** of a **Plugin** start with, in all **Projects**. Changing them leaves existing **Devices** alone.
 _Avoid_: Preset, Template

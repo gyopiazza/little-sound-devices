@@ -169,7 +169,7 @@ An envelope is a line of `stroke.thick` with a dot for every point that can be d
 
 ### Device cards
 
-The Devices Panel is one, two or three rows of controls high and never in between, so its cards have no gaps and its controls always have the same size. Controls go down one column after the other, each with the name and value of its parameter below it. A fader has a column of its own, and looks like a knob where there is only one row. A control that automation moves is in the colour `automation` and cannot be dragged. At the right of every card that makes or changes sound is a meter as high as its controls, without marks, as only the levels before and after a device matter here.
+The Devices Panel is one, two or three rows of controls high and never in between, so its cards have no gaps and its controls always have the same size. Controls go down one column after the other, each with the name and value of its parameter below it. A fader has a column of its own, and looks like a knob where there is only one row. A control that automation moves is in the colour `automation` and cannot be dragged. At the right of every card that makes or changes sound is a meter as high as its controls, without marks, as only the levels before and after a device matter here. A scope, if it is on, is left of the meter and as high.
 
 ## Elevation & Depth
 
@@ -194,7 +194,7 @@ Panels are flat and are told apart by shade, a thin border, or the dark seam at 
 
 ## Motion & Micro-interaction
 
-Nothing is animated: hovering, switching and opening happen at once. Only what shows the sound or the time moves, which is the playhead, the time and the meters, and the overlay draws those. This also keeps the app from drawing frames while it plays, see [AGENTS.md](AGENTS.md).
+Nothing is animated: hovering, switching and opening happen at once. Only what shows the sound or the time moves, which is the playhead, the time, the meters and the scopes, and the overlay draws those. This also keeps the app from drawing frames while it plays, see [AGENTS.md](AGENTS.md).
 
 ## Voice & Content Strategy
 

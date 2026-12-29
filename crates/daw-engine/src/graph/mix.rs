@@ -125,7 +125,7 @@ impl AudioGraph {
                 &mut midi.from_device,
                 &block.context,
                 false,
-                block.metered(master.state.id),
+                block.watch(master.state.id),
             );
         }
 
@@ -256,7 +256,7 @@ impl TrackNode {
                 &mut midi.from_device,
                 &block.context,
                 false,
-                block.metered(self.state.id),
+                block.watch(self.state.id),
             );
         }
 

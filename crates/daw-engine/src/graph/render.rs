@@ -11,7 +11,7 @@ use crate::workers::{TaskSet, Tasks};
 
 /// What is the same for all tracks during a block.
 #[derive(Clone, Copy)]
-pub(super) struct Block {
+pub(super) struct Block<'a> {
     pub(super) frames: usize,
     pub(super) start: u64,
     pub(super) end: u64,
@@ -22,13 +22,22 @@ pub(super) struct Block {
     pub(super) ramp_step: f32,
     pub(super) ballistics: Ballistics,
     pub(super) watched_track: Option<TrackId>,
+    pub(super) scopes: &'a Scopes,
     pub(super) context: ProcessContext,
 }
 
-impl Block {
-    /// How to measure the devices of `track`, if it is watched.
-    pub(super) fn metered(&self, track: TrackId) -> Option<&Ballistics> {
-        (self.watched_track == Some(track)).then_some(&self.ballistics)
+/// How to look at what devices put out, and where to leave it.
+#[derive(Clone, Copy)]
+pub(super) struct Watch<'a> {
+    pub(super) ballistics: &'a Ballistics,
+    pub(super) scopes: &'a Scopes,
+}
+
+impl Block<'_> {
+    /// `None` if nobody looks at the devices of `track`.
+    pub(super) fn watch(&self, track: TrackId) -> Option<Watch<'_>> {
+        let watch = Watch { ballistics: &self.ballistics, scopes: self.scopes };
+        (self.watched_track == Some(track)).then_some(watch)
     }
 }
 
@@ -90,7 +99,7 @@ impl AudioGraph {
 
 /// Renders tracks and returns, on several threads if need be.
 pub(super) struct Renderer<'a> {
-    pub(super) block: Block,
+    pub(super) block: Block<'a>,
     pub(super) any_return_soloed: bool,
     /// The track of each task. The tasks after those are the returns.
     pub(super) track_order: &'a [usize],
@@ -519,7 +528,7 @@ impl TrackNode {
                 &mut midi.from_device,
                 &block.context,
                 flushed_all_notes_off,
-                block.metered(self.state.id),
+                block.watch(self.state.id),
             );
             if midi_replaced && kind == TrackKind::Midi && !flushed_all_notes_off {
                 self.follow_notes(&midi.events);

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use daw_core::{SharedTransport, 
     AudioConfig, AudioDeviceInfo, AudioInputSource, AudioProcessor, AutomationLane, Clip, ClipKind,
     DeviceId,
-    EngineCommand, MeterSnapshot, MidiBuffer, MidiConfig, MidiEvent, MidiInputSource,
+    EngineCommand, MeterSnapshot, MidiBuffer, MidiConfig, MidiEvent, MidiInputSource, Scopes,
     MidiOutputDest, MonitorMode,
     ProcessContext, Project, RecordedMidiEvent, RtTrackRouting, SyncTracksPayload, Track,
     TrackId, TrackKind, TrackRuntimeState, TransportSnapshot,
@@ -150,6 +150,7 @@ pub struct AudioEngine {
     recorder: Recorder,
     rec_midi_rx: rtrb::Consumer<RecordedMidiEvent>,
     meter_rx: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
+    scopes: Arc<Scopes>,
     meter_cache: MeterSnapshot,
     load: Arc<AudioLoad>,
     transport: Arc<SharedTransport>,
@@ -236,6 +237,7 @@ impl AudioEngine {
             transport.clone(),
         );
         graph.set_recording_outputs(rec_audio_tx, rec_midi_tx);
+        let scopes = graph.scopes();
 
         // Attach external MIDI I/O ring buffers
         let (midi_in_tx, midi_in_rx) = rtrb::RingBuffer::new(MIDI_QUEUE_CAPACITY);
@@ -289,6 +291,7 @@ impl AudioEngine {
             recorder: Recorder::new(rec_audio_rx),
             rec_midi_rx,
             meter_rx: Arc::new(Mutex::new(meter_rx)),
+            scopes,
             meter_cache: MeterSnapshot::default(),
             load,
             transport,
@@ -317,6 +320,7 @@ impl AudioEngine {
         let transport = Arc::new(SharedTransport::new(sr, DEFAULT_BPM));
         let mut graph = AudioGraph::new(sr, block, cmd_rx, drop_tx, meter_tx, transport.clone());
         graph.set_recording_outputs(rec_audio_tx, rec_midi_tx);
+        let scopes = graph.scopes();
 
         Self {
             _stream: None,
@@ -329,6 +333,7 @@ impl AudioEngine {
             recorder: Recorder::new(rec_audio_rx),
             rec_midi_rx,
             meter_rx: Arc::new(Mutex::new(meter_rx)),
+            scopes,
             meter_cache: MeterSnapshot::default(),
             load: Arc::default(),
             transport,
@@ -396,6 +401,12 @@ impl AudioEngine {
     #[inline]
     pub fn shared_meters(&self) -> Arc<Mutex<triple_buffer::Output<MeterSnapshot>>> {
         Arc::clone(&self.meter_rx)
+    }
+
+    /// The waveforms of what the devices of the watched track put out.
+    #[inline]
+    pub fn shared_scopes(&self) -> Arc<Scopes> {
+        Arc::clone(&self.scopes)
     }
 
     /// Share handle to the time that rendering takes.

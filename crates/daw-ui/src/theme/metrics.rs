@@ -229,6 +229,7 @@ pub struct BrowserMetrics {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeviceMetrics {
     pub card_min_w: f32,
+    pub scope_w: f32,
     /// A control with its name and value.
     pub control_w: f32,
     pub control_h: f32,

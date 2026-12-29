@@ -137,11 +137,11 @@ impl DeviceChain {
         midi_out_buf: &mut MidiBuffer,
         context: &ProcessContext,
         flushing_all_notes_off: bool,
-        metered: Option<&Ballistics>,
+        watch: Option<Watch<'_>>,
     ) -> bool {
         let mut midi_replaced = false;
-        self.is_measured |= metered.is_some();
-        for node in self.slots[..self.len].iter_mut().flatten() {
+        self.is_measured |= watch.is_some();
+        for (index, node) in self.slots[..self.len].iter_mut().flatten().enumerate() {
             if !node.bypassed {
                 midi_out_buf.clear();
                 node.processor.process(
@@ -180,9 +180,12 @@ impl DeviceChain {
                     midi_out_buf.swap_events(midi_buf);
                 }
             }
-            match metered {
-                Some(ballistics) if node.bypassed => node.meter.fall(ballistics),
-                Some(ballistics) => node.meter.measure(left, right, ballistics),
+            match watch {
+                Some(watch) if node.bypassed => node.meter.fall(watch.ballistics),
+                Some(watch) => {
+                    node.meter.measure(left, right, watch.ballistics);
+                    watch.scopes.write(index, node.id, left, right);
+                }
                 None => {}
             }
         }

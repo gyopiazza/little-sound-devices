@@ -20,6 +20,7 @@ pub mod metronome;
 pub mod model;
 pub mod plugin;
 pub mod project_file;
+pub mod scope;
 pub mod settings;
 pub mod time;
 pub mod transport;
@@ -52,6 +53,7 @@ pub use history::{
     DeviceParamChange, DeviceStates, Edit, FocusTarget, HistoryEntry, HistoryRestore, UndoHistory,
 };
 pub use identity::{APP_ID, APP_NAME, APP_VENDOR, APP_VERSION, app_cache_dir, app_config_dir};
+pub use scope::{SCOPE_FRAMES, Scopes};
 pub use meter::{ChannelLevel, MeterLevel, MeterZone, meter_position, meter_position_db};
 pub use metronome::{CountIn, MetronomeConfig};
 pub use model::{

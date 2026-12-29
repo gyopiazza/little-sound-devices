@@ -5,8 +5,9 @@ use daw_core::{
 };
 use parking_lot::MutexGuard;
 
-use super::super::AutomatedControl;
+use super::super::{AutomatedControl, ScopeSlot};
 use super::*;
+use objc2_core_graphics::CGPath;
 
 const SCALE: f64 = 2.0;
 /// Core Animation removes a glide that is over, so glides outlast the tests.
@@ -74,6 +75,8 @@ fn style() -> OverlayStyle {
         meter_peak_opacity: 0.5,
         meter_gap: 1.5,
         meter_held_h: 1.0,
+        scope: 0xFFFFFF,
+        scope_w: 1.0,
         knob: KnobStyle {
             lit: 0x00FF00,
             hand: 0xFFFFFF,
@@ -357,4 +360,44 @@ fn automated_controls_glide_with_the_playhead_and_rest_where_the_plugin_is() {
     layout.automated_controls.clear();
     commit(|c| controls.update(&layout, None, c));
     assert!(clip.isHidden());
+}
+
+#[test]
+fn a_scope_draws_what_a_device_puts_out_until_it_stops() {
+    let _turn = one_at_a_time();
+    let root = CALayer::new();
+    let source = Arc::new(Scopes::new(1));
+    let mut scopes = DeviceScopes::new(&root, &style(), Arc::clone(&source));
+    let slot = ScopeSlot { device_id: DeviceId(3), bounds: rect(20.0, 110.0, 100.0, 40.0) };
+    let mut layout = OverlayLayout {
+        devices_clip: rect(10.0, 100.0, 300.0, 150.0),
+        ..OverlayLayout::default()
+    };
+    assert!(!scopes.is_in_view(&layout));
+    layout.device_scopes.push(slot);
+    assert!(scopes.is_in_view(&layout));
+    assert!(commit(|c| scopes.show(&layout, true, c)));
+    let trace = &sublayers(&sublayers(&root)[0])[0];
+    assert_eq!(frame(trace), (10.0, 10.0, 100.0, 40.0));
+    let line = sublayers(trace)[0].clone().downcast::<CAShapeLayer>().unwrap();
+    let height = || CGPath::bounding_box(line.path().as_deref()).size.height;
+    assert_eq!(height(), 0.0);
+    assert!(!scopes.read() && !commit(|c| scopes.show(&layout, false, c)));
+
+    // Quiet, but it is the shape that counts.
+    let wave: Vec<f32> = (0..4096).map(|i| 0.1 * (i as f32 * 0.05).sin()).collect();
+    source.write(0, DeviceId(3), &wave, &wave);
+    assert!(scopes.read());
+    assert!(commit(|c| scopes.show(&layout, false, c)));
+    assert!((height() - 36.0).abs() < 0.5, "{}", height());
+    assert!(!commit(|c| scopes.show(&layout, false, c)), "nothing new");
+
+    let reads = (0..100).take_while(|_| scopes.read()).count();
+    assert!((3..20).contains(&reads), "{reads}");
+    assert!(commit(|c| scopes.show(&layout, false, c)));
+    assert_eq!(height(), 0.0);
+
+    layout.device_scopes.clear();
+    commit(|c| scopes.show(&layout, false, c));
+    assert!(sublayers(&root)[0].isHidden());
 }

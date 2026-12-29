@@ -593,7 +593,7 @@ struct Player<'a> {
     zone: &'a mut MpeZone,
     active_notes: &'a mut ChannelNotes,
     events: &'a mut Vec<MidiEvent>,
-    block: &'a Block,
+    block: &'a Block<'a>,
     /// Samples between two values of expression.
     tick: u64,
     next_tick: u64,

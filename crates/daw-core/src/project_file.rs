@@ -186,6 +186,8 @@ pub struct SavedDevice {
     pub bypassed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controls: Option<Vec<DeviceControl>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_scope: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_base64: Option<String>,
 }
@@ -521,6 +523,7 @@ impl SavedTrack {
                     descriptor: d.descriptor.clone(),
                     bypassed: d.bypassed,
                     controls: d.controls.clone(),
+                    has_scope: d.has_scope,
                     state_base64: device_states
                         .get(&d.id)
                         .filter(|b| !b.is_empty())
@@ -569,6 +572,7 @@ impl SavedTrack {
                     bypassed: d.bypassed,
                     editor_open: false,
                     controls: d.controls,
+                    has_scope: d.has_scope,
                 }
             })
             .collect();
@@ -817,6 +821,7 @@ mod tests {
             kind: Some(ControlKind::Fader),
         }]);
         p.device_mut(midi_tid, dev_id).unwrap().controls = controls.clone();
+        p.device_mut(midi_tid, dev_id).unwrap().has_scope = true;
 
         let mut states = HashMap::new();
         states.insert(dev_id, vec![1, 2, 3, 4, 42]);
@@ -832,6 +837,7 @@ mod tests {
         assert_eq!(loaded.project.selected_clip, Some((midi_tid, cid)));
         assert_eq!(loaded.device_states.get(&dev_id).unwrap(), &vec![1, 2, 3, 4, 42]);
         assert_eq!(loaded.project.track(midi_tid).unwrap().devices[0].controls, controls);
+        assert!(loaded.project.track(midi_tid).unwrap().devices[0].has_scope);
         let restored_clip = loaded.project.clip(midi_tid, cid).unwrap();
         let (start, length) = (restored_clip.start_beat, restored_clip.length_beats);
         assert_eq!((start, length), (6.0, 3.0));

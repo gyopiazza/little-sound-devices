@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use daw_core::{MeterSnapshot, SharedTransport};
+use daw_core::{MeterSnapshot, Scopes, SharedTransport};
 use parking_lot::Mutex;
 use raw_window_handle::HasWindowHandle;
 
@@ -23,6 +23,7 @@ impl LiveOverlay {
         _window: &W,
         _transport: Arc<SharedTransport>,
         _meters: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
+        _scopes: Arc<Scopes>,
         _style: &OverlayStyle,
         ticks: Arc<AtomicU64>,
         commits: Arc<AtomicU64>,

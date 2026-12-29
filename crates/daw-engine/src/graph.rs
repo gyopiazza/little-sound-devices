@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use daw_core::{
     AudioChannel, AudioOutputDest, AudioProcessor, AutomationTarget, ClipKind, DeviceId,
-    EngineCommand, MeterLevel, MeterSnapshot, MidiBuffer, MidiChannelFilter, MidiEvent,
+    EngineCommand, MeterLevel, MeterSnapshot, Scopes, MidiBuffer, MidiChannelFilter, MidiEvent,
     MidiEventKind, MixerParam,
     MonitorMode, ProcessContext, Project, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
     RecordedMidiEvent, RtAudioInputSource, RtMidiInputSource, RtMidiOutputDest,
@@ -148,6 +148,7 @@ pub struct AudioGraph {
     meter_tx: triple_buffer::Input<MeterSnapshot>,
     /// Whose devices are measured.
     watched_track: Option<TrackId>,
+    scopes: Arc<Scopes>,
     transport: Arc<SharedTransport>,
 }
 
@@ -205,10 +206,16 @@ impl AudioGraph {
             drop_tx: RetireQueue::new(drop_tx),
             meter_tx,
             watched_track: None,
+            scopes: Arc::new(Scopes::new(MAX_DEVICES_PER_TRACK)),
             transport,
         };
         graph.publish_transport();
         graph
+    }
+
+    /// The waveforms of the devices of the watched track.
+    pub fn scopes(&self) -> Arc<Scopes> {
+        Arc::clone(&self.scopes)
     }
 
     /// Attach the primary external hardware audio input ring buffer (slot 0).
@@ -561,6 +568,8 @@ impl AudioGraph {
             }
         }
 
+        // Dropped again without freeing anything, as `self` keeps them.
+        let scopes = Arc::clone(&self.scopes);
         let block = Block {
             frames,
             start: block_start,
@@ -571,6 +580,7 @@ impl AudioGraph {
             ramp_step: 1.0 / (MUTE_RAMP_SECS * self.sample_rate.max(1) as f32).max(1.0),
             ballistics: self.ballistics,
             watched_track: self.watched_track,
+            scopes: &scopes,
             context,
         };
 

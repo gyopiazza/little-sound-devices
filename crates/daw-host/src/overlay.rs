@@ -45,6 +45,9 @@ pub struct OverlayStyle {
     /// Between the bars of the left and right channel.
     pub meter_gap: f32,
     pub meter_held_h: f32,
+    /// Colour and thickness of the line in a scope.
+    pub scope: u32,
+    pub scope_w: f32,
     pub knob: KnobStyle,
     pub fader: FaderStyle,
 }
@@ -160,6 +163,13 @@ pub struct AutomatedControl {
     pub resting: f32,
 }
 
+/// Where the waveform of a device is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopeSlot {
+    pub device_id: DeviceId,
+    pub bounds: OverlayRect,
+}
+
 /// What the overlay asks of the app at some of its ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayTick {
@@ -227,6 +237,7 @@ pub struct OverlayLayout {
     pub devices_clip: OverlayRect,
     pub automated_controls: Vec<AutomatedControl>,
     pub device_meters: Vec<MeterSlot>,
+    pub device_scopes: Vec<ScopeSlot>,
     /// Automation changes a plugin whose window is open.
     pub automates_open_window: bool,
 
@@ -351,6 +362,7 @@ impl OverlayLayout {
         self.devices_clip = other.devices_clip;
         self.automated_controls.clone_from(&other.automated_controls);
         self.device_meters.clone_from(&other.device_meters);
+        self.device_scopes.clone_from(&other.device_scopes);
         self.automates_open_window = other.automates_open_window;
         self.preview_clip = other.preview_clip;
         self.preview = other.preview;

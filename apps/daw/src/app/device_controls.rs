@@ -483,6 +483,21 @@ impl<H: DawHost> DawApp<H> {
     // -------------------------------------------------------------------------
 
     /// Change which controls a device has, as one undo step.
+    pub fn toggle_scope(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        let Some(track_id) = self.project.track_of_device(device_id).map(|track| track.id) else {
+            return;
+        };
+        let before = self.project.clone();
+        let Some(slot) = self.project.device_mut(track_id, device_id) else {
+            return;
+        };
+        slot.has_scope = !slot.has_scope;
+        let label = if slot.has_scope { "Show Scope" } else { "Hide Scope" };
+        self.record_undo(Edit::new(label, before, FocusTarget::Device { track_id, device_id }));
+        self.notify_devices(cx);
+        cx.notify();
+    }
+
     fn edit_controls(
         &mut self,
         label: &str,
