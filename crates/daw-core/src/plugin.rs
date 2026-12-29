@@ -218,6 +218,12 @@ pub trait PluginInstance: Send {
         Vec::new()
     }
 
+    /// Ids of the parameters the plugin itself wants at hand, the most important first. Empty if it
+    /// does not say. May have ids that [`Self::parameters`] leaves out.
+    fn suggested_parameters(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
     /// Set several parameters to normalized `(id, value)` pairs from the main/UI thread. The new
     /// values are readable through [`Self::parameters`] as soon as this returns.
     fn set_parameters(&mut self, _values: &[(u32, f64)]) -> Result<(), String> {
@@ -278,6 +284,10 @@ impl<T: PluginInstance + ?Sized> PluginInstance for Box<T> {
 
     fn parameters(&self) -> Vec<PluginParamInfo> {
         (**self).parameters()
+    }
+
+    fn suggested_parameters(&self) -> Vec<u32> {
+        (**self).suggested_parameters()
     }
 
     fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {

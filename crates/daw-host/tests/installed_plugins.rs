@@ -28,6 +28,9 @@ fn main() {
             params.len(),
             inst.save_state().map_or(0, |s| s.len()),
         );
+        let mut groups: Vec<&str> = params.iter().map(|p| p.group.as_str()).collect();
+        groups.dedup();
+        println!("    groups={groups:?} suggested={:?}", inst.suggested_parameters());
         let Some(p) = params.iter().find(|p| p.step_count == 0) else {
             continue;
         };

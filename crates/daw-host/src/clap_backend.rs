@@ -14,6 +14,7 @@ use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui, Window as ClapWindow};
 use clack_extensions::note_ports::{NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
+use clack_extensions::remote_controls::{PluginRemoteControls, RemoteControlsPageBuffer};
 use clack_extensions::state::PluginState;
 use clack_host::events::event_types::{ParamValueEvent, TransportEvent, TransportFlags};
 use clack_host::events::{EventFlags, EventHeader, Pckn};
@@ -42,6 +43,9 @@ use crate::plugin_io::{
 
 /// Longest parameter display text requested from a plugin, in bytes.
 const PARAM_TEXT_CAPACITY: usize = 256;
+
+/// Most pages of controls asked for. A device card shows far fewer controls.
+const MAX_REMOTE_PAGES: u32 = 64;
 
 type SharedProcessor = Arc<BlockLock<Option<PluginAudioProcessor<DawClapHost>>>>;
 type SharedInstance = Arc<Mutex<PluginInstance<DawClapHost>>>;
@@ -351,6 +355,23 @@ fn query_params(instance: &mut PluginInstance<DawClapHost>) -> Vec<ClapParamQuer
     out
 }
 
+/// The parameters on the pages that the plugin has for the knobs of a controller, in order.
+fn query_remote_controls(instance: &mut PluginInstance<DawClapHost>) -> Vec<u32> {
+    let handle = instance.plugin_handle();
+    let Some(ext) = handle.get_extension::<PluginRemoteControls>() else {
+        return Vec::new();
+    };
+    let mut buf = RemoteControlsPageBuffer::new();
+    let mut ids = Vec::new();
+    for i in 0..ext.count(&handle).min(MAX_REMOTE_PAGES) {
+        // Pages of a preset are of no use with the next one.
+        if let Some(page) = ext.get(&handle, i, &mut buf).filter(|page| !page.is_for_preset) {
+            ids.extend(page.param_ids.iter().flatten().map(|id| id.get()));
+        }
+    }
+    ids
+}
+
 fn query_audio_ports(instance: &mut PluginInstance<DawClapHost>) -> (Vec<usize>, Vec<usize>) {
     let mut handle = instance.plugin_handle();
     if let Some(ext) = handle.get_extension::<PluginAudioPorts>() {
@@ -562,6 +583,10 @@ impl DawPluginInstance for ClapHostedInstance {
             .into_iter()
             .filter_map(|q| q.info)
             .collect()
+    }
+
+    fn suggested_parameters(&self) -> Vec<u32> {
+        query_remote_controls(&mut self.instance.lock())
     }
 
     fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {

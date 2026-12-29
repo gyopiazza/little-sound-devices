@@ -57,6 +57,16 @@ fn small_synth_parameters(mut params: Vec<PluginParamInfo>) -> Vec<PluginParamIn
     params
 }
 
+/// The same synth, which wants [`SUGGESTED`] at hand.
+pub fn suggesting_synth_descriptor() -> PluginDescriptor {
+    PluginDescriptor {
+        id: "test:suggesting-synth".into(),
+        ..synth_descriptor()
+    }
+}
+
+pub const SUGGESTED: [u32; 3] = [40, LEVEL, 7];
+
 /// The same synth, which passes for an audio effect until it has started.
 pub fn unlabelled_synth_descriptor() -> PluginDescriptor {
     PluginDescriptor {
@@ -177,6 +187,11 @@ impl PluginInstance for TestPlugin {
         }
     }
 
+    fn suggested_parameters(&self) -> Vec<u32> {
+        let suggests = self.descriptor.id == suggesting_synth_descriptor().id;
+        if suggests { SUGGESTED.to_vec() } else { Vec::new() }
+    }
+
     fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
         let mut patch = self.patch.lock();
         for &(id, value) in values {
@@ -256,7 +271,12 @@ impl PluginHost for TestPluginHost {
         let mut descriptor = descriptor.clone();
         if descriptor.id == unlabelled_synth_descriptor().id {
             descriptor.kind = PluginKind::Instrument;
-        } else if ![synth_descriptor(), background_synth_descriptor(), small_synth_descriptor()]
+        } else if ![
+            synth_descriptor(),
+            background_synth_descriptor(),
+            small_synth_descriptor(),
+            suggesting_synth_descriptor(),
+        ]
             .iter()
             .any(|known| known.id == descriptor.id)
         {

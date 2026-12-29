@@ -180,6 +180,7 @@ impl<H: DawHost> DawApp<H> {
         self.device_loads.forget(device_id);
         self.unloaded_device_states.remove(&device_id);
         self.plugin_param_cache.remove(&device_id);
+        self.suggested_params.remove(&device_id);
         self.control_values.remove(&device_id);
         self.plugin_edits.histories.remove(&device_id);
         self.plugin_edits.settings.remove(&device_id);
@@ -201,6 +202,7 @@ impl<H: DawHost> DawApp<H> {
         self.device_loads = DeviceLoads::default().still_running(&self.device_loads);
         self.unloaded_device_states.clear();
         self.plugin_param_cache.clear();
+        self.suggested_params.clear();
         self.plugin_edits = PluginEdits::default();
     }
 

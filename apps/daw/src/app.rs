@@ -181,6 +181,8 @@ pub struct DawApp<H: DawHost> {
     pub automation_picks: HashMap<TrackId, AutomationPick>,
     /// Cached automatable parameters per hosted plugin (refreshed when choosers open).
     pub plugin_param_cache: HashMap<DeviceId, Arc<[PluginParamInfo]>>,
+    /// The parameters that plugins want at hand, asked for together with the above.
+    pub suggested_params: HashMap<DeviceId, Vec<u32>>,
     control_values: device_controls::ControlValues,
     /// Whose devices the engine measures.
     watched_track: Option<TrackId>,
@@ -387,6 +389,7 @@ impl<H: DawHost> DawApp<H> {
             last_save_id: 0,
             automation_picks: HashMap::new(),
             plugin_param_cache: HashMap::new(),
+            suggested_params: HashMap::new(),
             control_values: HashMap::new(),
             watched_track: None,
             max_device_rows: DevicesConfig::MAX_ROWS,

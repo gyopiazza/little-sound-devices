@@ -80,7 +80,10 @@ impl<H: DawHost> DawApp<H> {
     pub fn controls_of(&self, slot: &DeviceSlot) -> Vec<DeviceControl> {
         match &slot.controls {
             Some(controls) => controls.clone(),
-            None => automatic_controls(self.known_params(slot.id)),
+            None => {
+                let suggested = self.suggested_params.get(&slot.id).map_or(&[][..], Vec::as_slice);
+                automatic_controls(self.known_params(slot.id), suggested)
+            }
         }
     }
 

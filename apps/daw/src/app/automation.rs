@@ -169,6 +169,9 @@ impl<H: DawHost> DawApp<H> {
         }
         self.plugin_param_cache
             .insert(device_id, Arc::clone(&params));
+        if let Some(plugin) = self.plugin_instances.get(&device_id) {
+            self.suggested_params.insert(device_id, plugin.suggested_parameters());
+        }
         params
     }
 

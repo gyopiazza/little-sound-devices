@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::plugin::PluginParamInfo;
 
-/// A plugin with no more parameters than this shows all of them until the user picks some.
+/// Most controls a device shows until the user picks some: all parameters if there are no more, or
+/// else the first that the plugin suggests.
 pub const MAX_AUTOMATIC_CONTROLS: usize = 16;
 
 /// Most values a menu lists.
@@ -79,12 +80,24 @@ impl DeviceControl {
     }
 }
 
-/// The controls of a device for which the user has not picked any.
-pub fn automatic_controls(params: &[PluginParamInfo]) -> Vec<DeviceControl> {
-    if params.len() > MAX_AUTOMATIC_CONTROLS {
-        return Vec::new();
+/// The controls of a device for which the user has not picked any. `suggested` are the ids that
+/// the plugin wants at hand.
+pub fn automatic_controls(params: &[PluginParamInfo], suggested: &[u32]) -> Vec<DeviceControl> {
+    if params.len() <= MAX_AUTOMATIC_CONTROLS {
+        return params.iter().map(DeviceControl::new).collect();
     }
-    params.iter().map(DeviceControl::new).collect()
+    let mut controls: Vec<DeviceControl> = Vec::new();
+    for id in suggested {
+        if controls.len() == MAX_AUTOMATIC_CONTROLS {
+            break;
+        }
+        // Plugins may suggest one more than once, or one that is hidden.
+        let is_new = controls.iter().all(|control| control.param_id != *id);
+        if let Some(param) = params.iter().find(|param| param.id == *id && is_new) {
+            controls.push(DeviceControl::new(param));
+        }
+    }
+    controls
 }
 
 /// The value closest to `normalized` that a parameter with `step_count` steps can have.
@@ -129,8 +142,20 @@ mod tests {
     #[test]
     fn only_small_plugins_show_all_parameters() {
         let params: Vec<_> = (0..=MAX_AUTOMATIC_CONTROLS as u32).map(|id| param(id, 0)).collect();
-        assert_eq!(automatic_controls(&params), []);
-        assert_eq!(automatic_controls(&params[1..]).len(), MAX_AUTOMATIC_CONTROLS);
+        assert_eq!(automatic_controls(&params, &[]), []);
+        assert_eq!(automatic_controls(&params[1..], &[]).len(), MAX_AUTOMATIC_CONTROLS);
+        assert_eq!(automatic_controls(&params[1..], &[3]).len(), MAX_AUTOMATIC_CONTROLS);
+    }
+
+    #[test]
+    fn large_plugins_show_what_they_suggest() {
+        let params: Vec<_> = (0..100).map(|id| param(id, 0)).collect();
+        let ids = |suggested: &[u32]| -> Vec<u32> {
+            automatic_controls(&params, suggested).iter().map(|c| c.param_id).collect()
+        };
+        assert_eq!(ids(&[70, 5, 999, 70, 6]), [70, 5, 6], "in order, known, and once");
+        let many: Vec<u32> = (40..90).collect();
+        assert_eq!(ids(&many), many[..MAX_AUTOMATIC_CONTROLS]);
     }
 
     #[test]

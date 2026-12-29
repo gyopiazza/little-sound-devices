@@ -11,8 +11,8 @@ use gpui_kit::{
 use super::ControlState;
 use crate::app::DawApp;
 use crate::app::test_support::{
-    DETUNE, LEVEL, MODE, POWER, TestPluginHost, finish_device_loads, small_synth_descriptor,
-    synth_descriptor,
+    DETUNE, LEVEL, MODE, POWER, SUGGESTED, TestPluginHost, finish_device_loads,
+    small_synth_descriptor, suggesting_synth_descriptor, synth_descriptor,
 };
 use crate::app::tests::{cursor_after, drag_to, open_test_daw, open_test_daw_sized, press_at, release_at};
 use crate::ui::command_palette::{PaletteCommand, build_palette_model, execute_palette_command};
@@ -437,4 +437,23 @@ fn a_scope_is_shown_and_hidden_with_undo(cx: &mut TestAppContext) {
     assert!(shown[0].device_id == device && shown[0].bounds.w > 100.0 && shown[0].bounds.h > 40.0);
     app.update(cx, |a, cx| a.undo(cx));
     assert!(scopes(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_large_plugin_starts_with_the_controls_it_suggests(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (_, device) = add(&app, suggesting_synth_descriptor(), cx);
+    draw(cx, handle);
+    let shown = |cx: &mut TestAppContext| -> Vec<u32> {
+        app.read_with(cx, |a, _| {
+            let slot = a.device_slot(device).unwrap();
+            a.shown_controls(slot).iter().map(|c| c.param_id).collect()
+        })
+    };
+    assert_eq!(shown(cx), SUGGESTED);
+    // The first change makes them the user's own.
+    app.update(cx, |a, cx| a.toggle_control(device, LEVEL, cx));
+    assert_eq!(shown(cx), [SUGGESTED[0], SUGGESTED[2]]);
+    app.update(cx, |a, cx| a.reset_controls(device, cx));
+    assert_eq!(shown(cx), SUGGESTED);
 }
