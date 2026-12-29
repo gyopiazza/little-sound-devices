@@ -261,6 +261,10 @@ _Avoid_: Device View, Rack
 A knob, fader, toggle or menu on the card of a **Device** that sets one parameter of its **Plugin**. The user picks which there are; a **Plugin** with few parameters shows all of them until then. One that automation moves follows the **Playhead** and cannot be dragged.
 _Avoid_: Macro, Mapping
 
+**Device Meter**:
+The **Peak Meter** at the right of a device card, with the level of what that **Device** puts out. A bypassed **Device** has none.
+_Avoid_: Output Meter
+
 **Default Controls**:
 The **Controls** that new **Devices** of a **Plugin** start with, in all **Projects**. Changing them leaves existing **Devices** alone.
 _Avoid_: Preset, Template

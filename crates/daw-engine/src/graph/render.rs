@@ -21,7 +21,15 @@ pub(super) struct Block {
     /// How far mute and solo fade per sample.
     pub(super) ramp_step: f32,
     pub(super) ballistics: Ballistics,
+    pub(super) watched_track: Option<TrackId>,
     pub(super) context: ProcessContext,
+}
+
+impl Block {
+    /// How to measure the devices of `track`, if it is watched.
+    pub(super) fn metered(&self, track: TrackId) -> Option<&Ballistics> {
+        (self.watched_track == Some(track)).then_some(&self.ballistics)
+    }
 }
 
 /// Where the signal a track rendered in this block goes.
@@ -511,6 +519,7 @@ impl TrackNode {
                 &mut midi.from_device,
                 &block.context,
                 flushed_all_notes_off,
+                block.metered(self.state.id),
             );
             if midi_replaced && kind == TrackKind::Midi && !flushed_all_notes_off {
                 self.follow_notes(&midi.events);

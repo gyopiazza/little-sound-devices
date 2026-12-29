@@ -2,6 +2,7 @@ use daw_core::{
     AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind, ControlKind, DeviceId,
     PluginDescriptor, PluginInstance as _, TrackId,
 };
+use daw_host::MeterSource;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, Pixels, Point, TestAppContext, Window, point, px, size,
     test::TestWindowExt as _,
@@ -392,5 +393,31 @@ fn open_windows_are_told_about_automation_during_playback(cx: &mut TestAppContex
         a.transport.is_playing = true;
         a.plugin_instances.get_mut(&device).unwrap().close_editor();
         assert!(!a.automates_open_window());
+    });
+}
+
+#[gpui_kit::test]
+fn cards_have_a_meter_in_view_of_the_overlay(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (_, first) = add(&app, small_synth_descriptor(), cx);
+    let (_, second) = add(&app, synth_descriptor(), cx);
+    draw(cx, handle);
+    app.read_with(cx, |a, _| {
+        let layout = a.overlay_layout.borrow();
+        let sources: Vec<_> = layout.device_meters.iter().map(|slot| slot.source).collect();
+        assert_eq!(sources, [first, second].map(MeterSource::Device));
+        assert_eq!(a.watched_track, Some(a.project.selected_track));
+        let (clip, meter) = (layout.devices_clip, layout.device_meters[0].bounds);
+        assert!(meter.y > clip.y && meter.y + meter.h < clip.y + clip.h, "{meter:?} in {clip:?}");
+        assert!(meter.h > 40.0 && meter.w > 5.0, "{meter:?}");
+    });
+    app.update(cx, |a, cx| {
+        let other = a.project.tracks[1].id;
+        a.select_track(other, cx);
+    });
+    draw(cx, handle);
+    app.read_with(cx, |a, _| {
+        assert_eq!(a.watched_track, Some(a.project.tracks[1].id));
+        assert!(a.overlay_layout.borrow().device_meters.is_empty());
     });
 }

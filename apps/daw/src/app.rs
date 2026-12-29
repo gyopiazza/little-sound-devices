@@ -182,6 +182,8 @@ pub struct DawApp<H: DawHost> {
     /// Cached automatable parameters per hosted plugin (refreshed when choosers open).
     pub plugin_param_cache: HashMap<DeviceId, Arc<[PluginParamInfo]>>,
     control_values: device_controls::ControlValues,
+    /// Whose devices the engine measures.
+    watched_track: Option<TrackId>,
     /// Rows of controls the Devices Panel has room for.
     max_device_rows: usize,
     /// Set when a click just deleted a breakpoint, so the second click of a habitual
@@ -386,6 +388,7 @@ impl<H: DawHost> DawApp<H> {
             automation_picks: HashMap::new(),
             plugin_param_cache: HashMap::new(),
             control_values: HashMap::new(),
+            watched_track: None,
             max_device_rows: DevicesConfig::MAX_ROWS,
             point_just_deleted: false,
             pending_unsaved_action: None,

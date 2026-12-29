@@ -283,7 +283,7 @@ pub const DARK: Theme = Theme {
     },
     browser: BrowserMetrics { sidebar_w: 96.0, indent: 12.0, preview_h: 32.0 },
     devices: DeviceMetrics {
-        card_min_w: 232.0,
+        card_min_w: 248.0,
         control_w: 64.0,
         control_h: 56.0,
         line_h: 12.0,

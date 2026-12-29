@@ -781,9 +781,7 @@ impl<H: DawHost> DawApp<H> {
                     this.notify_arrangement(cx);
                     this.notify_clip_detail(cx);
                     this.notify_mixer(cx);
-                    if this.control_values.values().flat_map(|v| v.values()).any(|v| v.automated) {
-                        this.notify_devices(cx);
-                    }
+                    this.notify_devices(cx);
                 } else {
                     this.schedule_next_playback_frame(window, cx);
                 }

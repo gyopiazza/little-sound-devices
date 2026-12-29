@@ -1,4 +1,4 @@
-//! Meters of the mixer.
+//! Meters of tracks and devices.
 //!
 //! The engine decides how the levels rise and fall. Here they are only drawn, so what shows is
 //! what was measured.
@@ -95,9 +95,9 @@ impl Channel {
     }
 }
 
-/// The meter of one track, or a spare one.
+/// One meter, or a spare one.
 struct Meter {
-    shown: Option<(TrackId, MeterSlotKind, OverlayRect)>,
+    shown: Option<(MeterSource, OverlayRect)>,
     clip: Layer,
     left: Channel,
     right: Channel,
@@ -149,7 +149,7 @@ impl MeterStrip {
                 y: slot.bounds.y - rect.y,
                 ..slot.bounds
             };
-            let shown = Some((slot.id, slot.kind, place));
+            let shown = Some((slot.source, place));
             if layout_only && meter.shown == shown {
                 continue;
             }
@@ -158,7 +158,7 @@ impl MeterStrip {
                 continue;
             }
 
-            let level = lookup_meter(levels, slot.kind, slot.id);
+            let level = lookup_meter(levels, slot.source);
             let w = ((place.w - style.gap) * 0.5).max(1.0);
             let left = OverlayRect { x: 0.0, y: 0.0, w, h: place.h };
             let right = OverlayRect { x: place.w - w, ..left };
@@ -172,18 +172,19 @@ impl MeterStrip {
     }
 }
 
-/// The meters of all tracks in the mixer.
-pub(super) struct MixerMeters {
+/// All meters.
+pub(super) struct Meters {
     /// Tracks, which scroll.
     scrolling: MeterStrip,
     /// Returns and the master.
     pinned: MeterStrip,
+    devices: MeterStrip,
     style: MeterStyle,
     source: Arc<Mutex<triple_buffer::Output<MeterSnapshot>>>,
     levels: MeterSnapshot,
 }
 
-impl MixerMeters {
+impl Meters {
     pub(super) fn new(
         root: &CALayer,
         style: &OverlayStyle,
@@ -192,6 +193,7 @@ impl MixerMeters {
         Self {
             scrolling: MeterStrip::new(root),
             pinned: MeterStrip::new(root),
+            devices: MeterStrip::new(root),
             style: MeterStyle::new(style),
             source,
             levels: MeterSnapshot::default(),
@@ -199,10 +201,11 @@ impl MixerMeters {
     }
 }
 
-impl LiveView for MixerMeters {
+impl LiveView for Meters {
     fn is_in_view(&self, layout: &OverlayLayout) -> bool {
         let shows = !layout.mixer_scroll_clip.is_empty() || !layout.mixer_pinned_clip.is_empty();
-        shows && !layout.meter_slots.is_empty()
+        let shows_devices = !layout.devices_clip.is_empty() && !layout.device_meters.is_empty();
+        shows && !layout.meter_slots.is_empty() || shows_devices
     }
 
     fn read(&mut self) -> bool {
@@ -211,7 +214,8 @@ impl LiveView for MixerMeters {
         }
         let (tracks, returns) = (&self.levels.track_meters, &self.levels.return_meters);
         let strips = tracks.iter().chain(returns).map(|(_, level)| level);
-        strips.chain([&self.levels.master_meter]).any(|level| !level.is_silent())
+        let devices = self.levels.device_meters.iter().map(|(_, level)| level);
+        strips.chain([&self.levels.master_meter]).chain(devices).any(|level| !level.is_silent())
     }
 
     fn show(&mut self, layout: &OverlayLayout, layout_only: bool, commit: &mut Commit) {
@@ -222,14 +226,19 @@ impl LiveView for MixerMeters {
             let slots = layout.meter_slots.iter().filter(|s| s.clipped_to_scroll == scrolls);
             strip.update(rect, slots, &self.levels, &self.style, layout_only, commit);
         }
+        let (rect, slots) = (layout.devices_clip, layout.device_meters.iter());
+        self.devices.update(rect, slots, &self.levels, &self.style, layout_only, commit);
     }
 }
 
-fn lookup_meter(snap: &MeterSnapshot, kind: MeterSlotKind, id: TrackId) -> MeterLevel {
-    let levels = match kind {
-        MeterSlotKind::Master => return snap.master_meter,
-        MeterSlotKind::Track => &snap.track_meters,
-        MeterSlotKind::Return => &snap.return_meters,
-    };
-    levels.iter().find(|(track, _)| *track == id).map(|(_, level)| *level).unwrap_or_default()
+fn lookup_meter(snap: &MeterSnapshot, source: MeterSource) -> MeterLevel {
+    fn find<Id: PartialEq>(levels: &[(Id, MeterLevel)], id: Id) -> MeterLevel {
+        levels.iter().find(|(of, _)| *of == id).map(|(_, level)| *level).unwrap_or_default()
+    }
+    match source {
+        MeterSource::Master => snap.master_meter,
+        MeterSource::Track(id) => find(&snap.track_meters, id),
+        MeterSource::Return(id) => find(&snap.return_meters, id),
+        MeterSource::Device(id) => find(&snap.device_meters, id),
+    }
 }

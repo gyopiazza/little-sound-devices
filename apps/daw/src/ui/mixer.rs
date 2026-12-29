@@ -10,7 +10,7 @@ use daw_core::{
     MidiOutputDest, MonitorMode, PluginDescriptor, PluginFormat, Track, TrackId, TrackKind,
     return_track_letter,
 };
-use daw_host::{MeterSlot, MeterSlotKind, OverlayLayout, OverlayRect};
+use daw_host::{MeterSlot, MeterSource, OverlayLayout, OverlayRect};
 use daw_ui::{
     Chooser, OverlayScrollbar, PeakMeter, TogglePill, WrenchIcon, disabled_chooser, end_inset,
     format_db, nested_radius, segment, theme, track_rgb,
@@ -333,10 +333,10 @@ fn render_channel_strip<H: DawHost>(
     let is_selected = track_id == selected_id;
     let is_master = track.kind == TrackKind::Master;
     let is_return = track.kind == TrackKind::Return;
-    let slot_kind = match track.kind {
-        TrackKind::Master => MeterSlotKind::Master,
-        TrackKind::Return => MeterSlotKind::Return,
-        _ => MeterSlotKind::Track,
+    let meter_source = match track.kind {
+        TrackKind::Master => MeterSource::Master,
+        TrackKind::Return => MeterSource::Return(track.id),
+        _ => MeterSource::Track(track.id),
     };
     let clipped_to_scroll = !is_master && !is_return;
     let meter_layout_rc = Rc::clone(overlay_layout);
@@ -624,14 +624,13 @@ fn render_channel_strip<H: DawHost>(
                                     if let Some(existing) = guard
                                         .meter_slots
                                         .iter_mut()
-                                        .find(|s| s.id == track_id && s.kind == slot_kind)
+                                        .find(|slot| slot.source == meter_source)
                                     {
                                         existing.bounds = rect;
                                         existing.clipped_to_scroll = clipped_to_scroll;
                                     } else {
                                         guard.meter_slots.push(MeterSlot {
-                                            id: track_id,
-                                            kind: slot_kind,
+                                            source: meter_source,
                                             bounds: rect,
                                             clipped_to_scroll,
                                         });

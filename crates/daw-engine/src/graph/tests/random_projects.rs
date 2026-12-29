@@ -637,6 +637,9 @@ fn play(seed: u64, threads: usize, options: Options) -> Played {
         let insert = session.insert_device();
         cmd_tx.push(insert).unwrap();
     }
+    // Watching devices only looks at the sound.
+    let watched = session.track_ids[seed as usize % session.track_ids.len()];
+    cmd_tx.push(EngineCommand::WatchDevices(watched)).unwrap();
     cmd_tx.push(EngineCommand::Play).unwrap();
 
     let mut played = Played { blocks: Vec::with_capacity(STEPS), peak: 0.0 };

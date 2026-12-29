@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicU64;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use daw_core::{DawHost, TrackId};
+use daw_core::{DawHost, EngineCommand, TrackId};
 use daw_engine::AudioEngine;
 use daw_host::{
     DigitStyle, FaderStyle, KnobStyle, LiveOverlay, OverlayRect, OverlayStyle, OverlayTick,
@@ -38,6 +38,7 @@ impl<H: DawHost> DawApp<H> {
     pub(super) fn sync_engine(&mut self, cx: &mut Context<Self>) {
         if let Some(ref mut eng) = self.engine {
             eng.sync_project(&self.project);
+            eng.send(EngineCommand::WatchDevices(self.project.selected_track));
             eng.drain_retired();
         }
         self.sync_automated_params();

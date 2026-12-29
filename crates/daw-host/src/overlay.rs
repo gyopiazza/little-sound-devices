@@ -120,20 +120,21 @@ impl OverlayRect {
     }
 }
 
-/// Classification of a mixer meter slot (scrollable track strip vs pinned Return/Master).
+/// What a meter shows the level of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeterSlotKind {
-    Track,
-    Return,
+pub enum MeterSource {
+    Track(TrackId),
+    Return(TrackId),
     Master,
+    Device(DeviceId),
 }
 
 /// Geometry of a stereo L/R meter slot registered during UI paint.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeterSlot {
-    pub id: TrackId,
-    pub kind: MeterSlotKind,
+    pub source: MeterSource,
     pub bounds: OverlayRect,
+    /// In the mixer, whether it is on a track, which scrolls.
     pub clipped_to_scroll: bool,
 }
 
@@ -225,6 +226,7 @@ pub struct OverlayLayout {
     /// The devices in view, and those of their controls that automation moves.
     pub devices_clip: OverlayRect,
     pub automated_controls: Vec<AutomatedControl>,
+    pub device_meters: Vec<MeterSlot>,
     /// Automation changes a plugin whose window is open.
     pub automates_open_window: bool,
 
@@ -348,6 +350,7 @@ impl OverlayLayout {
         self.meter_slots.extend_from_slice(&other.meter_slots);
         self.devices_clip = other.devices_clip;
         self.automated_controls.clone_from(&other.automated_controls);
+        self.device_meters.clone_from(&other.device_meters);
         self.automates_open_window = other.automates_open_window;
         self.preview_clip = other.preview_clip;
         self.preview = other.preview;
@@ -423,8 +426,7 @@ mod tests {
 
         let src = OverlayLayout {
             meter_slots: vec![MeterSlot {
-                id: TrackId(1),
-                kind: MeterSlotKind::Track,
+                source: MeterSource::Track(TrackId(1)),
                 bounds: OverlayRect {
                     x: 10.0,
                     y: 20.0,

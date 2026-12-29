@@ -125,6 +125,7 @@ impl AudioGraph {
                 &mut midi.from_device,
                 &block.context,
                 false,
+                block.metered(master.state.id),
             );
         }
 
@@ -195,6 +196,13 @@ impl AudioGraph {
 
     pub(super) fn publish_meters(&mut self) {
         let meters = self.meter_tx.input_buffer_mut();
+        meters.device_meters.clear();
+        for track in self.tracks.iter_mut().chain(&mut self.returns).chain([&mut self.master]) {
+            if self.watched_track == Some(track.state.id) {
+                // There is space for as many as a track can have.
+                meters.device_meters.extend(track.devices.meter_levels(&self.ballistics));
+            }
+        }
         meters.track_meters.clear();
         meters.return_meters.clear();
         for &idx in &self.track_order[..self.track_order_len] {
@@ -248,6 +256,7 @@ impl TrackNode {
                 &mut midi.from_device,
                 &block.context,
                 false,
+                block.metered(self.state.id),
             );
         }
 

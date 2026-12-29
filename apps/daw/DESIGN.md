@@ -169,7 +169,7 @@ An envelope is a line of `stroke.thick` with a dot for every point that can be d
 
 ### Device cards
 
-The Devices Panel is one, two or three rows of controls high and never in between, so its cards have no gaps and its controls always have the same size. Controls go down one column after the other, each with the name and value of its parameter below it. A fader has a column of its own, and looks like a knob where there is only one row. A control that automation moves is in the colour `automation` and cannot be dragged.
+The Devices Panel is one, two or three rows of controls high and never in between, so its cards have no gaps and its controls always have the same size. Controls go down one column after the other, each with the name and value of its parameter below it. A fader has a column of its own, and looks like a knob where there is only one row. A control that automation moves is in the colour `automation` and cannot be dragged. At the right of every card that makes or changes sound is a meter as high as its controls, without marks, as only the levels before and after a device matter here.
 
 ## Elevation & Depth
 

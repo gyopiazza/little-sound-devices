@@ -488,11 +488,7 @@ impl AudioGraph {
                 } => {
                     // `processor.prepare(...)` is executed on the UI thread in `AudioEngine::send`
                     // so the real-time audio thread never locks, allocates, or activates plugins.
-                    let node = DeviceNode {
-                        id: device_id,
-                        bypassed: false,
-                        processor,
-                    };
+                    let node = DeviceNode::new(device_id, processor);
                     let rejected = if let Some(t) = self.find_track_mut(track_id) {
                         t.mpe.needs_setup = true;
                         t.devices.insert(node)
@@ -536,6 +532,14 @@ impl AudioGraph {
                 EngineCommand::SetDeviceParameter { track_id, device_id, param_id, normalized } => {
                     if let Some(t) = self.find_track_mut(track_id) {
                         t.devices.set_parameter(device_id, param_id, normalized);
+                    }
+                }
+                EngineCommand::WatchDevices(track_id) => {
+                    if self.watched_track != Some(track_id) {
+                        if let Some(t) = self.watched_track.and_then(|id| self.find_track_mut(id)) {
+                            t.devices.reset_meters();
+                        }
+                        self.watched_track = Some(track_id);
                     }
                 }
                 EngineCommand::SetTrackAutomation { track_id, lanes } => {

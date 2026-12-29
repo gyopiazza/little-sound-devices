@@ -334,6 +334,9 @@ pub enum EngineCommand {
         track_id: TrackId,
         lanes: Vec<AutomationLane>,
     },
+    /// Measure what the devices of this track put out, for [`MeterSnapshot::device_meters`]. One
+    /// track at a time, as only one is shown.
+    WatchDevices(TrackId),
     /// Immediate live MIDI event (e.g. piano roll key auditioning) delivered on the next audio block.
     LiveMidiEvent {
         track_id: TrackId,
@@ -347,6 +350,8 @@ pub struct MeterSnapshot {
     pub track_meters: Vec<(TrackId, MeterLevel)>,
     pub return_meters: Vec<(TrackId, MeterLevel)>,
     pub master_meter: MeterLevel,
+    /// Of the devices of the watched track.
+    pub device_meters: Vec<(DeviceId, MeterLevel)>,
 }
 
 impl Clone for MeterSnapshot {
@@ -355,6 +360,7 @@ impl Clone for MeterSnapshot {
             track_meters: self.track_meters.clone(),
             return_meters: self.return_meters.clone(),
             master_meter: self.master_meter,
+            device_meters: self.device_meters.clone(),
         }
     }
 
@@ -365,6 +371,8 @@ impl Clone for MeterSnapshot {
         self.return_meters.clear();
         self.return_meters.extend_from_slice(&source.return_meters);
         self.master_meter = source.master_meter;
+        self.device_meters.clear();
+        self.device_meters.extend_from_slice(&source.device_meters);
     }
 }
 
@@ -374,6 +382,7 @@ impl Default for MeterSnapshot {
             track_meters: Vec::new(),
             return_meters: Vec::new(),
             master_meter: MeterLevel::default(),
+            device_meters: Vec::new(),
         }
     }
 }
@@ -454,9 +463,11 @@ mod tests {
             track_meters: Vec::with_capacity(16),
             return_meters: Vec::with_capacity(8),
             master_meter: MeterLevel::default(),
+            device_meters: Vec::with_capacity(8),
         };
         let track_ptr = dst.track_meters.as_ptr();
         let ret_ptr = dst.return_meters.as_ptr();
+        let device_ptr = dst.device_meters.as_ptr();
 
         let level = |peak| {
             let channel = ChannelLevel { peak, ..Default::default() };
@@ -466,11 +477,14 @@ mod tests {
             track_meters: vec![(TrackId(1), level(0.5))],
             return_meters: vec![(TrackId(2), level(0.1))],
             master_meter: level(0.8),
+            device_meters: vec![(DeviceId(3), level(0.3))],
         };
         dst.clone_from(&src);
 
         assert_eq!(dst.track_meters.as_ptr(), track_ptr);
         assert_eq!(dst.return_meters.as_ptr(), ret_ptr);
+        assert_eq!(dst.device_meters.as_ptr(), device_ptr);
+        assert_eq!(dst.device_meters, src.device_meters);
         assert_eq!(dst.track_meters.len(), 1);
         assert_eq!(dst.return_meters.len(), 1);
         assert_eq!(dst.master_meter, src.master_meter);

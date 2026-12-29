@@ -66,6 +66,7 @@ impl<H: DawHost> Panels<H> {
                 render_mixer_panel(app, cx).into_any_element()
             }),
             devices: panel(|app, _, cx| {
+                app.watch_shown_devices();
                 app.read_control_values();
                 render_devices_panel(app, cx).into_any_element()
             }),

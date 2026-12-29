@@ -1,7 +1,7 @@
 //! The parts of the overlay on layers that are in no window.
 
 use daw_core::{
-    AutomationPoint, AutomationTarget, AutomationValueKind, ChannelLevel,
+    AutomationPoint, AutomationTarget, AutomationValueKind, ChannelLevel, TrackId,
 };
 use parking_lot::MutexGuard;
 
@@ -196,8 +196,7 @@ fn meters_show_the_level_at_once_and_spare_ones_are_hidden() {
     let mut strip = MeterStrip::new(&root);
     // 0 dB is 100 above the bottom, -20 dB is 50.
     let slot = |id, x| MeterSlot {
-        id: TrackId(id),
-        kind: MeterSlotKind::Track,
+        source: MeterSource::Track(TrackId(id)),
         bounds: rect(x, 10.0, 11.5, 115.0),
         clipped_to_scroll: true,
     };

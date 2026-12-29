@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use daw_core::{
     AutomationLane, AutomationTarget, ControlKind, DawHost, DeviceControl, DeviceId, DeviceSlot, DevicesConfig, Edit, EngineCommand,
-    FocusTarget, PARAM_EPSILON, ParamChange, PluginFormat, PluginInstance as _, PluginParamInfo,
+    FocusTarget, MeterLevel, PARAM_EPSILON, ParamChange, PluginFormat, PluginInstance as _, PluginParamInfo,
     automatic_controls, snap_to_step,
 };
 use daw_ui::SliderDrag;
@@ -24,7 +24,7 @@ pub(super) struct ControlValue {
     normalized: f64,
     /// `None` until the plugin is asked.
     text: Option<SharedString>,
-    pub(super) automated: bool,
+    automated: bool,
 }
 
 pub(super) type ControlValues = HashMap<DeviceId, HashMap<u32, ControlValue>>;
@@ -120,6 +120,21 @@ impl<H: DawHost> DawApp<H> {
             }
         };
         self.controls_of(slot).into_iter().map(shown).collect()
+    }
+
+    /// The cards are about to show the devices of another track.
+    pub(super) fn watch_shown_devices(&mut self) {
+        let shown = self.project.selected_track;
+        if self.watched_track.replace(shown) != Some(shown)
+            && let Some(engine) = &mut self.engine
+        {
+            engine.send(EngineCommand::WatchDevices(shown));
+        }
+    }
+
+    pub fn device_meter(&self, device_id: DeviceId) -> MeterLevel {
+        let mut levels = self.meters.device_meters.iter();
+        levels.find(|(id, _)| *id == device_id).map(|(_, level)| *level).unwrap_or_default()
     }
 
     /// Read what the cards of the selected track are about to show and do not know yet.

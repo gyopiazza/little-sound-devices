@@ -6,10 +6,10 @@
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
-use daw_core::{ControlKind, DawHost, DeviceId, DeviceSlot, DevicesConfig, TrackColor, TrackId};
-use daw_host::{AutomatedControl, AutomatedLook, OverlayLayout, OverlayRect};
+use daw_core::{ControlKind, DawHost, DeviceId, DeviceSlot, DevicesConfig, PluginKind, TrackColor, TrackId};
+use daw_host::{AutomatedControl, AutomatedLook, MeterSlot, MeterSource, OverlayLayout, OverlayRect};
 use daw_ui::{
-    Chooser, FormatBadge, Knob, TogglePill, VerticalFader, WrenchIcon, button, header_end_inset, icon_button,
+    Chooser, FormatBadge, Knob, PeakMeter, TogglePill, VerticalFader, WrenchIcon, button, header_end_inset, icon_button,
     nested_radius, panel_header, panel_message, panel_title, stack, swatch, theme, track_rgb,
 };
 use gpui_kit::{
@@ -204,6 +204,7 @@ fn devices_view(layout: &Rc<RefCell<OverlayLayout>>) -> impl IntoElement + use<>
             let mut layout = layout.borrow_mut();
             layout.devices_clip = overlay_rect(bounds);
             layout.automated_controls.clear();
+            layout.device_meters.clear();
         },
         |_, _, _, _| {},
     );
@@ -374,7 +375,17 @@ fn render_device_card<H: DawHost>(
                         ),
                 ),
         )
-        .child(render_card_body(app, &slot, status, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(render_card_body(app, &slot, status, cx))
+                .when(is_ready && slot.descriptor.kind != PluginKind::NoteEffect, |el| {
+                    el.child(device_meter(app, device_id))
+                }),
+        )
         // The outline is as thick as that of a selected clip. What the border lacks is drawn over
         // the content, so that selecting a card moves nothing in it.
         .when(is_selected, |el| {
@@ -387,6 +398,23 @@ fn render_device_card<H: DawHost>(
                     .border_color(rgb(p.bright)),
             )
         })
+}
+
+/// The level of what the device puts out, at the right of its card.
+fn device_meter<H: DawHost>(app: &DawApp<H>, device_id: DeviceId) -> impl IntoElement + use<H> {
+    let layout = Rc::clone(&app.overlay_layout);
+    let register = move |bounds| {
+        let (source, bounds) = (MeterSource::Device(device_id), overlay_rect(bounds));
+        let slot = MeterSlot { source, bounds, clipped_to_scroll: true };
+        layout.borrow_mut().device_meters.push(slot);
+    };
+    let meter = PeakMeter::new(app.device_meter(device_id)).without_marks();
+    let s = theme().space;
+    div()
+        .flex_none()
+        .py(px(s.s8))
+        .pr(px(s.s8))
+        .child(meter.overlay_active(app.overlay_active()).on_bounds(Rc::new(register)))
 }
 
 /// The controls, or why there are none.

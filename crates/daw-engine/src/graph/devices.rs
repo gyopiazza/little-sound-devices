@@ -6,12 +6,22 @@ pub(super) struct DeviceNode {
     pub(super) id: DeviceId,
     pub(super) bypassed: bool,
     pub(super) processor: Box<dyn AudioProcessor>,
+    /// Of what it puts out, while its track is watched.
+    meter: Meter,
+}
+
+impl DeviceNode {
+    pub(super) fn new(id: DeviceId, processor: Box<dyn AudioProcessor>) -> Self {
+        Self { id, bypassed: false, processor, meter: Meter::default() }
+    }
 }
 
 /// Fixed-capacity inline device chain (zero heap allocations on insert/remove/move).
 pub(super) struct DeviceChain {
     pub(super) slots: [Option<DeviceNode>; MAX_DEVICES_PER_TRACK],
     pub(super) len: usize,
+    /// Since [`Self::meter_levels`] was last called.
+    is_measured: bool,
 }
 
 impl DeviceChain {
@@ -19,6 +29,32 @@ impl DeviceChain {
         Self {
             slots: [const { None }; MAX_DEVICES_PER_TRACK],
             len: 0,
+            is_measured: false,
+        }
+    }
+
+    /// The levels after a block. They fall if the track had nothing for the devices to do.
+    pub(super) fn meter_levels(
+        &mut self,
+        ballistics: &Ballistics,
+    ) -> impl Iterator<Item = (DeviceId, MeterLevel)> {
+        let is_measured = std::mem::take(&mut self.is_measured);
+        self.slots[..self.len].iter_mut().flatten().map(move |node| {
+            if !is_measured {
+                node.meter.fall(ballistics);
+            }
+            (node.id, node.meter.level())
+        })
+    }
+
+    pub(super) fn are_silent(&self) -> bool {
+        self.slots[..self.len].iter().flatten().all(|node| node.meter.level().is_silent())
+    }
+
+    /// Nobody looks at the meters any more.
+    pub(super) fn reset_meters(&mut self) {
+        for node in self.slots[..self.len].iter_mut().flatten() {
+            node.meter = Meter::default();
         }
     }
 
@@ -101,8 +137,10 @@ impl DeviceChain {
         midi_out_buf: &mut MidiBuffer,
         context: &ProcessContext,
         flushing_all_notes_off: bool,
+        metered: Option<&Ballistics>,
     ) -> bool {
         let mut midi_replaced = false;
+        self.is_measured |= metered.is_some();
         for node in self.slots[..self.len].iter_mut().flatten() {
             if !node.bypassed {
                 midi_out_buf.clear();
@@ -141,6 +179,11 @@ impl DeviceChain {
                     midi_out_buf.sort_by_offset();
                     midi_out_buf.swap_events(midi_buf);
                 }
+            }
+            match metered {
+                Some(ballistics) if node.bypassed => node.meter.fall(ballistics),
+                Some(ballistics) => node.meter.measure(left, right, ballistics),
+                None => {}
             }
         }
         midi_replaced

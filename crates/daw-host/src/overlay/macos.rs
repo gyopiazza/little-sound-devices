@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use block2::RcBlock;
-use daw_core::{AutomationLane, DeviceId, MeterLevel, MeterSnapshot, SharedTransport, TrackId, TransportSnapshot};
+use daw_core::{AutomationLane, DeviceId, MeterLevel, MeterSnapshot, SharedTransport, TransportSnapshot};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
@@ -44,7 +44,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::playhead::{GlideStep, PlayheadTarget, compute_playhead_target, samples_ahead};
 use super::{
     AutomatedLook, DigitStyle, FaderStyle, KnobStyle, LaneGeometry, LanePath, LIVE_TICK_SECS,
-    MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS, OverlayLayout, OverlayRect, OverlayStyle, OverlayTick,
+    MeterSlot, MeterSource, OVERLAY_TICK_SECS, OverlayLayout, OverlayRect, OverlayStyle, OverlayTick,
     PreviewPlayhead,
 };
 use automated::*;
@@ -169,7 +169,7 @@ impl LiveOverlay {
         let time = Readout::new(&root, TIME_SLOTS, time_atlas);
         let bars = Readout::new(&root, BARS_SLOTS, bars_atlas);
         let automated = AutomatedControls::new(&root, style);
-        let mut live = LiveViews(vec![Box::new(MixerMeters::new(&root, style, meters))]);
+        let mut live = LiveViews(vec![Box::new(Meters::new(&root, style, meters))]);
         if let Some(tx) = &ui_tick_tx {
             live.0.push(Box::new(PluginWindows::new(tx.clone())));
         }

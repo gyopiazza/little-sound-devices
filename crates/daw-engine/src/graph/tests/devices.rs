@@ -55,11 +55,7 @@ fn devices_are_told_the_time_signature_and_the_loop() {
 fn devices_move_within_their_chain() {
     let mut chain = DeviceChain::new();
     for id in 1..=4 {
-        chain.insert(DeviceNode {
-            id: DeviceId(id),
-            bypassed: false,
-            processor: Box::new(GainDevice { gain: 1.0 }),
-        });
+        chain.insert(DeviceNode::new(DeviceId(id), Box::new(GainDevice { gain: 1.0 })));
     }
     let ids = |chain: &DeviceChain| -> Vec<u64> {
         chain.slots.iter().flatten().map(|d| d.id.0).collect()
@@ -627,4 +623,69 @@ fn stop_flush_cc123_remains_sorted_before_later_midi_fx_events() {
     ));
     assert_eq!(flushed[1].sample_offset, 32);
     assert!(matches!(flushed[1].kind, MidiEventKind::NoteOff { note: 60, .. }));
+}
+
+#[test]
+fn the_devices_of_the_watched_track_are_measured_one_by_one() {
+    let (mut graph, mut cmd_tx, _drop_rx, mut meter_rx, _transport) = make_graph(48_000, 128);
+    let send = |cmd_tx: &mut rtrb::Producer<EngineCommand>, command| assert!(cmd_tx.push(command).is_ok());
+    let (first, second) = (TrackId(2), TrackId(3));
+    let track = |id| simple_track(id, TrackKind::Audio);
+    send(&mut cmd_tx, EngineCommand::SyncTracks(Box::new(SyncTracksPayload {
+        tracks: vec![track(first), track(second)],
+        returns: Vec::new(),
+        master: simple_master(),
+    })));
+    struct Loud(f32);
+    impl AudioProcessor for Loud {
+        fn prepare(&mut self, _: f64, _: usize) {}
+        fn process(
+            &mut self,
+            left: &mut [f32],
+            right: &mut [f32],
+            _: &[MidiEvent],
+            _: &mut MidiBuffer,
+            _: &ProcessContext,
+        ) {
+            left.fill(self.0);
+            right.fill(self.0 * 0.5);
+        }
+    }
+    let devices = [(first, 10, 0.8), (first, 11, 0.4), (second, 20, 0.2)];
+    for (track_id, id, level) in devices {
+        let processor = Box::new(Loud(level));
+        send(&mut cmd_tx, EngineCommand::InsertDevice { track_id, device_id: DeviceId(id), processor });
+    }
+    send(&mut cmd_tx, EngineCommand::Play);
+    let mut play = |blocks: usize| {
+        for _ in 0..blocks {
+            graph.process_block(&mut [0.0; 256], 2);
+        }
+        let levels = &meter_rx.read().device_meters;
+        levels.iter().map(|(id, l)| (id.0, l.left.peak, l.right.peak)).collect::<Vec<_>>()
+    };
+    assert_eq!(play(1), [], "nobody watches");
+    send(&mut cmd_tx, EngineCommand::WatchDevices(first));
+    assert_eq!(play(1), [(10, 0.8, 0.4), (11, 0.4, 0.2)]);
+
+    let bypass = |device_id, bypassed| EngineCommand::SetDeviceBypass {
+        track_id: first,
+        device_id: DeviceId(device_id),
+        bypassed,
+    };
+    send(&mut cmd_tx, bypass(11, true));
+    let levels = play(20);
+    assert_eq!(levels[0], (10, 0.8, 0.4));
+    assert!(levels[1].1 > 0.0 && levels[1].1 < 0.4, "falls: {levels:?}");
+    // With all of them bypassed, the chain does not run at all.
+    send(&mut cmd_tx, bypass(10, true));
+    assert_eq!(play(5000), [(10, 0.0, 0.0), (11, 0.0, 0.0)]);
+
+    send(&mut cmd_tx, EngineCommand::WatchDevices(second));
+    assert_eq!(play(1), [(20, 0.2, 0.1)]);
+    send(&mut cmd_tx, bypass(10, false));
+    play(1);
+    send(&mut cmd_tx, EngineCommand::WatchDevices(first));
+    send(&mut cmd_tx, bypass(10, true));
+    assert_eq!(play(1)[0].1, 0.0, "nothing is left from before");
 }

@@ -68,6 +68,7 @@ pub fn create_meter_triple_buffer(
         track_meters: vec![(TrackId(0), MeterLevel::default()); MAX_TRACKS],
         return_meters: vec![(TrackId(0), MeterLevel::default()); MAX_RETURNS],
         master_meter: MeterLevel::default(),
+        device_meters: vec![(DeviceId(0), MeterLevel::default()); MAX_DEVICES_PER_TRACK],
     };
     let (mut tx, mut rx) = triple_buffer::triple_buffer(&initial);
 
@@ -77,6 +78,7 @@ pub fn create_meter_triple_buffer(
         buf.track_meters.clear();
         buf.return_meters.clear();
         buf.master_meter = MeterLevel::default();
+        buf.device_meters.clear();
         tx.publish();
         let _ = rx.read();
     }
@@ -144,6 +146,8 @@ pub struct AudioGraph {
     cmd_rx: rtrb::Consumer<EngineCommand>,
     drop_tx: RetireQueue,
     meter_tx: triple_buffer::Input<MeterSnapshot>,
+    /// Whose devices are measured.
+    watched_track: Option<TrackId>,
     transport: Arc<SharedTransport>,
 }
 
@@ -200,6 +204,7 @@ impl AudioGraph {
             cmd_rx,
             drop_tx: RetireQueue::new(drop_tx),
             meter_tx,
+            watched_track: None,
             transport,
         };
         graph.publish_transport();
@@ -407,6 +412,7 @@ impl AudioGraph {
                 for strip in strips.chain([&mut self.master]) {
                     strip.meter.fall(&self.ballistics);
                     silent &= strip.meter.level().is_silent();
+                    silent &= strip.devices.are_silent();
                 }
                 self.publish_meters();
                 if silent {
@@ -564,6 +570,7 @@ impl AudioGraph {
             midi_rng_generation: self.midi_rng_generation,
             ramp_step: 1.0 / (MUTE_RAMP_SECS * self.sample_rate.max(1) as f32).max(1.0),
             ballistics: self.ballistics,
+            watched_track: self.watched_track,
             context,
         };
 

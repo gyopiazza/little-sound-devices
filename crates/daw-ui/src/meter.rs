@@ -16,6 +16,7 @@ const MARKS_DB: [f32; 5] = [0.0, -12.0, -24.0, -36.0, -48.0];
 pub struct PeakMeter {
     level: MeterLevel,
     overlay_active: bool,
+    has_marks: bool,
     on_bounds: Option<Rc<dyn Fn(Bounds<Pixels>)>>,
 }
 
@@ -24,6 +25,7 @@ impl PeakMeter {
         Self {
             level,
             overlay_active: false,
+            has_marks: true,
             on_bounds: None,
         }
     }
@@ -31,6 +33,12 @@ impl PeakMeter {
     /// When true, skip drawing dynamic L/R fill bars (owned by Core Animation `LiveOverlay`).
     pub fn overlay_active(mut self, active: bool) -> Self {
         self.overlay_active = active;
+        self
+    }
+
+    /// Leave out the marks beside the bars, where there is little room.
+    pub fn without_marks(mut self) -> Self {
+        self.has_marks = false;
         self
     }
 
@@ -51,6 +59,8 @@ impl RenderOnce for PeakMeter {
         let level = self.level;
         let overlay_active = self.overlay_active;
         let on_bounds = self.on_bounds;
+        let marks: &[f32] = if self.has_marks { &MARKS_DB } else { &[] };
+        let marks_w = if self.has_marks { m.marks_w } else { 0.0 };
 
         canvas(
             |_bounds, _w, _cx| {},
@@ -69,7 +79,7 @@ impl RenderOnce for PeakMeter {
                     let place = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
                     window.paint_quad(fill(place, color));
                 };
-                for db in MARKS_DB {
+                for &db in marks {
                     let (w, color) = if db == 0.0 {
                         (m.zero_mark, p.text_muted)
                     } else {
@@ -104,7 +114,8 @@ impl RenderOnce for PeakMeter {
                 paint_ch(ox + ch_w + m.channel_gap, level.right);
             },
         )
-        .w(px(bars_w + m.marks_w))
+        .flex_none()
+        .w(px(bars_w + marks_w))
         .h_full()
     }
 }
