@@ -537,6 +537,12 @@ fn render_detail_header<H: DawHost>(
                             .text_color(rgb(if without_mpe.is_some() { p.warning } else { p.text_muted }))
                             .child(match (without_mpe, draw_mode) {
                                 (Some(_), _) => "Expression is not heard without MPE",
+                                (_, true) if app.midi_lanes.pitch_bend.shown => {
+                                    "Drag over a note: bend it · Alt+Drag: select"
+                                }
+                                (_, false) if app.midi_lanes.pitch_bend.shown => {
+                                    "Double-click a note: bend it · Shift+Drag: between semitones"
+                                }
                                 (_, true) => "Drag: draw note · Alt+Drag: select · Right-click: delete",
                                 (_, false) => "Drag: select · Alt+Drag: draw note · Right-click: delete",
                             }),

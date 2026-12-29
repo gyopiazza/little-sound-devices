@@ -178,14 +178,83 @@ fn points_snap_to_the_grid_and_the_ends_of_the_note(cx: &mut TestAppContext) {
             assert_eq!(points(app, note, PitchBend), [(beat, 2.0)], "to {to}");
             app.undo(cx);
         }
-        // Only up, it stays beside the grid.
+        // Only up, it stays beside the grid, but snaps to semitones.
         drag(app, PitchBend, &[from, at(4.8, 75) + rows(0.3)], plain(), cx);
-        assert_eq!(points(app, note, PitchBend), [(0.5, 3.3)]);
+        assert_eq!(points(app, note, PitchBend), [(0.5, 3.0)]);
         app.undo(cx);
-        // The modifier turns snapping off in time, and on for semitones.
+        // The modifier turns snapping off for both.
         let inverted = Modifiers::secondary_key(cx);
         drag(app, PitchBend, &[from, at(5.1, 75) + rows(0.3)], inverted, cx);
-        assert_eq!(points(app, note, PitchBend), [(0.8, 3.0)]);
+        assert_eq!(points(app, note, PitchBend), [(0.8, 3.3)]);
+        // Only sideways, it stays between semitones.
+        drag(app, PitchBend, &[at(5.1, 75) + rows(0.3), at(4.4, 75) + rows(0.3)], plain(), cx);
+        assert_eq!(points(app, note, PitchBend), [(0.0, 3.3)]);
+        app.undo(cx);
+        app.undo(cx);
+        // Fine, it goes between them at a quarter of the speed, but stays on the grid.
+        assert!(press(app, PitchBend, from, cx));
+        move_with(app, at(5.1, 75), Modifiers::shift(), cx);
+        app.handle_mouse_up(cx);
+        assert_eq!(points(app, note, PitchBend), [(0.7, 2.25)]);
+        app.undo(cx);
+        // Without snapping, it is the other way around.
+        app.detail.grid.snap = false;
+        drag(app, PitchBend, &[from, at(5.1, 75) + rows(0.3)], plain(), cx);
+        assert_eq!(points(app, note, PitchBend), [(0.8, 3.3)]);
+        app.undo(cx);
+        drag(app, PitchBend, &[from, at(5.1, 75) + rows(0.3)], inverted, cx);
+        assert_eq!(points(app, note, PitchBend), [(0.7, 3.0)]);
+    });
+}
+
+#[gpui_kit::test]
+fn segments_and_drawn_bends_snap_to_semitones(cx: &mut TestAppContext) {
+    let (_, app) = open_test_daw(cx);
+    app.update(cx, |app, cx| {
+        let [note, ..] = edit_expression(app);
+        let segment = rows(-5.0 / theme().piano_roll.row_h);
+        // A level one goes to the next semitone, a slope moves by whole ones.
+        for (before, after) in [
+            ([(0.0, 2.3), (2.0, 2.3)], [(0.0, 3.0), (2.0, 3.0)]),
+            ([(0.0, 1.0), (2.0, 4.0)], [(0.0, 2.0), (2.0, 5.0)]),
+        ] {
+            set(app, note, PitchBend, &before);
+            let middle = (before[0].1 + before[1].1) / 2.0;
+            let from = at(1.0, 60) + rows(middle) + segment;
+            drag(app, PitchBend, &[from, from + rows(0.8)], plain(), cx);
+            assert_eq!(points(app, note, PitchBend), after);
+        }
+        set(app, note, PitchBend, &[(0.0, 0.0)]);
+        app.piano_roll_draw_mode = true;
+        drag(app, PitchBend, &[at(0.5, 60), at(1.5, 63) + rows(0.4)], plain(), cx);
+        assert!(points(app, note, PitchBend).iter().all(|(_, value)| value.fract() == 0.0));
+        assert_eq!(points(app, note, PitchBend).last(), Some(&(2.0, 3.0)));
+    });
+}
+
+#[gpui_kit::test]
+fn the_note_of_a_bend_is_known_while_it_is_pointed_at_and_drawn(cx: &mut TestAppContext) {
+    let (_, app) = open_test_daw(cx);
+    app.update(cx, |app, cx| {
+        let [first, second, _] = edit_expression(app);
+        assert_eq!(app.pointed_bend(), None);
+        // A note without a bend has no line to look for.
+        app.hover.note = Some((first, PianoNoteHoverZone::Body));
+        assert_eq!(app.pointed_bend(), None);
+        set(app, first, PitchBend, &[(0.0, 5.0)]);
+        assert_eq!(app.pointed_bend(), Some(first));
+        // The line under the pointer counts, not the note that is there.
+        app.hover.note = Some((second, PianoNoteHoverZone::Body));
+        let line = app.envelope_under(PitchBend, at(1.5, 65), None);
+        app.hover_envelope(line, cx);
+        assert_eq!(app.pointed_bend(), Some(first));
+        app.hover_envelope(None, cx);
+
+        app.piano_roll_draw_mode = true;
+        assert!(press(app, PitchBend, at(1.5, 65), cx));
+        move_with(app, at(1.8, 75), plain(), cx);
+        assert_eq!(app.pointed_bend(), Some(first));
+        app.handle_mouse_up(cx);
     });
 }
 
@@ -808,7 +877,7 @@ fn the_lanes_leave_room_for_the_notes_and_scroll(cx: &mut TestAppContext) {
 
 #[test]
 fn values_have_the_unit_of_their_kind() {
-    let labels = [(PitchBend, -1.5), (Slide, 0.5), (Pressure, 1.0)]
+    let labels = [(PitchBend, -1.5), (PitchBend, 3.0), (Slide, 0.5), (Pressure, 1.0)]
         .map(|(kind, value)| envelope_label(kind, value));
-    assert_eq!(labels, ["-1.50 st", "Slide 64", "Pressure 127"]);
+    assert_eq!(labels, ["-1.50 st", "+3 st", "Slide 64", "Pressure 127"]);
 }

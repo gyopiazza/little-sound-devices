@@ -91,10 +91,9 @@ impl<H: DawHost> DawApp<H> {
         closest.unwrap_or(beat)
     }
 
-    /// The modifier that inverts snapping also keeps Pitch Bend on whole semitones.
-    fn snap_value(&self, kind: ExpressionKind, value: f32) -> f32 {
-        let snaps = self.snap_bypass && kind == ExpressionKind::PitchBend;
-        if snaps { value.round() } else { value }
+    /// What snaps to the grid in time also snaps to semitones.
+    fn snaps_to_semitones(&self, kind: ExpressionKind) -> bool {
+        kind == ExpressionKind::PitchBend && self.detail_snap_beats() > 0.0
     }
 
     /// Start to drag a part of an envelope. On the line, that is a new point, at `value` if given.
@@ -157,7 +156,9 @@ impl<H: DawHost> DawApp<H> {
         };
         let kind = target.kind;
         let scale = self.envelope_scale(kind);
-        let sensitivity = if ev.modifiers.shift { 0.25 } else { 1.0 };
+        let is_fine = ev.modifiers.shift;
+        let sensitivity = if is_fine { 0.25 } else { 1.0 };
+        let snaps = self.snaps_to_semitones(kind) && !is_fine;
         let change = -dy * scale.value_per_px() * sensitivity;
         let points = before.expression_points(kind);
         let mut note = before.clone();
@@ -172,7 +173,14 @@ impl<H: DawHost> DawApp<H> {
                 } else {
                     self.snap_in_note(key, &before, point.beat + f64::from(dx / scale.px_per_beat))
                 };
-                let value = self.snap_value(kind, point.value + change);
+                // Only sideways, it keeps its value, also between semitones.
+                let value = if dy.abs() < DRAG_THRESHOLD_PX {
+                    point.value
+                } else if snaps {
+                    (point.value + change).round()
+                } else {
+                    point.value + change
+                };
                 note.edit_expression(|expression| {
                     expression.move_point(kind, index, beat, value);
                     target.beat = expression.points(kind)[index].beat;
@@ -180,8 +188,14 @@ impl<H: DawHost> DawApp<H> {
             }
             EnvelopePart::Line => return,
             EnvelopePart::Segment(next) => {
-                let was = before.expression_at(kind, target.beat);
-                let change = self.snap_value(kind, was + change) - was;
+                let level = |index: usize| points.get(index).map(|point| point.value);
+                let is_slope = matches!(
+                    (next.checked_sub(1).and_then(level), level(next)),
+                    (Some(from), Some(to)) if from != to
+                );
+                // A slope is between semitones anyway, but its ends may be on some.
+                let was = if is_slope { 0.0 } else { before.expression_at(kind, target.beat) };
+                let change = if snaps { (was + change).round() - was } else { change };
                 move_segment(&mut note, kind, next, change, scale.px_per_beat);
             }
         }
@@ -362,9 +376,10 @@ impl<H: DawHost> DawApp<H> {
         }
         let scale = self.envelope_scale(kind);
         let (start, length) = (self.note_start(key, &note), note.duration_beats);
+        let snaps = self.snaps_to_semitones(kind);
         let line = [from.max(start), to.min(start + length)].map(|beat| {
             let value = scale.value_at(note.pitch, f32::from(y_at(beat)));
-            ExpressionPoint { beat: beat - start, value: self.snap_value(kind, value) }
+            ExpressionPoint { beat: beat - start, value: if snaps { value.round() } else { value } }
         });
         note.edit_expression(|expression| expression.draw(kind, &line, 0.0..length));
         self.project.set_midi_note(key, note);

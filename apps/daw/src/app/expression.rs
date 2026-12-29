@@ -173,6 +173,7 @@ pub(super) fn move_segment(
 
 pub fn envelope_label(kind: ExpressionKind, value: f32) -> String {
     match kind {
+        ExpressionKind::PitchBend if value.fract() == 0.0 => format!("{value:+.0} st"),
         ExpressionKind::PitchBend => format!("{value:+.2} st"),
         ExpressionKind::Slide | ExpressionKind::Pressure => {
             format!("{} {}", kind.label(), kind.to_midi(value))
@@ -308,6 +309,16 @@ impl<H: DawHost> DawApp<H> {
         });
         let closest = near.min_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
         closest.map(|(.., key)| key)
+    }
+
+    /// The note whose Pitch Bend is dragged, drawn or pointed at, itself or its line.
+    pub fn pointed_bend(&self) -> Option<NoteKey> {
+        let line = self.hover.envelope.filter(|target| target.kind == ExpressionKind::PitchBend);
+        let note = || {
+            let (key, _) = self.hover.note?;
+            has_envelope(self.project.midi_note(key)?, ExpressionKind::PitchBend).then_some(key)
+        };
+        line.map(|target| target.key).or_else(note)
     }
 
     pub fn hover_envelope(&mut self, target: Option<EnvelopeTarget>, cx: &mut Context<Self>) {

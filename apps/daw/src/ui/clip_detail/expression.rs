@@ -7,7 +7,7 @@ use daw_core::{DawHost, ExpressionKind, ExpressionPoint, MidiNote, NoteKey};
 use daw_ui::{Chooser, MenuGroup as _, is_pan_mod, paint_envelope_point, paint_playhead, theme};
 use gpui_kit::{component::menu::PopupMenuItem, *};
 
-use super::{LaneBackdrop, lane_frame, paint_lane_readout, paint_value_pill};
+use super::{LaneBackdrop, lane_frame, note_name, paint_lane_readout, paint_value_pill};
 use crate::app::{
     ActivePanel, DawApp, EnvelopePart, EnvelopeScale, EnvelopeTarget, MidiLane, editable_points,
     envelope_label, has_envelope,
@@ -52,8 +52,10 @@ struct ShownEnvelope {
     /// In the Clip Detail.
     start: f64,
     end: f64,
-    /// Another note is edited here, as it is selected.
+    /// This is about another note: in a lane one that is edited here, as it is selected, and in the
+    /// grid the one that is pointed at, or else those selected.
     is_behind: bool,
+    is_pointed: bool,
 }
 
 /// The envelopes of a kind that are in view.
@@ -75,18 +77,24 @@ impl Envelopes {
             notes.filter(|&(_, note, span)| is_in_view(span) && has_envelope(note, kind))
         };
         let is_selected = |key: &NoteKey| app.selection.notes.contains(key);
-        // In the grid, envelopes do not hide each other.
-        let in_front: Vec<(f64, f64)> = if kind == ExpressionKind::PitchBend {
-            Vec::new()
-        } else {
-            shown().filter(|(key, ..)| is_selected(key)).map(|(.., span)| span).collect()
-        };
+        let in_grid = kind == ExpressionKind::PitchBend;
+        let selected = || shown().filter(|(key, ..)| is_selected(key));
+        // The lines of the grid are far from their notes, among those of others.
+        let pointed_note = in_grid.then(|| app.pointed_bend()).flatten();
+        let has_selected = in_grid && selected().next().is_some();
+        let in_front: Vec<(f64, f64)> =
+            if in_grid { Vec::new() } else { selected().map(|(.., span)| span).collect() };
         let notes = shown()
             .map(|(key, note, (start, end))| ShownEnvelope {
                 note: note.clone(),
                 start,
                 end,
-                is_behind: !is_selected(&key) && in_front.iter().any(|&(a, b)| a < end && b > start),
+                is_behind: match pointed_note {
+                    Some(pointed) => pointed != key,
+                    None if is_selected(&key) => false,
+                    None => has_selected || in_front.iter().any(|&(a, b)| a < end && b > start),
+                },
+                is_pointed: pointed_note == Some(key),
             })
             .collect();
         let pointed = app.hover.envelope.filter(|target| target.kind == kind).and_then(|target| {
@@ -97,7 +105,12 @@ impl Envelopes {
                 EnvelopePart::Line | EnvelopePart::Segment(_) => note.expression_at(kind, beat),
             };
             let at = app.detail_offset(key.track_id, key.clip_id) + note.start_beat + beat;
-            Some((envelope_label(kind, value).into(), note.pitch, at, value))
+            let mut label = envelope_label(kind, value);
+            let sounds_as = f32::from(note.pitch) + value;
+            if in_grid && value.fract() == 0.0 && (0.0..=127.0).contains(&sounds_as) {
+                label = format!("{value:+.0} · {}", note_name(sounds_as as u8));
+            }
+            Some((label.into(), note.pitch, at, value))
         });
         Self { scale, notes, pointed }
     }
@@ -110,6 +123,9 @@ impl Envelopes {
         let inside: Hsla = rgb(t.colors.bg_inset).into();
         let in_grid = scale.kind == ExpressionKind::PitchBend;
 
+        if in_grid {
+            self.paint_links(&scale, window);
+        }
         // Its edge keeps it apart from notes of any color, which still show where it is dense.
         let edge_w = t.stroke.thick + 2.0 * t.stroke.thin;
         let edge = in_grid.then_some((edge_w, inside.opacity(t.opacity.outside_values), false));
@@ -121,7 +137,7 @@ impl Envelopes {
             }
             line.paint(window);
         }
-        for ShownEnvelope { note, start, end, is_behind } in &self.notes {
+        for ShownEnvelope { note, start, end, is_behind, .. } in &self.notes {
             let points = note.expression_points(scale.kind);
             let color = if *is_behind { behind } else { color };
             for ExpressionPoint { beat, value } in
@@ -148,15 +164,73 @@ impl Envelopes {
             }
         }
     }
+
+    /// Show which note each Pitch Bend belongs to: a stem where the line starts away from its note,
+    /// and for the one that is pointed at an outline and all that is between the two.
+    fn paint_links(&self, scale: &EnvelopeScale, window: &mut Window) {
+        let t = theme();
+        let color: Hsla = rgb(t.colors.expression).into();
+        let row_h = t.piano_roll.row_h;
+        for shown in &self.notes {
+            let ShownEnvelope { note, start, end, is_behind, is_pointed } = shown;
+            let (left, middle) = (scale.x_of(*start), scale.y_of(note.pitch, 0.0));
+            let first = scale.y_of(note.pitch, note.expression_at(scale.kind, 0.0));
+            let length = (first - middle).abs() - row_h * 0.5;
+            if length > 0.0 {
+                let top = if first < middle { first } else { middle + row_h * 0.5 };
+                let stem = Bounds::new(
+                    point(px(left - t.stroke.thick * 0.5), px(top)),
+                    size(px(t.stroke.thick), px(length)),
+                );
+                let opacity = if *is_behind { t.opacity.outside_values } else { 1.0 };
+                window.paint_quad(fill(stem, color.opacity(opacity)));
+            }
+            if !is_pointed {
+                continue;
+            }
+            if let Some(points) = shown.points_in_view(scale) {
+                let mut area = PathBuilder::fill();
+                let mut last = None;
+                let mut count = 0;
+                decimate(points, |(x, y)| {
+                    if last.is_none() {
+                        area.move_to(point(px(x), px(middle)));
+                    }
+                    count += 1;
+                    area.line_to(point(px(x), px(y)));
+                    last = Some(x);
+                });
+                if let Some(x) = last.filter(|_| count <= Line::MAX_POINTS) {
+                    area.line_to(point(px(x), px(middle)));
+                    area.close();
+                    if let Ok(area) = area.build() {
+                        window.paint_path(area, color.opacity(t.opacity.note_hover));
+                    }
+                }
+            }
+            let body = Bounds::new(
+                point(px(left), px(middle - row_h * 0.5)),
+                size(px(scale.x_of(*end) - left), px(row_h)),
+            );
+            let mut outline = fill(body, transparent_black());
+            outline.corner_radii = Corners::all(px(t.radius.small));
+            outline.border_widths = Edges::all(px(t.stroke.thick));
+            outline.border_color = color;
+            window.paint_quad(outline);
+        }
+    }
 }
 
 impl ShownEnvelope {
-    /// Add the part of the envelope that is in view to `line`.
-    fn trace(&self, scale: &EnvelopeScale, line: &mut Line, window: &mut Window) {
+    /// The part of the envelope that is in view, from left to right.
+    fn points_in_view(
+        &self,
+        scale: &EnvelopeScale,
+    ) -> Option<impl Iterator<Item = (f32, f32)> + Clone> {
         let from = self.start.max(scale.beat_at(scale.bounds.left())) - self.start;
         let to = self.end.min(scale.beat_at(scale.bounds.right())) - self.start;
         if to <= from {
-            return;
+            return None;
         }
         let points = self.note.expression_points(scale.kind);
         let first = points.partition_point(|p| p.beat < from);
@@ -165,11 +239,16 @@ impl ShownEnvelope {
         // At a jump, the value before it comes from the points.
         let start = (first == end || points[first].beat > from).then(|| edge(from));
         let last = (first == end || points[end - 1].beat < to).then(|| edge(to));
-        let shown = start
-            .into_iter()
-            .chain(points[first..end].iter().copied())
-            .chain(last)
-            .map(|p| (scale.x_of(self.start + p.beat), scale.y_of(self.note.pitch, p.value)));
+        let (scale, start_beat, pitch) = (*scale, self.start, self.note.pitch);
+        let shown = start.into_iter().chain(points[first..end].iter().copied()).chain(last);
+        Some(shown.map(move |p| (scale.x_of(start_beat + p.beat), scale.y_of(pitch, p.value))))
+    }
+
+    /// Add the part of the envelope that is in view to `line`.
+    fn trace(&self, scale: &EnvelopeScale, line: &mut Line, window: &mut Window) {
+        let Some(shown) = self.points_in_view(scale) else {
+            return;
+        };
         let (top, bottom) = shown
             .clone()
             .fold((f32::MAX, f32::MIN), |(top, bottom), (_, y)| (top.min(y), bottom.max(y)));

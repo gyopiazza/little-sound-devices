@@ -203,7 +203,7 @@ A single timed value of the **Note Expression** of a **MIDI Note**. Those before
 _Avoid_: Automation Point, Breakpoint
 
 **Pitch Bend**:
-The **Note Expression** that moves the sound of a note away from its **Pitch**, by up to 48 semitones either way.
+The **Note Expression** that moves the sound of a note away from its **Pitch**, by up to 48 semitones either way. It **Snaps** to whole semitones whenever notes snap to the grid; Shift while dragging goes between them.
 _Avoid_: Pitch, Tuning, Glide
 
 **Slide**:
