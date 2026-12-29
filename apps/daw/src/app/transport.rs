@@ -98,6 +98,7 @@ impl<H: DawHost> DawApp<H> {
             self.stop_recording(cx);
         }
         let mut stop_sample = self.playhead_samples.round().max(0.0) as u64;
+        let was_automating = self.transport.is_playing && !self.transport.counting_in;
         self.transport.is_playing = false;
         self.transport.is_recording = false;
         self.play_selection_stop_sample = None;
@@ -117,6 +118,9 @@ impl<H: DawHost> DawApp<H> {
         self.playhead_clock.snap_to(stop_sample, now);
         self.playhead_samples = stop_sample as f64;
         self.meters = MeterSnapshot::default();
+        if was_automating {
+            self.settle_automated_controls(cx);
+        }
         self.wake_overlay_for_stop(stop_sample);
         self.notify_transport(cx);
         self.notify_arrangement(cx);
@@ -140,6 +144,7 @@ impl<H: DawHost> DawApp<H> {
         self.playhead_clock.snap_to(stop_sample, now);
         self.playhead_samples = stop_sample as f64;
         self.meters = MeterSnapshot::default();
+        self.settle_automated_controls(cx);
         self.wake_overlay_for_stop(stop_sample);
         self.notify_transport(cx);
         self.notify_arrangement(cx);
@@ -776,6 +781,9 @@ impl<H: DawHost> DawApp<H> {
                     this.notify_arrangement(cx);
                     this.notify_clip_detail(cx);
                     this.notify_mixer(cx);
+                    if this.control_values.values().flat_map(|v| v.values()).any(|v| v.automated) {
+                        this.notify_devices(cx);
+                    }
                 } else {
                     this.schedule_next_playback_frame(window, cx);
                 }

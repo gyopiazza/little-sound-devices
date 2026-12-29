@@ -44,7 +44,7 @@ pub use grid::{
     snap_to_grid_floor, zebra_bar_bands,
 };
 pub use input::{EditableReadout, InlineTextInput};
-pub use knob::Knob;
+pub use knob::{KNOB_ANGLES, Knob, KnobRadii};
 pub use menu::{MenuGroup, append_plugin_submenus};
 pub use meter::PeakMeter;
 pub use midi_preview::paint_midi_clip_preview;

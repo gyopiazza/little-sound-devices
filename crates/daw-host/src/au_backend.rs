@@ -282,6 +282,10 @@ impl PluginInstance for AuHostedInstance {
         let _ = self.set_parameters(&[(id, normalized)]);
     }
 
+    fn show_automation(&mut self, ids: &[u32]) {
+        audio_unit::announce_parameters(self.unit, ids.iter().copied());
+    }
+
     fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
         au_parameter_text(self.plugin.lock().as_ref(), id, normalized)
     }

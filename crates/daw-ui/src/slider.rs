@@ -300,6 +300,7 @@ pub struct VerticalFader {
     max: f32,
     unity: Option<f32>,
     width: f32,
+    is_bare: bool,
     on_drag_start: Option<DragStartHandler>,
     on_double_click: Option<MouseDownHandler>,
 }
@@ -314,6 +315,7 @@ impl VerticalFader {
             max,
             unity: None,
             width: t.slider.fader_w,
+            is_bare: false,
             on_drag_start: None,
             on_double_click: None,
         }
@@ -321,6 +323,12 @@ impl VerticalFader {
 
     pub fn unity(mut self, unity: f32) -> Self {
         self.unity = Some(unity);
+        self
+    }
+
+    /// Leave out the cap, for something else to draw.
+    pub fn bare(mut self, is_bare: bool) -> Self {
+        self.is_bare = is_bare;
         self
     }
 
@@ -356,6 +364,7 @@ impl RenderOnce for VerticalFader {
             .map(|u| 1.0 - ((u - self.min) / span).clamp(0.0, 1.0));
         let p = &t.colors;
         let cap_h = t.slider.fader_cap;
+        let is_bare = self.is_bare;
         let measured_h = Rc::new(Cell::new(cap_h));
         let measured_h_paint = Rc::clone(&measured_h);
         let (start_value, min, max) = (self.value, self.min, self.max);
@@ -414,6 +423,9 @@ impl RenderOnce for VerticalFader {
                             ));
                         }
 
+                        if is_bare {
+                            return;
+                        }
                         // Fader cap with dark border and center grip line
                         let cap_y = oy + (1.0 - norm) * travel;
                         let cap_w = (w - 2.0 * t.stroke.thin).max(2.0);

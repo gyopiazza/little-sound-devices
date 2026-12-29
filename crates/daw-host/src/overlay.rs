@@ -11,9 +11,10 @@ mod playhead;
 #[cfg(not(target_os = "macos"))]
 mod stub;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use daw_core::TrackId;
+use daw_core::{AutomationLane, DeviceId, TrackId};
 use playhead::GlideStep;
 
 const OVERLAY_TICK_SECS: f64 = 1.0 / 8.0;
@@ -44,6 +45,36 @@ pub struct OverlayStyle {
     /// Between the bars of the left and right channel.
     pub meter_gap: f32,
     pub meter_held_h: f32,
+    pub knob: KnobStyle,
+    pub fader: FaderStyle,
+}
+
+/// The moving parts of a knob. Radii are from its centre, angles in radians clockwise from the top.
+#[derive(Debug, Clone, Copy)]
+pub struct KnobStyle {
+    /// The part of the scale up to the value.
+    pub lit: u32,
+    pub hand: u32,
+    pub line_w: f32,
+    pub scale_radius: f32,
+    pub scale_angles: (f32, f32),
+    /// Where the hand starts and ends.
+    pub hand_radii: (f32, f32),
+}
+
+/// The moving part of a fader: a cap with a line across its middle.
+#[derive(Debug, Clone, Copy)]
+pub struct FaderStyle {
+    pub cap: u32,
+    /// Of the border and the line.
+    pub edge: u32,
+    pub cap_h: f32,
+    /// Between the cap and the sides of the fader.
+    pub inset: f32,
+    pub radius: f32,
+    pub border: f32,
+    /// Width and height of the line.
+    pub grip: (f32, f32),
 }
 
 /// Digits are always in the system font. `weight` is from 100 to 900, as in CSS.
@@ -106,6 +137,37 @@ pub struct MeterSlot {
     pub clipped_to_scroll: bool,
 }
 
+/// What moves when automation changes a parameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AutomatedLook {
+    /// Lit from the middle of the scale if `bipolar`.
+    Knob { bipolar: bool },
+    Fader,
+}
+
+/// A control in the Devices Panel that automation moves. The view draws the parts of it that stay
+/// in place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutomatedControl {
+    pub device_id: DeviceId,
+    pub param_id: u32,
+    pub look: AutomatedLook,
+    pub bounds: OverlayRect,
+    pub opacity: f32,
+    pub lane: Arc<AutomationLane>,
+    /// What the plugin has while nothing plays. Automation leaves it anywhere.
+    pub resting: f32,
+}
+
+/// What the overlay asks of the app at some of its ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayTick {
+    /// The playhead moved, and [`OverlayLayout::needs_ui_tick`] was set, or it stopped.
+    Playhead,
+    /// Show in open plugin windows what automation has done.
+    PluginWindows,
+}
+
 /// Playhead of a sample preview. It runs at a constant speed from `started`, so its position
 /// follows from the time alone and nothing has to poll the engine for it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -159,6 +221,12 @@ pub struct OverlayLayout {
     pub mixer_scroll_clip: OverlayRect,
     pub mixer_pinned_clip: OverlayRect,
     pub meter_slots: Vec<MeterSlot>,
+
+    /// The devices in view, and those of their controls that automation moves.
+    pub devices_clip: OverlayRect,
+    pub automated_controls: Vec<AutomatedControl>,
+    /// Automation changes a plugin whose window is open.
+    pub automates_open_window: bool,
 
     /// Waveform of the sample preview in the browser, and its playhead while it plays.
     pub preview_clip: OverlayRect,
@@ -256,7 +324,7 @@ impl OverlayLayout {
         path
     }
 
-    /// Copy all fields from `other`, reusing `self.meter_slots` heap capacity.
+    /// Copy all fields from `other`, reusing the heap capacity of the lists.
     #[inline]
     pub fn copy_from(&mut self, other: &Self) {
         self.arr_clip = other.arr_clip;
@@ -278,6 +346,9 @@ impl OverlayLayout {
         self.mixer_pinned_clip = other.mixer_pinned_clip;
         self.meter_slots.clear();
         self.meter_slots.extend_from_slice(&other.meter_slots);
+        self.devices_clip = other.devices_clip;
+        self.automated_controls.clone_from(&other.automated_controls);
+        self.automates_open_window = other.automates_open_window;
         self.preview_clip = other.preview_clip;
         self.preview = other.preview;
         self.occluded = other.occluded;

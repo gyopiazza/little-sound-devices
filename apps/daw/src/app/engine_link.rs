@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use daw_core::{DawHost, TrackId};
 use daw_engine::AudioEngine;
-use daw_host::{DigitStyle, LiveOverlay, OverlayRect, OverlayStyle};
-use daw_ui::theme;
+use daw_host::{
+    DigitStyle, FaderStyle, KnobStyle, LiveOverlay, OverlayRect, OverlayStyle, OverlayTick,
+};
+use daw_ui::{KNOB_ANGLES, KnobRadii, theme};
 use gpui_kit::*;
 
 use super::{DawApp, TransportEditField};
@@ -73,6 +75,7 @@ impl<H: DawHost> DawApp<H> {
     pub(super) fn needs_ui_tick(&self) -> bool {
         self.recording.is_some()
             || self.follow_needs_tick()
+            || (self.transport.is_playing && self.has_automated_choices())
             || (self.transport.is_playing
                 && self
                     .engine
@@ -98,6 +101,7 @@ impl<H: DawHost> DawApp<H> {
             || self.pending_unsaved_action.is_some()
             || self.open_menus.any();
         layout.needs_ui_tick = self.needs_ui_tick();
+        layout.automates_open_window = self.automates_open_window();
         if self
             .editing_transport
             .as_ref()
@@ -127,9 +131,10 @@ impl<H: DawHost> DawApp<H> {
             Some(p) => (Arc::clone(&p.overlay_ticks), Arc::clone(&p.overlay_commits)),
             None => (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))),
         };
-        let (tx, rx) = async_channel::bounded::<()>(2);
+        let (tx, rx) = async_channel::bounded::<OverlayTick>(2);
         let transport = eng.shared_transport();
         let meters = eng.shared_meters();
+        let knob = KnobRadii::new(t.slider.knob);
         let style = OverlayStyle {
             playhead: t.colors.accent,
             // The waveform under it already has the accent colour.
@@ -152,6 +157,23 @@ impl<H: DawHost> DawApp<H> {
             meter_peak_opacity: t.opacity.meter_peak,
             meter_gap: t.meter.channel_gap,
             meter_held_h: t.stroke.thin,
+            knob: KnobStyle {
+                lit: t.colors.automation,
+                hand: t.colors.text_primary,
+                line_w: t.stroke.thick,
+                scale_radius: knob.scale,
+                scale_angles: KNOB_ANGLES,
+                hand_radii: knob.hand,
+            },
+            fader: FaderStyle {
+                cap: t.colors.text_primary,
+                edge: t.colors.bg_dark,
+                cap_h: t.slider.fader_cap,
+                inset: t.stroke.thin,
+                radius: t.radius.small,
+                border: t.stroke.thin,
+                grip: (t.slider.fader_grip, t.stroke.thick),
+            },
         };
         if let Some(overlay) =
             LiveOverlay::attach(window, transport, meters, &style, ticks, commits, Some(tx))
@@ -160,9 +182,10 @@ impl<H: DawHost> DawApp<H> {
             *self.overlay.borrow_mut() = Some(overlay);
             // Ends when this overlay is gone, which closes the channel.
             cx.spawn(async move |this, cx| {
-                while rx.recv().await.is_ok() {
-                    let _ = this.update(cx, |app, cx| {
-                        app.on_overlay_ui_tick(cx);
+                while let Ok(tick) = rx.recv().await {
+                    let _ = this.update(cx, |app, cx| match tick {
+                        OverlayTick::Playhead => app.on_overlay_ui_tick(cx),
+                        OverlayTick::PluginWindows => app.show_automation_in_windows(),
                     });
                 }
             })
@@ -247,6 +270,7 @@ impl<H: DawHost> DawApp<H> {
             self.playhead_samples = self.playhead_samples.min(stop_sample as f64);
         }
         self.follow_playhead(cx);
+        self.follow_automated_choices(cx);
     }
 
     pub fn panel_sync_canvas(

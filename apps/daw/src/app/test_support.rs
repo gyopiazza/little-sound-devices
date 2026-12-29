@@ -87,6 +87,8 @@ pub struct TestPlugin {
     editor_open: bool,
     /// The last value shown in the window during a drag.
     pub shown: Option<(u32, f64)>,
+    /// The automated parameters last shown there.
+    pub shown_automation: Vec<u32>,
     pub patch: Arc<Mutex<Patch>>,
     pub fail_save: bool,
     /// Saved instead of the present settings, like a plugin waiting for its next audio block.
@@ -190,6 +192,10 @@ impl PluginInstance for TestPlugin {
         self.shown = Some((id, normalized));
     }
 
+    fn show_automation(&mut self, ids: &[u32]) {
+        self.shown_automation = ids.to_vec();
+    }
+
     fn parameter_text(&self, _id: u32, normalized: f64) -> Option<String> {
         Some(format!("{:.0} %", normalized * 100.0))
     }
@@ -261,6 +267,7 @@ impl PluginHost for TestPluginHost {
             window: EditorWindowId(self.started.fetch_add(1, Ordering::Relaxed) + 1),
             editor_open: false,
             shown: None,
+            shown_automation: Vec::new(),
             patch: Arc::new(Mutex::new(Patch {
                 params: vec![0.5; PARAM_COUNT as usize],
                 wavetable: 0,

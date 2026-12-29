@@ -19,7 +19,7 @@ mod mac {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use daw_core::{PluginDescriptor, PluginHost, PluginInstance};
+    use daw_core::{MidiBuffer, PluginDescriptor, PluginHost, PluginInstance, ProcessContext};
     use daw_host::RackPluginHost;
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, Message};
@@ -117,6 +117,7 @@ mod mac {
         assert_fits(name, &window);
         if name == "AUMIDISynth" {
             check_values_are_shown(&window, plugin);
+            check_automation_is_shown(&window, plugin);
         }
         for (known, width, height) in WITH_MACOS {
             if known == name {
@@ -170,6 +171,30 @@ mod mac {
         plugin.load_state(&state).unwrap();
         run_loop(Duration::from_millis(300));
         assert_eq!(values_in(&plugin_view(window)), original, "after loading its settings");
+    }
+
+    /// So does what automation sets on the audio thread.
+    fn check_automation_is_shown(window: &NSWindow, plugin: &mut dyn PluginInstance) {
+        // Taken when the window was opened for the first time.
+        let Some(mut processor) = plugin.take_processor() else {
+            return;
+        };
+        let param = plugin.parameters().into_iter().find(|p| p.step_count == 0).unwrap();
+        let before = values_in(&plugin_view(window));
+        let value = if param.value_normalized < 0.5 { 0.8 } else { 0.2 };
+        std::thread::spawn(move || {
+            let (mut left, mut right) = ([0.0; 512], [0.0; 512]);
+            let mut midi_out = MidiBuffer::with_capacity(64);
+            let context = ProcessContext { sample_rate: 48_000.0, ..ProcessContext::default() };
+            processor.set_parameter(param.id, value);
+            processor.process(&mut left, &mut right, &[], &mut midi_out, &context);
+        })
+        .join()
+        .unwrap();
+        plugin.show_automation(&[param.id]);
+        run_loop(Duration::from_millis(300));
+        assert_ne!(values_in(&plugin_view(window)), before, "{} is still shown as it was", param.name);
+        println!("    {} follows automation", param.name);
     }
 
     /// The text or number in every control of `view`.

@@ -1,8 +1,11 @@
 //! The parts of the overlay on layers that are in no window.
 
-use daw_core::ChannelLevel;
+use daw_core::{
+    AutomationPoint, AutomationTarget, AutomationValueKind, ChannelLevel,
+};
 use parking_lot::MutexGuard;
 
+use super::super::AutomatedControl;
 use super::*;
 
 const SCALE: f64 = 2.0;
@@ -54,6 +57,41 @@ fn frame(layer: &CALayer) -> (f64, f64, f64, f64) {
 
 fn is_gliding(layer: &CALayer) -> bool {
     unsafe { layer.animationForKey(ns_string!("position")) }.is_some()
+}
+
+fn style() -> OverlayStyle {
+    let digits = DigitStyle { color: 0, size: 12.0, weight: 400.0 };
+    OverlayStyle {
+        playhead: 0,
+        preview_playhead: 0,
+        playhead_w: 1.5,
+        playhead_cap: (8.0, 6.0),
+        time: digits,
+        bars: digits,
+        meter_low: 0x00FF00,
+        meter_mid: 0xFFFF00,
+        meter_high: 0xFF0000,
+        meter_peak_opacity: 0.5,
+        meter_gap: 1.5,
+        meter_held_h: 1.0,
+        knob: KnobStyle {
+            lit: 0x00FF00,
+            hand: 0xFFFFFF,
+            line_w: 2.0,
+            scale_radius: 13.0,
+            scale_angles: (-2.0, 2.0),
+            hand_radii: (4.0, 10.0),
+        },
+        fader: FaderStyle {
+            cap: 0xFFFFFF,
+            edge: 0,
+            cap_h: 10.0,
+            inset: 1.0,
+            radius: 2.0,
+            border: 1.0,
+            grip: (8.0, 2.0),
+        },
+    }
 }
 
 /// A lane 100 wide where the playhead goes from `from` to `to`.
@@ -153,22 +191,8 @@ fn a_readout_centres_its_digits_and_changes_only_with_them() {
 fn meters_show_the_level_at_once_and_spare_ones_are_hidden() {
     let _turn = one_at_a_time();
     let root = CALayer::new();
-    let (low, high) = (0x00FF00, 0xFF0000);
-    let digits = DigitStyle { color: 0, size: 12.0, weight: 400.0 };
-    let style = MeterStyle::new(&OverlayStyle {
-        playhead: 0,
-        preview_playhead: 0,
-        playhead_w: 1.5,
-        playhead_cap: (8.0, 6.0),
-        time: digits,
-        bars: digits,
-        meter_low: low,
-        meter_mid: 0xFFFF00,
-        meter_high: high,
-        meter_peak_opacity: 0.5,
-        meter_gap: 1.5,
-        meter_held_h: 1.0,
-    });
+    let (low, high) = (style().meter_low, style().meter_high);
+    let style = MeterStyle::new(&style());
     let mut strip = MeterStrip::new(&root);
     // 0 dB is 100 above the bottom, -20 dB is 50.
     let slot = |id, x| MeterSlot {
@@ -242,4 +266,96 @@ fn live_views_run_while_in_view_and_until_all_are_silent() {
         assert_eq!(views.read(), first || second);
         assert_eq!(reads.get(), 2, "every view reads, whatever the others do");
     }
+}
+
+fn number(layer: &CALayer, key: &'static NSString) -> f64 {
+    let value = layer.valueForKeyPath(key).unwrap();
+    value.downcast::<NSNumber>().unwrap().as_f64()
+}
+
+fn glides(layer: &CALayer, key: &'static NSString) -> bool {
+    unsafe { layer.animationForKey(key) }.is_some()
+}
+
+/// Controls of a parameter that goes from 0 to 1 in four beats and is left at 0.25.
+fn automated(looks: &[AutomatedLook]) -> OverlayLayout {
+    let (device_id, param_id) = (DeviceId(1), 7);
+    let target = AutomationTarget::Device { device_id, param_id };
+    let mut lane = AutomationLane::new(target, "Param", AutomationValueKind::Continuous, 0.0);
+    lane.points = [(0.0, 0.0), (4.0, 1.0)]
+        .map(|(beat, value)| AutomationPoint { beat, value, curve: 0.0 })
+        .to_vec();
+    let lane = Arc::new(lane);
+    let control = |(idx, look): (usize, &AutomatedLook)| AutomatedControl {
+        device_id,
+        param_id,
+        look: *look,
+        bounds: rect(20.0 + 40.0 * idx as f32, 110.0, 28.0, 110.0),
+        opacity: 1.0,
+        lane: Arc::clone(&lane),
+        resting: 0.25,
+    };
+    OverlayLayout {
+        devices_clip: rect(10.0, 100.0, 300.0, 150.0),
+        automated_controls: looks.iter().enumerate().map(control).collect(),
+        ..OverlayLayout::default()
+    }
+}
+
+#[test]
+fn automated_controls_glide_with_the_playhead_and_rest_where_the_plugin_is() {
+    let _turn = one_at_a_time();
+    let root = CALayer::new();
+    let mut controls = AutomatedControls::new(&root, &style());
+    let knob = |bipolar| AutomatedLook::Knob { bipolar };
+    let mut layout = automated(&[knob(false), knob(true), AutomatedLook::Fader]);
+    let mut playing = target(true);
+    playing.steps = vec![GlideStep { secs: GLIDE_SECS, from: 2.0, to: 3.0 }];
+    let go = PlayheadMove { target: &playing, keep_glide: false, cancel_glide: false };
+    let keep = PlayheadMove { keep_glide: true, ..go };
+
+    assert!(commit(|c| controls.update(&layout, None, c)));
+    let clip = &sublayers(&root)[0];
+    let shown = sublayers(clip);
+    assert_eq!(frame(&shown[1]), (50.0, 10.0, 28.0, 110.0));
+    let (plain, bipolar) = (sublayers(&shown[0]), sublayers(&shown[1]));
+    let cap = &sublayers(&shown[2])[0];
+    let (start, end) = (ns_string!("strokeStart"), ns_string!("strokeEnd"));
+    let turn = ns_string!("transform.rotation.z");
+    let lit = |part: &CALayer| (number(part, start), number(part, end));
+    assert_eq!((lit(&plain[0]), lit(&bipolar[0])), ((0.0, 0.25), (0.25, 0.5)));
+    assert!((number(&plain[1], turn) + 1.0).abs() < 1e-6);
+    assert_eq!(frame(cap), (1.0, 75.0, 26.0, 10.0));
+    assert!(!commit(|c| controls.update(&layout, None, c)));
+
+    assert!(commit(|c| controls.update(&layout, Some(&go), c)));
+    assert_eq!((lit(&plain[0]), lit(&bipolar[0])), ((0.0, 0.75), (0.5, 0.75)));
+    assert!((number(&plain[1], turn) - 1.0).abs() < 1e-6);
+    assert!(glides(&plain[0], end) && glides(&plain[1], turn) && glides(cap, ns_string!("position.y")));
+
+    // Scrolling moves them along without starting the glide again.
+    assert!(!commit(|c| controls.update(&layout, Some(&keep), c)));
+    layout.automated_controls.iter_mut().for_each(|control| control.bounds.x -= 5.0);
+    assert!(commit(|c| controls.update(&layout, Some(&keep), c)));
+    assert_eq!(frame(&shown[1]).0, 45.0);
+    assert!(glides(&plain[0], end));
+
+    layout.automated_controls.iter_mut().for_each(|control| control.resting = 0.6);
+    assert!(commit(|c| controls.update(&layout, None, c)));
+    assert!((number(&plain[0], end) - 0.6).abs() < 1e-6);
+    assert!(!glides(&plain[0], end) && !glides(cap, ns_string!("position.y")));
+
+    // Where the lane is flat, nothing has to be done.
+    playing.steps = vec![GlideStep { secs: GLIDE_SECS, from: 5.0, to: 6.0 }];
+    let go = PlayheadMove { target: &playing, keep_glide: false, cancel_glide: false };
+    assert!(commit(|c| controls.update(&layout, Some(&go), c)));
+    assert!(!commit(|c| controls.update(&layout, Some(&go), c)));
+    assert!(!glides(&plain[0], end));
+
+    layout.automated_controls.truncate(1);
+    commit(|c| controls.update(&layout, None, c));
+    assert_eq!(sublayers(clip).len(), 1);
+    layout.automated_controls.clear();
+    commit(|c| controls.update(&layout, None, c));
+    assert!(clip.isHidden());
 }

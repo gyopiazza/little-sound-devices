@@ -228,6 +228,9 @@ pub trait PluginInstance: Send {
     /// a control. For plugins whose editor does not follow what the audio thread sets.
     fn show_parameter(&mut self, _id: u32, _normalized: f64) {}
 
+    /// Show in the open editor what the audio thread has set these parameters to. Likewise.
+    fn show_automation(&mut self, _ids: &[u32]) {}
+
     /// The plugin's own display text for a normalized value (e.g. `"440 Hz"`, `"Sine"`).
     fn parameter_text(&self, _id: u32, _normalized: f64) -> Option<String> {
         None
@@ -291,6 +294,10 @@ impl<T: PluginInstance + ?Sized> PluginInstance for Box<T> {
 
     fn show_parameter(&mut self, id: u32, normalized: f64) {
         (**self).show_parameter(id, normalized);
+    }
+
+    fn show_automation(&mut self, ids: &[u32]) {
+        (**self).show_automation(ids);
     }
 }
 

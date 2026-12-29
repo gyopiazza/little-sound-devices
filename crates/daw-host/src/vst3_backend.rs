@@ -340,6 +340,13 @@ impl PluginInstance for Vst3HostedInstance {
         let _ = self.plugin.lock_between_blocks().set_parameter(id, normalized.clamp(0.0, 1.0));
     }
 
+    fn show_automation(&mut self, ids: &[u32]) {
+        // The values the audio thread has set wait for the main thread to use the controller.
+        if let Some(&id) = ids.first() {
+            let _ = self.plugin.lock_between_blocks().get_parameter(id);
+        }
+    }
+
     fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
         self.plugin.lock().format_parameter(id, normalized).ok()
     }

@@ -7,7 +7,7 @@ use daw_core::{MeterSnapshot, SharedTransport};
 use parking_lot::Mutex;
 use raw_window_handle::HasWindowHandle;
 
-use super::{OverlayLayout, OverlayStyle};
+use super::{OverlayLayout, OverlayStyle, OverlayTick};
 
 pub struct LiveOverlay {
     ticks: Arc<AtomicU64>,
@@ -26,7 +26,7 @@ impl LiveOverlay {
         _style: &OverlayStyle,
         ticks: Arc<AtomicU64>,
         commits: Arc<AtomicU64>,
-        _ui_tick_tx: Option<async_channel::Sender<()>>,
+        _ui_tick_tx: Option<async_channel::Sender<OverlayTick>>,
     ) -> Option<Self> {
         let _ = (ticks, commits);
         None

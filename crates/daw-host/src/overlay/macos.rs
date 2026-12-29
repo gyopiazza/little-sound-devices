@@ -1,10 +1,12 @@
 //! The overlay as Core Animation layers above the window.
 
+mod automated;
 mod digits;
 mod layers;
 mod live;
 mod meters;
 mod playhead;
+mod plugin_windows;
 #[cfg(test)]
 mod tests;
 
@@ -15,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use block2::RcBlock;
-use daw_core::{MeterLevel, MeterSnapshot, SharedTransport, TrackId, TransportSnapshot};
+use daw_core::{AutomationLane, DeviceId, MeterLevel, MeterSnapshot, SharedTransport, TrackId, TransportSnapshot};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
@@ -25,15 +27,15 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColor, CGColorSpace, CGContext,
-    CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMutablePath,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSNumber, NSRunLoop, NSRunLoopCommonModes,
+    MainThreadMarker, NSArray, NSNumber, NSObjectNSKeyValueCoding, NSRunLoop, NSRunLoopCommonModes,
     NSString, NSTimer, NSValue, ns_string,
 };
 use objc2_quartz_core::{
     CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming,
-    CAMediaTimingFunction, CATextLayer, CATransaction, kCAAlignmentCenter,
+    CAMediaTimingFunction, CAShapeLayer, CATextLayer, CATransaction, kCAAlignmentCenter,
     kCAFillModeBackwards, kCAMediaTimingFunctionLinear,
 };
 use parking_lot::Mutex;
@@ -41,14 +43,17 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::playhead::{GlideStep, PlayheadTarget, compute_playhead_target, samples_ahead};
 use super::{
-    DigitStyle, LaneGeometry, LanePath, LIVE_TICK_SECS, MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS,
-    OverlayLayout, OverlayRect, OverlayStyle, PreviewPlayhead,
+    AutomatedLook, DigitStyle, FaderStyle, KnobStyle, LaneGeometry, LanePath, LIVE_TICK_SECS,
+    MeterSlot, MeterSlotKind, OVERLAY_TICK_SECS, OverlayLayout, OverlayRect, OverlayStyle, OverlayTick,
+    PreviewPlayhead,
 };
+use automated::*;
 use digits::*;
 use layers::*;
 use live::*;
 use meters::*;
 use playhead::*;
+use plugin_windows::*;
 
 struct OverlayInner {
     self_weak: Weak<RefCell<OverlayInner>>,
@@ -65,6 +70,7 @@ struct OverlayInner {
 
     arrangement: PlayheadLane,
     detail: PlayheadLane,
+    automated: AutomatedControls,
     time: Readout,
     bars: Readout,
     live: LiveViews,
@@ -81,6 +87,8 @@ struct OverlayInner {
     monitoring_active: bool,
     wake_grace_until: Option<Instant>,
     pending_start_sample: Option<u64>,
+    /// Playback starts at `pending_start_sample` only after the count-in.
+    pending_count_in: bool,
     pending_stop_sample: Option<u64>,
     stop_at_sample: Option<u64>,
     initial_glide_active: bool,
@@ -90,7 +98,7 @@ struct OverlayInner {
     transport: Arc<SharedTransport>,
     ticks: Arc<AtomicU64>,
     commits: Arc<AtomicU64>,
-    ui_tick_tx: Option<async_channel::Sender<()>>,
+    ui_tick_tx: Option<async_channel::Sender<OverlayTick>>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -123,7 +131,7 @@ impl LiveOverlay {
         style: &OverlayStyle,
         ticks: Arc<AtomicU64>,
         commits: Arc<AtomicU64>,
-        ui_tick_tx: Option<async_channel::Sender<()>>,
+        ui_tick_tx: Option<async_channel::Sender<OverlayTick>>,
     ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let handle = window.window_handle().ok()?;
@@ -160,7 +168,11 @@ impl LiveOverlay {
         let detail = PlayheadLane::new(&root, &playhead, style.playhead_w, None);
         let time = Readout::new(&root, TIME_SLOTS, time_atlas);
         let bars = Readout::new(&root, BARS_SLOTS, bars_atlas);
-        let live = LiveViews(vec![Box::new(MixerMeters::new(&root, style, meters))]);
+        let automated = AutomatedControls::new(&root, style);
+        let mut live = LiveViews(vec![Box::new(MixerMeters::new(&root, style, meters))]);
+        if let Some(tx) = &ui_tick_tx {
+            live.0.push(Box::new(PluginWindows::new(tx.clone())));
+        }
         let preview = PreviewLane::new(&root, &cg_color(style.preview_playhead), style.playhead_w);
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -177,6 +189,7 @@ impl LiveOverlay {
                 masked: (OverlayRect::default(), p_bounds.size),
                 arrangement,
                 detail,
+                automated,
                 time,
                 bars,
                 live,
@@ -190,6 +203,7 @@ impl LiveOverlay {
                 monitoring_active: false,
                 wake_grace_until: None,
                 pending_start_sample: None,
+                pending_count_in: false,
                 pending_stop_sample: None,
                 stop_at_sample: None,
                 initial_glide_active: false,
@@ -259,6 +273,7 @@ impl LiveOverlay {
             guard.wake_grace_until =
                 Some(Instant::now() + std::time::Duration::from_millis(500));
             guard.pending_start_sample = Some(start_sample);
+            guard.pending_count_in = counting_in;
             guard.pending_stop_sample = None;
             guard.stop_at_sample = stop_at_sample;
             guard.initial_glide_active = false;
@@ -445,6 +460,8 @@ impl OverlayInner {
             (self.layout.arrangement_lane(&ph.steps), self.layout.detail_lane(&ph.steps));
         self.arrangement.start_glide(arrangement, &ph, &mut commit);
         self.detail.start_glide(detail, &ph, &mut commit);
+        let playhead = PlayheadMove { target: &ph, keep_glide: false, cancel_glide: false };
+        self.automated.update(&self.layout, Some(&playhead), &mut commit);
         if commit.finish() {
             self.commits.fetch_add(1, Ordering::Relaxed);
             self.initial_glide_active = true;
@@ -585,6 +602,9 @@ impl OverlayInner {
         };
         self.arrangement.update(layout.arrangement_lane(&ph.steps), &playhead, &mut commit);
         self.detail.update(layout.detail_lane(&ph.steps), &playhead, &mut commit);
+        let is_about_to_play = self.pending_start_sample.is_some() && !self.pending_count_in;
+        let is_automated = is_playing || auto_stop_reached || (use_pending && is_about_to_play);
+        self.automated.update(layout, is_automated.then_some(&playhead), &mut commit);
 
         let mut codes = [0u8; TIME_SLOTS];
         format_time_codes(ph.current_secs, &mut codes);
@@ -607,7 +627,7 @@ impl OverlayInner {
                 || stop_just_happened)
         {
             if let Some(ref tx) = self.ui_tick_tx {
-                let _ = tx.try_send(());
+                let _ = tx.try_send(OverlayTick::Playhead);
             }
         }
     }

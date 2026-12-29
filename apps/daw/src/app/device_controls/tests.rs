@@ -306,3 +306,91 @@ fn a_low_window_has_fewer_rows(cx: &mut TestAppContext) {
         assert_eq!(a.settings.devices.rows, 3, "for when the window is high again");
     });
 }
+
+/// Points at beats, for [`automate`]d parameters.
+fn set_points(app: &TestApp, track: TrackId, param_id: u32, points: &[(f64, f32)], cx: &mut TestAppContext) {
+    app.update(cx, |a, cx| {
+        let track_ref = a.project.track_mut(track).unwrap();
+        let lane = track_ref.automation.iter_mut().find(|lane| {
+            matches!(lane.target, AutomationTarget::Device { param_id: id, .. } if id == param_id)
+        });
+        lane.unwrap().points =
+            points.iter().map(|&(beat, value)| AutomationPoint { beat, value, curve: 0.0 }).collect();
+        a.sync_track_automation(track, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn automated_controls_follow_playback_and_stay_where_it_stops(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (track, device) = add(&app, small_synth_descriptor(), cx);
+    for param in [LEVEL, POWER, DETUNE] {
+        automate(&app, (track, device), param, cx);
+    }
+    set_points(&app, track, LEVEL, &[(0.0, 0.0), (4.0, 1.0)], cx);
+    set_points(&app, track, POWER, &[(0.0, 0.0), (2.0, 0.0), (2.0, 1.0)], cx);
+    draw(cx, handle);
+
+    let shown = |cx: &mut TestAppContext, param: u32| {
+        app.read_with(cx, |a, _| {
+            let controls = a.shown_controls(a.device_slot(device).unwrap());
+            controls.into_iter().find(|control| control.param_id == param).unwrap().value
+        })
+    };
+    let resting = |cx: &mut TestAppContext| {
+        app.read_with(cx, |a, _| {
+            let layout = a.overlay_layout.borrow();
+            assert!(!layout.devices_clip.is_empty());
+            let controls = layout.automated_controls.iter();
+            controls.map(|control| (control.param_id, control.resting)).collect::<Vec<_>>()
+        })
+    };
+    // The overlay moves the knobs, the app switches the toggle.
+    assert_eq!(resting(cx), [(LEVEL, 0.5), (DETUNE, 0.5)]);
+
+    let play_to = |cx: &mut TestAppContext, beat: f64| {
+        app.update(cx, |a, cx| {
+            a.transport.is_playing = true;
+            a.playhead_samples = daw_core::beats_to_samples(beat, 48_000.0, a.project.bpm) as f64;
+            a.transport.sample_rate = 48_000;
+            assert!(a.has_automated_choices());
+            a.follow_automated_choices(cx);
+        });
+    };
+    play_to(cx, 1.0);
+    assert_eq!((shown(cx, LEVEL), shown(cx, POWER)), (0.25, 0.0), "without the overlay");
+    play_to(cx, 3.0);
+    assert_eq!((shown(cx, LEVEL), shown(cx, POWER)), (0.75, 1.0));
+
+    app.update(cx, |a, cx| {
+        a.settle_automated_controls(cx);
+        a.transport.is_playing = false;
+        assert_eq!(a.overlay_layout.borrow().automated_controls[0].resting, 0.75);
+    });
+    draw(cx, handle);
+    assert_eq!(shown(cx, LEVEL), 0.75);
+    assert_eq!(resting(cx), [(LEVEL, 0.75), (DETUNE, 0.9)]);
+}
+
+#[gpui_kit::test]
+fn open_windows_are_told_about_automation_during_playback(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (track, device) = add(&app, small_synth_descriptor(), cx);
+    draw(cx, handle);
+    app.update(cx, |a, cx| {
+        a.transport.is_playing = true;
+        a.open_device_editor(track, device, cx);
+        assert!(!a.automates_open_window(), "nothing is automated");
+    });
+    automate(&app, (track, device), DETUNE, cx);
+    app.update(cx, |a, _| {
+        assert!(a.automates_open_window());
+        a.show_automation_in_windows();
+        assert_eq!(a.plugin_instances[&device].shown_automation, [DETUNE]);
+        a.transport.is_playing = false;
+        assert!(!a.automates_open_window());
+        a.transport.is_playing = true;
+        a.plugin_instances.get_mut(&device).unwrap().close_editor();
+        assert!(!a.automates_open_window());
+    });
+}

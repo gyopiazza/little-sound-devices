@@ -258,7 +258,7 @@ The panel at the bottom that shows the **Device Chain** of the selected **Track*
 _Avoid_: Device View, Rack
 
 **Control**:
-A knob, fader, toggle or menu on the card of a **Device** that sets one parameter of its **Plugin**. The user picks which there are; a **Plugin** with few parameters shows all of them until then.
+A knob, fader, toggle or menu on the card of a **Device** that sets one parameter of its **Plugin**. The user picks which there are; a **Plugin** with few parameters shows all of them until then. One that automation moves follows the **Playhead** and cannot be dragged.
 _Avoid_: Macro, Mapping
 
 **Default Controls**:

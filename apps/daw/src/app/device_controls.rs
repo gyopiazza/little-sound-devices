@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use daw_core::{
-    ControlKind, DawHost, DeviceControl, DeviceId, DeviceSlot, DevicesConfig, Edit, EngineCommand,
-    FocusTarget, PARAM_EPSILON, ParamChange, PluginInstance as _, PluginParamInfo,
+    AutomationLane, AutomationTarget, ControlKind, DawHost, DeviceControl, DeviceId, DeviceSlot, DevicesConfig, Edit, EngineCommand,
+    FocusTarget, PARAM_EPSILON, ParamChange, PluginFormat, PluginInstance as _, PluginParamInfo,
     automatic_controls, snap_to_step,
 };
 use daw_ui::SliderDrag;
@@ -24,7 +24,7 @@ pub(super) struct ControlValue {
     normalized: f64,
     /// `None` until the plugin is asked.
     text: Option<SharedString>,
-    automated: bool,
+    pub(super) automated: bool,
 }
 
 pub(super) type ControlValues = HashMap<DeviceId, HashMap<u32, ControlValue>>;
@@ -49,6 +49,8 @@ pub struct ShownControl {
     pub value: f32,
     pub text: SharedString,
     pub state: ControlState,
+    /// What automation does with the parameter.
+    pub lane: Option<Arc<AutomationLane>>,
 }
 
 fn find_param(params: &[PluginParamInfo], id: u32) -> Option<&PluginParamInfo> {
@@ -85,10 +87,16 @@ impl<H: DawHost> DawApp<H> {
     pub fn shown_controls(&self, slot: &DeviceSlot) -> Vec<ShownControl> {
         let params = self.known_params(slot.id);
         let values = self.control_values.get(&slot.id);
+        // Otherwise the overlay draws what moves.
+        let follows = self.transport.is_playing && !self.overlay_active();
+        let beat = self.current_playhead_beat();
         let shown = |control: DeviceControl| {
             let param = find_param(params, control.param_id);
             let value = values.and_then(|values| values.get(&control.param_id));
             let step_count = param.map_or(0, |p| p.step_count);
+            let is_automated = value.is_some_and(|v| v.automated);
+            let lane = is_automated.then(|| self.lane_of(slot.id, control.param_id)).flatten();
+            let resting = value.map_or(0.0, |v| v.normalized as f32);
             ShownControl {
                 param_id: control.param_id,
                 kind: match param {
@@ -97,7 +105,11 @@ impl<H: DawHost> DawApp<H> {
                 },
                 step_count,
                 bipolar: param.is_some_and(|p| p.bipolar),
-                value: value.map_or(0.0, |v| v.normalized as f32),
+                value: match lane {
+                    Some(lane) if follows => lane.display_value_at(beat, resting),
+                    _ => resting,
+                },
+                lane: lane.map(|lane| Arc::new(lane.clone())),
                 text: value.and_then(|v| v.text.clone()).unwrap_or_default(),
                 state: match (param, value) {
                     (Some(_), Some(value)) if value.automated => ControlState::Automated,
@@ -124,9 +136,16 @@ impl<H: DawHost> DawApp<H> {
 
     fn read_values_of(&mut self, slot: &DeviceSlot) {
         let automated: HashSet<u32> = self.automated_params(slot.id);
+        let controls = self.controls_of(slot);
         // Automation leaves a parameter anywhere.
-        let let_go = |(id, value): (&u32, &ControlValue)| value.automated && !automated.contains(id);
-        if self.control_values.get(&slot.id).is_none_or(|values| values.iter().any(let_go)) {
+        let is_unknown = |values: &HashMap<u32, ControlValue>| {
+            let let_go = values.iter().any(|(id, value)| value.automated && !automated.contains(id));
+            let is_new = |id: &u32| automated.contains(id) && !values.contains_key(id);
+            let known = self.known_params(slot.id);
+            let mut shown = controls.iter().map(|c| c.param_id);
+            let_go || shown.any(|id| is_new(&id) && find_param(known, id).is_some())
+        };
+        if self.control_values.get(&slot.id).is_none_or(is_unknown) {
             self.refresh_plugin_params(slot.id);
             self.control_values.insert(slot.id, HashMap::new());
         }
@@ -178,6 +197,105 @@ impl<H: DawHost> DawApp<H> {
         });
         if is_outdated {
             self.notify_devices(cx);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Following automation
+    // -------------------------------------------------------------------------
+
+    /// The automation that moves a parameter, if any.
+    fn lane_of(&self, device_id: DeviceId, param_id: u32) -> Option<&AutomationLane> {
+        let target = AutomationTarget::Device { device_id, param_id };
+        let mut lanes = self.project.all_tracks().flat_map(|track| &track.automation);
+        lanes.find(|lane| lane.target == target && lane.is_active())
+    }
+
+    /// The controls of the selected track that automation switches from one value to another. The
+    /// overlay does not draw these, because they change too seldom to be worth it.
+    fn automated_choices(&self) -> impl Iterator<Item = (DeviceId, u32, u32, &AutomationLane)> {
+        let track = self.project.track(self.project.selected_track);
+        let devices = track.into_iter().flat_map(|track| &track.devices);
+        devices.filter(|slot| self.control_values.contains_key(&slot.id)).flat_map(move |slot| {
+            let params = self.known_params(slot.id);
+            let choice = move |control: DeviceControl| {
+                let steps = find_param(params, control.param_id)?.step_count;
+                let lane = self.lane_of(slot.id, control.param_id)?;
+                let is_choice = matches!(control.kind_for(steps), ControlKind::Toggle | ControlKind::Menu);
+                is_choice.then_some((slot.id, control.param_id, steps, lane))
+            };
+            self.controls_of(slot).into_iter().filter_map(choice)
+        })
+    }
+
+    pub(super) fn has_automated_choices(&self) -> bool {
+        self.automated_choices().next().is_some()
+    }
+
+    /// Show what automation has chosen by now.
+    pub(super) fn follow_automated_choices(&mut self, cx: &mut Context<Self>) {
+        let beat = self.current_playhead_beat();
+        let chosen = |(device_id, param_id, steps, lane): (DeviceId, u32, u32, &AutomationLane)| {
+            let value = lane.value_at(beat)?;
+            Some((device_id, param_id, snap_to_step(f64::from(value), steps)))
+        };
+        let chosen: Vec<_> = self.automated_choices().filter_map(chosen).collect();
+        self.show_automated_values(chosen, cx);
+    }
+
+    /// Playback has stopped at the playhead: automated parameters stay what they were there.
+    pub(super) fn settle_automated_controls(&mut self, cx: &mut Context<Self>) {
+        let beat = self.current_playhead_beat();
+        let mut left = Vec::new();
+        for (&device_id, values) in &self.control_values {
+            for &param_id in values.iter().filter(|(_, value)| value.automated).map(|(id, _)| id) {
+                let value = self.lane_of(device_id, param_id).and_then(|lane| lane.value_at(beat));
+                left.extend(value.map(|value| (device_id, param_id, f64::from(value))));
+            }
+        }
+        // Before the panel is drawn again, so that nothing jumps back in the meantime.
+        for control in &mut self.overlay_layout.borrow_mut().automated_controls {
+            control.resting = control.lane.display_value_at(beat, control.resting);
+        }
+        self.show_automated_values(left, cx);
+    }
+
+    fn show_automated_values(&mut self, new: Vec<(DeviceId, u32, f64)>, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for (device_id, param_id, normalized) in new {
+            let values = self.control_values.get_mut(&device_id);
+            let shown = values.and_then(|values| values.get_mut(&param_id));
+            if let Some(shown) = shown.filter(|v| (v.normalized - normalized).abs() > PARAM_EPSILON) {
+                (shown.normalized, shown.text) = (normalized, None);
+                changed = true;
+            }
+        }
+        if changed {
+            self.notify_devices(cx);
+        }
+    }
+
+    /// The plugins that automation changes while their window is open, and that do not show it
+    /// there by themselves, as CLAP plugins do.
+    fn automated_windows(&self) -> impl Iterator<Item = (DeviceId, HashSet<u32>)> {
+        let open = self.plugin_instances.iter().filter(|(_, instance)| {
+            instance.is_editor_open() && instance.descriptor().format != PluginFormat::Clap
+        });
+        open.map(|(&id, _)| (id, self.automated_params(id))).filter(|(_, params)| !params.is_empty())
+    }
+
+    pub(super) fn automates_open_window(&self) -> bool {
+        self.transport.is_playing && self.automated_windows().next().is_some()
+    }
+
+    pub(super) fn show_automation_in_windows(&mut self) {
+        if !self.transport.is_playing {
+            return;
+        }
+        for (device_id, params) in self.automated_windows().collect::<Vec<_>>() {
+            if let Some(instance) = self.plugin_instances.get_mut(&device_id) {
+                instance.show_automation(&params.into_iter().collect::<Vec<_>>());
+            }
         }
     }
 

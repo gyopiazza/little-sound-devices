@@ -4,9 +4,10 @@
 //! The panel is as high as one or more whole rows of controls, never in between, so that there are
 //! only a few layouts, without gaps or controls that change size.
 
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use daw_core::{ControlKind, DawHost, DeviceId, DeviceSlot, DevicesConfig, TrackColor, TrackId};
+use daw_host::{AutomatedControl, AutomatedLook, OverlayLayout, OverlayRect};
 use daw_ui::{
     Chooser, FormatBadge, Knob, TogglePill, VerticalFader, WrenchIcon, button, header_end_inset, icon_button,
     nested_radius, panel_header, panel_message, panel_title, stack, swatch, theme, track_rgb,
@@ -173,6 +174,7 @@ pub fn render_devices_panel<H: DawHost>(
         .child(
             div()
                 .id("devices-chain-scroll")
+                .relative()
                 .flex_1()
                 .w_full()
                 .overflow_x_scroll()
@@ -189,6 +191,62 @@ pub fn render_devices_panel<H: DawHost>(
                 })
                 .children(device_cards),
         )
+        // As large as the chain, which starts below the header.
+        .child(devices_view(&app.overlay_layout))
+}
+
+/// Tells the overlay which part of the panel shows devices. Drawn before the controls in there
+/// tell it about themselves.
+fn devices_view(layout: &Rc<RefCell<OverlayLayout>>) -> impl IntoElement + use<> {
+    let layout = Rc::clone(layout);
+    let view = canvas(
+        move |bounds, _, _| {
+            let mut layout = layout.borrow_mut();
+            layout.devices_clip = overlay_rect(bounds);
+            layout.automated_controls.clear();
+        },
+        |_, _, _, _| {},
+    );
+    view.absolute().top(px(theme().control.large)).bottom_0().left_0().right_0()
+}
+
+fn overlay_rect(bounds: Bounds<Pixels>) -> OverlayRect {
+    OverlayRect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        w: f32::from(bounds.size.width),
+        h: f32::from(bounds.size.height),
+    }
+}
+
+/// Tells the overlay to draw the parts of `control` that automation moves, over `widget`.
+fn followed_by_overlay(
+    widget: AnyElement,
+    device_id: DeviceId,
+    control: &ShownControl,
+    look: AutomatedLook,
+    opacity: f32,
+    layout: &Rc<RefCell<OverlayLayout>>,
+) -> AnyElement {
+    let Some(lane) = control.lane.clone() else {
+        return widget;
+    };
+    let layout = Rc::clone(layout);
+    let (param_id, resting) = (control.param_id, control.value);
+    let place = canvas(
+        |_, _, _| {},
+        move |bounds, _, _, _| {
+            let bounds = overlay_rect(bounds);
+            let control = AutomatedControl { device_id, param_id, look, bounds, opacity, lane, resting };
+            layout.borrow_mut().automated_controls.push(control);
+        },
+    );
+    div()
+        .relative()
+        .when(look == AutomatedLook::Fader, |el| el.h_full())
+        .child(widget)
+        .child(place.absolute().inset_0())
+        .into_any_element()
 }
 
 fn render_device_card<H: DawHost>(
@@ -366,7 +424,7 @@ fn render_card_body<H: DawHost>(
     let looks: Vec<ControlKind> = controls.iter().map(|control| look(control.kind)).collect();
     let columns = columns(&looks, rows).into_iter().map(|column| {
         let cells: Vec<AnyElement> = column
-            .map(|idx| render_control(device_id, &controls[idx], looks[idx], cx).into_any_element())
+            .map(|idx| render_control(app, slot, &controls[idx], looks[idx], cx).into_any_element())
             .collect();
         div().flex_none().h_full().flex().flex_col().gap(px(t.space.s8)).children(cells)
     });
@@ -384,16 +442,22 @@ fn render_card_body<H: DawHost>(
 
 /// A control with the name and the value of its parameter below it.
 fn render_control<H: DawHost>(
-    device_id: DeviceId,
+    app: &DawApp<H>,
+    slot: &DeviceSlot,
     control: &ShownControl,
     look: ControlKind,
     cx: &mut Context<DawApp<H>>,
 ) -> impl IntoElement + use<H> {
     let t = theme();
     let p = &t.colors;
-    let param_id = control.param_id;
+    let (device_id, param_id) = (slot.id, control.param_id);
     let id = |name: &'static str| (name, u64::from(param_id));
     let is_ready = control.state == ControlState::Ready;
+    let is_bare = control.lane.is_some() && app.overlay_active();
+    let opacity = if slot.bypassed { t.opacity.disabled } else { 1.0 };
+    let followed = |widget: AnyElement, look| {
+        followed_by_overlay(widget, device_id, control, look, opacity, &app.overlay_layout)
+    };
     let value_color = if control.state == ControlState::Automated { p.automation } else { p.accent };
     let app_weak = cx.entity().downgrade();
     let start_drag = cx.processor(move |this: &mut DawApp<H>, drag, _: &mut Window, cx| {
@@ -407,14 +471,15 @@ fn render_control<H: DawHost>(
         ControlKind::Knob => {
             let knob = Knob::new(id("control-knob"), control.value)
                 .bipolar(control.bipolar)
-                .color(value_color);
+                .color(value_color)
+                .bare(is_bare);
             let knob = if is_ready { knob.on_drag_start(start_drag).on_double_click(reset) } else { knob };
-            knob.into_any_element()
+            followed(knob.into_any_element(), AutomatedLook::Knob { bipolar: control.bipolar })
         }
         ControlKind::Fader => {
-            let fader = VerticalFader::new(id("control-fader"), control.value, 0.0, 1.0);
-            if is_ready { fader.on_drag_start(start_drag).on_double_click(reset) } else { fader }
-                .into_any_element()
+            let fader = VerticalFader::new(id("control-fader"), control.value, 0.0, 1.0).bare(is_bare);
+            let fader = if is_ready { fader.on_drag_start(start_drag).on_double_click(reset) } else { fader };
+            followed(fader.into_any_element(), AutomatedLook::Fader)
         }
         ControlKind::Toggle => {
             let is_on = control.value >= 0.5;
@@ -468,6 +533,7 @@ fn render_control<H: DawHost>(
     let (is_fader, name) = (look == ControlKind::Fader, control.name.clone());
     let hint = match control.text.as_ref() {
         "" => name.clone(),
+        _ if control.state == ControlState::Automated => format!("{name}: Automated").into(),
         text => format!("{name}: {text}").into(),
     };
     // Toggles and menus have it in them.
