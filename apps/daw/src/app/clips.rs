@@ -292,7 +292,10 @@ impl<H: DawHost> DawApp<H> {
     /// Joined audio is made from the rendered (warped, transposed) audio of the clips. While some
     /// of it is still being rendered, the join waits.
     pub fn join_selection(&mut self, cx: &mut Context<Self>) {
-        if self.settings_window.open || self.pending_unsaved_action.is_some() {
+        if self.settings_window.open
+            || self.pending_unsaved_action.is_some()
+            || self.selection.devices_active
+        {
             return;
         }
         self.pending_join = Some(PendingJoin {
@@ -379,13 +382,7 @@ impl<H: DawHost> DawApp<H> {
         if direction == 0 {
             return;
         }
-        let targets: Vec<(TrackId, ClipId)> = if !self.project.selected_clips.is_empty() {
-            self.project.selected_clips.iter().copied().collect()
-        } else if let Some(sel) = self.project.selected_clip {
-            vec![sel]
-        } else {
-            return;
-        };
+        let targets = self.clips_to_edit();
         let mut origs: Vec<(TrackId, ClipId, f64)> = Vec::with_capacity(targets.len());
         for (tid, cid) in targets {
             if let Some(clip) = self.project.clip(tid, cid) {

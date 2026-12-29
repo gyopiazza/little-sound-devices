@@ -145,6 +145,7 @@ impl<H: DawHost> DawApp<H> {
                 clip_id,
                 start_beat,
             } => {
+                self.leave_devices(cx);
                 let switched_clip = self.project.selected_clip != Some((track_id, clip_id));
                 if self.project.track(track_id).is_some() {
                     self.project.selected_track = track_id;

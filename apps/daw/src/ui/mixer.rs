@@ -29,9 +29,9 @@ use crate::app::{
 };
 use crate::ui::routing_menu::routing_menu;
 use crate::ui::widgets::{
-    append_mpe_switch, append_track_moves, append_track_plugin_submenus, arm_pill, inline_rename_input,
-    mute_pill, pan_h_slider, send_h_slider, solo_pill, track_controls, track_drop_line, value_menu,
-    volume_v_fader,
+    append_mpe_switch, append_track_moves, append_track_plugin_submenus, arm_pill, device_menu,
+    inline_rename_input, mute_pill, pan_h_slider, send_h_slider, solo_pill, track_controls,
+    track_drop_line, value_menu, volume_v_fader,
 };
 
 pub fn render_mixer_panel<H: DawHost>(
@@ -788,35 +788,7 @@ fn render_mixer_device_slot<H: DawHost>(
         // The name is at the end where there is no icon.
         .when(!has_editor, |el| el.pr(px(t.space.s4)))
         .context_menu(move |menu, _window, _cx| {
-            let a_editor = app_weak.clone();
-            let a_bypass = app_weak.clone();
-            let a_remove = app_weak.clone();
-            let mut m = menu;
-            if has_editor {
-                m = m.item(
-                    PopupMenuItem::new("Open Plugin Editor").on_click(move |_, _w, cx| {
-                        let _ = a_editor.update(cx, |this, cx| {
-                            this.open_device_editor(track_id, device_id, cx);
-                        });
-                    }),
-                );
-            }
-            let bypass_label = if bypassed {
-                "Enable Device"
-            } else {
-                "Bypass Device"
-            };
-            m.item(PopupMenuItem::new(bypass_label).on_click(move |_, _w, cx| {
-                let _ = a_bypass.update(cx, |this, cx| {
-                    this.toggle_device_bypass(track_id, device_id, cx);
-                });
-            }))
-            .separator()
-            .item(PopupMenuItem::new("Remove Device").on_click(move |_, _w, cx| {
-                let _ = a_remove.update(cx, |this, cx| {
-                    this.remove_device(track_id, device_id, cx);
-                });
-            }))
+            device_menu(menu, (track_id, device_id), has_editor, bypassed, &app_weak)
         })
         // On/off circular indicator button (toggles bypass without selecting the track)
         .child(

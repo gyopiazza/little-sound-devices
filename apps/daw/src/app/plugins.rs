@@ -784,7 +784,10 @@ mod tests {
     use crate::app::test_support::{TestPluginHost, finish_device_loads, synth_descriptor};
     use crate::app::tests::open_test_daw;
     use daw_core::{AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind};
-    use gpui_kit::{Entity, TestAppContext};
+    use crate::app::ActivePanel;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Entity, TestAppContext, Window, test::TestWindowExt as _,
+    };
 
     type TestApp = Entity<DawApp<TestPluginHost>>;
 
@@ -1068,5 +1071,103 @@ mod tests {
         });
         finish_device_loads(cx);
         assert_eq!(param(&app, device, 3, cx), 0.9);
+    }
+
+    /// Draws, then runs `act` in the window, and draws what came of it.
+    fn step(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        act: impl FnOnce(&mut Window, &mut gpui_kit::App),
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    }
+
+    fn devices(app: &TestApp, cx: &mut TestAppContext) -> Vec<DeviceId> {
+        app.read_with(cx, |a, _| a.project.tracks[0].devices.iter().map(|d| d.id).collect())
+    }
+
+    #[gpui_kit::test]
+    fn delete_removes_the_device_whose_card_was_clicked(cx: &mut TestAppContext) {
+        let (handle, app) = open_test_daw(cx);
+        let (track, first) = add_synth(&app, cx);
+        let (_, second) = add_synth(&app, cx);
+        let clip = app.update(cx, |a, cx| {
+            a.add_midi_clip(track, 0.0, cx);
+            let clip = a.project.tracks[0].clips[0].id;
+            a.select_track(track, cx);
+            a.select_clip(track, clip, cx);
+            clip
+        });
+
+        for (key, device, left) in [("backspace", first, vec![second]), ("delete", second, vec![])] {
+            step(cx, handle, |w, cx| w.click(("device-card", device.0), cx));
+            app.read_with(cx, |a, _| assert_eq!(a.selected_device(), Some((track, device))));
+            step(cx, handle, |w, cx| w.press(key, cx));
+            assert_eq!(devices(&app, cx), left);
+            // Once more by accident: the clip and the track behind it stay.
+            step(cx, handle, |w, cx| w.press(key, cx));
+            assert_eq!(devices(&app, cx), left);
+        }
+        app.update(cx, |a, cx| {
+            assert!(a.project.clip(track, clip).is_some());
+            a.undo(cx);
+            assert_eq!(a.selected_device(), Some((track, second)), "back as it was");
+            a.select_clip(track, clip, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn commands_are_about_a_device_until_something_else_is_selected(cx: &mut TestAppContext) {
+        let (handle, app) = open_test_daw(cx);
+        let (track, device) = add_synth(&app, cx);
+        let clip = app.update(cx, |a, cx| {
+            a.add_midi_clip(track, 4.0, cx);
+            let clip = a.project.tracks[0].clips[0].id;
+            a.activate_panel(ActivePanel::Arrangement, cx);
+            a.select_clip(track, clip, cx);
+            clip
+        });
+        let card = ("device-card", device.0);
+
+        step(cx, handle, |w, cx| w.click(card, cx));
+        for key in ["secondary-d", "secondary-c", "secondary-j", "left"] {
+            step(cx, handle, |w, cx| w.press(key, cx));
+        }
+        app.read_with(cx, |a, _| {
+            assert_eq!(a.project.tracks.len(), 2);
+            assert_eq!(a.project.tracks[0].clips.len(), 1);
+            assert_eq!(a.project.clip(track, clip).unwrap().start_beat, 4.0);
+            assert!(a.clipboard.is_none());
+        });
+        step(cx, handle, |w, cx| w.press("escape", cx));
+        app.read_with(cx, |a, _| assert_eq!(a.selected_device(), None));
+
+        step(cx, handle, |w, cx| w.click(card, cx));
+        app.update(cx, |a, cx| {
+            a.activate_panel(ActivePanel::Arrangement, cx);
+            a.select_clip(track, clip, cx);
+            assert_eq!(a.selected_device(), None);
+        });
+        step(cx, handle, |w, cx| w.press("backspace", cx));
+        assert_eq!(devices(&app, cx), [device]);
+        app.read_with(cx, |a, _| assert!(a.project.clip(track, clip).is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_of_a_card_removes_its_device(cx: &mut TestAppContext) {
+        let (handle, app) = open_test_daw(cx);
+        let (track, first) = add_synth(&app, cx);
+        let (_, second) = add_synth(&app, cx);
+        step(cx, handle, |w, cx| w.right_click(("device-card", first.0), cx));
+        app.read_with(cx, |a, _| assert_eq!(a.selected_device(), Some((track, first))));
+        // "Open Plugin Editor", "Bypass Device", a line, "Remove Device".
+        step(cx, handle, |w, cx| w.within("popup-menu").click(3usize, cx));
+        assert_eq!(devices(&app, cx), [second]);
     }
 }

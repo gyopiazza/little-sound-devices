@@ -461,6 +461,7 @@ impl<H: DawHost> DawApp<H> {
                 }
 
                 if let Some(&(first_tid, first_cid, first_start)) = pasted_ids.first() {
+                    self.leave_devices(cx);
                     self.project.selected_clips.clear();
                     for &(tid, cid, _) in &pasted_ids {
                         self.project.selected_clips.insert((tid, cid));
@@ -504,7 +505,10 @@ impl<H: DawHost> DawApp<H> {
     /// Duplicate the active MIDI timespan/notes (in Clip Detail), active Arrangement time-frame
     /// selection, selected clip(s), or selected track (`Cmd/Ctrl+D`, Edit menu, or context menu).
     pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
-        if self.settings_window.open || self.pending_unsaved_action.is_some() {
+        if self.settings_window.open
+            || self.pending_unsaved_action.is_some()
+            || self.selection.devices_active
+        {
             return;
         }
         if self.active_panel == ActivePanel::ClipDetail {
@@ -553,8 +557,11 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// The clips that commands apply to: the selected ones or, without any, the active one. None
-    /// if it is about clip bars and none is selected.
+    /// if it is about clip bars and none is selected, or about devices.
     pub fn clips_to_edit(&self) -> Vec<(TrackId, ClipId)> {
+        if self.selection.devices_active {
+            return Vec::new();
+        }
         let clips = self.clip_selection();
         let falls_back = clips.is_empty() && !self.is_about_clip_bars();
         let active = self.project.selected_clip.filter(|_| falls_back);
@@ -787,9 +794,15 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Context-aware Delete (`Backspace` / `Delete` / Edit menu / Context menu):
-    /// deletes selected MIDI notes, active time-range selection, or selected clip(s).
+    /// deletes the selected device, MIDI notes, active time-range selection, or selected clip(s).
     pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
         if self.settings_window.open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        if self.selection.devices_active {
+            if let Some((track_id, device_id)) = self.selected_device() {
+                self.remove_device(track_id, device_id, cx);
+            }
             return;
         }
         if self.active_panel == ActivePanel::ClipDetail {

@@ -228,6 +228,7 @@ impl<H: DawHost> DawApp<H> {
     /// Make commands about `panel`. What only the Clip Detail shows as selected does not stay so
     /// without it, as commands would be about something else.
     pub fn activate_panel(&mut self, panel: ActivePanel, cx: &mut Context<Self>) {
+        self.leave_devices(cx);
         let previous = std::mem::replace(&mut self.active_panel, panel);
         if previous != ActivePanel::ClipDetail || panel == previous {
             return;

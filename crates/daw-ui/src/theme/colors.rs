@@ -83,7 +83,7 @@ pub struct StudioPalette {
     pub hover_outline: u32,
     /// Note or marker under the pointer.
     pub hover: u32,
-    /// Selected notes and markers, and the outline of selected clips.
+    /// Selected notes and markers, and the outline of selected clips and devices.
     pub bright: u32,
 
     pub record: u32,

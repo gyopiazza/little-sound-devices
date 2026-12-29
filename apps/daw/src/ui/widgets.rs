@@ -1,6 +1,6 @@
 //! Thin DAW-specific wiring adapters over reusable `daw_ui` components.
 
-use daw_core::{DawHost, PluginDescriptor, Track, TrackColor, TrackId, TrackKind};
+use daw_core::{DawHost, DeviceId, PluginDescriptor, Track, TrackColor, TrackId, TrackKind};
 use daw_ui::{
     Chooser, HorizontalSlider, InlineTextInput, TogglePill, VerticalFader, append_plugin_submenus, drag_preview,
     format_db, format_pan, name_label, theme, track_rgb,
@@ -234,6 +234,32 @@ pub fn append_track_plugin_submenus<H: DawHost>(
             this.insert_plugin(track_id, desc, cx);
         });
     })
+}
+
+/// The commands about one device, wherever it is shown.
+pub fn device_menu<H: DawHost>(
+    menu: PopupMenu,
+    (track_id, device_id): (TrackId, DeviceId),
+    has_editor: bool,
+    bypassed: bool,
+    app: &WeakEntity<DawApp<H>>,
+) -> PopupMenu {
+    type Run<H> = fn(&mut DawApp<H>, TrackId, DeviceId, &mut Context<DawApp<H>>);
+    let item = |label: &'static str, run: Run<H>| {
+        let app = app.clone();
+        PopupMenuItem::new(label).on_click(move |_, _w, cx| {
+            let _ = app.update(cx, |this, cx| run(this, track_id, device_id, cx));
+        })
+    };
+    let menu = if has_editor {
+        menu.item(item("Open Plugin Editor", DawApp::open_device_editor))
+    } else {
+        menu
+    };
+    let bypass_label = if bypassed { "Enable Device" } else { "Bypass Device" };
+    menu.item(item(bypass_label, DawApp::toggle_device_bypass))
+        .separator()
+        .item(item("Remove Device", DawApp::remove_device))
 }
 
 /// The switch for MPE, which only MIDI Tracks have.

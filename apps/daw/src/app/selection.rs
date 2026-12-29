@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use daw_core::{AutomationTarget, ClipId, DawHost, NoteKey, Project, Track, TrackId};
+use daw_core::{AutomationTarget, ClipId, DawHost, DeviceId, NoteKey, Project, Track, TrackId};
 use gpui_kit::*;
 
 use crate::ui::arrangement::{track_main_height, track_total_height};
@@ -84,6 +84,11 @@ pub struct Selection {
     pub clip_bars: BTreeSet<(TrackId, ClipId)>,
     /// The selected track itself, and not what is on it, was selected last: delete removes it.
     pub track_active: bool,
+    /// The Devices Panel was clicked last: delete removes the selected device, or nothing without
+    /// one, and never the clips or the track that are selected elsewhere.
+    pub devices_active: bool,
+    /// See [`DawApp::selected_device`].
+    device: Option<DeviceId>,
     /// The loop brace, for editing it with the keyboard.
     pub loop_region: bool,
     pub warp_marker: Option<(TrackId, ClipId, usize)>,
@@ -458,6 +463,31 @@ impl<H: DawHost> DawApp<H> {
             }
         }
         false
+    }
+
+    /// Make commands about `device` of the selected track, or about none of its devices.
+    pub fn select_device(&mut self, device: Option<DeviceId>, cx: &mut Context<Self>) {
+        self.activate_panel(ActivePanel::Arrangement, cx);
+        self.clear_time_selection(cx);
+        self.selection.track_active = false;
+        self.selection.devices_active = true;
+        self.selection.device = device;
+        self.notify_devices(cx);
+    }
+
+    /// The device that commands are about, on the selected track.
+    pub fn selected_device(&self) -> Option<(TrackId, DeviceId)> {
+        let device = self.selection.device.filter(|_| self.selection.devices_active)?;
+        let track = self.project.track(self.project.selected_track)?;
+        track.devices.iter().any(|slot| slot.id == device).then_some((track.id, device))
+    }
+
+    /// Make commands about something other than the devices.
+    pub(super) fn leave_devices(&mut self, cx: &mut Context<Self>) {
+        self.selection.device = None;
+        if std::mem::take(&mut self.selection.devices_active) {
+            self.notify_devices(cx);
+        }
     }
 
     pub fn select_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {

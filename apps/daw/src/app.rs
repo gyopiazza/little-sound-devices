@@ -681,6 +681,8 @@ impl<H: DawHost> Render for DawApp<H> {
                             this.close_command_palette_with_window(window, cx);
                         } else if this.settings_window.open {
                             this.close_settings(cx);
+                        } else if this.selected_device().is_some() {
+                            this.select_device(None, cx);
                         } else if this.selection.time.is_some() {
                             this.clear_time_selection(cx);
                         } else if this.selection.loop_region {
