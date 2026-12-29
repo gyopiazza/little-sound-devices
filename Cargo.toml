@@ -9,6 +9,7 @@ members = [
     "crates/daw-ui",
     "apps/sonomori",
     "apps/arpeggiator",
+    "apps/mpe-synth",
     "apps/storybook",
     "apps/daw",
 ]
