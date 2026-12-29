@@ -1,83 +1,10 @@
 //! Finding the right parameters of a plugin that may have thousands of them.
 
-use std::collections::HashSet;
-
-use daw_core::{PARAM_EPSILON, PluginParamInfo};
+use daw_core::{PARAM_EPSILON, ParamGroups, PluginParamInfo};
 
 use crate::limits::MAX_CANDIDATES;
 use crate::tools::ParamRef;
 use crate::wire::ToolError;
-
-/// A named section of a plugin and how many parameters it has.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Group {
-    pub name: String,
-    pub count: usize,
-}
-
-/// Section a parameter belongs to: the one the plugin reports, else the leading words of the
-/// name that it shares with other parameters ("Osc 1 Level" -> "Osc 1").
-pub struct Groups {
-    prefixes: HashSet<String>,
-}
-
-impl Groups {
-    pub fn of(params: &[PluginParamInfo]) -> Self {
-        let mut seen = HashSet::new();
-        let mut prefixes = HashSet::new();
-        for param in params {
-            let prefix = name_prefix(&param.name);
-            if !prefix.is_empty() && !seen.insert(prefix) {
-                prefixes.insert(prefix.to_string());
-            }
-        }
-        Self { prefixes }
-    }
-
-    /// Group of `param`, or `""` if it stands alone.
-    pub fn name<'a>(&self, param: &'a PluginParamInfo) -> &'a str {
-        if !param.group.is_empty() {
-            return &param.group;
-        }
-        let prefix = name_prefix(&param.name);
-        if self.prefixes.contains(prefix) {
-            prefix
-        } else {
-            ""
-        }
-    }
-
-    /// Groups in the plugin's own order.
-    pub fn list(&self, params: &[PluginParamInfo]) -> Vec<Group> {
-        let mut groups: Vec<Group> = Vec::new();
-        for param in params {
-            let name = self.name(param);
-            match groups.iter_mut().find(|g| g.name == name) {
-                Some(group) => group.count += 1,
-                None => groups.push(Group {
-                    name: name.to_string(),
-                    count: 1,
-                }),
-            }
-        }
-        groups
-    }
-}
-
-/// First word of a name plus a number following it.
-fn name_prefix(name: &str) -> &str {
-    let mut words = name.match_indices(' ').map(|(i, _)| i);
-    let Some(first) = words.next() else {
-        return "";
-    };
-    let second = words.next().unwrap_or(name.len());
-    let numbered = name[first + 1..second].chars().all(|c| c.is_ascii_digit());
-    if numbered && second < name.len() {
-        &name[..second]
-    } else {
-        &name[..first]
-    }
-}
 
 pub fn is_changed(param: &PluginParamInfo) -> bool {
     (param.value_normalized - param.default_normalized).abs() > PARAM_EPSILON.max(1e-4)
@@ -130,7 +57,7 @@ pub fn resolve<'a>(
     if let [only] = exact.as_slice() {
         return Ok(only);
     }
-    let groups = Groups::of(params);
+    let groups = ParamGroups::of(params);
     let quote = |options: &[&PluginParamInfo]| {
         let mut text: Vec<String> = options
             .iter()
@@ -184,24 +111,6 @@ mod tests {
             default_normalized: 0.0,
             value_normalized: 0.0,
         }
-    }
-
-    #[test]
-    fn groups_come_from_the_plugin_or_shared_name_prefixes() {
-        let params = [
-            param(0, "Osc 1 Level", ""),
-            param(1, "Osc 1 Pan", ""),
-            param(2, "Osc 2 Level", ""),
-            param(3, "Osc 2 Pan", ""),
-            param(4, "Master Tune", ""),
-            param(5, "Cutoff", "Filter/A"),
-        ];
-        let groups = Groups::of(&params).list(&params);
-        let names: Vec<_> = groups.iter().map(|g| (g.name.as_str(), g.count)).collect();
-        assert_eq!(
-            names,
-            [("Osc 1", 2), ("Osc 2", 2), ("", 1), ("Filter/A", 1)]
-        );
     }
 
     #[test]

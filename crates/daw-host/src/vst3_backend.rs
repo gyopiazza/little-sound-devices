@@ -1,6 +1,7 @@
 //! VST3 hosting backend backed by `vst3-host` (safe Rust VST3 host with full
 //! multi-bus audio buffers, MIDI, state save/load, and native GUI embedding).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use daw_core::plugin::{
 use vst3_host::audio::{AudioBusLayout, BusAudioBuffers, BusDirection, MediaType};
 use vst3_host::midi::{MidiChannel, MidiEvent as Vst3MidiEvent};
 use vst3_host::plugin::{
-    OutputEventConsumer, Plugin as Vst3Plugin, TransportPosition, WindowHandle,
+    OutputEventConsumer, Plugin as Vst3Plugin, PluginUnit, TransportPosition, WindowHandle,
 };
 use vst3_host::{Vst3Host, discovery};
 
@@ -128,6 +129,8 @@ impl FormatBackend for Vst3 {
             .start_processing()
             .map_err(|e| format!("failed to start VST3 processing: {e}"))?;
 
+        // Only once, as the list comes with the names of all programs.
+        let param_groups = param_groups(&vst3.get_units().unwrap_or_default());
         let has_midi_output = vst3.info().has_midi_output;
         let mut descriptor = descriptor.clone();
         if class_id.starts_with(UNKNOWN_CLASS) && is_instrument(&vst3.info().category) {
@@ -155,6 +158,7 @@ impl FormatBackend for Vst3 {
         Ok(Box::new(Vst3HostedInstance {
             descriptor,
             plugin: shared,
+            param_groups,
             processor: Some(Box::new(processor)),
             editor_window: None,
             sample_rate,
@@ -187,9 +191,29 @@ fn keep_module_loaded(bundle: &Path) {
 #[cfg(not(target_os = "macos"))]
 fn keep_module_loaded(_bundle: &Path) {}
 
+/// The root unit stands for the plugin itself.
+const ROOT_UNIT: i32 = 0;
+
+/// The groups that `units` make, by the id of the unit: its name after those of the units it is
+/// in. The root unit is none.
+fn param_groups(units: &[PluginUnit]) -> HashMap<i32, String> {
+    let find = |id: i32| units.iter().find(|unit| unit.id == id && id != ROOT_UNIT);
+    let path = |unit: &PluginUnit| {
+        // No longer than there are units, in case they are in each other.
+        let way_up = std::iter::successors(Some(unit), |unit| find(unit.parent_id));
+        let names = way_up.take(units.len()).map(|unit| unit.name.trim());
+        let mut names: Vec<&str> = names.filter(|name| !name.is_empty()).collect();
+        names.reverse();
+        names.join("/")
+    };
+    units.iter().filter(|unit| unit.id != ROOT_UNIT).map(|unit| (unit.id, path(unit))).collect()
+}
+
 struct Vst3HostedInstance {
     descriptor: PluginDescriptor,
     plugin: Arc<BlockLock<Vst3Plugin>>,
+    /// Names of the units that parameters can be in.
+    param_groups: HashMap<i32, String>,
     processor: Option<Box<dyn AudioProcessor>>,
     editor_window: Option<NativeEditorWindow>,
     sample_rate: f64,
@@ -307,7 +331,7 @@ impl PluginInstance for Vst3HostedInstance {
                 id: p.id,
                 bipolar: p.step_count == 0 && looks_bipolar(&p.name, p.default),
                 name: p.name,
-                group: String::new(),
+                group: self.param_groups.get(&p.unit_id).cloned().unwrap_or_default(),
                 unit: p.unit,
                 step_count: p.step_count.max(0) as u32,
                 default_normalized: p.default.clamp(0.0, 1.0),
@@ -615,6 +639,29 @@ mod tests {
         let not_implemented = if cfg!(windows) { i32::MIN + 0x4001 } else { 3 };
         assert!(has_no_state(&error(not_implemented)));
         assert!(!has_no_state(&error(4)), "an internal error is a failure");
+    }
+
+    #[test]
+    fn units_become_groups_of_parameters() {
+        let unit = |id, parent_id, name: &str| PluginUnit {
+            id,
+            parent_id,
+            name: name.into(),
+            ..Default::default()
+        };
+        let groups = param_groups(&[
+            unit(0, -1, "Root"),
+            unit(1, 0, "Osc"),
+            unit(2, 1, "Shape "),
+            unit(3, 77, "Lost"),
+            unit(4, 5, "Chicken"),
+            unit(5, 4, "Egg"),
+        ]);
+        assert_eq!(groups.get(&0), None);
+        assert_eq!(groups[&1], "Osc");
+        assert_eq!(groups[&2], "Osc/Shape");
+        assert_eq!(groups[&3], "Lost");
+        assert!(groups[&4].ends_with("Egg/Chicken"), "{}", groups[&4]);
     }
 
     #[test]

@@ -29,7 +29,7 @@ agent <- stdio (MCP) -> daw --mcp <- Unix socket -> running DAW
 | --- | --- | --- |
 | Tool table | `crates/daw-control/src/tools.rs` | Names, descriptions, arguments, `Command` |
 | Limits | `crates/daw-control/src/limits.rs` | Every cap on requests and answers |
-| Parameter search | `crates/daw-control/src/params.rs` | Grouping, ranking, resolving names |
+| Parameter search | `crates/daw-control/src/params.rs` | Ranking, resolving names; groups are in `daw-core/src/param_groups.rs` |
 | Bridge | `crates/daw-control/src/bridge.rs` | MCP on stdio; forwards calls, holds no state |
 | Wire, endpoint, server | `crates/daw-control/src/{wire,endpoint,server}.rs` | Messages, socket location, accepting calls |
 | Execution | `apps/daw/src/app/control.rs`, `control/*.rs` | Carries out commands on the project |

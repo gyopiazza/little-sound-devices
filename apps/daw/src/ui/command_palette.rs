@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use daw_core::{
-    ClipId, ClipKind, DawHost, DeviceId, ExpressionKind, MonitorMode, PluginDescriptor, PluginKind, TrackColor,
-    TrackId, TrackKind,
+    ClipId, ClipKind, DawHost, DeviceId, ExpressionKind, MonitorMode, ParamGroups, PluginDescriptor,
+    PluginKind, TrackColor, TrackId, TrackKind,
 };
 use daw_ui::{ModalBackdrop, dialog_card, nested_radius, panel_title, swatch, theme, track_rgb};
 use gpui_kit::{
@@ -176,16 +176,18 @@ fn build_controls_model<H: DawHost>(app: &DawApp<H>, device_id: DeviceId) -> Opt
     let shown: HashSet<u32> = app.controls_of(slot).iter().map(|c| c.param_id).collect();
 
     // In the order of the plugin, which may come back to a group.
+    let param_groups = ParamGroups::of(params);
     let mut places: HashMap<&str, usize> = HashMap::new();
     let mut builders: Vec<GroupBuilder> = Vec::new();
     for param in params.iter() {
-        let place = *places.entry(&param.group).or_insert_with(|| {
-            let label = if param.group.is_empty() { "Parameters" } else { &param.group };
+        let group = param_groups.name(param);
+        let place = *places.entry(group).or_insert_with(|| {
+            let label = if group.is_empty() { "Parameters" } else { group };
             builders.push(GroupBuilder::new(label.to_string()));
             builders.len() - 1
         });
         let command = PaletteCommand::ToggleControl(device_id, param.id);
-        builders[place].toggle(param.name.clone(), &[&param.group], shown.contains(&param.id), command);
+        builders[place].toggle(param.name.clone(), &[group], shown.contains(&param.id), command);
     }
     let (mut groups, mut commands) = (Vec::new(), Vec::new());
     for builder in builders {

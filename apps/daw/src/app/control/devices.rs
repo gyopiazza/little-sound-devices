@@ -5,14 +5,14 @@ use std::cmp::Reverse;
 use daw_control::limits::{
     GROUPS_PAGE, MAX_CHOICES, MAX_SEARCH_PAGE, SEARCH_PAGE, SMALL_PLUGIN_PARAMS,
 };
-use daw_control::params::{self, Groups};
+use daw_control::params;
 use daw_control::tools::{
     DeviceAction, DeviceEdit, ParamsFind, ParamsInspect, ParamsSet, PluginFind, PluginType,
 };
 use daw_control::{ToolError, ToolResult};
 use daw_core::{
-    DawHost, DeviceId, FocusTarget, PARAM_EPSILON, ParamChange, PluginInstance,
-    PluginKind, PluginParamInfo,
+    DawHost, DeviceId, FocusTarget, PARAM_EPSILON, ParamChange, ParamGroups,
+    PluginInstance, PluginKind, PluginParamInfo,
 };
 use gpui_kit::Context;
 use serde_json::{Value, json};
@@ -190,7 +190,7 @@ impl<H: DawHost> DawApp<H> {
     pub(super) fn params_inspect(&self, args: &ParamsInspect) -> ToolResult {
         let plugin = self.live_device(args.device)?;
         let infos = plugin.parameters();
-        let groups = Groups::of(&infos);
+        let groups = ParamGroups::of(&infos);
         let mut out = json!({
             "name": plugin.descriptor().name,
             "vendor": plugin.descriptor().vendor,
@@ -217,7 +217,7 @@ impl<H: DawHost> DawApp<H> {
     pub(super) fn params_find(&self, args: &ParamsFind) -> ToolResult {
         let plugin = self.live_device(args.device)?;
         let infos = plugin.parameters();
-        let groups = Groups::of(&infos);
+        let groups = ParamGroups::of(&infos);
         let mut found: Vec<(u32, &PluginParamInfo)> = infos
             .iter()
             .filter(|p| args.group.as_deref().is_none_or(|g| groups.name(p) == g))

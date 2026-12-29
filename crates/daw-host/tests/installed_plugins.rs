@@ -3,7 +3,7 @@
 //! `DAW_TEST_PLUGINS=all cargo test -p daw-host --test installed_plugins`
 //! (or part of a plugin name instead of `all`).
 
-use daw_core::{DeviceSnapshot, MidiBuffer, PluginFormat, PluginHost, PluginInstance};
+use daw_core::{DeviceSnapshot, MidiBuffer, ParamGroups, PluginFormat, PluginHost, PluginInstance};
 use daw_host::RackPluginHost;
 
 fn main() {
@@ -28,8 +28,8 @@ fn main() {
             params.len(),
             inst.save_state().map_or(0, |s| s.len()),
         );
-        let mut groups: Vec<&str> = params.iter().map(|p| p.group.as_str()).collect();
-        groups.dedup();
+        let groups = ParamGroups::of(&params).list(&params);
+        let groups: Vec<_> = groups.iter().map(|g| (g.name.as_str(), g.count)).collect();
         println!("    groups={groups:?} suggested={:?}", inst.suggested_parameters());
         let Some(p) = params.iter().find(|p| p.step_count == 0) else {
             continue;
