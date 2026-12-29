@@ -326,7 +326,7 @@ impl<H: DawHost> DawApp<H> {
     ) {
         let before = self.project.clone();
         if self.project.remove_automation_lane(track_id, target) {
-            self.sync_track_automation(track_id);
+            self.sync_track_automation(track_id, cx);
             let focus = FocusTarget::Track { track_id };
             self.record_undo(Edit::new("Remove Automation Lane", before, focus));
             self.notify_arrangement(cx);
@@ -352,14 +352,14 @@ impl<H: DawHost> DawApp<H> {
             return;
         }
         lane.points.clear();
-        self.sync_track_automation(track_id);
+        self.sync_track_automation(track_id, cx);
         let focus = FocusTarget::Track { track_id };
         self.record_undo(Edit::new("Clear Automation", before, focus));
         self.notify_arrangement(cx);
     }
 
     /// Push one track's envelopes to the audio thread (cheap; no full track sync).
-    pub fn sync_track_automation(&mut self, track_id: TrackId) {
+    pub fn sync_track_automation(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
         let Some(track) = self.project.track(track_id) else {
             return;
         };
@@ -367,6 +367,7 @@ impl<H: DawHost> DawApp<H> {
             eng.sync_track_automation(track);
         }
         self.sync_automated_params();
+        self.redraw_automated_controls(cx);
     }
 
     /// Classify the pointer over a lane (Live-style: points can only be added on the line).
@@ -534,7 +535,7 @@ impl<H: DawHost> DawApp<H> {
                     return;
                 };
                 let point_idx = l.insert_point(beat, value);
-                self.sync_track_automation(track_id);
+                self.sync_track_automation(track_id, cx);
                 let point_x = origin_x + (beat as f32) * ppb - scroll_x;
                 self.drag.state = Some(DragState::AutomationPoint {
                     track_id,
@@ -585,9 +586,14 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Automation follows clips moved since `before`.
-    pub(super) fn carry_clip_automation(&mut self, before: &Project, clips: &[(TrackId, ClipId)]) {
+    pub(super) fn carry_clip_automation(
+        &mut self,
+        before: &Project,
+        clips: &[(TrackId, ClipId)],
+        cx: &mut Context<Self>,
+    ) {
         for track_id in self.project.carry_clip_automation(before, clips) {
-            self.sync_track_automation(track_id);
+            self.sync_track_automation(track_id, cx);
         }
     }
 
@@ -806,7 +812,7 @@ impl<H: DawHost> DawApp<H> {
         before: Project,
         cx: &mut Context<Self>,
     ) {
-        self.sync_track_automation(track_id);
+        self.sync_track_automation(track_id, cx);
         let focus = FocusTarget::Track { track_id };
         self.record_undo(Edit::new(label, before, focus));
         self.status_message = None;
@@ -855,7 +861,7 @@ impl<H: DawHost> DawApp<H> {
                     *has_dragged = true;
                 }
                 if moved {
-                    self.sync_track_automation(track_id);
+                    self.sync_track_automation(track_id, cx);
                     self.notify_arrangement(cx);
                 }
                 true
@@ -877,7 +883,7 @@ impl<H: DawHost> DawApp<H> {
                     .and_then(|t| t.automation_lane_mut(target))
                     .is_some_and(|l| l.set_curve(seg_idx, curve));
                 if changed {
-                    self.sync_track_automation(track_id);
+                    self.sync_track_automation(track_id, cx);
                     self.notify_arrangement(cx);
                 }
                 true
@@ -892,6 +898,7 @@ impl<H: DawHost> DawApp<H> {
         track_id: TrackId,
         target: AutomationTarget,
         point_idx: usize,
+        cx: &mut Context<Self>,
     ) -> bool {
         let removed = self
             .project
@@ -899,7 +906,7 @@ impl<H: DawHost> DawApp<H> {
             .and_then(|t| t.automation_lane_mut(target))
             .is_some_and(|l| l.remove_point(point_idx));
         if removed {
-            self.sync_track_automation(track_id);
+            self.sync_track_automation(track_id, cx);
         }
         removed
     }

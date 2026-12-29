@@ -11,6 +11,7 @@ pub mod divider;
 pub mod format;
 pub mod grid;
 pub mod input;
+pub mod knob;
 pub mod menu;
 pub mod meter;
 pub mod midi_preview;
@@ -30,12 +31,12 @@ pub use automation::{
     paint_envelope_point,
 };
 pub use badge::{FormatBadge, KindLabel, TogglePill, WrenchIcon};
-pub use button::{Chooser, button, dialog_button, disabled_chooser};
+pub use button::{Chooser, button, dialog_button, disabled_chooser, icon_button};
 pub use controls::{
     EmptyStateCard, ModalBackdrop, SectionHeader, SettingRow, StatusBanner, dialog_card,
 };
 pub use ruler::{RulerTick, TimeRuler, bar_ticks, fine_ticks};
-pub use divider::panel_divider_appearance;
+pub use divider::{panel_divider_appearance, panel_edge};
 pub use format::{format_db, format_pan};
 pub use grid::{
     FixedGrid, GridDensity, GridLineKind, GridMode, GridSelect, GridSettings, MIN_GRID_BEATS,
@@ -43,6 +44,7 @@ pub use grid::{
     snap_to_grid_floor, zebra_bar_bands,
 };
 pub use input::{EditableReadout, InlineTextInput};
+pub use knob::Knob;
 pub use menu::{MenuGroup, append_plugin_submenus};
 pub use meter::PeakMeter;
 pub use midi_preview::paint_midi_clip_preview;

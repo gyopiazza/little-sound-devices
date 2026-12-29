@@ -28,7 +28,7 @@ fn open(
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<TestApp>, Vec<TrackId>, Vec<TrackId>) {
     // High enough for all of them, below which are the other panels.
-    let (window, app) = open_test_daw_sized(size(px(1360.0), px(1500.0)), cx);
+    let (window, app) = open_test_daw_sized(size(px(1360.0), px(1600.0)), cx);
     let ids = app.update(cx, |a, cx| {
         a.project.tracks.clear();
         a.project.returns.clear();
@@ -540,7 +540,7 @@ fn undoing_a_recording_leaves_a_track_where_it_was_moved(cx: &mut TestAppContext
     app.update(cx, |a, cx| {
         a.project.track_mut(tracks[0]).unwrap().armed = true;
         a.engine = Some(daw_engine::AudioEngine::start_offline(48_000, 512));
-        a.sync_engine();
+        a.sync_engine(cx);
         a.toggle_record(cx);
         a.move_track_to(tracks[0], TrackMove::Bottom, cx);
         let mut out = vec![0.0; 1024];

@@ -320,7 +320,7 @@ impl<H: DawHost> DawApp<H> {
         }
         self.located_audio.changes += 1;
         self.located_audio.fill_project(&mut self.project);
-        self.sync_engine();
+        self.sync_engine(cx);
         self.schedule_all_audio_clip_renders(false);
         self.notify_all(cx);
     }

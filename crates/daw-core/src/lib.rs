@@ -9,6 +9,7 @@ pub mod audio;
 pub mod audio_files;
 pub mod automation;
 pub mod clip_time;
+pub mod device_controls;
 pub mod device_history;
 pub mod engine;
 pub mod expression;
@@ -36,6 +37,7 @@ pub use automation::{
     MixerParam, curve_shape, move_automation_ranges,
 };
 pub use clip_time::ClipTimeline;
+pub use device_controls::{ControlKind, DeviceControl, automatic_controls, snap_to_step};
 pub use device_history::{DeviceHistory, DeviceRestore, DeviceSnapshot, PARAM_EPSILON, ParamChange};
 pub use engine::{
     EngineCommand, MeterSnapshot, RECORD_AUDIO_CHUNK_FRAMES, RecordedAudioChunk,
@@ -68,7 +70,7 @@ pub use project_file::{
 };
 pub use transport::SharedTransport;
 pub use settings::{
-    BrowserConfig, ControlConfig, DawSettings, GeneralConfig, STANDARD_BUFFER_SIZES,
+    BrowserConfig, ControlConfig, DawSettings, DevicesConfig, GeneralConfig, STANDARD_BUFFER_SIZES,
     STANDARD_SAMPLE_RATES, default_clap_paths, default_plugin_scan_config, default_vst3_paths,
     is_plugin_path, latency_ms,
 };

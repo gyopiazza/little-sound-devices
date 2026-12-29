@@ -335,8 +335,18 @@ impl PluginInstance for Vst3HostedInstance {
         set(&mut plugin)
     }
 
+    fn show_parameter(&mut self, id: u32, normalized: f64) {
+        // Also reaches the controller, which the window belongs to.
+        let _ = self.plugin.lock_between_blocks().set_parameter(id, normalized.clamp(0.0, 1.0));
+    }
+
     fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
         self.plugin.lock().format_parameter(id, normalized).ok()
+    }
+
+    fn parameter_texts(&self, values: &[(u32, f64)]) -> Vec<Option<String>> {
+        let plugin = self.plugin.lock_between_blocks();
+        values.iter().map(|&(id, value)| plugin.format_parameter(id, value).ok()).collect()
     }
 }
 

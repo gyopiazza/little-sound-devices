@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use daw_core::{
-    AutomationTarget, ClipId, DawHost, Edit, ExpressionKind, MidiEventKind, MidiNote, NoteKey, TrackId, WarpMap,
+    AutomationTarget, ClipId, DawHost, DeviceId, Edit, ExpressionKind, MidiEventKind, MidiNote, NoteKey, TrackId, WarpMap,
     WarpSettings,
 };
 use daw_ui::{PanSession, RegionDrag, ScrollbarDrag, SliderDrag, is_copy_mod};
@@ -249,6 +249,18 @@ pub enum DragState {
         start_y: Pixels,
         start_h: f32,
     },
+    /// Dragging a control on the card of a device.
+    DeviceControl {
+        device_id: DeviceId,
+        param_id: u32,
+        before: f64,
+        drag: SliderDrag,
+    },
+    /// Dragging the edge above the Devices Panel.
+    ResizeDevices {
+        start_y: Pixels,
+        start_h: f32,
+    },
     /// Dragging the edge below the clip bars.
     ResizeClipBars {
         start_y: Pixels,
@@ -438,6 +450,12 @@ impl<H: DawHost> DawApp<H> {
                 }
                 self.drag_clip_region(track_id, clip_id, region, x, cx);
             }
+            DragState::DeviceControl { device_id, param_id, drag, .. } => {
+                self.drag_control(device_id, param_id, drag.value_at(ev.position), cx);
+            }
+            DragState::ResizeDevices { start_y, start_h } => {
+                self.drag_devices_height(start_h + f32::from(start_y - ev.position.y), cx);
+            }
             DragState::ResizeClipBars { start_y, start_h } => {
                 self.drag_clip_bars_height(start_y, start_h, ev.position.y, cx);
             }
@@ -554,7 +572,7 @@ impl<H: DawHost> DawApp<H> {
                 has_dragged: false,
                 ..
             } => {
-                if self.delete_automation_point(track_id, target, point_idx) {
+                if self.delete_automation_point(track_id, target, point_idx, cx) {
                     self.point_just_deleted = true;
                     if let Some(edit) = undo {
                         edit.label = "Delete Automation Point".to_string();
@@ -699,7 +717,7 @@ impl<H: DawHost> DawApp<H> {
                 for tid in std::iter::once(track_id).chain(moved_tracks) {
                     if seen.insert(tid) {
                         self.sync_track_clips_only(tid);
-                        self.sync_track_automation(tid);
+                        self.sync_track_automation(tid, cx);
                     }
                 }
                 self.notify_arrangement(cx);
@@ -761,6 +779,13 @@ impl<H: DawHost> DawApp<H> {
                 self.notify_arrangement(cx);
             }
             DragState::MoveTrack { .. } => self.drop_track(drag, cx),
+            DragState::DeviceControl { device_id, param_id, before, .. } => {
+                self.finish_control_drag(device_id, param_id, before, cx);
+            }
+            DragState::ResizeDevices { .. } => {
+                self.save_settings();
+                cx.notify();
+            }
             DragState::Scroll { bar, .. } => self.notify_scrolled(bar, cx),
             DragState::MetronomeVolume { .. } | DragState::PreviewVolume { .. } => {
                 self.save_settings();

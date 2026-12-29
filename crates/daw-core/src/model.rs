@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioBuffer;
 use crate::audio_files::{AudioFileId, AudioFiles};
 use crate::automation::{AutomationLane, AutomationTarget, MixerParam, move_automation_ranges};
+use crate::device_controls::DeviceControl;
 use crate::expression::{ExpressionKind, ExpressionPoint, NoteExpression};
 use crate::plugin::{PluginDescriptor, PluginFormat};
 use crate::time::{DEFAULT_BEATS_PER_BAR, DEFAULT_BPM, MIN_LENGTH_BEATS};
@@ -679,6 +680,10 @@ pub struct DeviceSlot {
     pub bypassed: bool,
     #[serde(default)]
     pub editor_open: bool,
+    /// Parameters on the card of the device, in order. `None` until the user picks some, which
+    /// shows [`automatic_controls`](crate::automatic_controls).
+    #[serde(default)]
+    pub controls: Option<Vec<DeviceControl>>,
 }
 
 /// Input monitoring mode for Audio and MIDI tracks (Ableton Live model).
@@ -1893,7 +1898,13 @@ impl Project {
         }
     }
 
-    pub fn add_device(&mut self, track_id: TrackId, descriptor: PluginDescriptor) -> Option<DeviceId> {
+    /// Add a device at the end of the chain, with `controls` on its card.
+    pub fn add_device(
+        &mut self,
+        track_id: TrackId,
+        descriptor: PluginDescriptor,
+        controls: Option<Vec<DeviceControl>>,
+    ) -> Option<DeviceId> {
         let device_id = DeviceId(self.alloc_id());
         let track = self.track_mut(track_id)?;
         track.devices.push(DeviceSlot {
@@ -1903,8 +1914,13 @@ impl Project {
             descriptor,
             bypassed: false,
             editor_open: false,
+            controls,
         });
         Some(device_id)
+    }
+
+    pub fn device_mut(&mut self, track_id: TrackId, device_id: DeviceId) -> Option<&mut DeviceSlot> {
+        self.track_mut(track_id)?.devices.iter_mut().find(|d| d.id == device_id)
     }
 
     pub fn remove_device(&mut self, track_id: TrackId, device_id: DeviceId) -> bool {
@@ -2664,7 +2680,7 @@ mod tests {
         let mut p = Project::new_default(48_000);
         let tid = p.tracks[0].id;
         let ret_id = p.returns[0].id;
-        let dev = p.add_device(tid, test_descriptor()).unwrap();
+        let dev = p.add_device(tid, test_descriptor(), None).unwrap();
         let dev_target = AutomationTarget::Device {
             device_id: dev,
             param_id: 3,

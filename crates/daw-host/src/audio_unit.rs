@@ -1,6 +1,8 @@
 //! Audio Unit features of macOS that `truce-rack-au` does not cover.
 
 use std::collections::HashSet;
+use std::ffi::c_void;
+use std::ptr;
 
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::{Allocated, Retained};
@@ -21,12 +23,44 @@ const HOST_ARCHITECTURE: isize = if cfg!(target_arch = "aarch64") {
 #[derive(Clone, Copy)]
 pub(crate) struct AudioUnitRef(truce_rack::au::AudioComponentInstance);
 
-// SAFETY: only used on the main thread, see `parameter_view`.
+// SAFETY: only used on the main thread, see the functions that take it.
 unsafe impl Send for AudioUnitRef {}
 
 impl AudioUnitRef {
     pub(crate) fn of(plugin: &AuPlugin) -> Self {
         Self(plugin.audio_unit())
+    }
+}
+
+/// `AudioUnitParameter`, one in the global scope.
+#[repr(C)]
+struct UnitParameter {
+    unit: truce_rack::au::AudioComponentInstance,
+    id: u32,
+    scope: u32,
+    element: u32,
+}
+
+#[link(name = "AudioToolbox", kind = "framework")]
+unsafe extern "C" {
+    fn AUParameterListenerNotify(
+        sending_listener: *const c_void,
+        sending_object: *const c_void,
+        parameter: *const UnitParameter,
+    ) -> i32;
+}
+
+/// Stands for all parameters of a plugin (`kAUParameterListener_AnyParameter`).
+pub(crate) const ANY_PARAMETER: u32 = u32::MAX;
+
+/// Tell the window of a plugin that parameters have changed. Audio Units do not do so themselves
+/// when the host sets a value. Main thread only.
+pub(crate) fn announce_parameters(unit: AudioUnitRef, ids: impl IntoIterator<Item = u32>) {
+    for id in ids {
+        let parameter = UnitParameter { unit: unit.0, id, scope: 0, element: 0 };
+        // SAFETY: documented signature and layout. The unit is alive, and without a sender the
+        // change goes to all who listen.
+        unsafe { AUParameterListenerNotify(ptr::null(), ptr::null(), &parameter) };
     }
 }
 

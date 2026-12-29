@@ -33,12 +33,13 @@ impl<H: DawHost> DawApp<H> {
         .detach();
     }
 
-    pub(super) fn sync_engine(&mut self) {
+    pub(super) fn sync_engine(&mut self, cx: &mut Context<Self>) {
         if let Some(ref mut eng) = self.engine {
             eng.sync_project(&self.project);
             eng.drain_retired();
         }
         self.sync_automated_params();
+        self.redraw_automated_controls(cx);
     }
 
     pub(super) fn sync_track_clips_only(&mut self, track_id: TrackId) {

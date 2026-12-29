@@ -1,11 +1,13 @@
 //! Persistent DAW settings (Audio interface/latency/sample rate + Plugin search paths
 //! & individual plugins) with OS-standard defaults across macOS, Windows, and Linux.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{AudioConfig, MidiConfig};
+use crate::device_controls::DeviceControl;
 use crate::identity::app_config_dir;
 use crate::metronome::MetronomeConfig;
 use crate::plugin::{PluginFormat, PluginScanConfig};
@@ -81,6 +83,26 @@ impl Default for BrowserConfig {
     }
 }
 
+/// Devices Panel: its height, and what new devices show.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevicesConfig {
+    /// How many rows of controls the panel is high.
+    pub rows: usize,
+    /// The controls that new devices start with, by the id of their plugin.
+    pub default_controls: BTreeMap<String, Vec<DeviceControl>>,
+}
+
+impl DevicesConfig {
+    pub const MAX_ROWS: usize = 3;
+}
+
+impl Default for DevicesConfig {
+    fn default() -> Self {
+        Self { rows: 2, default_controls: BTreeMap::new() }
+    }
+}
+
 /// Root persistent settings for DAW.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DawSettings {
@@ -98,6 +120,8 @@ pub struct DawSettings {
     pub metronome: MetronomeConfig,
     #[serde(default)]
     pub browser: BrowserConfig,
+    #[serde(default)]
+    pub devices: DevicesConfig,
     /// Scroll the Arrangement and Clip Detail along with the playhead.
     #[serde(default = "default_follow_playback")]
     pub follow_playback: bool,
@@ -117,6 +141,7 @@ impl Default for DawSettings {
             control: ControlConfig::default(),
             metronome: MetronomeConfig::default(),
             browser: BrowserConfig::default(),
+            devices: DevicesConfig::default(),
             follow_playback: default_follow_playback(),
         }
     }
@@ -306,6 +331,7 @@ mod tests {
         assert!(!parsed.control.enabled, "agent control must be opt-in");
         assert_eq!(parsed.metronome, MetronomeConfig::default());
         assert_eq!(parsed.browser, BrowserConfig::default());
+        assert_eq!(parsed.devices, DevicesConfig::default());
         assert!(parsed.follow_playback);
 
         // Legacy field names (`load_last_arrangement`, `last_arrangement_path`, `device_name`)

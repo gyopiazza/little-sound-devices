@@ -126,6 +126,16 @@ impl PluginParamInfo {
     pub fn value_kind(&self) -> AutomationValueKind {
         AutomationValueKind::from_step_count(self.step_count, self.bipolar)
     }
+
+    /// What the plugin shows for a value, with the unit if the plugin leaves it out.
+    pub fn with_unit(&self, text: &str) -> String {
+        let (text, unit) = (text.trim(), self.unit.trim());
+        if unit.is_empty() || text.ends_with(unit) {
+            text.to_string()
+        } else {
+            format!("{text} {unit}")
+        }
+    }
 }
 
 /// Heuristic for formats that expose no plain range (VST3): treat centered pan/balance
@@ -214,9 +224,19 @@ pub trait PluginInstance: Send {
         Err("this plugin does not support setting parameters".to_string())
     }
 
+    /// Show a value in the open editor that the audio thread is about to set, while the user drags
+    /// a control. For plugins whose editor does not follow what the audio thread sets.
+    fn show_parameter(&mut self, _id: u32, _normalized: f64) {}
+
     /// The plugin's own display text for a normalized value (e.g. `"440 Hz"`, `"Sine"`).
     fn parameter_text(&self, _id: u32, _normalized: f64) -> Option<String> {
         None
+    }
+
+    /// [`Self::parameter_text`] of several `(id, value)` pairs at once, without disturbing a plugin
+    /// that is playing.
+    fn parameter_texts(&self, values: &[(u32, f64)]) -> Vec<Option<String>> {
+        values.iter().map(|&(id, value)| self.parameter_text(id, value)).collect()
     }
 }
 
@@ -263,6 +283,14 @@ impl<T: PluginInstance + ?Sized> PluginInstance for Box<T> {
 
     fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
         (**self).parameter_text(id, normalized)
+    }
+
+    fn parameter_texts(&self, values: &[(u32, f64)]) -> Vec<Option<String>> {
+        (**self).parameter_texts(values)
+    }
+
+    fn show_parameter(&mut self, id: u32, normalized: f64) {
+        (**self).show_parameter(id, normalized);
     }
 }
 

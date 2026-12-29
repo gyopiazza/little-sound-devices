@@ -175,7 +175,7 @@ pub const DARK: Theme = Theme {
         toggle_w: 20.0,
         field_min_w: 24.0,
     },
-    window: WindowMetrics { initial: (1360.0, 840.0), min: (900.0, 560.0) },
+    window: WindowMetrics { initial: (1360.0, 930.0), min: (900.0, 560.0) },
     panels: PanelMetrics {
         gutter: 4.0,
         grip: 2.0,
@@ -188,9 +188,15 @@ pub const DARK: Theme = Theme {
         arrangement_min_h: 140.0,
         clip_detail: panel(190.0, 110.0),
         mixer: panel(320.0, 120.0),
-        devices: panel(120.0, 96.0),
     },
-    slider: SliderMetrics { fader_w: 24.0, fader_rail: 4.0, fader_cap: 12.0, fader_grip: 12.0 },
+    slider: SliderMetrics {
+        fader_w: 24.0,
+        fader_rail: 4.0,
+        fader_cap: 12.0,
+        fader_grip: 12.0,
+        knob: 28.0,
+        knob_travel: 160.0,
+    },
     meter: MeterMetrics {
         channel_w: 5.0,
         channel_gap: 2.0,
@@ -276,7 +282,12 @@ pub const DARK: Theme = Theme {
         io_label_h: 12.0,
     },
     browser: BrowserMetrics { sidebar_w: 96.0, indent: 12.0, preview_h: 32.0 },
-    devices: DeviceMetrics { card_w: 192.0, card_h: 88.0 },
+    devices: DeviceMetrics {
+        card_min_w: 232.0,
+        control_w: 64.0,
+        control_h: 56.0,
+        line_h: 12.0,
+    },
     dialogs: DialogMetrics {
         confirm_w: 420.0,
         palette_w: 580.0,

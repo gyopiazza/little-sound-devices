@@ -1,0 +1,308 @@
+use daw_core::{
+    AutomationLane, AutomationPoint, AutomationTarget, AutomationValueKind, ControlKind, DeviceId,
+    PluginDescriptor, PluginInstance as _, TrackId,
+};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, Pixels, Point, TestAppContext, Window, point, px, size,
+    test::TestWindowExt as _,
+};
+
+use super::ControlState;
+use crate::app::DawApp;
+use crate::app::test_support::{
+    DETUNE, LEVEL, MODE, POWER, TestPluginHost, finish_device_loads, small_synth_descriptor,
+    synth_descriptor,
+};
+use crate::app::tests::{cursor_after, drag_to, open_test_daw, open_test_daw_sized, press_at, release_at};
+use crate::ui::command_palette::{PaletteCommand, build_palette_model, execute_palette_command};
+use crate::ui::devices::devices_panel_h;
+
+type TestApp = Entity<DawApp<TestPluginHost>>;
+
+fn add(app: &TestApp, plugin: PluginDescriptor, cx: &mut TestAppContext) -> (TrackId, DeviceId) {
+    let added = app.update(cx, |a, cx| {
+        let track_id = a.project.tracks[0].id;
+        a.insert_plugin(track_id, plugin, cx);
+        (track_id, a.project.tracks[0].devices.last().unwrap().id)
+    });
+    finish_device_loads(cx);
+    added
+}
+
+fn draw(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+}
+
+fn step(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    run: impl FnOnce(&mut Window, &mut gpui_kit::App),
+) {
+    draw(cx, handle);
+    cx.update_window(handle, |_, window, cx| run(window, cx)).unwrap();
+    draw(cx, handle);
+}
+
+fn center(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str, param: u32) -> Point<Pixels> {
+    draw(cx, handle);
+    let bounds = cx.update_window(handle, |_, w, _| w.find((id, u64::from(param))).bounds());
+    bounds.unwrap().center()
+}
+
+/// Press at `from`, move by `up` and let go.
+fn drag_up(cx: &mut TestAppContext, handle: AnyWindowHandle, from: Point<Pixels>, up: f32) {
+    let to = from - point(px(0.0), px(up));
+    cursor_after(cx, handle, [press_at(from), drag_to(to, false), release_at(to)]);
+}
+
+fn param(app: &TestApp, device: DeviceId, id: u32, cx: &mut TestAppContext) -> f64 {
+    app.read_with(cx, |a, _| a.plugin_instances[&device].patch.lock().params[id as usize])
+}
+
+/// The parameters with a control, in order.
+fn shown(app: &TestApp, device: DeviceId, cx: &mut TestAppContext) -> Vec<u32> {
+    app.read_with(cx, |a, _| {
+        a.controls_of(a.device_slot(device).unwrap()).iter().map(|c| c.param_id).collect()
+    })
+}
+
+fn automate(app: &TestApp, (track, device): (TrackId, DeviceId), param_id: u32, cx: &mut TestAppContext) -> AutomationTarget {
+    let target = AutomationTarget::Device { device_id: device, param_id };
+    app.update(cx, |a, cx| {
+        let mut lane = AutomationLane::new(target, "Param", AutomationValueKind::Continuous, 0.5);
+        lane.points = vec![AutomationPoint { beat: 0.0, value: 0.9, curve: 0.0 }];
+        a.project.track_mut(track).unwrap().automation.push(lane);
+        a.sync_track_automation(track, cx);
+    });
+    target
+}
+
+#[gpui_kit::test]
+fn a_small_plugin_shows_its_parameters_by_itself(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (_, small) = add(&app, small_synth_descriptor(), cx);
+    let (_, large) = add(&app, synth_descriptor(), cx);
+    draw(cx, handle);
+    app.read_with(cx, |a, _| {
+        let controls = a.shown_controls(a.device_slot(small).unwrap());
+        let kinds: Vec<_> = controls.iter().map(|c| c.kind).collect();
+        use ControlKind::{Knob, Menu, Toggle};
+        assert_eq!(kinds, [Knob, Toggle, Menu, Knob]);
+        assert!(controls.iter().all(|c| c.state == ControlState::Ready && c.text == "50 %"));
+        assert!(controls[DETUNE as usize].bipolar);
+        assert!(a.shown_controls(a.device_slot(large).unwrap()).is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn dragging_a_knob_is_one_undo_step(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (track, device) = add(&app, small_synth_descriptor(), cx);
+    let knob = center(cx, handle, "control-knob", LEVEL);
+    drag_up(cx, handle, knob, 40.0);
+    assert_eq!(param(&app, device, LEVEL, cx), 0.75);
+    app.read_with(cx, |a, _| {
+        assert_eq!(a.selected_device(), Some((track, device)));
+        assert_eq!(a.shown_controls(a.device_slot(device).unwrap())[0].text, "75 %");
+    });
+
+    app.update(cx, |a, cx| a.undo(cx));
+    assert_eq!(param(&app, device, LEVEL, cx), 0.5);
+    draw(cx, handle);
+    app.read_with(cx, |a, _| {
+        assert_eq!(a.shown_controls(a.device_slot(device).unwrap())[0].text, "50 %");
+    });
+    app.update(cx, |a, cx| a.redo(cx));
+    assert_eq!(param(&app, device, LEVEL, cx), 0.75);
+
+    // A click changes nothing, so there is nothing to undo but the drag.
+    drag_up(cx, handle, knob, 0.0);
+    app.update(cx, |a, cx| a.undo(cx));
+    assert_eq!(param(&app, device, LEVEL, cx), 0.5);
+}
+
+#[gpui_kit::test]
+fn an_open_plugin_window_follows_a_drag(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (track, device) = add(&app, small_synth_descriptor(), cx);
+    let knob = center(cx, handle, "control-knob", LEVEL);
+    let to = knob - point(px(0.0), px(40.0));
+    for (is_open, shown) in [(false, None), (true, Some((LEVEL, 0.75)))] {
+        app.update(cx, |a, cx| {
+            if is_open {
+                a.open_device_editor(track, device, cx);
+            } else {
+                a.plugin_instances.get_mut(&device).unwrap().close_editor();
+            }
+        });
+        // Still held down.
+        cursor_after(cx, handle, [press_at(knob), drag_to(to, false)]);
+        app.read_with(cx, |a, _| assert_eq!(a.plugin_instances[&device].shown, shown));
+        cursor_after(cx, handle, [release_at(to)]);
+        app.update(cx, |a, cx| a.undo(cx));
+    }
+}
+
+#[gpui_kit::test]
+fn toggles_and_menus_set_their_values(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (_, device) = add(&app, small_synth_descriptor(), cx);
+    app.update(cx, |a, cx| {
+        a.plugin_instances[&device].patch.lock().params[POWER as usize] = 0.0;
+        a.forget_control_values(device, cx);
+    });
+    step(cx, handle, |w, cx| w.click(("control-toggle", u64::from(POWER)), cx));
+    assert_eq!(param(&app, device, POWER, cx), 1.0);
+
+    step(cx, handle, |w, cx| w.click(("control-menu", u64::from(MODE)), cx));
+    step(cx, handle, |w, cx| w.within("popup-menu").click(3usize, cx));
+    assert_eq!(param(&app, device, MODE, cx), 0.75);
+    app.update(cx, |a, cx| a.undo(cx));
+    assert_eq!(param(&app, device, MODE, cx), 0.5);
+}
+
+#[gpui_kit::test]
+fn a_knob_cannot_fight_automation(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (track, device) = add(&app, small_synth_descriptor(), cx);
+    let knob = center(cx, handle, "control-knob", LEVEL);
+    let state = |app: &TestApp, cx: &mut TestAppContext| {
+        draw(cx, handle);
+        app.read_with(cx, |a, _| a.shown_controls(a.device_slot(device).unwrap())[0].state)
+    };
+    let target = automate(&app, (track, device), LEVEL, cx);
+    assert_eq!(state(&app, cx), ControlState::Automated);
+    drag_up(cx, handle, knob, 40.0);
+    assert_eq!(param(&app, device, LEVEL, cx), 0.5);
+
+    // Playback has left the parameter somewhere.
+    app.update(cx, |a, cx| {
+        a.plugin_instances[&device].patch.lock().params[LEVEL as usize] = 0.9;
+        a.clear_automation_lane(track, target, cx);
+    });
+    assert_eq!(state(&app, cx), ControlState::Ready);
+    app.read_with(cx, |a, _| {
+        assert_eq!(a.shown_controls(a.device_slot(device).unwrap())[0].text, "90 %");
+    });
+}
+
+#[gpui_kit::test]
+fn picking_controls_can_be_undone(cx: &mut TestAppContext) {
+    let (_, app) = open_test_daw(cx);
+    let (_, device) = add(&app, synth_descriptor(), cx);
+    app.update(cx, |a, cx| {
+        a.pick_controls(device, cx);
+        for id in [5, 1, 9] {
+            a.toggle_control(device, id, cx);
+        }
+    });
+    assert_eq!(shown(&app, device, cx), [5, 1, 9]);
+    app.update(cx, |a, cx| a.move_control(device, 9, -1, cx));
+    assert_eq!(shown(&app, device, cx), [5, 9, 1]);
+    // At the start already.
+    app.update(cx, |a, cx| a.move_control(device, 5, -1, cx));
+    app.update(cx, |a, cx| a.undo(cx));
+    assert_eq!(shown(&app, device, cx), [5, 1, 9], "a move to nowhere is no step");
+    app.update(cx, |a, cx| a.toggle_control(device, 1, cx));
+    assert_eq!(shown(&app, device, cx), [5, 9]);
+    app.update(cx, |a, cx| a.set_control_kind(device, 9, ControlKind::Fader, cx));
+    app.read_with(cx, |a, _| {
+        assert_eq!(a.shown_controls(a.device_slot(device).unwrap())[1].kind, ControlKind::Fader);
+    });
+    app.update(cx, |a, cx| a.reset_controls(device, cx));
+    assert!(shown(&app, device, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn removing_one_of_the_automatic_controls_keeps_the_others(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (_, device) = add(&app, small_synth_descriptor(), cx);
+    draw(cx, handle);
+    app.update(cx, |a, cx| a.toggle_control(device, POWER, cx));
+    assert_eq!(shown(&app, device, cx), [LEVEL, MODE, DETUNE]);
+}
+
+#[gpui_kit::test]
+fn the_picker_stays_open_for_more(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let (_, device) = add(&app, synth_descriptor(), cx);
+    step(cx, handle, |w, cx| w.click(("dev-add-control", device.0), cx));
+    app.read_with(cx, |a, _| {
+        assert!(a.palette.open);
+        let model = build_palette_model(a);
+        assert_eq!(model.groups.len(), 4, "the groups of the plugin");
+        assert!(matches!(model.commands[0][0], PaletteCommand::ToggleControl(d, 0) if d == device));
+    });
+    // The first parameter is selected.
+    for expected in [vec![0], vec![]] {
+        step(cx, handle, |w, cx| w.press("enter", cx));
+        assert_eq!(shown(&app, device, cx), expected);
+        assert!(app.read_with(cx, |a, _| a.palette.open));
+    }
+    step(cx, handle, |w, cx| w.press("escape", cx));
+    app.update(cx, |a, cx| {
+        assert!(!a.palette.open);
+        a.open_command_palette(cx);
+        let commands = build_palette_model(a).commands;
+        assert!(!commands.iter().flatten().any(|c| matches!(c, PaletteCommand::ToggleControl(..))));
+    });
+    step(cx, handle, |w, cx| {
+        app.update(cx, |a, cx| execute_palette_command(a, PaletteCommand::PickControls(device), w, cx));
+    });
+    assert_eq!(app.read_with(cx, |a, _| a.palette.device), Some(device));
+}
+
+#[gpui_kit::test]
+fn default_controls_are_for_new_devices(cx: &mut TestAppContext) {
+    let (_, app) = open_test_daw(cx);
+    let (_, old) = add(&app, synth_descriptor(), cx);
+    let (_, model) = add(&app, synth_descriptor(), cx);
+    app.update(cx, |a, cx| {
+        a.pick_controls(model, cx);
+        a.toggle_control(model, 5, cx);
+        a.save_default_controls(model, cx);
+    });
+    let (_, new) = add(&app, synth_descriptor(), cx);
+    let (_, other) = add(&app, small_synth_descriptor(), cx);
+    assert_eq!(shown(&app, new, cx), [5]);
+    assert!(shown(&app, old, cx).is_empty());
+    app.read_with(cx, |a, _| assert_eq!(a.device_slot(other).unwrap().controls, None));
+    app.update(cx, |a, cx| a.reset_controls(old, cx));
+    assert_eq!(shown(&app, old, cx), [5]);
+}
+
+#[gpui_kit::test]
+fn the_edge_of_the_panel_snaps_to_rows(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw(cx);
+    let edge = |cx: &mut TestAppContext| {
+        draw(cx, handle);
+        let bounds = cx.update_window(handle, |_, w, _| w.find("devices-edge").bounds());
+        bounds.unwrap().center()
+    };
+    let rows = |app: &TestApp, cx: &mut TestAppContext| app.read_with(cx, |a, _| a.device_rows());
+    assert_eq!(rows(&app, cx), 2);
+    let row = devices_panel_h(2) - devices_panel_h(1);
+
+    let start = edge(cx);
+    drag_up(cx, handle, start, 0.4 * row);
+    assert_eq!((rows(&app, cx), edge(cx)), (2, start), "not far enough");
+    drag_up(cx, handle, start, 0.6 * row);
+    assert_eq!(rows(&app, cx), 3);
+    assert_eq!(edge(cx), start - point(px(0.0), px(row)));
+    let start = edge(cx);
+    drag_up(cx, handle, start, -500.0);
+    assert_eq!(rows(&app, cx), 1);
+    app.read_with(cx, |a, _| assert_eq!(a.settings.devices.rows, 1));
+}
+
+#[gpui_kit::test]
+fn a_low_window_has_fewer_rows(cx: &mut TestAppContext) {
+    let (handle, app) = open_test_daw_sized(size(px(900.0), px(560.0)), cx);
+    app.update(cx, |a, _| a.settings.devices.rows = 3);
+    draw(cx, handle);
+    app.read_with(cx, |a, _| {
+        assert!(a.device_rows() < 3);
+        assert_eq!(a.settings.devices.rows, 3, "for when the window is high again");
+    });
+}

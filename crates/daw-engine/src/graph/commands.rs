@@ -533,6 +533,11 @@ impl AudioGraph {
                         t.mpe.needs_setup |= !bypassed;
                     }
                 }
+                EngineCommand::SetDeviceParameter { track_id, device_id, param_id, normalized } => {
+                    if let Some(t) = self.find_track_mut(track_id) {
+                        t.devices.set_parameter(device_id, param_id, normalized);
+                    }
+                }
                 EngineCommand::SetTrackAutomation { track_id, lanes } => {
                     if let Some(t) = self.find_track_mut(track_id) {
                         let old = std::mem::replace(&mut t.state.automation, lanes);

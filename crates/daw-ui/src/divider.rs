@@ -3,7 +3,8 @@
 //! Pair [`panel_divider_appearance`] (passed to a resizable group's
 //! `with_handle_appearance`) with `panels.gutter` of top padding and
 //! `colors.seam` background on every panel after the first. The gutter makes
-//! the panel boundary obvious and the grip marks where to grab it.
+//! the panel boundary obvious and the grip marks where to grab it. A panel that is
+//! resized in steps has a [`panel_edge`] instead, which looks the same.
 
 use std::rc::Rc;
 
@@ -45,4 +46,36 @@ pub fn panel_divider_appearance() -> ResizeHandleRenderer {
             .into_any_element(),
         )
     })
+}
+
+/// The edge above a panel whose height the app sets itself. Lies over the gutter at the top of the
+/// panel, which must be `relative`. Give it an `on_mouse_down`.
+pub fn panel_edge(id: &'static str, dragging: bool) -> impl InteractiveElement + IntoElement {
+    let t = theme();
+    let (p, m) = (&t.colors, &t.panels);
+    let (length, color) = if dragging { (m.grip_drag, p.accent) } else { (m.grip_idle, p.seam_grip) };
+    // Easier to hit than the gutter alone.
+    let reach = t.space.s2;
+    div()
+        .id(id)
+        .group(id)
+        .absolute()
+        .top(px(-reach))
+        .left_0()
+        .right_0()
+        .h(px(m.gutter + 2.0 * reach))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_ns_resize()
+        .child(
+            div()
+                .flex_none()
+                .rounded_full()
+                .h(px(m.grip))
+                .w(px(length))
+                .bg(rgb(color))
+                .group_hover(id, |s| s.w(px(m.grip_hover)).bg(rgb(p.text_muted))),
+        )
+        .test_support()
 }

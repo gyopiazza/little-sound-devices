@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use daw_core::{
-    AudioDeviceInfo, DawHost, PluginDescriptor, PluginFormat, STANDARD_BUFFER_SIZES,
+    AudioDeviceInfo, DawHost, DeviceId, PluginDescriptor, PluginFormat, STANDARD_BUFFER_SIZES,
     STANDARD_SAMPLE_RATES, default_plugin_scan_config, is_plugin_path, latency_ms,
 };
 use daw_engine::AudioEngine;
@@ -172,6 +172,8 @@ pub struct CommandPalette {
     pub open: bool,
     pub(super) focus_pending: bool,
     pub state: Entity<CommandState>,
+    /// Lists the parameters of this device instead of commands.
+    pub device: Option<DeviceId>,
 }
 
 impl CommandPalette {
@@ -180,6 +182,7 @@ impl CommandPalette {
             open: false,
             focus_pending: false,
             state: cx.new(|cx| CommandState::new(window, cx)),
+            device: None,
         }
     }
 }
@@ -231,10 +234,22 @@ impl<H: DawHost> DawApp<H> {
         self.commit_edit_transport_without_window(cx);
         self.open_menus.close(cx);
         self.settings_window.open = false;
+        self.palette.device = None;
         self.palette.open = true;
         self.palette.focus_pending = true;
         self.restore_focus_pending = false;
         cx.notify();
+    }
+
+    /// Open the palette with the parameters of a device, to pick its controls from.
+    pub fn pick_controls(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        if self.refresh_plugin_params(device_id).is_empty() {
+            self.status_message = Some("This plugin has no parameters to control".to_string());
+            cx.notify();
+            return;
+        }
+        self.open_command_palette(cx);
+        self.palette.device = Some(device_id);
     }
 
     pub fn close_command_palette(&mut self, cx: &mut Context<Self>) {

@@ -31,7 +31,7 @@ impl<H: DawHost> DawApp<H> {
                 } else {
                     self.drag_copied_clips();
                 }
-                self.carry_dragged_automation();
+                self.carry_dragged_automation(cx);
             }
             Some(DragState::MoveMidiNote { has_dragged: true, .. }) => {
                 self.swap_notes_and_copies(copy);
@@ -128,13 +128,13 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Automation follows the dragged clips, and is copied along with copies.
-    pub(in crate::app) fn carry_dragged_automation(&mut self) {
+    pub(in crate::app) fn carry_dragged_automation(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.drag.undo.take() else {
             return;
         };
         let clips: Vec<_> = self.drag.clips.iter().map(|&(tid, cid, _)| (tid, cid)).collect();
         // Also takes back what this did before to the tracks of copies.
-        self.carry_clip_automation(&edit.before, &clips);
+        self.carry_clip_automation(&edit.before, &clips, cx);
         if self.drag.is_copying() {
             for i in 0..self.drag.clips.len() {
                 let (track_id, copy, from) = self.drag.clips[i];
@@ -144,7 +144,7 @@ impl<H: DawHost> DawApp<H> {
                 let (to, length) = (clip.start_beat, clip.length_beats);
                 let lanes = edit.before.extract_track_automation(track_id, from, from + length);
                 if self.project.paste_track_automation(track_id, to, length, &lanes) {
-                    self.sync_track_automation(track_id);
+                    self.sync_track_automation(track_id, cx);
                 }
             }
         }

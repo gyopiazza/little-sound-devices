@@ -23,7 +23,7 @@ mod mac {
     use daw_host::RackPluginHost;
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, Message};
-    use objc2_app_kit::{NSApplication, NSScrollView, NSView, NSWindow, NSWindowDelegate};
+    use objc2_app_kit::{NSApplication, NSControl, NSScrollView, NSView, NSWindow, NSWindowDelegate};
     use objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize};
 
     /// Name and the least size of the interface.
@@ -115,6 +115,9 @@ mod mac {
             window.isResizable()
         );
         assert_fits(name, &window);
+        if name == "AUMIDISynth" {
+            check_values_are_shown(&window, plugin);
+        }
         for (known, width, height) in WITH_MACOS {
             if known == name {
                 assert!(
@@ -144,6 +147,36 @@ mod mac {
         window.close();
         assert!(!plugin.is_editor_open());
         run_loop(Duration::from_millis(20));
+    }
+
+    /// What the DAW sets shows in the window.
+    fn check_values_are_shown(window: &NSWindow, plugin: &mut dyn PluginInstance) {
+        let param = plugin.parameters().into_iter().find(|p| p.step_count == 0).unwrap();
+        let state = plugin.save_state().unwrap();
+        let original = values_in(&plugin_view(window));
+        let mut shown = original.clone();
+        for (value, is_dragged) in [(0.25, false), (0.75, false), (0.5, true)] {
+            if is_dragged {
+                plugin.show_parameter(param.id, value);
+            } else {
+                plugin.set_parameters(&[(param.id, value)]).unwrap();
+            }
+            run_loop(Duration::from_millis(300));
+            let now = values_in(&plugin_view(window));
+            println!("    {} at {value}: {}", param.name, now != shown);
+            assert_ne!(now, shown, "{} is still shown as it was", param.name);
+            shown = now;
+        }
+        plugin.load_state(&state).unwrap();
+        run_loop(Duration::from_millis(300));
+        assert_eq!(values_in(&plugin_view(window)), original, "after loading its settings");
+    }
+
+    /// The text or number in every control of `view`.
+    fn values_in(view: &NSView) -> Vec<String> {
+        let own = view.downcast_ref::<NSControl>().map(|control| control.stringValue().to_string());
+        let nested = view.subviews().iter().flat_map(|view| values_in(&view)).collect::<Vec<_>>();
+        own.into_iter().chain(nested).collect()
     }
 
     fn assert_fits(name: &str, window: &NSWindow) {

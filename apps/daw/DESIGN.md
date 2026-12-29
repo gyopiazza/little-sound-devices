@@ -167,6 +167,10 @@ The lanes below the notes take half of the panel at most, and always leave a few
 
 An envelope is a line of `stroke.thick` with a dot for every point that can be dragged, like automation. Over notes, its line and dots are bigger and have a dark edge, as they have to be seen on every track colour, and it takes the place of the name of the note. In a lane where notes overlap, those that a selected one hides from editing are dimmed. Over notes, a stem joins a line that starts away from its note to that note. The bend that is pointed at, dragged or drawn is tied to its note by a faint fill and an outline in its colour, and all others are dimmed, as they are beside those of selected notes. Points closer together than a dot are not drawn, and at the left and right of the view a dot is moved in, so that all of it shows beside the line of the region.
 
+### Device cards
+
+The Devices Panel is one, two or three rows of controls high and never in between, so its cards have no gaps and its controls always have the same size. Controls go down one column after the other, each with the name and value of its parameter below it. A fader has a column of its own, and looks like a knob where there is only one row. A control that automation moves is in the colour `automation` and cannot be dragged.
+
 ## Elevation & Depth
 
 Panels are flat and are told apart by shade, a thin border, or the dark seam at which they are resized. Only what floats above the app has a shadow: dialogs and menus. Dialogs also dim what is behind them.
@@ -215,7 +219,7 @@ There is one of each:
 | What is on or off | `TogglePill` in a panel, `Switch` in the settings |
 | One of a few choices, all shown | `segment` |
 | Picking a value from a menu | `Chooser`, wired up with `value_menu`, which also hides the overlay while the menu is open |
-| A value to drag | `control_field`, `HorizontalSlider` or `VerticalFader` |
+| A value to drag | `control_field`, `HorizontalSlider`, `VerticalFader` or `Knob` |
 | Every menu | `PopupMenu` of `gpui-kit` |
 
 ### Theme

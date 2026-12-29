@@ -330,7 +330,7 @@ impl<H: DawHost> DawApp<H> {
         let removed_states = self.stop_devices_missing_from(&project);
         let before = std::mem::replace(&mut self.project, project);
         self.transport.bpm = self.project.bpm;
-        self.sync_engine();
+        self.sync_engine(cx);
         let added: Vec<DeviceId> = loaded.iter().map(|(_, id, _)| *id).collect();
         for (track_id, device_id, instance) in loaded {
             self.learn_plugin_kind(track_id, device_id, instance.descriptor(), cx);

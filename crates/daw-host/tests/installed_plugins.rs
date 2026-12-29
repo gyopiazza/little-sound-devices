@@ -3,7 +3,7 @@
 //! `DAW_TEST_PLUGINS=all cargo test -p daw-host --test installed_plugins`
 //! (or part of a plugin name instead of `all`).
 
-use daw_core::{DeviceSnapshot, MidiBuffer, PluginHost, PluginInstance};
+use daw_core::{DeviceSnapshot, MidiBuffer, PluginFormat, PluginHost, PluginInstance};
 use daw_host::RackPluginHost;
 
 fn main() {
@@ -36,6 +36,14 @@ fn main() {
         let read = |i: &dyn Fn() -> Vec<daw_core::PluginParamInfo>| {
             i().iter().find(|q| q.id == p.id).unwrap().value_normalized
         };
+        // The window belongs to the part of the plugin that is asked here.
+        for value in [1.0 - target, target] {
+            inst.show_parameter(p.id, value);
+            let shown = read(&|| inst.parameters());
+            if desc.format != PluginFormat::Clap {
+                assert!((shown - value).abs() < 0.02, "{} shows {shown}", desc.name);
+            }
+        }
         let now = read(&|| inst.parameters());
         println!(
             "    {:?} group={:?} {:.3} -> {now:.3} {:?}",

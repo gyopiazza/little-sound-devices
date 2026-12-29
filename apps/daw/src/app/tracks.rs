@@ -103,7 +103,7 @@ impl<H: DawHost> DawApp<H> {
             .iter()
             .filter_map(|(old, new)| Some((*new, src_states.get(old)?.clone())))
             .collect();
-        self.sync_engine();
+        self.sync_engine(cx);
         self.load_missing_devices(&new_device_states, cx);
 
         self.project.selected_clips.clear();
@@ -260,7 +260,7 @@ impl<H: DawHost> DawApp<H> {
             },
         )
         .then_focus(FocusTarget::Track { track_id: new_id }));
-        self.sync_engine();
+        self.sync_engine(cx);
         self.notify_all(cx);
     }
 
@@ -317,7 +317,7 @@ impl<H: DawHost> DawApp<H> {
                     track_id: next_track,
                 })
             .device_states(dev_before, DeviceStates::new()));
-            self.sync_engine();
+            self.sync_engine(cx);
             self.notify_all(cx);
         }
     }
@@ -352,7 +352,7 @@ impl<H: DawHost> DawApp<H> {
         self.scroll_arrangement_to_track(track_id);
         self.scroll_mixer_to_track(track_id);
         self.record_undo(Edit::new("Move Track", before, FocusTarget::Track { track_id }));
-        self.sync_engine();
+        self.sync_engine(cx);
         self.notify_all(cx);
     }
 

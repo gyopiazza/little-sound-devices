@@ -320,6 +320,14 @@ pub enum EngineCommand {
         device_id: DeviceId,
         bypassed: bool,
     },
+    /// Move a parameter of a plugin with the next block, while the user drags a control. Does
+    /// nothing while the device is bypassed.
+    SetDeviceParameter {
+        track_id: TrackId,
+        device_id: DeviceId,
+        param_id: u32,
+        normalized: f64,
+    },
     /// Replace a track's active automation envelopes (cheap live update while editing;
     /// the previous lanes are retired to the UI thread for deallocation).
     SetTrackAutomation {

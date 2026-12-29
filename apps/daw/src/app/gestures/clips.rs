@@ -154,6 +154,7 @@ impl<H: DawHost> DawApp<H> {
                     start_x,
                     start_scroll_x,
                     current_x,
+                    cx,
                 );
             }
             DragState::MarqueeSelectClips {
@@ -310,6 +311,7 @@ impl<H: DawHost> DawApp<H> {
             start_x,
             start_scroll_x,
             ev.position.x,
+            cx,
         );
         let near_edge = self.drag.state.and_then(|d| self.autoscroll_velocity(d)).is_some_and(|(vx, _)| vx != 0.0);
         if updated || near_edge {

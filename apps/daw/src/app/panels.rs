@@ -65,7 +65,10 @@ impl<H: DawHost> Panels<H> {
                 app.schedule_drag_autoscroll(window, cx);
                 render_mixer_panel(app, cx).into_any_element()
             }),
-            devices: panel(|app, _, cx| render_devices_panel(app, cx).into_any_element()),
+            devices: panel(|app, _, cx| {
+                app.read_control_values();
+                render_devices_panel(app, cx).into_any_element()
+            }),
             browser: panel(browser),
         }
     }

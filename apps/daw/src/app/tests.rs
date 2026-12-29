@@ -1105,7 +1105,7 @@ fn mixer_device_slots_visibility_and_direct_actions(cx: &mut gpui_kit::TestAppCo
             kind: PluginKind::Effect,
             uri: "test://clipper".into(),
         };
-        let dev_id = a.project.add_device(t1, desc).expect("add device slot");
+        let dev_id = a.project.add_device(t1, desc, None).expect("add device slot");
         assert_eq!(a.max_track_devices(), 1);
         assert!(a.mixer_devices_visible());
         assert_eq!(a.mixer_strip_w(false), daw_ui::theme().mixer.strip_io_w);

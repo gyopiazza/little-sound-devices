@@ -484,7 +484,7 @@ impl<H: DawHost> DawApp<H> {
                             start_beat: first_start,
                         }));
                     self.status_message = None;
-                    self.sync_engine();
+                    self.sync_engine(cx);
                     cx.notify();
                 } else if automation_changed || any_cleared {
                     let focus = FocusTarget::Track {
@@ -495,7 +495,7 @@ impl<H: DawHost> DawApp<H> {
                     self.insert_marker_beat = next_beat;
                     self.record_undo(Edit::new("Paste Automation", before, focus));
                     self.status_message = None;
-                    self.sync_engine();
+                    self.sync_engine(cx);
                     cx.notify();
                 }
             }
@@ -651,7 +651,7 @@ impl<H: DawHost> DawApp<H> {
                 },
             )
             .then_focus(focus_after));
-            self.sync_engine();
+            self.sync_engine(cx);
         }
         self.notify_arrangement(cx);
         self.notify_clip_detail(cx);
@@ -852,7 +852,7 @@ impl<H: DawHost> DawApp<H> {
                         track_id: sel.track_id,
                     },
                 ));
-                self.sync_engine();
+                self.sync_engine(cx);
                 cx.notify();
                 return;
             }

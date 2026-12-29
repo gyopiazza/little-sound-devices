@@ -180,6 +180,7 @@ impl<H: DawHost> DawApp<H> {
         self.device_loads.forget(device_id);
         self.unloaded_device_states.remove(&device_id);
         self.plugin_param_cache.remove(&device_id);
+        self.control_values.remove(&device_id);
         self.plugin_edits.histories.remove(&device_id);
         self.plugin_edits.settings.remove(&device_id);
         states
@@ -188,6 +189,7 @@ impl<H: DawHost> DawApp<H> {
     /// Close every live plugin without touching the project (engine restart).
     pub(super) fn close_all_plugins(&mut self) {
         self.device_loads.cancel();
+        self.control_values.clear();
         for (_, mut instance) in self.plugin_instances.drain() {
             instance.close_editor();
         }
@@ -474,6 +476,7 @@ impl<H: DawHost> DawApp<H> {
         };
         let changed = history.observe(DeviceSnapshot::capture(instance));
         if changed {
+            self.forget_control_values(device_id, cx);
             let was_unsaved = self.plugin_edits.unsaved;
             self.plugin_was_changed();
             if !was_unsaved {
@@ -481,6 +484,38 @@ impl<H: DawHost> DawApp<H> {
                 cx.notify();
             }
         }
+    }
+
+    /// The DAW is about to change a parameter: what the user just did in the plugin window belongs
+    /// to its own history, and nothing after that does.
+    pub(super) fn begin_param_change(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        self.record_plugin_step(device_id, cx);
+        if let Some(check) = self.plugin_edits.checks.get_mut(&(device_id, SettledChange::Record)) {
+            *check += 1;
+        }
+    }
+
+    /// Make parameters that the DAW has set undoable with the project.
+    pub(super) fn record_param_changes(
+        &mut self,
+        label: String,
+        device_id: DeviceId,
+        changes: Vec<ParamChange>,
+        cx: &mut Context<Self>,
+    ) {
+        let track = self.project.track_of_device(device_id);
+        let track_id = track.map_or(TrackId(0), |t| t.id);
+        let focus = FocusTarget::Device { track_id, device_id };
+        let changes = changes.into_iter().map(|change| DeviceParamChange { device_id, change });
+        self.history.push_param_changes(label, self.project.clone(), focus, changes.collect());
+        self.plugin_changed_by_daw(device_id, cx);
+        // The unsaved marker is drawn by the root view.
+        cx.notify();
+    }
+
+    /// The parameter that the user moved last in the plugin window.
+    pub(super) fn last_param_moved(&self, device_id: DeviceId) -> Option<u32> {
+        self.plugin_edits.histories.get(&device_id)?.last_param()
     }
 
     fn accept_plugin_state(
@@ -529,6 +564,7 @@ impl<H: DawHost> DawApp<H> {
 
     /// The DAW itself changed this plugin: do not mistake it for a gesture in its window.
     pub(super) fn plugin_changed_by_daw(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        self.forget_control_values(device_id, cx);
         self.accept_plugin_state(device_id, DeviceHistory::rebase_unsettled);
         self.check_plugin_when_settled(device_id, SettledChange::Accept, cx);
     }
@@ -670,11 +706,11 @@ impl<H: DawHost> DawApp<H> {
             PluginKind::Effect => TrackKind::Audio,
         };
         let track_id = self.project.add_track(kind, None);
-        self.sync_engine();
+        self.sync_engine(cx);
         if self.insert_plugin_since(before, selected_before, track_id, descriptor, cx) {
             self.focus_new_track(track_id, cx);
         } else {
-            self.sync_engine();
+            self.sync_engine(cx);
         }
         self.notify_all(cx);
     }
@@ -690,7 +726,8 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) -> bool {
         let label = format!("Add {}", descriptor.name);
-        let Some(device_id) = self.project.add_device(track_id, descriptor) else {
+        let controls = self.settings.devices.default_controls.get(&descriptor.id).cloned();
+        let Some(device_id) = self.project.add_device(track_id, descriptor, controls) else {
             return false;
         };
         self.record_undo(Edit::new(
@@ -724,7 +761,7 @@ impl<H: DawHost> DawApp<H> {
         if let Some(ref mut eng) = self.engine {
             eng.drain_retired();
         }
-        self.sync_track_automation(track_id);
+        self.sync_track_automation(track_id, cx);
         self.record_undo(Edit::new(
             "Remove Device",
             before,
@@ -948,7 +985,7 @@ mod tests {
                 curve: 0.0,
             }];
             a.project.track_mut(track_id).unwrap().automation.push(lane);
-            a.sync_track_automation(track_id);
+            a.sync_track_automation(track_id, cx);
             // Playback has moved the parameter.
             a.plugin_instances[&device].patch.lock().params[7] = 0.9;
             a.clear_automation_lane(track_id, target, cx);

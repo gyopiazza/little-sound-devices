@@ -11,14 +11,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use daw_core::{
-    ClipId, DEFAULT_SAMPLE_RATE, DawHost, DawSettings, DeviceId, DeviceStates, EngineCommand,
+    ClipId, DEFAULT_SAMPLE_RATE, DawHost, DawSettings, DeviceId, DeviceStates, DevicesConfig, EngineCommand,
     MeterSnapshot, PluginDescriptor, PluginParamInfo, Project, TrackId, TransportSnapshot,
     UndoHistory,
 };
 use daw_engine::{AudioEngine, AudioRenderService, RenderFiles};
 use daw_host::{LiveOverlay, OverlayLayout, PluginWindowMonitor};
 use daw_ui::{
-    PlayheadClock, TimelineViewport, is_copy_mod, is_primary_mod, panel_divider_appearance,
+    PlayheadClock, TimelineViewport, is_copy_mod, is_primary_mod, panel_divider_appearance, panel_edge,
     theme::{PanelHeight, theme},
 };
 use gpui_kit::{
@@ -39,6 +39,7 @@ mod clip_bars;
 mod clipboard;
 mod clips;
 mod control;
+mod device_controls;
 mod device_loads;
 mod edited_clips;
 mod engine_link;
@@ -100,13 +101,14 @@ use device_loads::DeviceLoads;
 use missing_audio::LocatedAudio;
 pub use missing_audio::{MissingAudioDialog, missing_files_title};
 pub use project_audio::{AudioPlace, ProjectAudioList};
+pub use device_controls::{ControlState, ShownControl};
 pub use device_loads::DeviceStatus;
 use plugins::PluginEdits;
 use profile::ProfileState;
 
 use crate::actions::is_shortcut_off_while_typing;
 use crate::ui::{
-    command_palette::render_command_palette, dialogs::{render_missing_audio_dialog, render_unsaved_changes_dialog},
+    command_palette::render_command_palette, devices::devices_panel_h, dialogs::{render_missing_audio_dialog, render_unsaved_changes_dialog},
     settings::render_settings_panel,
 };
 
@@ -122,6 +124,17 @@ fn stacked_panel<H: DawHost>(
         .size(px(height.initial))
         .size_range(px(height.min)..Pixels::MAX)
         .child(filling(panel))
+}
+
+/// What is left for the Devices Panel when all others are as low as they get.
+fn spare_height(window: &Window) -> f32 {
+    let t = theme();
+    let others = t.transport.height
+        + t.panels.arrangement_min_h
+        + t.panels.clip_detail.min
+        + t.panels.mixer.min
+        + t.panels.gutter;
+    f32::from(window.viewport_size().height) - others
 }
 
 /// Outer shell view mounting `DawApp` as a cached view so GPUI's `splice_cached`
@@ -168,6 +181,9 @@ pub struct DawApp<H: DawHost> {
     pub automation_picks: HashMap<TrackId, AutomationPick>,
     /// Cached automatable parameters per hosted plugin (refreshed when choosers open).
     pub plugin_param_cache: HashMap<DeviceId, Arc<[PluginParamInfo]>>,
+    control_values: device_controls::ControlValues,
+    /// Rows of controls the Devices Panel has room for.
+    max_device_rows: usize,
     /// Set when a click just deleted a breakpoint, so the second click of a habitual
     /// double-click does not add a new point.
     point_just_deleted: bool,
@@ -369,6 +385,8 @@ impl<H: DawHost> DawApp<H> {
             last_save_id: 0,
             automation_picks: HashMap::new(),
             plugin_param_cache: HashMap::new(),
+            control_values: HashMap::new(),
+            max_device_rows: DevicesConfig::MAX_ROWS,
             point_just_deleted: false,
             pending_unsaved_action: None,
             missing_audio_dialog: None,
@@ -487,6 +505,26 @@ impl<H: DawHost> DawApp<H> {
     }
 }
 
+impl<H: DawHost> DawApp<H> {
+    /// The Devices Panel, which is as high as a whole number of rows of controls.
+    fn render_devices_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<H> {
+        let t = theme();
+        let resizing = matches!(self.drag.state, Some(DragState::ResizeDevices { .. }));
+        let start = |this: &mut Self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+            this.begin_resize_devices(ev.position.y, cx);
+        };
+        div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(t.panels.gutter + devices_panel_h(self.device_rows())))
+            .pt(px(t.panels.gutter))
+            .bg(rgb(t.colors.seam))
+            .child(filling(&self.panels.devices))
+            .child(panel_edge("devices-edge", resizing).on_mouse_down(MouseButton::Left, cx.listener(start)))
+    }
+}
+
 impl<H: DawHost> Render for DawApp<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
@@ -563,6 +601,7 @@ impl<H: DawHost> Render for DawApp<H> {
             self.schedule_scrub_autoscroll(window, cx);
         }
         self.schedule_drag_autoscroll(window, cx);
+        self.limit_device_rows(spare_height(window));
 
         let settings_open = self.settings_window.open;
         let command_palette_open = self.palette.open;
@@ -783,10 +822,9 @@ impl<H: DawHost> Render for DawApp<H> {
                     StyleRefinement::default().w_full().h(px(t.transport.height)).flex_none(),
                 ),
             )
-            // 4 Vertically Resizable Panels: Arrangement (beside the browser), Clip Detail,
-            // Mixer, Devices
+            // Panels resized to any height: Arrangement (beside the browser), Clip Detail, Mixer
             .child(
-                div().flex_1().w_full().overflow_hidden().child(
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(
                     v_resizable("daw-v-split")
                         .with_handle_appearance(panel_divider_appearance())
                         .child(
@@ -795,10 +833,10 @@ impl<H: DawHost> Render for DawApp<H> {
                                 .child(self.render_arrangement_area(cx)),
                         )
                         .child(stacked_panel(t.panels.clip_detail, &self.panels.clip_detail))
-                        .child(stacked_panel(t.panels.mixer, &self.panels.mixer))
-                        .child(stacked_panel(t.panels.devices, &self.panels.devices)),
+                        .child(stacked_panel(t.panels.mixer, &self.panels.mixer)),
                 ),
             )
+            .child(self.render_devices_area(cx))
             // Command Palette Modal Overlay
             .when(command_palette_open, |el| {
                 el.child(render_command_palette(self, cx))

@@ -156,6 +156,18 @@ fn device_parameter_automation_reaches_processor_only_on_change() {
     }
     assert_eq!(calls.load(Ordering::Relaxed), 1, "constant value is sent once");
     assert_eq!(f32::from_bits(last.load(Ordering::Relaxed)), 0.75);
+
+    // Dragged by hand.
+    cmd_tx
+        .push(EngineCommand::SetDeviceParameter {
+            track_id: TrackId(2),
+            device_id: DeviceId(40),
+            param_id: 7,
+            normalized: 0.25,
+        })
+        .unwrap();
+    graph.process_block(&mut out, 2);
+    assert_eq!(f32::from_bits(last.load(Ordering::Relaxed)), 0.25);
 }
 
 #[test]

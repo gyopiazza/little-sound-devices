@@ -33,6 +33,7 @@ impl<H: DawHost> DawApp<H> {
         start_x: Pixels,
         start_scroll_x: f32,
         current_x: Pixels,
+        cx: &mut Context<Self>,
     ) -> bool {
         let dx = f32::from(current_x - start_x) + (self.arrangement.view.scroll_x - start_scroll_x);
         let snap = self.arrangement_snap_beats();
@@ -65,7 +66,7 @@ impl<H: DawHost> DawApp<H> {
             updated = true;
         }
         if updated {
-            self.carry_dragged_automation();
+            self.carry_dragged_automation(cx);
         }
         updated
     }
@@ -370,7 +371,7 @@ impl<H: DawHost> DawApp<H> {
                 },
             ),
         );
-        self.sync_engine();
+        self.sync_engine(cx);
         self.notify_arrangement(cx);
         self.notify_clip_detail(cx);
     }
@@ -420,7 +421,7 @@ impl<H: DawHost> DawApp<H> {
                 origs.iter().map(|&(tid, cid, _)| (tid, cid)).collect();
             // Whole clips move, as when dragging them.
             self.selection.time = self.selection.time.filter(|s| !s.is_range());
-            self.carry_clip_automation(&before, &keys);
+            self.carry_clip_automation(&before, &keys, cx);
             self.project.clear_under_clips(&keys);
             let label = if origs.len() == 1 {
                 "Move Clip"
@@ -480,7 +481,7 @@ impl<H: DawHost> DawApp<H> {
                     track_id: first_track,
                 },
             ));
-            self.sync_engine();
+            self.sync_engine(cx);
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
         }
@@ -525,7 +526,7 @@ impl<H: DawHost> DawApp<H> {
                     start_beat,
                 }));
         }
-        self.sync_engine();
+        self.sync_engine(cx);
         self.notify_all(cx);
     }
 
@@ -726,7 +727,7 @@ impl<H: DawHost> DawApp<H> {
                         },
                     )
                     .then_focus(focus_after));
-                    app.sync_engine();
+                    app.sync_engine(cx);
                 } else if let Some(err) = last_err {
                     app.status_message = Some(format!("Import failed: {err}"));
                 }

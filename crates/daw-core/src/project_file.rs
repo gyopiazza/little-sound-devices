@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioBuffer;
 use crate::audio_files::{AudioFile, AudioFileId, AudioFiles, relative_path};
 use crate::automation::AutomationLane;
+use crate::device_controls::DeviceControl;
 use crate::model::{
     AudioClip, Clip, ClipId, ClipKind, DeviceId, DeviceSlot, MidiClip, Project, SendLevel, Track,
     TrackColor, TrackId, TrackKind, TrackRouting,
@@ -183,6 +184,8 @@ pub struct SavedDevice {
     pub format: PluginFormat,
     pub descriptor: PluginDescriptor,
     pub bypassed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<Vec<DeviceControl>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_base64: Option<String>,
 }
@@ -517,6 +520,7 @@ impl SavedTrack {
                     format: d.format,
                     descriptor: d.descriptor.clone(),
                     bypassed: d.bypassed,
+                    controls: d.controls.clone(),
                     state_base64: device_states
                         .get(&d.id)
                         .filter(|b| !b.is_empty())
@@ -564,6 +568,7 @@ impl SavedTrack {
                     descriptor: d.descriptor,
                     bypassed: d.bypassed,
                     editor_open: false,
+                    controls: d.controls,
                 }
             })
             .collect();
@@ -679,6 +684,7 @@ impl SavedClip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device_controls::ControlKind;
     use crate::expression::ExpressionKind;
     use crate::model::{MidiNote, NoteKey};
     use crate::plugin::PluginKind;
@@ -801,8 +807,16 @@ mod tests {
                     kind: PluginKind::Instrument,
                     uri: "/plugins/test.clap".into(),
                 },
+                None,
             )
             .unwrap();
+
+        let controls = Some(vec![DeviceControl {
+            param_id: 7,
+            name: "Cutoff".into(),
+            kind: Some(ControlKind::Fader),
+        }]);
+        p.device_mut(midi_tid, dev_id).unwrap().controls = controls.clone();
 
         let mut states = HashMap::new();
         states.insert(dev_id, vec![1, 2, 3, 4, 42]);
@@ -817,6 +831,7 @@ mod tests {
         assert!((loaded.project.bpm - 128.5).abs() < 1e-6);
         assert_eq!(loaded.project.selected_clip, Some((midi_tid, cid)));
         assert_eq!(loaded.device_states.get(&dev_id).unwrap(), &vec![1, 2, 3, 4, 42]);
+        assert_eq!(loaded.project.track(midi_tid).unwrap().devices[0].controls, controls);
         let restored_clip = loaded.project.clip(midi_tid, cid).unwrap();
         let (start, length) = (restored_clip.start_beat, restored_clip.length_beats);
         assert_eq!((start, length), (6.0, 3.0));

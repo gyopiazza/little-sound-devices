@@ -18,14 +18,31 @@ use crate::theme::theme;
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     let t = theme();
     let label = label.into();
+    // The kit has no way to set the size of its own label.
+    let text = div().min_w_0().truncate().text_size(px(t.text.label)).child(label.clone());
+    bare_button(id, label).px(px(t.space.s6)).child(text)
+}
+
+/// A square [`button`] that shows `icon`. `label` says what it does.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: impl IntoElement,
+) -> Button {
+    let label = label.into();
+    bare_button(id, label.clone())
+        .w(px(theme().control.small))
+        .px(px(0.0))
+        .tooltip(label)
+        .child(icon)
+}
+
+fn bare_button(id: impl Into<ElementId>, label: SharedString) -> Button {
     Button::new(id)
         .secondary()
         .xsmall()
-        .h(px(t.control.small))
-        .px(px(t.space.s6))
-        .accessibility_label(label.clone())
-        // The kit has no way to set the size of its own label.
-        .child(div().min_w_0().truncate().text_size(px(t.text.label)).child(label))
+        .h(px(theme().control.small))
+        .accessibility_label(label)
 }
 
 /// A [`button`] in a dialog, where there is more room.

@@ -5,6 +5,7 @@
 //! & Devices, inline searchable Plugins ordered for the selected track type,
 //! Tracks, Transport, View/Grid, and Project/Settings).
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use daw_core::{
@@ -69,6 +70,9 @@ pub enum PaletteCommand {
     OpenDeviceEditor(TrackId, DeviceId),
     ToggleDeviceBypass(TrackId, DeviceId),
     RemoveDevice(TrackId, DeviceId),
+    PickControls(DeviceId),
+    /// Add or remove the control of a parameter. The palette stays open for more.
+    ToggleControl(DeviceId, u32),
     // Plugins
     InsertPlugin(TrackId, PluginDescriptor),
     RescanPlugins,
@@ -92,9 +96,14 @@ pub struct PaletteModel {
     pub groups: Vec<CommandGroup>,
     pub commands: Vec<Vec<PaletteCommand>>,
     pub context_summary: String,
-    pub track_name: String,
-    pub track_kind_badge: &'static str,
+    /// The track, or the device whose controls are picked.
+    pub title: String,
+    pub badge: &'static str,
     pub track_color: TrackColor,
+    /// How much there is to choose from.
+    pub status: String,
+    pub placeholder: String,
+    pub hints: [&'static str; 2],
 }
 
 struct GroupBuilder {
@@ -159,8 +168,47 @@ fn track_kind_badge(kind: TrackKind) -> &'static str {
     }
 }
 
+/// The parameters of a device, to pick its controls from.
+fn build_controls_model<H: DawHost>(app: &DawApp<H>, device_id: DeviceId) -> Option<PaletteModel> {
+    let slot = app.device_slot(device_id)?;
+    let track = app.project.track_of_device(device_id)?;
+    let params = app.plugin_param_cache.get(&device_id)?;
+    let shown: HashSet<u32> = app.controls_of(slot).iter().map(|c| c.param_id).collect();
+
+    // In the order of the plugin, which may come back to a group.
+    let mut places: HashMap<&str, usize> = HashMap::new();
+    let mut builders: Vec<GroupBuilder> = Vec::new();
+    for param in params.iter() {
+        let place = *places.entry(&param.group).or_insert_with(|| {
+            let label = if param.group.is_empty() { "Parameters" } else { &param.group };
+            builders.push(GroupBuilder::new(label.to_string()));
+            builders.len() - 1
+        });
+        let command = PaletteCommand::ToggleControl(device_id, param.id);
+        builders[place].toggle(param.name.clone(), &[&param.group], shown.contains(&param.id), command);
+    }
+    let (mut groups, mut commands) = (Vec::new(), Vec::new());
+    for builder in builders {
+        builder.finish(&mut groups, &mut commands);
+    }
+    Some(PaletteModel {
+        groups,
+        commands,
+        context_summary: "Add Controls".to_string(),
+        title: slot.name.clone(),
+        badge: slot.format.badge(),
+        track_color: track.color,
+        status: format!("{} parameters", params.len()),
+        placeholder: format!("Search the parameters of {}…", slot.name),
+        hints: ["↑↓ Navigate   ↵ Add / Remove   Esc Clear / Close", "Shown on the card of the device"],
+    })
+}
+
 /// Build the smart, context-prioritized command list for the current `DawApp` state.
 pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
+    if let Some(model) = app.palette.device.and_then(|device_id| build_controls_model(app, device_id)) {
+        return model;
+    }
     let mut groups: Vec<CommandGroup> = Vec::new();
     let mut commands: Vec<Vec<PaletteCommand>> = Vec::new();
 
@@ -584,6 +632,11 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                     PaletteCommand::ToggleDeviceBypass(track.id, slot.id),
                 );
                 dg.command(
+                    format!("Add Controls: {}…", slot.name),
+                    &["parameter", "knob", "fader", "card", "device", "plugin", vendor, fmt],
+                    PaletteCommand::PickControls(slot.id),
+                );
+                dg.command(
                     format!("Remove Device: {}", slot.name),
                     &["remove", "delete", "device", "plugin", vendor, fmt],
                     PaletteCommand::RemoveDevice(track.id, slot.id),
@@ -909,9 +962,16 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
         groups,
         commands,
         context_summary,
-        track_name,
-        track_kind_badge: track_kind_badge(track_kind),
+        placeholder: format!("Type a command or plugin for {track_name}…"),
+        title: track_name,
+        badge: track_kind_badge(track_kind),
         track_color,
+        status: if app.scanning_plugins {
+            "Scanning plugins…".to_string()
+        } else {
+            format!("{} plugins", app.scanned_plugins.len())
+        },
+        hints: ["↑↓ Navigate   ↵ Execute   Esc Clear / Close", "Plugins insert onto selected track"],
     }
 }
 
@@ -963,6 +1023,8 @@ pub fn execute_palette_command<H: DawHost>(
         PaletteCommand::OpenDeviceEditor(tid, did) => app.open_device_editor(tid, did, cx),
         PaletteCommand::ToggleDeviceBypass(tid, did) => app.toggle_device_bypass(tid, did, cx),
         PaletteCommand::RemoveDevice(tid, did) => app.remove_device(tid, did, cx),
+        PaletteCommand::PickControls(did) => app.pick_controls(did, cx),
+        PaletteCommand::ToggleControl(did, param) => app.toggle_control(did, param, cx),
         PaletteCommand::InsertPlugin(tid, desc) => app.insert_plugin(tid, desc, cx),
         PaletteCommand::RescanPlugins => app.rescan_plugins(cx),
         PaletteCommand::AddIndividualPlugin => app.add_individual_plugin_dialog(cx),
@@ -987,18 +1049,11 @@ pub fn render_command_palette<H: DawHost>(
     let t = theme();
     let p = &t.colors;
     let model = build_palette_model(app);
-    let track_name = model.track_name.clone();
-    let track_badge = model.track_kind_badge;
-    let track_color = model.track_color;
-    let context_summary = model.context_summary.clone();
-    let plugin_status = if app.scanning_plugins {
-        "Scanning plugins…".to_string()
-    } else {
-        format!("{} plugins", app.scanned_plugins.len())
-    };
-    let placeholder = format!("Type a command or plugin for {track_name}…");
+    let PaletteModel {
+        groups, commands, context_summary, title, badge, track_color, status, placeholder, hints,
+    } = model;
 
-    let commands_rc = Rc::new(model.commands);
+    let commands_rc = Rc::new(commands);
     let app_confirm = cx.entity().downgrade();
     let app_cancel = cx.entity().downgrade();
     let app_dismiss = cx.entity().downgrade();
@@ -1028,7 +1083,7 @@ pub fn render_command_palette<H: DawHost>(
                         .items_center()
                         .gap(px(t.space.s8))
                         .child(swatch(track_rgb(track_color)))
-                        .child(panel_title(track_name.clone()))
+                        .child(panel_title(title.clone()))
                         .child(
                             div()
                                 .px(px(t.space.s4))
@@ -1038,7 +1093,7 @@ pub fn render_command_palette<H: DawHost>(
                                 .text_size(px(t.text.label))
                                 .font_weight(t.weight.medium)
                                 .text_color(rgb(p.text_muted))
-                                .child(track_badge),
+                                .child(badge),
                         )
                         .child(
                             div()
@@ -1051,7 +1106,7 @@ pub fn render_command_palette<H: DawHost>(
                     div()
                         .text_size(px(t.text.body))
                         .text_color(rgb(p.text_muted))
-                        .child(plugin_status.clone()),
+                        .child(status.clone()),
                 )
         })
         .footer(move |_, _, _| {
@@ -1068,8 +1123,7 @@ pub fn render_command_palette<H: DawHost>(
                 .justify_between()
                 .text_size(px(t.text.body))
                 .text_color(rgb(p.text_muted))
-                .child("↑↓ Navigate   ↵ Execute   Esc Clear / Close")
-                .child("Plugins insert onto selected track")
+                .children(hints)
         })
         .on_confirm(move |index_path, window, cx| {
             let cmd = commands_rc
@@ -1077,7 +1131,9 @@ pub fn render_command_palette<H: DawHost>(
                 .and_then(|rows| rows.get(index_path.row))
                 .cloned();
             let _ = app_confirm.update(cx, |this, cx| {
-                this.close_command_palette_with_window(window, cx);
+                if !matches!(cmd, Some(PaletteCommand::ToggleControl(..))) {
+                    this.close_command_palette_with_window(window, cx);
+                }
                 if let Some(cmd) = cmd {
                     execute_palette_command(this, cmd, window, cx);
                 }
@@ -1089,7 +1145,7 @@ pub fn render_command_palette<H: DawHost>(
             });
         });
 
-    for (idx, group) in model.groups.into_iter().enumerate() {
+    for (idx, group) in groups.into_iter().enumerate() {
         if idx > 0 {
             palette = palette.separator();
         }

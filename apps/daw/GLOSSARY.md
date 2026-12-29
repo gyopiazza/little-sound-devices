@@ -253,6 +253,18 @@ _Avoid_: FX, Insert, Plugin (for the track slot itself)
 The ordered sequence of **Devices** on a **Track** through which its audio and MIDI signal flows.
 _Avoid_: Rack, FX Chain
 
+**Devices Panel**:
+The panel at the bottom that shows the **Device Chain** of the selected **Track**, a card for each **Device**. It is one, two or three rows of **Controls** high.
+_Avoid_: Device View, Rack
+
+**Control**:
+A knob, fader, toggle or menu on the card of a **Device** that sets one parameter of its **Plugin**. The user picks which there are; a **Plugin** with few parameters shows all of them until then.
+_Avoid_: Macro, Mapping
+
+**Default Controls**:
+The **Controls** that new **Devices** of a **Plugin** start with, in all **Projects**. Changing them leaves existing **Devices** alone.
+_Avoid_: Preset, Template
+
 **Plugin**:
 An installable third-party audio component (VST3, CLAP, or AudioUnit) discovered in the catalog and instantiated into a **Device**.
 _Avoid_: Device (for uninstalled catalog entries), Audio Units (prefer AudioUnit)

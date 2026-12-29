@@ -46,7 +46,6 @@ pub struct PanelMetrics {
     pub arrangement_min_h: f32,
     pub clip_detail: PanelHeight,
     pub mixer: PanelHeight,
-    pub devices: PanelHeight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,6 +54,10 @@ pub struct SliderMetrics {
     pub fader_rail: f32,
     pub fader_cap: f32,
     pub fader_grip: f32,
+    /// Across.
+    pub knob: f32,
+    /// How far the pointer moves to turn a knob all the way.
+    pub knob_travel: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -225,8 +228,12 @@ pub struct BrowserMetrics {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeviceMetrics {
-    pub card_w: f32,
-    pub card_h: f32,
+    pub card_min_w: f32,
+    /// A control with its name and value.
+    pub control_w: f32,
+    pub control_h: f32,
+    /// Each of the two lines below a control.
+    pub line_h: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

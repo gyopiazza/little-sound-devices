@@ -172,6 +172,17 @@ impl DeviceHistory {
         true
     }
 
+    /// The parameter that the last step moved, if it moved only one.
+    pub fn last_param(&self) -> Option<u32> {
+        match self.undo.back()? {
+            DeviceStep::Params(changes) => match changes[..] {
+                [change] => Some(change.id),
+                _ => None,
+            },
+            DeviceStep::State { .. } => None,
+        }
+    }
+
     /// Accept the plugin's present state without recording a step (after changes that did not
     /// come from its window).
     pub fn rebase(&mut self, now: DeviceSnapshot) {

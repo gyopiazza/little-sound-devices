@@ -379,7 +379,7 @@ mod tests {
             track.routing.audio_in = AudioInputSource::Track(source);
         }
         app.engine = Some(AudioEngine::start_offline(48_000, 512));
-        app.sync_engine();
+        app.sync_engine(cx);
         app.toggle_record(cx);
         takes
     }
@@ -423,7 +423,7 @@ mod tests {
             track.armed = true;
             track.routing.midi_in = MidiInputSource::Track(source);
             app.engine = Some(AudioEngine::start_offline(48_000, 512));
-            app.sync_engine();
+            app.sync_engine(cx);
             app.toggle_record(cx);
             for _ in 0..40 {
                 play(app, 5);

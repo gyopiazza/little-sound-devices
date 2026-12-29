@@ -7,8 +7,8 @@ use gpui_kit::*;
 
 use crate::{parts::nested_radius, text::paint_text_cached, theme::theme};
 
-type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
-type DragStartHandler = Box<dyn Fn(SliderDrag, &mut Window, &mut App) + 'static>;
+pub(crate) type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+pub(crate) type DragStartHandler = Box<dyn Fn(SliderDrag, &mut Window, &mut App) + 'static>;
 
 /// A slider being dragged. The value moves as far as the pointer does, whatever size the slider
 /// is drawn at.
@@ -24,6 +24,11 @@ pub struct SliderDrag {
 }
 
 impl SliderDrag {
+    /// Of a value between 0 and 1, up and down.
+    pub(crate) fn vertical(start_value: f32, start: Point<Pixels>, travel: f32) -> Self {
+        Self { start_value, min: 0.0, max: 1.0, start, travel, vertical: true }
+    }
+
     pub fn value_at(&self, pointer: Point<Pixels>) -> f32 {
         let moved = if self.vertical {
             self.start.y - pointer.y
@@ -44,8 +49,8 @@ impl SliderDrag {
     }
 }
 
-/// Mouse handling shared by both sliders.
-fn on_pointer<E: InteractiveElement>(
+/// Mouse handling shared by sliders and knobs.
+pub(crate) fn on_pointer<E: InteractiveElement>(
     el: E,
     drag: impl Fn(Point<Pixels>) -> SliderDrag + 'static,
     on_drag_start: Option<DragStartHandler>,

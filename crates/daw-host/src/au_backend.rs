@@ -261,8 +261,9 @@ impl PluginInstance for AuHostedInstance {
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let mut plugin = self.plugin.lock();
-        plugin.load_state(bytes).map_err(|e| e.to_string())
+        let result = self.plugin.lock().load_state(bytes).map_err(|e| e.to_string());
+        audio_unit::announce_parameters(self.unit, [audio_unit::ANY_PARAMETER]);
+        result
     }
 
     fn parameters(&self) -> Vec<PluginParamInfo> {
@@ -271,12 +272,23 @@ impl PluginInstance for AuHostedInstance {
     }
 
     fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
-        let mut plugin = self.plugin.lock_between_blocks();
-        au_set_parameters(plugin.as_mut(), values)
+        let result = au_set_parameters(self.plugin.lock_between_blocks().as_mut(), values);
+        // Also after an error, as those before it are set.
+        audio_unit::announce_parameters(self.unit, values.iter().map(|&(id, _)| id));
+        result
+    }
+
+    fn show_parameter(&mut self, id: u32, normalized: f64) {
+        let _ = self.set_parameters(&[(id, normalized)]);
     }
 
     fn parameter_text(&self, id: u32, normalized: f64) -> Option<String> {
         au_parameter_text(self.plugin.lock().as_ref(), id, normalized)
+    }
+
+    fn parameter_texts(&self, values: &[(u32, f64)]) -> Vec<Option<String>> {
+        let plugin = self.plugin.lock_between_blocks();
+        values.iter().map(|&(id, value)| au_parameter_text(plugin.as_ref(), id, value)).collect()
     }
 }
 

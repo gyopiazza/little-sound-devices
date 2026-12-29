@@ -11,8 +11,8 @@ use daw_control::tools::{
 };
 use daw_control::{ToolError, ToolResult};
 use daw_core::{
-    DawHost, DeviceId, DeviceParamChange, FocusTarget, PARAM_EPSILON, ParamChange, PluginInstance,
-    PluginKind, PluginParamInfo, TrackId,
+    DawHost, DeviceId, FocusTarget, PARAM_EPSILON, ParamChange, PluginInstance,
+    PluginKind, PluginParamInfo,
 };
 use gpui_kit::Context;
 use serde_json::{Value, json};
@@ -22,13 +22,7 @@ use crate::app::{DawApp, DeviceStatus};
 
 /// What the plugin shows for a value, with the unit if the plugin leaves it out.
 fn text(plugin: &impl PluginInstance, param: &PluginParamInfo, value: f64) -> Option<String> {
-    let text = plugin.parameter_text(param.id, value)?;
-    let text = text.trim();
-    if param.unit.is_empty() || text.ends_with(param.unit.trim()) {
-        Some(text.to_string())
-    } else {
-        Some(format!("{text} {}", param.unit.trim()))
-    }
+    Some(param.with_unit(&plugin.parameter_text(param.id, value)?))
 }
 
 fn value_json(plugin: &impl PluginInstance, param: &PluginParamInfo) -> Value {
@@ -149,6 +143,7 @@ impl<H: DawHost> DawApp<H> {
             _ => "Edit Plugins",
         };
         let plugins = self.scanned_plugins.clone();
+        let default_controls = self.settings.devices.default_controls.clone();
         let new = self.edit_project(label, cx, |draft| {
             let mut new = Vec::new();
             for edit in edits {
@@ -162,7 +157,8 @@ impl<H: DawHost> DawApp<H> {
                         return Err(needs_midi_track(&plugin.name, &track.name));
                     }
                     let track_id = track.id;
-                    new.extend(draft.project.add_device(track_id, plugin.clone()));
+                    let controls = default_controls.get(&plugin.id).cloned();
+                    new.extend(draft.project.add_device(track_id, plugin.clone(), controls));
                     draft.focus = FocusTarget::Track { track_id };
                     continue;
                 }
@@ -270,19 +266,16 @@ impl<H: DawHost> DawApp<H> {
                 .map(|p| value_json(plugin, p))
                 .collect::<Value>(),
         });
-        let changes: Vec<DeviceParamChange> = before
+        let changes: Vec<ParamChange> = before
             .iter()
             .filter(is_set)
             .filter_map(|was| {
                 let now = after.iter().find(|p| p.id == was.id)?.value_normalized;
                 let changed = (now - was.value_normalized).abs() > PARAM_EPSILON;
-                changed.then_some(DeviceParamChange {
-                    device_id,
-                    change: ParamChange {
-                        id: was.id,
-                        before: was.value_normalized,
-                        after: now,
-                    },
+                changed.then_some(ParamChange {
+                    id: was.id,
+                    before: was.value_normalized,
+                    after: now,
                 })
             })
             .collect();
@@ -299,20 +292,10 @@ impl<H: DawHost> DawApp<H> {
             out["automated"] = json!(automated);
         }
         if !changes.is_empty() {
-            let track = self.project.track_of_device(device_id);
-            let track_id = track.map_or(TrackId(0), |t| t.id);
-            let focus = FocusTarget::Device {
-                track_id,
-                device_id,
-            };
             let label = format!("{AGENT_LABEL}: Adjust {name}");
-            self.history
-                .push_param_changes(label.clone(), self.project.clone(), focus, changes);
-            self.plugin_changed_by_daw(device_id, cx);
+            self.record_param_changes(label.clone(), device_id, changes, cx);
             self.status_message = Some(label);
-            // The status message and the unsaved marker are drawn by the root view.
             self.notify_transport(cx);
-            cx.notify();
         }
         Ok(out)
     }

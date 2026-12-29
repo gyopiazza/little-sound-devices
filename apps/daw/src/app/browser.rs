@@ -839,13 +839,14 @@ mod tests {
     use daw_engine::{AudioEngine, write_wav_f32};
     use gpui_kit::{
         AnyWindowHandle, App, AppContext as _, ElementId, Entity, TestAppContext, Window, point, px,
+        size,
         test::TestWindowExt as _,
     };
 
     use super::{BrowserItem, BrowserRow, BrowserView, EntryKind, GROUP_ROWS};
     use crate::app::DawApp;
     use crate::app::test_support::{TestPluginHost, finish_device_loads, synth_descriptor};
-    use crate::app::tests::open_test_daw;
+    use crate::app::tests::{open_test_daw, open_test_daw_sized};
 
     type Daw = Entity<DawApp<TestPluginHost>>;
 
@@ -872,7 +873,8 @@ mod tests {
     }
 
     fn open_with_samples(cx: &mut TestAppContext, samples: &Samples) -> (AnyWindowHandle, Daw) {
-        let (handle, app) = open_test_daw(cx);
+        // High enough for the buses to be in view.
+        let (handle, app) = open_test_daw_sized(size(px(1360.0), px(930.0)), cx);
         app.update(cx, |a, cx| {
             let effect = PluginDescriptor {
                 id: "test:effect".into(),

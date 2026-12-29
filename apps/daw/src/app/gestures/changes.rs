@@ -190,8 +190,10 @@ impl<H: DawHost> DawApp<H> {
                     },
                 )
             }
-            // Moved when it is dropped.
+            // These change the project, or a plugin, when they are done.
             DragState::MoveTrack { .. }
+            | DragState::DeviceControl { .. }
+            | DragState::ResizeDevices { .. }
             | DragState::PanViewport { .. }
             | DragState::MetronomeVolume { .. }
             | DragState::PreviewVolume { .. }

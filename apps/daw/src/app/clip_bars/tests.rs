@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use crate::app::edited_clips::KEY_REPEAT;
 use crate::app::edited_clips::tests::{App, Key, PX_PER_BEAT, at, edit_two_clips, key};
-use crate::app::tests::open_test_daw;
+use crate::app::tests::open_test_daw_sized;
 use crate::app::{ActivePanel, AutomationMenuKind, TimeSelection};
 use crate::ui::command_palette::build_palette_model;
 
@@ -23,7 +23,8 @@ const NONE: Modifiers =
 
 /// Two edited clips on two tracks, and one after the first on its track.
 fn open_clips(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<App>, [Key; 3]) {
-    let (handle, app) = open_test_daw(cx);
+    // High enough for all panels to have the height they start with.
+    let (handle, app) = open_test_daw_sized(size(px(1360.0), px(930.0)), cx);
     let clips = app.update(cx, |app, cx| {
         let (a, b) = edit_two_clips(app);
         let midi = ClipKind::Midi(MidiClip::new(vec![]));

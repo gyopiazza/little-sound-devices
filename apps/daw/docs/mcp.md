@@ -106,7 +106,7 @@ Two kinds of history are kept apart:
 
 | History | Contains | Undone by |
 | --- | --- | --- |
-| Project | Edits in the DAW, all agent edits including `params_set` | Cmd+Z in the main window, `history` |
+| Project | Edits in the DAW, including the controls on device cards, and all agent edits including `params_set` | Cmd+Z in the main window, `history` |
 | One per plugin instance | What the user changed in that plugin's window | Cmd+Z in that window |
 
 - A plugin's history survives closing its window. When it is empty, Cmd+Z there does nothing; it never falls through to the project.

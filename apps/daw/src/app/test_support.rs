@@ -33,6 +33,30 @@ pub fn background_synth_descriptor() -> PluginDescriptor {
     }
 }
 
+/// The same synth with only a few parameters, one of each kind.
+pub fn small_synth_descriptor() -> PluginDescriptor {
+    PluginDescriptor {
+        id: "test:small-synth".into(),
+        name: "Small Synth".into(),
+        ..synth_descriptor()
+    }
+}
+
+/// Parameters of [`small_synth_descriptor`] besides [`LEVEL`].
+pub const POWER: u32 = 1;
+pub const MODE: u32 = 2;
+pub const DETUNE: u32 = 3;
+
+fn small_synth_parameters(mut params: Vec<PluginParamInfo>) -> Vec<PluginParamInfo> {
+    params.truncate(4);
+    for (id, name, step_count) in [(POWER, "Power", 1), (MODE, "Mode", 4), (DETUNE, "Detune", 0)] {
+        let param = &mut params[id as usize];
+        (param.name, param.step_count) = (name.into(), step_count);
+    }
+    params[DETUNE as usize].bipolar = true;
+    params
+}
+
 /// The same synth, which passes for an audio effect until it has started.
 pub fn unlabelled_synth_descriptor() -> PluginDescriptor {
     PluginDescriptor {
@@ -61,6 +85,8 @@ pub struct TestPlugin {
     descriptor: PluginDescriptor,
     window: EditorWindowId,
     editor_open: bool,
+    /// The last value shown in the window during a drag.
+    pub shown: Option<(u32, f64)>,
     pub patch: Arc<Mutex<Patch>>,
     pub fail_save: bool,
     /// Saved instead of the present settings, like a plugin waiting for its next audio block.
@@ -123,7 +149,7 @@ impl PluginInstance for TestPlugin {
 
     fn parameters(&self) -> Vec<PluginParamInfo> {
         let patch = self.patch.lock();
-        (0..PARAM_COUNT)
+        let params = (0..PARAM_COUNT)
             .map(|id| {
                 let group = GROUPS[id as usize % GROUPS.len()];
                 PluginParamInfo {
@@ -141,7 +167,12 @@ impl PluginInstance for TestPlugin {
                     value_normalized: patch.params[id as usize],
                 }
             })
-            .collect()
+            .collect();
+        if self.descriptor.id == small_synth_descriptor().id {
+            small_synth_parameters(params)
+        } else {
+            params
+        }
     }
 
     fn set_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
@@ -153,6 +184,10 @@ impl PluginInstance for TestPlugin {
                 .ok_or("unknown parameter")? = value;
         }
         Ok(())
+    }
+
+    fn show_parameter(&mut self, id: u32, normalized: f64) {
+        self.shown = Some((id, normalized));
     }
 
     fn parameter_text(&self, _id: u32, normalized: f64) -> Option<String> {
@@ -215,8 +250,9 @@ impl PluginHost for TestPluginHost {
         let mut descriptor = descriptor.clone();
         if descriptor.id == unlabelled_synth_descriptor().id {
             descriptor.kind = PluginKind::Instrument;
-        } else if ![synth_descriptor().id, background_synth_descriptor().id]
-            .contains(&descriptor.id)
+        } else if ![synth_descriptor(), background_synth_descriptor(), small_synth_descriptor()]
+            .iter()
+            .any(|known| known.id == descriptor.id)
         {
             return Err("unsupported".into());
         }
@@ -224,6 +260,7 @@ impl PluginHost for TestPluginHost {
             descriptor,
             window: EditorWindowId(self.started.fetch_add(1, Ordering::Relaxed) + 1),
             editor_open: false,
+            shown: None,
             patch: Arc::new(Mutex::new(Patch {
                 params: vec![0.5; PARAM_COUNT as usize],
                 wavetable: 0,

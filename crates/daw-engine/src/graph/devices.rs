@@ -76,7 +76,7 @@ impl DeviceChain {
         false
     }
 
-    /// Queue an automation value on a device's processor. Returns `false` if not found.
+    /// Queue a value for a parameter on a device's processor. Returns `false` if not found.
     pub(super) fn set_parameter(&mut self, device_id: DeviceId, param_id: u32, normalized: f64) -> bool {
         for node in self.slots[..self.len].iter_mut().flatten() {
             if node.id == device_id {

@@ -49,13 +49,15 @@ impl<H: DawHost> DawApp<H> {
             | DragState::Pan { drag, .. }
             | DragState::Send { drag, .. }
             | DragState::MetronomeVolume(drag)
-            | DragState::PreviewVolume(drag) => drag.cursor(),
+            | DragState::PreviewVolume(drag)
+            | DragState::DeviceControl { drag, .. } => drag.cursor(),
             DragState::Bpm { .. }
             | DragState::EditMidiLaneMarker { .. }
             | DragState::AdjustMidiLaneRandomAmount { .. }
             | DragState::AutomationCurve { .. }
             | DragState::ResizeTrackHeight { .. }
             | DragState::ResizeClipBars { .. }
+            | DragState::ResizeDevices { .. }
             | DragState::DragClipParam { .. }
             | DragState::Envelope {
                 target: EnvelopeTarget { part: EnvelopePart::Segment(_), .. }, ..

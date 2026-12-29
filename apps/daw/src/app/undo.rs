@@ -112,7 +112,7 @@ impl<H: DawHost> DawApp<H> {
         self.play_selection_stop_sample = None;
         self.renaming_track = None;
         self.pending_rename = None;
-        self.sync_engine();
+        self.sync_engine(cx);
         self.schedule_all_audio_clip_renders(false);
 
         self.load_missing_devices(device_states, cx);
