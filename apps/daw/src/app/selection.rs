@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use daw_core::{AutomationTarget, ClipId, DawHost, DeviceId, NoteKey, Project, Track, TrackId};
+use daw_ui::is_primary_mod;
 use gpui_kit::*;
 
 use crate::ui::arrangement::{track_main_height, track_total_height};
@@ -84,11 +85,13 @@ pub struct Selection {
     pub clip_bars: BTreeSet<(TrackId, ClipId)>,
     /// The selected track itself, and not what is on it, was selected last: delete removes it.
     pub track_active: bool,
-    /// The Devices Panel was clicked last: delete removes the selected device, or nothing without
+    /// The Devices Panel was clicked last: delete removes the selected devices, or nothing without
     /// one, and never the clips or the track that are selected elsewhere.
     pub devices_active: bool,
-    /// See [`DawApp::selected_device`].
-    device: Option<DeviceId>,
+    /// See [`DawApp::selected_devices`].
+    devices: BTreeSet<DeviceId>,
+    /// Of those, the one that Shift-click selects from.
+    device_anchor: Option<DeviceId>,
     /// The loop brace, for editing it with the keyboard.
     pub loop_region: bool,
     pub warp_marker: Option<(TrackId, ClipId, usize)>,
@@ -272,9 +275,9 @@ impl<H: DawHost> DawApp<H> {
             self.project.selected_clip = self.project.selected_clips.iter().next().copied();
         }
         if let Some((tid, _)) = self.project.selected_clip {
-            self.project.selected_track = tid;
+            self.project.select_track(tid);
         } else if let Some((first, _)) = ends {
-            self.project.selected_track = first;
+            self.project.select_track(first);
         }
         self.selection.time = ends
             .map(|(first, last)| TimeSelection::range(first, last, anchor, head))
@@ -335,7 +338,7 @@ impl<H: DawHost> DawApp<H> {
         self.selection.track_active = false;
         self.selection.loop_region = false;
         self.selection.time = None;
-        self.project.selected_track = track_id;
+        self.project.select_track(track_id);
         let key = (track_id, clip_id);
         if shift {
             if self.project.selected_clips.contains(&key) {
@@ -372,7 +375,7 @@ impl<H: DawHost> DawApp<H> {
         self.activate_panel(panel, cx);
         self.selection.track_active = false;
         self.selection.loop_region = false;
-        self.project.selected_track = track_id;
+        self.project.select_track(track_id);
         let snapped_beat = match panel {
             ActivePanel::Arrangement => {
                 let lx = self.arrangement.view.local_x(window_x);
@@ -467,61 +470,146 @@ impl<H: DawHost> DawApp<H> {
 
     /// Make commands about `device` of the selected track, or about none of its devices.
     pub fn select_device(&mut self, device: Option<DeviceId>, cx: &mut Context<Self>) {
+        self.select_devices(device, device.into_iter().collect(), cx);
+    }
+
+    /// Make commands about `devices` of the selected track. `anchor` is where Shift-click selects
+    /// from.
+    pub(super) fn select_devices(
+        &mut self,
+        anchor: Option<DeviceId>,
+        devices: BTreeSet<DeviceId>,
+        cx: &mut Context<Self>,
+    ) {
         self.activate_panel(ActivePanel::Arrangement, cx);
         self.clear_time_selection(cx);
         self.selection.track_active = false;
         self.selection.devices_active = true;
-        self.selection.device = device;
+        self.selection.device_anchor = anchor;
+        self.selection.devices = devices;
         self.notify_devices(cx);
     }
 
-    /// The device that commands are about, on the selected track.
-    pub fn selected_device(&self) -> Option<(TrackId, DeviceId)> {
-        let device = self.selection.device.filter(|_| self.selection.devices_active)?;
-        let track = self.project.track(self.project.selected_track)?;
-        track.devices.iter().any(|slot| slot.id == device).then_some((track.id, device))
+    /// The mouse was pressed somewhere in the Devices Panel. A card that it is on gets to know
+    /// afterwards, unless a control on it takes the press: then what is selected stays.
+    pub fn press_devices_panel(&mut self, cx: &mut Context<Self>) {
+        self.drag.pressed_card = false;
+        if !self.selection.devices_active {
+            self.select_device(None, cx);
+        }
+    }
+
+    /// Where the press was neither on a card nor on a control.
+    pub fn press_beside_devices(&mut self, cx: &mut Context<Self>) {
+        if !self.drag.pressed_card {
+            self.select_device(None, cx);
+        }
+    }
+
+    /// Select the device whose card was pressed, or change which are selected: with Shift, all from
+    /// the one selected before, and with Cmd or Ctrl, this one too or no longer. A press on one of
+    /// several leaves them selected, as it may drag them. Returns whether a click selects only this
+    /// one then.
+    pub(super) fn select_pressed_device(
+        &mut self,
+        device_id: DeviceId,
+        modifiers: &Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let chain = self.project.track_of_device(device_id).map_or(&[][..], |t| &t.devices);
+        let place = |id: DeviceId| chain.iter().position(|slot| slot.id == id);
+        let mut selected: BTreeSet<DeviceId> = self.selected_devices().into_iter().collect();
+        let anchor = self.selection.device_anchor.filter(|id| selected.contains(id));
+
+        if modifiers.shift
+            && let Some((a, b)) = anchor.and_then(place).zip(place(device_id))
+        {
+            let range = chain[a.min(b)..=a.max(b)].iter().map(|slot| slot.id).collect();
+            self.select_devices(anchor, range, cx);
+        } else if is_primary_mod(modifiers) {
+            if selected.remove(&device_id) {
+                let anchor = anchor.filter(|id| *id != device_id);
+                self.select_devices(anchor.or(selected.first().copied()), selected, cx);
+            } else {
+                selected.insert(device_id);
+                self.select_devices(Some(device_id), selected, cx);
+            }
+        } else if selected.contains(&device_id) {
+            let is_one_of_several = selected.len() > 1;
+            self.select_devices(anchor, selected, cx);
+            return is_one_of_several;
+        } else {
+            self.select_device(Some(device_id), cx);
+        }
+        false
+    }
+
+    /// The devices that commands are about, all on the selected track, in the order of its chain.
+    pub fn selected_devices(&self) -> Vec<DeviceId> {
+        if !self.selection.devices_active {
+            return Vec::new();
+        }
+        let chain = self.project.track(self.project.selected_track).map_or(&[][..], |t| &t.devices);
+        let ids = chain.iter().map(|slot| slot.id);
+        ids.filter(|id| self.selection.devices.contains(id)).collect()
+    }
+
+    /// The devices that a command on a card applies to: all selected ones if it is one of them, or
+    /// else only itself.
+    pub fn devices_to_change(&self, device_id: DeviceId) -> Vec<DeviceId> {
+        let selected = self.selected_devices();
+        if selected.contains(&device_id) { selected } else { vec![device_id] }
     }
 
     /// Make commands about something other than the devices.
     pub(super) fn leave_devices(&mut self, cx: &mut Context<Self>) {
-        self.selection.device = None;
+        self.selection.device_anchor = None;
+        self.selection.devices.clear();
         if std::mem::take(&mut self.selection.devices_active) {
             self.notify_devices(cx);
         }
     }
 
     pub fn select_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        self.select_tracks(track_id, BTreeSet::new(), cx);
+    }
+
+    /// Select `shown`, which the Devices Panel shows, together with `others`.
+    pub(super) fn select_tracks(
+        &mut self,
+        shown: TrackId,
+        others: BTreeSet<TrackId>,
+        cx: &mut Context<Self>,
+    ) {
         self.selection.track_active = true;
         let left_clip_detail = self.active_panel != ActivePanel::Arrangement;
         self.activate_panel(ActivePanel::Arrangement, cx);
         let had_notes = !self.selection.notes.is_empty();
         self.selection.notes.clear();
 
+        let before = (self.project.selected_track, self.project.selected_tracks());
+        self.project.select_tracks(shown, others);
+        let tracks = self.project.selected_tracks();
+
         let prev_clip_count = self.project.selected_clips.len();
-        self.project.selected_clips.retain(|(tid, _)| *tid == track_id);
+        self.project.selected_clips.retain(|(tid, _)| tracks.contains(tid));
         let cleared_other_clips = self.project.selected_clips.len() != prev_clip_count;
 
-        let cleared_detail_clip = if self
-            .project
-            .selected_clip
-            .is_some_and(|(tid, _)| tid != track_id)
-        {
+        let is_elsewhere = |(tid, _): (TrackId, ClipId)| !tracks.contains(&tid);
+        let cleared_detail_clip = self.project.selected_clip.is_some_and(is_elsewhere);
+        if cleared_detail_clip {
             self.project.selected_clip = None;
-            true
-        } else {
-            false
-        };
+        }
 
         let cleared_time_sel = self.selection.time.take().is_some();
 
-        if self.project.selected_track != track_id
+        if before != (shown, tracks)
             || cleared_other_clips
             || cleared_detail_clip
             || cleared_time_sel
             || left_clip_detail
             || had_notes
         {
-            self.project.selected_track = track_id;
             self.notify_arrangement(cx);
             self.notify_clip_detail(cx);
             self.notify_mixer(cx);
@@ -529,14 +617,66 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
-    pub fn select_track_in(
+    /// Select the track whose header or strip was pressed, or change which are selected: with
+    /// Shift, all from the one selected before, and with Cmd or Ctrl, this one too or no longer. A
+    /// press on one of several leaves them selected, as it may drag them. Returns whether a click
+    /// selects only this one then.
+    pub(super) fn select_pressed_track(
+        &mut self,
+        track_id: TrackId,
+        location: TrackPanel,
+        modifiers: &Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.last_rename_location = location;
+        let mut selected: BTreeSet<TrackId> = self.project.selected_tracks().into_iter().collect();
+        let shown = self.project.selected_track;
+        if modifiers.shift {
+            let range = self.project.tracks_between(shown, track_id);
+            self.select_tracks(shown, range.into_iter().collect(), cx);
+        } else if is_primary_mod(modifiers) {
+            if !selected.remove(&track_id) {
+                self.select_tracks(track_id, selected, cx);
+            } else if selected.is_empty() {
+                self.select_track(track_id, cx);
+            } else {
+                let left = Some(shown).filter(|id| selected.contains(id));
+                let first = self.project.selected_tracks().into_iter().find(|id| *id != track_id);
+                self.select_tracks(left.or(first).unwrap_or(shown), selected, cx);
+            }
+        } else if selected.contains(&track_id) {
+            let is_one_of_several = selected.len() > 1;
+            self.select_tracks(shown, selected, cx);
+            return is_one_of_several;
+        } else {
+            self.select_track(track_id, cx);
+        }
+        false
+    }
+
+    /// Like [`Self::select_pressed_track`], where the track cannot be dragged.
+    pub fn click_track(
+        &mut self,
+        track_id: TrackId,
+        location: TrackPanel,
+        modifiers: &Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_time_selection(cx);
+        if self.select_pressed_track(track_id, location, modifiers, cx) {
+            self.select_track(track_id, cx);
+        }
+    }
+
+    /// Select the track of a control that is used, unless it is selected already, possibly together
+    /// with others, which the control changes too then.
+    pub(super) fn select_track_of_control(
         &mut self,
         track_id: TrackId,
         location: TrackPanel,
         cx: &mut Context<Self>,
     ) {
-        self.last_rename_location = location;
-        self.select_track(track_id, cx);
+        self.select_pressed_track(track_id, location, &Modifiers::default(), cx);
     }
 
     /// Hide any active thin highlight line / time-range selection.

@@ -1,50 +1,10 @@
-//! Reusable studio format badges and compact toggle pills.
+//! Reusable labels and compact toggle pills.
 
-use daw_core::PluginFormat;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::theme::theme;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
-
-/// Compact pill badge displaying a plugin format (`VST3`, `CLAP`, `AU`, `NATIVE`).
-#[derive(IntoElement)]
-pub struct FormatBadge {
-    format: PluginFormat,
-}
-
-impl FormatBadge {
-    pub fn new(format: PluginFormat) -> Self {
-        Self {
-            format,
-        }
-    }
-}
-
-impl RenderOnce for FormatBadge {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let t = theme();
-        let p = &t.colors;
-        let color = match self.format {
-            PluginFormat::Vst3 => p.format_vst3,
-            PluginFormat::Clap => p.format_clap,
-            PluginFormat::AudioUnit => p.format_au,
-            PluginFormat::Native => p.format_native,
-        };
-        div()
-            .h(px(t.control.small))
-            .px(px(t.space.s4))
-            .flex()
-            .items_center()
-            .rounded(px(t.radius.small))
-            .bg(rgb(p.bg_dark))
-            .border(px(t.stroke.thin))
-            .border_color(rgb(color))
-            .text_size(px(t.text.caption))
-            .text_color(rgb(color))
-            .child(self.format.badge())
-    }
-}
 
 /// Quiet, single-coloured label for the kind of a track or plugin (`AUDIO`, `MIDI`, `VST3`).
 #[derive(IntoElement)]

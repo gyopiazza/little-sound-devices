@@ -76,10 +76,6 @@ pub const DARK: Theme = Theme {
         key_black: 0x181A1F,
         key_line: 0x22252C,
         key_octave: 0x4A505C,
-        format_vst3: 0x6BB5D8,
-        format_clap: 0x7CC576,
-        format_au: 0xE8A85A,
-        format_native: 0xA78BFA,
     },
     kit: KitColors {
         background: 0x0A0A0A,

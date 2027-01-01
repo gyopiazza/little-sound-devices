@@ -82,7 +82,7 @@ commands! {
 
     Undo NOT_TYPING ["secondary-z"] => |app, cx| app.undo(cx);
     Redo NOT_TYPING ["secondary-shift-z"] => |app, cx| app.redo(cx);
-    CutNotes NOT_TYPING ["secondary-x"] => |app, cx| app.cut_notes(cx);
+    CutSelection NOT_TYPING ["secondary-x"] => |app, cx| app.cut_selection(cx);
     CopySelection NOT_TYPING ["secondary-c"] => |app, cx| app.copy_selection(cx);
     PasteSelection NOT_TYPING ["secondary-v"] => |app, cx| app.paste_selection(cx);
     PasteWithoutAutomation NOT_TYPING ["secondary-shift-v"] => |app, cx| {
@@ -167,7 +167,7 @@ pub fn setup_menus_and_keybindings(cx: &mut App) {
                 MenuItem::action("Undo", Undo),
                 MenuItem::action("Redo", Redo),
                 MenuItem::separator(),
-                MenuItem::action("Cut Notes", CutNotes),
+                MenuItem::action("Cut", CutSelection),
                 MenuItem::action("Copy", CopySelection),
                 MenuItem::action("Paste", PasteSelection),
                 MenuItem::action("Paste Without Automation", PasteWithoutAutomation),

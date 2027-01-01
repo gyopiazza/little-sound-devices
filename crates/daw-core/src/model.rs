@@ -13,6 +13,7 @@ use crate::automation::{AutomationLane, AutomationTarget, MixerParam, move_autom
 use crate::device_controls::DeviceControl;
 use crate::expression::{ExpressionKind, ExpressionPoint, NoteExpression};
 use crate::plugin::{PluginDescriptor, PluginFormat};
+use crate::reorder::{moved_by_one, moved_into_gap, reorder};
 use crate::time::{DEFAULT_BEATS_PER_BAR, DEFAULT_BPM, MIN_LENGTH_BEATS};
 use crate::warp::{
     RenderCacheKey, WarpMap, WarpSettings, default_clip_gain, sanitize_clip_gain,
@@ -33,7 +34,7 @@ pub struct NoteKey {
     pub index: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DeviceId(pub u64);
 
 /// Track kind in our Ableton-inspired DAW.
@@ -932,6 +933,14 @@ impl TrackRouting {
     }
 
     /// Clear any references to a deleted track ID.
+    /// Whether it leads to or from a track.
+    pub fn refers_to(&self, id: TrackId) -> bool {
+        self.audio_in == AudioInputSource::Track(id)
+            || self.audio_out == AudioOutputDest::Track(id)
+            || self.midi_in == MidiInputSource::Track(id)
+            || self.midi_out == MidiOutputDest::Track(id)
+    }
+
     pub fn clear_references_to(&mut self, deleted_id: TrackId) {
         if self.audio_in == AudioInputSource::Track(deleted_id) {
             self.audio_in = AudioInputSource::NoInput;
@@ -1067,7 +1076,11 @@ pub struct Project {
     pub returns: Vec<Track>,
     /// Singleton Master track (always present, cannot be added or deleted).
     pub master: Track,
+    /// The selected track that is shown where there is room for one, such as in the Devices Panel.
+    /// Change it with [`Self::select_track`], or the others stay selected.
     pub selected_track: TrackId,
+    /// Tracks selected together with that one. Part of the project so that undo selects them again.
+    also_selected: BTreeSet<TrackId>,
     /// Currently selected clip `(track_id, clip_id)` displayed in the Clip Detail panel.
     pub selected_clip: Option<(TrackId, ClipId)>,
     /// Clips selected in the arrangement. Part of the project so that undo selects them again.
@@ -1096,6 +1109,7 @@ impl Project {
             returns: Vec::new(),
             master: Track::new(Self::MASTER_ID, "Master", TrackKind::Master, TrackColor::MASTER),
             selected_track: Self::MASTER_ID,
+            also_selected: BTreeSet::new(),
             selected_clip: None,
             selected_clips: BTreeSet::new(),
             audio_files: AudioFiles::default(),
@@ -1108,7 +1122,7 @@ impl Project {
         project.add_track(TrackKind::Audio, Some("2 Audio".to_string()));
         project.add_return(Some("A Reverb".to_string()));
         project.add_return(Some("B Delay".to_string()));
-        project.selected_track = t1;
+        project.select_track(t1);
         project
     }
 
@@ -1191,7 +1205,7 @@ impl Project {
                     })
                     .collect();
                 self.tracks.push(track);
-                self.selected_track = id;
+                self.select_track(id);
                 id
             }
             TrackKind::Return => self.add_return(name),
@@ -1212,7 +1226,7 @@ impl Project {
                 amount: 0.0,
             });
         }
-        self.selected_track = id;
+        self.select_track(id);
         id
     }
 
@@ -1246,7 +1260,7 @@ impl Project {
             }
             remap_automation_devices(&mut cloned.automation, &device_map);
             self.tracks.insert(pos + 1, cloned);
-            self.selected_track = new_id;
+            self.select_track(new_id);
             self.selected_clip = None;
             return Some((new_id, device_map));
         }
@@ -1275,7 +1289,7 @@ impl Project {
                     },
                 );
             }
-            self.selected_track = new_id;
+            self.select_track(new_id);
             self.selected_clip = None;
             return Some((new_id, device_map));
         }
@@ -1287,6 +1301,7 @@ impl Project {
         if id == Self::MASTER_ID {
             return false;
         }
+        self.also_selected.remove(&id);
         if let Some(pos) = self.tracks.iter().position(|t| t.id == id) {
             self.tracks.remove(pos);
             for t in &mut self.tracks {
@@ -1300,11 +1315,8 @@ impl Project {
             }
             self.selected_clips.retain(|&(tid, _)| tid != id);
             if self.selected_track == id {
-                self.selected_track = self
-                    .tracks
-                    .first()
-                    .map(|t| t.id)
-                    .unwrap_or(Self::MASTER_ID);
+                let next = self.tracks.first().map(|t| t.id).unwrap_or(Self::MASTER_ID);
+                self.select_track(next);
             }
             return true;
         }
@@ -1320,12 +1332,13 @@ impl Project {
                 r.routing.clear_references_to(id);
             }
             if self.selected_track == id {
-                self.selected_track = self
+                let next = self
                     .returns
                     .first()
                     .map(|r| r.id)
                     .or_else(|| self.tracks.first().map(|t| t.id))
                     .unwrap_or(Self::MASTER_ID);
+                self.select_track(next);
             }
             return true;
         }
@@ -1340,34 +1353,124 @@ impl Project {
             .find_map(|section| Some((section.as_slice(), section.iter().position(|t| t.id == id)?)))
     }
 
-    /// Whether [`Self::move_track`] would change anything.
-    pub fn can_move_track(&self, id: TrackId, gap: usize) -> bool {
-        self.section_of(id)
-            .is_some_and(|(section, from)| gap != from && gap.min(section.len()) != from + 1)
+    /// How much of a track goes to a return, or `None` if it has no such send.
+    pub fn send_amount(&self, id: TrackId, return_id: TrackId) -> Option<f32> {
+        let send = self.track(id)?.sends.iter().find(|s| s.return_id == return_id)?;
+        Some(send.amount)
     }
 
-    /// Move a track into a gap of its section: 0 is before the first track, and the number of
-    /// tracks, or more, after the last. Returns `false` if it is there already, and for Master.
+    /// Whether [`Self::move_tracks`] would change anything.
+    pub fn can_move_tracks(&self, ids: &[TrackId], gap: usize) -> bool {
+        self.order_with_tracks_in_gap(ids, gap).is_some()
+    }
+
+    /// Move a track into a gap of its section, see [`Self::move_tracks`].
     pub fn move_track(&mut self, id: TrackId, gap: usize) -> bool {
-        if !self.can_move_track(id, gap) {
-            return false;
-        }
-        let Some((section, from)) = self.section_of(id) else {
+        self.move_tracks(&[id], gap)
+    }
+
+    /// Move tracks into a gap of the section that the first of `ids` is in, next to each other: 0
+    /// is before the first track, and the number of tracks, or more, after the last. Those of the
+    /// other section stay. Returns `false` if nothing changes, and for Master.
+    pub fn move_tracks(&mut self, ids: &[TrackId], gap: usize) -> bool {
+        let Some((is_return, order)) = self.order_with_tracks_in_gap(ids, gap) else {
             return false;
         };
-        let gap = gap.min(section.len());
-        let to = if gap > from { gap - 1 } else { gap };
-        let is_return = section[from].kind == TrackKind::Return;
-        let section = if is_return { &mut self.returns } else { &mut self.tracks };
-        let track = section.remove(from);
-        section.insert(to, track);
+        self.reorder_section(is_return, &order);
+        true
+    }
+
+    /// Move every one of `ids` one place up or down in its section, as far as there is room.
+    /// Returns `false` if nothing changes.
+    pub fn move_tracks_by_one(&mut self, ids: &[TrackId], up: bool) -> bool {
+        let mut moved = false;
+        for is_return in [false, true] {
+            let section = if is_return { &self.returns } else { &self.tracks };
+            let is_moved: Vec<bool> = section.iter().map(|t| ids.contains(&t.id)).collect();
+            if let Some(order) = moved_by_one(&is_moved, up) {
+                self.reorder_section(is_return, &order);
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// Whether [`Self::move_tracks_by_one`] would change anything.
+    pub fn can_move_tracks_by_one(&self, ids: &[TrackId], up: bool) -> bool {
+        [&self.tracks, &self.returns].into_iter().any(|section| {
+            let is_moved: Vec<bool> = section.iter().map(|t| ids.contains(&t.id)).collect();
+            moved_by_one(&is_moved, up).is_some()
+        })
+    }
+
+    fn order_with_tracks_in_gap(&self, ids: &[TrackId], gap: usize) -> Option<(bool, Vec<usize>)> {
+        let (section, first) = self.section_of(*ids.first()?)?;
+        let is_moved: Vec<bool> = section.iter().map(|t| ids.contains(&t.id)).collect();
+        Some((section[first].kind == TrackKind::Return, moved_into_gap(&is_moved, gap)?))
+    }
+
+    fn reorder_section(&mut self, is_return: bool, order: &[usize]) {
+        reorder(if is_return { &mut self.returns } else { &mut self.tracks }, order);
         if is_return {
             let place = |send: &SendLevel| self.returns.iter().position(|r| r.id == send.return_id);
             for track in &mut self.tracks {
                 track.sends.sort_by_key(place);
             }
         }
-        true
+    }
+
+    /// Select one track and no other.
+    pub fn select_track(&mut self, id: TrackId) {
+        self.select_tracks(id, BTreeSet::new());
+    }
+
+    /// Select `shown`, which becomes [`Self::selected_track`], together with `others`.
+    pub fn select_tracks(&mut self, shown: TrackId, others: BTreeSet<TrackId>) {
+        self.selected_track = shown;
+        self.also_selected = others;
+        self.also_selected.remove(&shown);
+    }
+
+    /// Show a track, and leave the others selected if it is one of the selected ones.
+    pub fn show_track(&mut self, id: TrackId) {
+        let selected = self.selected_tracks().into_iter().collect();
+        let others = if self.is_track_selected(id) { selected } else { BTreeSet::new() };
+        self.select_tracks(id, others);
+    }
+
+    /// Select the tracks that are selected in `other`, except for those that are not here. Leaves
+    /// the selection alone if the shown one is not.
+    pub fn select_tracks_as_in(&mut self, other: &Self) {
+        if self.track(other.selected_track).is_some() {
+            let others = other.also_selected.iter().copied();
+            let others = others.filter(|id| self.track(*id).is_some()).collect();
+            self.select_tracks(other.selected_track, others);
+        }
+    }
+
+    pub fn is_track_selected(&self, id: TrackId) -> bool {
+        self.selected_track == id || self.also_selected.contains(&id)
+    }
+
+    /// The selected tracks in their order, never none.
+    pub fn selected_tracks(&self) -> Vec<TrackId> {
+        self.all_tracks().map(|t| t.id).filter(|id| self.is_track_selected(*id)).collect()
+    }
+
+    /// The tracks from one to the other, as they are shown, with both.
+    pub fn tracks_between(&self, a: TrackId, b: TrackId) -> Vec<TrackId> {
+        let ids: Vec<TrackId> = self.all_tracks().map(|t| t.id).collect();
+        let place = |id| ids.iter().position(|other| *other == id);
+        match (place(a), place(b)) {
+            (Some(a), Some(b)) => ids[a.min(b)..=a.max(b)].to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The tracks that a change of `id` applies to: all selected ones if it is one of them, or else
+    /// only itself.
+    pub fn tracks_to_change(&self, id: TrackId) -> Vec<TrackId> {
+        if self.is_track_selected(id) { self.selected_tracks() } else { vec![id] }
     }
 
     /// Every track: Audio and MIDI, then Returns, then Master.
@@ -1458,81 +1561,26 @@ impl Project {
         true
     }
 
-    /// Toggle solo on a track or return track.
+    /// Toggle solo on a track or return track, and with it on the tracks selected together with it,
+    /// which all get the same state.
     ///
     /// - When `additive` is `false` (plain click), solo is exclusive: any other soloed tracks
-    ///   or returns are un-soloed so only `track_id` is soloed (clicking the sole soloed track
-    ///   again turns solo off).
-    /// - When `additive` is `true` (`Shift + Click`), toggles `track_id` without affecting others.
+    ///   or returns are un-soloed (clicking again turns solo off).
+    /// - When `additive` is `true` (`Shift + Click`), the others are left alone.
     ///
     /// Returns every `(TrackId, new_soloed)` whose state changed.
     pub fn toggle_solo(&mut self, track_id: TrackId, additive: bool) -> Vec<(TrackId, bool)> {
-        if track_id == Self::MASTER_ID || self.track(track_id).is_none() {
-            return Vec::new();
-        }
-        if additive {
-            if let Some(t) = self.track_mut(track_id) {
-                t.soloed = !t.soloed;
-                return vec![(track_id, t.soloed)];
-            }
-            return Vec::new();
-        }
-
-        let target_was_soloed = self.track(track_id).is_some_and(|t| t.soloed);
-        let any_other_soloed = self
-            .tracks
-            .iter()
-            .chain(self.returns.iter())
-            .any(|t| t.id != track_id && t.soloed);
-        let new_target = !target_was_soloed || any_other_soloed;
-
-        let mut changes = Vec::new();
-        for t in self.tracks.iter_mut().chain(self.returns.iter_mut()) {
-            let desired = if t.id == track_id { new_target } else { false };
-            if t.soloed != desired {
-                t.soloed = desired;
-                changes.push((t.id, desired));
-            }
-        }
-        changes
+        let together = self.tracks_to_change(track_id);
+        let tracks = self.tracks.iter_mut().chain(self.returns.iter_mut());
+        toggle_together(tracks, track_id, &together, additive, |t| &mut t.soloed)
     }
 
-    /// Toggle record-arm on a user track (Audio or MIDI).
-    ///
-    /// - When `additive` is `false` (plain click), arm is exclusive: any other armed tracks
-    ///   are disarmed so only `track_id` is armed (clicking the sole armed track again disarms it).
-    /// - When `additive` is `true` (`Shift + Click`), toggles `track_id` without affecting others.
+    /// Toggle record-arm on a user track (Audio or MIDI), like [`Self::toggle_solo`].
     ///
     /// Returns every `(TrackId, new_armed)` whose state changed.
     pub fn toggle_armed(&mut self, track_id: TrackId, additive: bool) -> Vec<(TrackId, bool)> {
-        if !self.tracks.iter().any(|t| t.id == track_id) {
-            return Vec::new();
-        }
-        if additive {
-            if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
-                t.armed = !t.armed;
-                return vec![(track_id, t.armed)];
-            }
-            return Vec::new();
-        }
-
-        let target_was_armed = self
-            .tracks
-            .iter()
-            .find(|t| t.id == track_id)
-            .is_some_and(|t| t.armed);
-        let any_other_armed = self.tracks.iter().any(|t| t.id != track_id && t.armed);
-        let new_target = !target_was_armed || any_other_armed;
-
-        let mut changes = Vec::new();
-        for t in &mut self.tracks {
-            let desired = if t.id == track_id { new_target } else { false };
-            if t.armed != desired {
-                t.armed = desired;
-                changes.push((t.id, desired));
-            }
-        }
-        changes
+        let together = self.tracks_to_change(track_id);
+        toggle_together(self.tracks.iter_mut(), track_id, &together, additive, |t| &mut t.armed)
     }
 
     pub fn add_clip(
@@ -1591,7 +1639,7 @@ impl Project {
     }
 
     fn select_new_clip(&mut self, track_id: TrackId, clip_id: ClipId) {
-        self.selected_track = track_id;
+        self.select_track(track_id);
         self.selected_clip = Some((track_id, clip_id));
         self.selected_clips = [(track_id, clip_id)].into();
     }
@@ -1921,6 +1969,54 @@ impl Project {
             has_scope: false,
         });
         Some(device_id)
+    }
+
+    /// Add copies of devices to a chain, before the device at `index`. Returns the new ids.
+    pub fn insert_devices(
+        &mut self,
+        track_id: TrackId,
+        index: usize,
+        devices: impl IntoIterator<Item = DeviceSlot>,
+    ) -> Vec<DeviceId> {
+        if self.track(track_id).is_none() {
+            return Vec::new();
+        }
+        let copy = |slot| DeviceSlot { id: DeviceId(self.alloc_id()), editor_open: false, ..slot };
+        let copies: Vec<DeviceSlot> = devices.into_iter().map(copy).collect();
+        let ids = copies.iter().map(|slot| slot.id).collect();
+        if let Some(track) = self.track_mut(track_id) {
+            let index = index.min(track.devices.len());
+            track.devices.splice(index..index, copies);
+        }
+        ids
+    }
+
+    /// Whether [`Self::move_devices`] would change anything.
+    pub fn can_move_devices(&self, track_id: TrackId, ids: &[DeviceId], gap: usize) -> bool {
+        self.order_with_devices_in_gap(track_id, ids, gap).is_some()
+    }
+
+    /// Move devices into a gap of the chain they are in, next to each other: 0 is before the first
+    /// device, and the number of devices, or more, after the last. Returns `false` if nothing
+    /// changes.
+    pub fn move_devices(&mut self, track_id: TrackId, ids: &[DeviceId], gap: usize) -> bool {
+        let order = self.order_with_devices_in_gap(track_id, ids, gap);
+        let (Some(order), Some(track)) = (order, self.track_mut(track_id)) else {
+            return false;
+        };
+        reorder(&mut track.devices, &order);
+        true
+    }
+
+    fn order_with_devices_in_gap(
+        &self,
+        track_id: TrackId,
+        ids: &[DeviceId],
+        gap: usize,
+    ) -> Option<Vec<usize>> {
+        let devices = &self.track(track_id)?.devices;
+        let is_moved: Vec<bool> = devices.iter().map(|d| ids.contains(&d.id)).collect();
+        moved_into_gap(&is_moved, gap)
     }
 
     pub fn device_mut(&mut self, track_id: TrackId, device_id: DeviceId) -> Option<&mut DeviceSlot> {
@@ -2420,6 +2516,36 @@ impl Project {
     }
 }
 
+/// See [`Project::toggle_solo`].
+fn toggle_together<'a>(
+    tracks: impl Iterator<Item = &'a mut Track>,
+    track_id: TrackId,
+    together: &[TrackId],
+    additive: bool,
+    state: impl Fn(&mut Track) -> &mut bool,
+) -> Vec<(TrackId, bool)> {
+    let mut tracks: Vec<&mut Track> = tracks.collect();
+    let Some(was_on) = tracks.iter_mut().find(|t| t.id == track_id).map(|t| *state(t)) else {
+        return Vec::new();
+    };
+    let is_other_on = tracks.iter_mut().any(|t| !together.contains(&t.id) && *state(t));
+    let on = !was_on || (!additive && is_other_on);
+
+    let mut changes = Vec::new();
+    for track in tracks {
+        let is_on = *state(track);
+        let next = match together.contains(&track.id) {
+            true => on,
+            false => is_on && additive,
+        };
+        if next != is_on {
+            *state(track) = next;
+            changes.push((track.id, next));
+        }
+    }
+    changes
+}
+
 /// Point duplicated device automation lanes at the cloned device ids.
 fn remap_automation_devices(lanes: &mut [AutomationLane], device_map: &[(DeviceId, DeviceId)]) {
     for lane in lanes {
@@ -2755,6 +2881,78 @@ mod tests {
         let mut p = Project::new_default(48_000);
         assert!(!p.move_track(Project::MASTER_ID, 0));
         assert!(!p.move_track(TrackId(999), 0));
+    }
+
+    #[test]
+    fn selected_tracks_move_with_those_of_their_kind() {
+        let mut p = Project::new_default(48_000);
+        p.tracks.clear();
+        p.returns.clear();
+        let [a, b, c, d] = [(); 4].map(|_| p.add_track(TrackKind::Midi, None));
+        let [x, y] = [(); 2].map(|_| p.add_track(TrackKind::Return, None));
+        let ids = |tracks: &[Track]| tracks.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert!(!p.can_move_tracks(&[a, y], 1), "returns have gaps of their own");
+        assert!(p.move_tracks(&[a, c, y], 4));
+        assert_eq!((ids(&p.tracks), ids(&p.returns)), (vec![b, d, a, c], vec![x, y]));
+        assert!(p.move_tracks_by_one(&[d, c, y], true));
+        assert_eq!((ids(&p.tracks), ids(&p.returns)), (vec![d, b, c, a], vec![y, x]));
+        assert!(!p.move_tracks_by_one(&[d, y, Project::MASTER_ID], true));
+    }
+
+    #[test]
+    fn a_change_applies_to_all_selected_tracks_or_to_another_one() {
+        let mut p = Project::new_default(48_000);
+        p.tracks.clear();
+        p.returns.clear();
+        let [a, b, c] = [(); 3].map(|_| p.add_track(TrackKind::Midi, None));
+        let ret = p.add_return(None);
+        p.select_tracks(b, [a, b, ret].into());
+        assert_eq!(p.selected_tracks(), [a, b, ret]);
+        assert_eq!(p.tracks_to_change(a), [a, b, ret]);
+        assert_eq!(p.tracks_to_change(c), [c]);
+
+        assert_eq!(p.toggle_solo(c, false), [(c, true)]);
+        assert_eq!(p.toggle_solo(a, false), [(a, true), (b, true), (c, false), (ret, true)]);
+        // All get what the clicked one gets.
+        p.track_mut(b).unwrap().soloed = false;
+        assert_eq!(p.toggle_solo(b, false), [(b, true)]);
+        assert_eq!(p.toggle_solo(b, false), [(a, false), (b, false), (ret, false)]);
+        assert_eq!(p.toggle_armed(c, false), [(c, true)]);
+        assert_eq!(p.toggle_armed(a, true), [(a, true), (b, true)], "a return cannot be armed");
+
+        assert_eq!(p.tracks_between(ret, b), [b, c, ret]);
+        assert_eq!(p.tracks_between(c, c), [c]);
+
+        p.show_track(a);
+        assert_eq!((p.selected_track, p.selected_tracks()), (a, vec![a, b, ret]));
+        let selected = p.clone();
+        p.remove_track(b);
+        p.select_track(c);
+        assert_eq!(p.selected_tracks(), [c]);
+        p.select_tracks_as_in(&selected);
+        assert_eq!(p.selected_tracks(), [a, ret]);
+        p.remove_track(a);
+        assert_eq!(p.selected_tracks(), [c]);
+    }
+
+    #[test]
+    fn devices_are_inserted_and_moved_together() {
+        let mut p = Project::new_default(48_000);
+        let track = p.tracks[0].id;
+        let [a, b, c] = [(); 3].map(|_| p.add_device(track, test_descriptor(), None).unwrap());
+        let chain = |p: &Project| p.tracks[0].devices.iter().map(|d| d.id).collect::<Vec<_>>();
+        assert!(p.move_devices(track, &[a, c], 0));
+        assert_eq!(chain(&p), [a, c, b]);
+        assert!(!p.can_move_devices(track, &[a, c], 2));
+
+        p.device_mut(track, a).unwrap().bypassed = true;
+        let copied = p.tracks[0].devices[..2].to_vec();
+        let new = p.insert_devices(track, 1, copied.clone());
+        assert_eq!(chain(&p), [a, new[0], new[1], c, b]);
+        assert!(p.tracks[0].devices[1].bypassed);
+        assert_eq!(p.insert_devices(Project::MASTER_ID, 9, copied).len(), 2);
+        assert_eq!(p.master.devices.len(), 2);
+        assert!(p.insert_devices(TrackId(999), 0, Vec::new()).is_empty());
     }
 
     #[test]

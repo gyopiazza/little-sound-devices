@@ -186,7 +186,7 @@ pub fn render_automation_lane<H: DawHost>(
     let (device_name, param_name) = automation_lane_labels(&app.project, track, lane);
     let fallback = automation_fallback_value(track, lane);
     let value_now = format_lane_value(lane, lane.display_value_at(view.current_beat, fallback));
-    let is_selected = app.project.selected_track == track_id;
+    let is_selected = app.project.is_track_selected(track_id);
     let LaneView {
         bpm,
         beats_per_bar,

@@ -9,7 +9,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 use daw_core::{ControlKind, DawHost, DeviceId, DeviceSlot, DevicesConfig, PluginKind, TrackColor, TrackId};
 use daw_host::{AutomatedControl, AutomatedLook, MeterSlot, MeterSource, OverlayLayout, OverlayRect, ScopeSlot};
 use daw_ui::{
-    Chooser, FormatBadge, Knob, PeakMeter, TogglePill, VerticalFader, WrenchIcon, button, header_end_inset, icon_button,
+    Chooser, KindLabel, Knob, PeakMeter, TogglePill, VerticalFader, WrenchIcon, button, header_end_inset, icon_button,
     nested_radius, panel_header, panel_message, panel_title, stack, swatch, theme, track_rgb,
 };
 use gpui_kit::{
@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 
 use crate::app::{BrowserItem, ControlState, DawApp, DeviceStatus, ShownControl};
-use crate::ui::widgets::{append_track_plugin_submenus, device_menu, value_menu};
+use crate::ui::widgets::{append_track_plugin_submenus, device_menu, drop_line, header_controls, value_menu};
 
 /// Height of the panel with `rows` rows of controls.
 pub fn devices_panel_h(rows: usize) -> f32 {
@@ -89,8 +89,10 @@ pub fn render_devices_panel<H: DawHost>(
 
     let is_empty = devices.is_empty();
     let mut device_cards = Vec::with_capacity(devices.len());
+    let selected_devices = app.selected_devices();
+    let drop = app.device_drop();
     for slot in devices {
-        let is_selected = app.selected_device() == Some((selected_id, slot.id));
+        let is_selected = selected_devices.contains(&slot.id);
         device_cards.push(render_device_card(app, selected_id, slot, is_selected, cx));
     }
 
@@ -101,9 +103,12 @@ pub fn render_devices_panel<H: DawHost>(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // Before the card that is pressed, if any, selects its device.
+        // Before the card that is pressed, if any, and after it.
         .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-            this.select_device(None, cx);
+            this.press_devices_panel(cx);
+        }))
+        .on_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+            this.press_beside_devices(cx);
         }))
         // OS drag-and-drop for VST3 / CLAP / AU plugins directly onto the selected track
         .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -178,6 +183,7 @@ pub fn render_devices_panel<H: DawHost>(
                 .flex_1()
                 .w_full()
                 .overflow_x_scroll()
+                .track_scroll(&app.devices_scroll)
                 .p(px(t.space.s8))
                 .flex()
                 .flex_row()
@@ -193,6 +199,15 @@ pub fn render_devices_panel<H: DawHost>(
         )
         // As large as the chain, which starts below the header.
         .child(devices_view(&app.overlay_layout))
+        .when_some(drop, |el, drop| {
+            let line = drop_line(Axis::Horizontal, drop.line);
+            el.child(over_chain(div()).child(line))
+        })
+}
+
+/// Lies over the chain, which starts below the header of the panel.
+fn over_chain<E: Styled>(el: E) -> E {
+    el.absolute().top(px(theme().control.large)).bottom_0().left_0().right_0()
 }
 
 /// Tells the overlay which part of the panel shows devices. Drawn before the controls in there
@@ -209,7 +224,7 @@ fn devices_view(layout: &Rc<RefCell<OverlayLayout>>) -> impl IntoElement + use<>
         },
         |_, _, _, _| {},
     );
-    view.absolute().top(px(theme().control.large)).bottom_0().left_0().right_0()
+    over_chain(view)
 }
 
 fn overlay_rect(bounds: Bounds<Pixels>) -> OverlayRect {
@@ -267,8 +282,8 @@ fn render_device_card<H: DawHost>(
     // The buttons are in the corners of the card, inside of its border.
     let button_radius = nested_radius(t.radius.large, t.stroke.thin + t.space.s4);
     let app_weak = cx.entity().downgrade();
-    let select = move |this: &mut DawApp<H>, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<_>| {
-        this.select_device(Some(device_id), cx);
+    let press = move |this: &mut DawApp<H>, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<_>| {
+        this.press_device(track_id, device_id, ev, cx);
     };
     let full_name = match slot.descriptor.vendor.as_str() {
         "" => slot.name.clone(),
@@ -292,11 +307,11 @@ fn render_device_card<H: DawHost>(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, cx.listener(select))
-        .on_mouse_down(MouseButton::Right, cx.listener(select))
+        .on_mouse_down(MouseButton::Left, cx.listener(press))
+        .on_mouse_down(MouseButton::Right, cx.listener(press))
         .test_support()
         .context_menu(move |menu, _window, cx| {
-            let menu = device_menu(menu, (track_id, device_id), is_ready, bypassed, &app_weak);
+            let menu = device_menu(menu, (track_id, device_id), is_ready, bypassed, &app_weak, cx);
             append_control_commands(menu, device_id, &app_weak, cx)
         })
         // Title bar: Bypass toggle, name, and what there is to do with the device
@@ -313,7 +328,7 @@ fn render_device_card<H: DawHost>(
                 .flex_row()
                 .items_center()
                 .gap(px(t.space.s6))
-                .child(
+                .child(header_controls(div(), cx).flex_none().child(
                     TogglePill::new(
                         ("dev-bypass", device_id.0),
                         if bypassed { "Off" } else { "On" },
@@ -325,7 +340,7 @@ fn render_device_card<H: DawHost>(
                     .on_click(cx.listener(move |this, _, _w, cx| {
                         this.toggle_device_bypass(track_id, device_id, cx);
                     })),
-                )
+                ))
                 .child(
                     // No wider than there is room, however wide the controls are.
                     div()
@@ -339,9 +354,9 @@ fn render_device_card<H: DawHost>(
                         .child(slot.name.clone())
                         .tooltip(move |window, cx| Tooltip::new(full_name.clone()).build(window, cx)),
                 )
-                .child(FormatBadge::new(slot.format))
+                .child(KindLabel::new(slot.format.badge()))
                 .child(
-                    div()
+                    header_controls(div(), cx)
                         .flex_none()
                         .flex()
                         .flex_row()

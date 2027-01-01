@@ -614,7 +614,7 @@ fn marquee_time_frame_piano_roll_preserves_offsets_and_enter_toggles_notes_only(
             .project
             .add_clip(tid, "Pattern", 4.0, 16.0, ClipKind::Midi(midi))
             .unwrap();
-        a.project.selected_track = tid;
+        a.project.select_track(tid);
         a.project.selected_clip = Some((tid, cid));
         a.active_panel = ActivePanel::ClipDetail;
 
@@ -1087,7 +1087,7 @@ fn mixer_device_slots_visibility_and_direct_actions(cx: &mut gpui_kit::TestAppCo
         a.project.tracks.clear();
         let t0 = a.project.add_track(TrackKind::Audio, Some("Drums".into()));
         let t1 = a.project.add_track(TrackKind::Midi, Some("Synth".into()));
-        a.project.selected_track = t0;
+        a.project.select_track(t0);
 
         // With no devices, mixer device slots stay collapsed.
         assert_eq!(a.max_track_devices(), 0);
@@ -1161,7 +1161,7 @@ fn command_palette_smart_prioritization_and_plugin_ordering(
         a.scanned_plugins = Arc::from([fx_desc.clone(), inst_desc.clone()]);
 
         // 1. MIDI track without an instrument: Instruments rank ahead of Effects
-        a.project.selected_track = midi_id;
+        a.project.select_track(midi_id);
         a.project.selected_clip = None;
         a.project.selected_clips.clear();
         a.active_panel = ActivePanel::Arrangement;
@@ -1181,7 +1181,7 @@ fn command_palette_smart_prioritization_and_plugin_ordering(
         assert_eq!(plugin_cmds[1].kind, PluginKind::Effect);
 
         // 2. Audio track: only audio effects are offered
-        a.project.selected_track = audio_id;
+        a.project.select_track(audio_id);
         let model = build_palette_model(a);
         assert_eq!(
             model.groups[0].heading().unwrap().as_ref(),
@@ -1199,7 +1199,7 @@ fn command_palette_smart_prioritization_and_plugin_ordering(
         assert_eq!(plugin_cmds, [&fx_desc]);
 
         // 3. MIDI Clip in Piano Roll with selected notes: Piano Roll group promoted to #1
-        a.project.selected_track = midi_id;
+        a.project.select_track(midi_id);
         let notes = vec![MidiNote {
             pitch: 60,
             velocity: 100,
@@ -1240,7 +1240,7 @@ fn command_palette_smart_prioritization_and_plugin_ordering(
         );
 
         // 4. Master track selected: non-deletable/non-soloable commands omitted
-        a.project.selected_track = a.project.master.id;
+        a.project.select_track(Project::MASTER_ID);
         a.project.selected_clip = None;
         a.project.selected_clips.clear();
         a.active_panel = ActivePanel::Arrangement;
@@ -1266,7 +1266,7 @@ fn command_palette_open_close_occlusion_and_execution(cx: &mut gpui_kit::TestApp
             app.update(cx, |a, cx| {
                 a.project.tracks.clear();
                 let t0 = a.project.add_track(TrackKind::Midi, Some("Keys".into()));
-                a.project.selected_track = t0;
+                a.project.select_track(t0);
 
                 assert!(!a.palette.open);
                 a.update_overlay_layout_state();
@@ -2136,6 +2136,12 @@ fn undo_leaves_the_insert_marker_where_it_is(cx: &mut TestAppContext) {
 
 fn alt(held: bool) -> gpui_kit::Modifiers {
     gpui_kit::Modifiers { alt: held, ..Default::default() }
+}
+
+/// Cmd on macOS, Ctrl elsewhere.
+pub(super) fn secondary() -> gpui_kit::Modifiers {
+    let is_mac = cfg!(target_os = "macos");
+    gpui_kit::Modifiers { platform: is_mac, control: !is_mac, ..Default::default() }
 }
 
 pub(super) fn drag_to(position: Point<gpui_kit::Pixels>, copy: bool) -> gpui_kit::PlatformInput {

@@ -99,6 +99,7 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) -> DeviceStates {
         let removed = self.stop_devices_missing_from(&new_project);
+        let moved = self.tracks_with_moved_devices(&new_project);
         self.reuse_audio_renders(&mut new_project);
         self.project = new_project;
         self.open_menus.close(cx);
@@ -115,6 +116,9 @@ impl<H: DawHost> DawApp<H> {
         self.sync_engine(cx);
         self.schedule_all_audio_clip_renders(false);
 
+        for track_id in moved {
+            self.sync_device_order(track_id);
+        }
         self.load_missing_devices(device_states, cx);
         removed
     }
@@ -135,7 +139,7 @@ impl<H: DawHost> DawApp<H> {
             FocusTarget::Global => {}
             &FocusTarget::Track { track_id } | &FocusTarget::Device { track_id, .. } => {
                 if self.project.track(track_id).is_some() {
-                    self.project.selected_track = track_id;
+                    self.project.show_track(track_id);
                     self.scroll_arrangement_to_track(track_id);
                     self.scroll_mixer_to_track(track_id);
                 }
@@ -148,7 +152,7 @@ impl<H: DawHost> DawApp<H> {
                 self.leave_devices(cx);
                 let switched_clip = self.project.selected_clip != Some((track_id, clip_id));
                 if self.project.track(track_id).is_some() {
-                    self.project.selected_track = track_id;
+                    self.project.show_track(track_id);
                     self.scroll_arrangement_to_track(track_id);
                     self.scroll_mixer_to_track(track_id);
                 }
@@ -180,7 +184,7 @@ impl<H: DawHost> DawApp<H> {
                 let switched_clip = self.project.selected_clip != Some((track_id, clip_id));
 
                 if self.project.track(track_id).is_some() {
-                    self.project.selected_track = track_id;
+                    self.project.show_track(track_id);
                     self.scroll_arrangement_to_track(track_id);
                     self.scroll_mixer_to_track(track_id);
                 }

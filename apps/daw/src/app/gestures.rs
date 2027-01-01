@@ -4,7 +4,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use daw_core::{
-    AutomationTarget, ClipId, DawHost, DeviceId, Edit, ExpressionKind, MidiEventKind, MidiNote, NoteKey, TrackId, WarpMap,
+    AutomationTarget, ClipId, DawHost, DeviceId, Edit, ExpressionKind, MidiEventKind, MidiNote, MixerParam, NoteKey, TrackId,
+    WarpMap,
     WarpSettings,
 };
 use daw_ui::{PanSession, RegionDrag, ScrollbarDrag, SliderDrag, is_copy_mod};
@@ -20,7 +21,9 @@ mod changes;
 mod clips;
 mod copies;
 mod cursor;
+mod devices;
 mod expression;
+mod mixer;
 mod notes;
 mod tracks;
 
@@ -234,7 +237,7 @@ pub enum DragState {
         /// `false` while the press may still be a click, which adds a point.
         has_dragged: bool,
     },
-    /// Dragging a track to another place in a panel.
+    /// Dragging a track to another place in a panel, and with it those selected together with it.
     MoveTrack {
         track_id: TrackId,
         panel: TrackPanel,
@@ -242,6 +245,19 @@ pub enum DragState {
         position: Point<Pixels>,
         /// `false` while the press may still be a click.
         has_dragged: bool,
+        /// Whether a click leaves only this track selected, of several.
+        click_selects: bool,
+    },
+    /// Dragging a device to another place in its chain, and with it the other selected ones.
+    MoveDevice {
+        track_id: TrackId,
+        device_id: DeviceId,
+        start: Point<Pixels>,
+        position: Point<Pixels>,
+        /// `false` while the press may still be a click.
+        has_dragged: bool,
+        /// Whether a click leaves only this device selected, of several.
+        click_selects: bool,
     },
     /// Dragging a track header's bottom border to resize its Arrangement row.
     ResizeTrackHeight {
@@ -291,8 +307,10 @@ pub enum DragState {
 /// The drag in progress and what it started from.
 pub struct Drag {
     pub state: Option<DragState>,
-    /// Whether the mouse was pressed on a control of a track, which does not drag the track.
+    /// Whether the mouse was pressed on a control of a track or device, which does not drag it.
     pub pressed_control: bool,
+    /// Whether the mouse was pressed on the card of a device.
+    pub(super) pressed_card: bool,
     /// Becomes an undo step if the drag changes something.
     pub(super) undo: Option<Edit>,
     /// Dragged clips, or copies of clips, and their place before the drag.
@@ -320,6 +338,7 @@ impl Default for Drag {
         Self {
             state: None,
             pressed_control: false,
+            pressed_card: false,
             undo: None,
             clips: Vec::new(),
             notes: Vec::new(),
@@ -361,17 +380,18 @@ impl<H: DawHost> DawApp<H> {
         }
         match drag {
             DragState::Volume { track_id, drag } => {
-                self.set_track_volume(track_id, drag.value_at(ev.position), cx);
+                self.drag_mixer_param(track_id, MixerParam::Volume, drag.value_at(ev.position), cx);
             }
             DragState::Pan { track_id, drag } => {
-                self.set_track_pan(track_id, drag.value_at(ev.position), cx);
+                self.drag_mixer_param(track_id, MixerParam::Pan, drag.value_at(ev.position), cx);
             }
             DragState::Send {
                 track_id,
                 return_id,
                 drag,
             } => {
-                self.set_send(track_id, return_id, drag.value_at(ev.position), cx);
+                let param = MixerParam::Send(return_id);
+                self.drag_mixer_param(track_id, param, drag.value_at(ev.position), cx);
             }
             DragState::MetronomeVolume(drag) => {
                 self.drag_metronome_volume(drag.value_at(ev.position), cx);
@@ -478,6 +498,7 @@ impl<H: DawHost> DawApp<H> {
                 self.drag_track_height(track_id, start_y, start_h, ev.position.y, cx);
             }
             DragState::MoveTrack { .. } => self.drag_track(drag, ev, cx),
+            DragState::MoveDevice { .. } => self.drag_device(drag, ev, cx),
             DragState::Scroll { bar, drag } => {
                 let scroll = drag.scroll_at(ev.position);
                 let moved = match bar {
@@ -628,6 +649,12 @@ impl<H: DawHost> DawApp<H> {
                 has_dragged: false,
                 ..
             } => self.click_beside_clips(anchor_track_id, start_window_x, cx),
+            DragState::MoveTrack { track_id, has_dragged: false, click_selects: true, .. } => {
+                self.select_track(track_id, cx);
+            }
+            DragState::MoveDevice { device_id, has_dragged: false, click_selects: true, .. } => {
+                self.select_device(Some(device_id), cx);
+            }
             // The name of a clip whose audio is missing leads to the file.
             DragState::MoveClip {
                 track_id,
@@ -779,6 +806,7 @@ impl<H: DawHost> DawApp<H> {
                 self.notify_arrangement(cx);
             }
             DragState::MoveTrack { .. } => self.drop_track(drag, cx),
+            DragState::MoveDevice { .. } => self.drop_device(drag, cx),
             DragState::DeviceControl { device_id, param_id, before, .. } => {
                 self.finish_control_drag(device_id, param_id, before, cx);
             }

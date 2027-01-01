@@ -104,6 +104,7 @@ pub use project_audio::{AudioPlace, ProjectAudioList};
 pub use device_controls::{ControlState, ShownControl};
 pub use device_loads::DeviceStatus;
 use plugins::PluginEdits;
+pub use plugins::devices_noun;
 use profile::ProfileState;
 
 use crate::actions::is_shortcut_off_while_typing;
@@ -186,6 +187,8 @@ pub struct DawApp<H: DawHost> {
     control_values: device_controls::ControlValues,
     /// Whose devices the engine measures.
     watched_track: Option<TrackId>,
+    /// How far the cards in the Devices Panel are scrolled, and where they are.
+    pub devices_scroll: ScrollHandle,
     /// Rows of controls the Devices Panel has room for.
     max_device_rows: usize,
     /// Set when a click just deleted a breakpoint, so the second click of a habitual
@@ -392,6 +395,7 @@ impl<H: DawHost> DawApp<H> {
             suggested_params: HashMap::new(),
             control_values: HashMap::new(),
             watched_track: None,
+            devices_scroll: ScrollHandle::new(),
             max_device_rows: DevicesConfig::MAX_ROWS,
             point_just_deleted: false,
             pending_unsaved_action: None,
@@ -712,7 +716,7 @@ impl<H: DawHost> Render for DawApp<H> {
                 }
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        if this.cancel_track_drag(cx) {
+                        if this.cancel_move(cx) {
                             // Nothing else.
                         } else if this.editing_transport.is_some() {
                             this.cancel_edit_transport(window, cx);
@@ -726,7 +730,7 @@ impl<H: DawHost> Render for DawApp<H> {
                             this.close_command_palette_with_window(window, cx);
                         } else if this.settings_window.open {
                             this.close_settings(cx);
-                        } else if this.selected_device().is_some() {
+                        } else if !this.selected_devices().is_empty() {
                             this.select_device(None, cx);
                         } else if this.selection.time.is_some() {
                             this.clear_time_selection(cx);

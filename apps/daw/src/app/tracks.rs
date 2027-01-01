@@ -30,16 +30,29 @@ pub enum TrackMove {
 impl TrackMove {
     pub const ALL: [Self; 4] = [Self::Up, Self::Down, Self::Top, Self::Bottom];
 
-    /// The gap to move the track into, or `None` if it is there already.
-    pub fn gap(self, project: &Project, track_id: TrackId) -> Option<usize> {
-        let (section, index) = project.section_of(track_id)?;
-        let gap = match self {
-            Self::Up => index.saturating_sub(1),
-            Self::Down => index + 2,
-            Self::Top => 0,
-            Self::Bottom => section.len(),
-        };
-        project.can_move_track(track_id, gap).then_some(gap)
+    /// Whether the move changes the place of the track, or of one selected together with it.
+    pub fn is_possible(self, project: &Project, track_id: TrackId) -> bool {
+        let tracks = project.tracks_to_change(track_id);
+        match self {
+            Self::Up | Self::Down => project.can_move_tracks_by_one(&tracks, self == Self::Up),
+            Self::Top | Self::Bottom => {
+                let tracks = same_section(project, track_id, tracks);
+                project.can_move_tracks(&tracks, self.end())
+            }
+        }
+    }
+
+    /// Move `tracks`. Those that go to an end get next to each other and stay in one section.
+    fn apply(self, project: &mut Project, tracks: &[TrackId]) -> bool {
+        match self {
+            Self::Up | Self::Down => project.move_tracks_by_one(tracks, self == Self::Up),
+            Self::Top | Self::Bottom => project.move_tracks(tracks, self.end()),
+        }
+    }
+
+    /// The gap at the end that the track goes to.
+    fn end(self) -> usize {
+        if self == Self::Top { 0 } else { usize::MAX }
     }
 
     /// Where the track goes as `panel` shows it.
@@ -55,6 +68,17 @@ impl TrackMove {
             (Self::Bottom, TrackPanel::Mixer) => "to Far Right",
         }
     }
+}
+
+/// Those of `tracks` that can be next to `track_id`: returns are apart from the others.
+pub(super) fn same_section(project: &Project, track_id: TrackId, tracks: Vec<TrackId>) -> Vec<TrackId> {
+    let section = project.section_of(track_id).map_or(&[][..], |(section, _)| section);
+    tracks.into_iter().filter(|id| section.iter().any(|t| t.id == *id)).collect()
+}
+
+/// The label of an undo step that changes that many tracks.
+fn label(one: &'static str, several: &'static str, count: usize) -> &'static str {
+    if count == 1 { one } else { several }
 }
 
 /// Active in-place rename editor state for an Audio, MIDI, or Return track.
@@ -82,26 +106,47 @@ pub enum RoutingMenuKind {
 }
 
 impl<H: DawHost> DawApp<H> {
-    /// Duplicate an Audio, MIDI, or Return track (including its clips, routing, and
-    /// plugin devices with cloned plugin state), placing the duplicate right after it.
+    /// The tracks that a command on `track_id` adds, moves or removes, see
+    /// [`Project::tracks_to_change`]. Never the Master.
+    fn tracks_to_edit(&self, track_id: TrackId) -> Vec<TrackId> {
+        let mut tracks = self.project.tracks_to_change(track_id);
+        tracks.retain(|id| self.project.section_of(*id).is_some());
+        if track_id == Project::MASTER_ID { Vec::new() } else { tracks }
+    }
+
+    /// Duplicate a track, and those selected together with it, with their clips, routing, and
+    /// devices with their settings. The duplicates come after the last of them.
     pub fn duplicate_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
-        if track_id == Project::MASTER_ID {
-            return;
-        }
-        let Some(src_track) = self.project.track(track_id) else {
-            return;
-        };
-        let src_dev_ids: Vec<DeviceId> = src_track.devices.iter().map(|d| d.id).collect();
-        let src_states = self.capture_device_states(&src_dev_ids);
-
+        let sources = self.tracks_to_edit(track_id);
         let before = self.project.clone();
-        let Some((new_track_id, device_map)) = self.project.duplicate_track(track_id) else {
+        let mut copies = Vec::new();
+        let mut copied_devices = Vec::new();
+        for &source in &sources {
+            if let Some((copy, devices)) = self.project.duplicate_track(source) {
+                copies.push(copy);
+                copied_devices.extend(devices);
+            }
+        }
+        let Some(&first) = copies.first() else {
             return;
         };
+        for copy in [copies.first(), copies.last()].into_iter().flatten() {
+            let copies = same_section(&self.project, *copy, copies.clone());
+            let Some((section, _)) = self.project.section_of(*copy) else {
+                continue;
+            };
+            let last = section.iter().rposition(|t| sources.contains(&t.id));
+            self.project.move_tracks(&copies, last.map_or(usize::MAX, |last| last + 1));
+        }
+        let shown_source = sources.iter().position(|id| *id == before.selected_track);
+        let shown = shown_source.and_then(|i| copies.get(i)).copied().unwrap_or(first);
+        self.project.select_tracks(shown, copies.iter().copied().collect());
 
-        let new_device_states: DeviceStates = device_map
+        let originals: Vec<DeviceId> = copied_devices.iter().map(|(old, _)| *old).collect();
+        let states = self.capture_device_states(&originals);
+        let new_device_states: DeviceStates = copied_devices
             .iter()
-            .filter_map(|(old, new)| Some((*new, src_states.get(old)?.clone())))
+            .filter_map(|(old, new)| Some((*new, states.get(old)?.clone())))
             .collect();
         self.sync_engine(cx);
         self.load_missing_devices(&new_device_states, cx);
@@ -112,13 +157,12 @@ impl<H: DawHost> DawApp<H> {
         self.selection.notes.clear();
         self.selection.track_active = true;
         self.activate_panel(ActivePanel::Arrangement, cx);
-        self.scroll_arrangement_to_track(new_track_id);
-        self.scroll_mixer_to_track(new_track_id);
+        self.scroll_arrangement_to_track(shown);
+        self.scroll_mixer_to_track(shown);
 
-        self.record_undo(Edit::new("Duplicate Track", before, FocusTarget::Track { track_id })
-        .then_focus(FocusTarget::Track {
-                track_id: new_track_id,
-            })
+        let label = label("Duplicate Track", "Duplicate Tracks", copies.len());
+        self.record_undo(Edit::new(label, before, FocusTarget::Track { track_id })
+        .then_focus(FocusTarget::Track { track_id: shown })
         .device_states(DeviceStates::new(), new_device_states));
         cx.notify();
     }
@@ -145,7 +189,7 @@ impl<H: DawHost> DawApp<H> {
             return;
         }
         self.last_rename_location = location;
-        self.project.selected_track = track_id;
+        self.project.show_track(track_id);
         self.pending_rename = Some((track_id, location));
         cx.notify();
     }
@@ -178,7 +222,7 @@ impl<H: DawHost> DawApp<H> {
         }
 
         self.last_rename_location = location;
-        self.project.selected_track = track_id;
+        self.project.show_track(track_id);
         match location {
             TrackPanel::Arrangement => self.scroll_arrangement_to_track(track_id),
             TrackPanel::Mixer => self.scroll_mixer_to_track(track_id),
@@ -274,86 +318,99 @@ impl<H: DawHost> DawApp<H> {
         self.activate_panel(ActivePanel::Arrangement, cx);
     }
 
+    /// Delete a track, and those selected together with it.
     pub fn delete_track(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
-        if track_id == Project::MASTER_ID {
+        let deleted = self.tracks_to_edit(track_id);
+        if deleted.is_empty() {
             return;
         }
-        if self
-            .renaming_track
-            .as_ref()
-            .is_some_and(|r| r.track_id == track_id)
-        {
+        let is_deleted = |id: TrackId| deleted.contains(&id);
+        if self.renaming_track.as_ref().is_some_and(|r| is_deleted(r.track_id)) {
             self.renaming_track = None;
         }
-        if self.pending_rename.is_some_and(|(id, _)| id == track_id) {
+        if self.pending_rename.is_some_and(|(id, _)| is_deleted(id)) {
             self.pending_rename = None;
         }
         let before = self.project.clone();
-        let device_ids: Vec<DeviceId> = self
-            .project
-            .track(track_id)
-            .map(|t| t.devices.iter().map(|d| d.id).collect())
-            .unwrap_or_default();
-        let mut dev_before = DeviceStates::new();
-        for dev_id in device_ids {
-            dev_before.extend(self.stop_device(track_id, dev_id));
-        }
-        if self.project.remove_track(track_id) {
-            if self
-                .selection.time
-                .is_some_and(|s| s.track_id == track_id || s.end_track_id == track_id)
-            {
-                self.selection.time = None;
+        let mut states_before = DeviceStates::new();
+        for &id in &deleted {
+            let devices = before.track(id).map_or(&[][..], |t| &t.devices);
+            for slot in devices {
+                states_before.extend(self.stop_device(id, slot.id));
             }
-            if self.project.selected_clip.is_some_and(|(tid, _)| tid == track_id) {
-                self.project.selected_clip = None;
-            }
-            self.selection.notes.clear();
-            self.automation_picks.remove(&track_id);
-            let next_track = self.project.selected_track;
-            self.selection.track_active = next_track != Project::MASTER_ID;
-            self.record_undo(Edit::new("Delete Track", before, FocusTarget::Track { track_id })
-            .then_focus(FocusTarget::Track {
-                    track_id: next_track,
-                })
-            .device_states(dev_before, DeviceStates::new()));
-            self.sync_engine(cx);
-            self.notify_all(cx);
+            self.project.remove_track(id);
+            self.automation_picks.remove(&id);
         }
+        if self.selection.time.is_some_and(|s| is_deleted(s.track_id) || is_deleted(s.end_track_id)) {
+            self.selection.time = None;
+        }
+        if self.project.selected_clip.is_some_and(|(id, _)| is_deleted(id)) {
+            self.project.selected_clip = None;
+        }
+        self.selection.notes.clear();
+        let next_track = self.project.selected_track;
+        self.selection.track_active = next_track != Project::MASTER_ID;
+        let label = label("Delete Track", "Delete Tracks", deleted.len());
+        self.record_undo(Edit::new(label, before, FocusTarget::Track { track_id })
+        .then_focus(FocusTarget::Track { track_id: next_track })
+        .device_states(states_before, DeviceStates::new()));
+        self.sync_engine(cx);
+        self.notify_all(cx);
     }
 
     pub fn move_selected_track(&mut self, to: TrackMove, cx: &mut Context<Self>) {
         self.move_track_to(self.project.selected_track, to, cx);
     }
 
+    /// Move a track, and those selected together with it.
     pub fn move_track_to(&mut self, track_id: TrackId, to: TrackMove, cx: &mut Context<Self>) {
-        if let Some(gap) = to.gap(&self.project, track_id) {
-            self.move_track(track_id, gap, cx);
+        let mut tracks = self.tracks_to_edit(track_id);
+        if matches!(to, TrackMove::Top | TrackMove::Bottom) {
+            tracks = same_section(&self.project, track_id, tracks);
         }
+        self.move_tracks(track_id, tracks, |project, tracks| to.apply(project, tracks), cx);
     }
 
-    /// Move a track into a gap between those of its kind, see [`Project::move_track`]. Does
-    /// nothing during a drag, whose undo step would contain the move.
+    /// Move a track into a gap between those of its kind, and those selected together with it next
+    /// to it, see [`Project::move_tracks`].
     pub fn move_track(&mut self, track_id: TrackId, gap: usize, cx: &mut Context<Self>) {
+        let tracks = same_section(&self.project, track_id, self.tracks_to_edit(track_id));
+        self.move_tracks(track_id, tracks, |project, tracks| project.move_tracks(tracks, gap), cx);
+    }
+
+    /// Does nothing during a drag, whose undo step would contain the move.
+    fn move_tracks(
+        &mut self,
+        track_id: TrackId,
+        tracks: Vec<TrackId>,
+        apply: impl Fn(&mut Project, &[TrackId]) -> bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.drag.state.is_some() {
             return;
         }
         let before = self.project.clone();
-        if !self.project.move_track(track_id, gap) {
+        if !apply(&mut self.project, &tracks) {
             return;
         }
         // Undoing the recording must not undo this as well.
         if let Some(session) = &mut self.recording {
-            session.before_project.move_track(track_id, gap);
+            apply(&mut session.before_project, &tracks);
         }
-        self.project.selected_track = track_id;
+        self.project.show_track(track_id);
         self.keep_time_selection(&before);
         self.hover = Hover::default();
         self.scroll_arrangement_to_track(track_id);
         self.scroll_mixer_to_track(track_id);
-        self.record_undo(Edit::new("Move Track", before, FocusTarget::Track { track_id }));
+        let label = label("Move Track", "Move Tracks", tracks.len());
+        self.record_undo(Edit::new(label, before, FocusTarget::Track { track_id }));
         self.sync_engine(cx);
         self.notify_all(cx);
+    }
+
+    /// Record what has changed since `before` in the mixer as one step.
+    fn record_mixer_undo(&mut self, label: &'static str, before: Project, track_id: TrackId) {
+        self.record_undo(Edit::new(label, before, FocusTarget::Track { track_id }));
     }
 
     pub fn set_track_volume(&mut self, track_id: TrackId, volume: f32, cx: &mut Context<Self>) {
@@ -375,16 +432,16 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn reset_track_volume(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
-        let Some(current) = self.project.track(track_id).map(|t| t.volume) else {
-            return;
-        };
-        if (current - 1.0).abs() < 1e-5 {
+        let mut tracks = self.project.tracks_to_change(track_id);
+        tracks.retain(|id| self.project.track(*id).is_some_and(|t| (t.volume - 1.0).abs() >= 1e-5));
+        if tracks.is_empty() {
             return;
         }
         let before = self.project.clone();
-        self.set_track_volume(track_id, 1.0, cx);
-        let focus = FocusTarget::Track { track_id };
-        self.record_undo(Edit::new("Reset Volume", before, focus));
+        for id in tracks {
+            self.set_track_volume(id, 1.0, cx);
+        }
+        self.record_mixer_undo("Reset Volume", before, track_id);
     }
 
     pub fn set_track_pan(&mut self, track_id: TrackId, pan: f32, cx: &mut Context<Self>) {
@@ -406,31 +463,36 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn reset_track_pan(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
-        let Some(current) = self.project.track(track_id).map(|t| t.pan) else {
-            return;
-        };
-        if current.abs() < 1e-5 {
+        let mut tracks = self.project.tracks_to_change(track_id);
+        tracks.retain(|id| self.project.track(*id).is_some_and(|t| t.pan.abs() >= 1e-5));
+        if tracks.is_empty() {
             return;
         }
         let before = self.project.clone();
-        self.set_track_pan(track_id, 0.0, cx);
-        let focus = FocusTarget::Track { track_id };
-        self.record_undo(Edit::new("Reset Pan", before, focus));
+        for id in tracks {
+            self.set_track_pan(id, 0.0, cx);
+        }
+        self.record_mixer_undo("Reset Pan", before, track_id);
     }
 
+    /// Mute or unmute a track. Those selected together with it get the same state.
     pub fn toggle_mute(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        let Some(muted) = self.project.track(track_id).map(|t| !t.muted) else {
+            return;
+        };
         let before = self.project.clone();
-        if let Some(track) = self.project.track_mut(track_id) {
-            track.muted = !track.muted;
-            let muted = track.muted;
+        for id in self.project.tracks_to_change(track_id) {
+            let Some(track) = self.project.track_mut(id).filter(|t| t.muted != muted) else {
+                continue;
+            };
+            track.muted = muted;
             if let Some(ref mut eng) = self.engine {
-                eng.send(EngineCommand::SetMute { track_id, muted });
+                eng.send(EngineCommand::SetMute { track_id: id, muted });
             }
-            let focus = FocusTarget::Track { track_id };
-            self.record_undo(Edit::new("Toggle Mute", before, focus));
-            self.notify_mixer(cx);
-            self.notify_arrangement(cx);
         }
+        self.record_mixer_undo("Toggle Mute", before, track_id);
+        self.notify_mixer(cx);
+        self.notify_arrangement(cx);
     }
 
     pub fn toggle_solo(&mut self, track_id: TrackId, additive: bool, cx: &mut Context<Self>) {
@@ -447,8 +509,7 @@ impl<H: DawHost> DawApp<H> {
                 });
             }
         }
-        let focus = FocusTarget::Track { track_id };
-        self.record_undo(Edit::new("Toggle Solo", before, focus));
+        self.record_mixer_undo("Toggle Solo", before, track_id);
         self.notify_mixer(cx);
         self.notify_arrangement(cx);
     }
@@ -515,8 +576,7 @@ impl<H: DawHost> DawApp<H> {
         if !self.transport.is_playing && !self.has_any_monitoring_track() {
             self.meters = MeterSnapshot::default();
         }
-        let focus = FocusTarget::Track { track_id };
-        self.record_undo(Edit::new("Toggle Record Arm", before, focus));
+        self.record_mixer_undo("Toggle Record Arm", before, track_id);
         self.sync_overlay_monitoring();
         self.notify_mixer(cx);
         self.notify_arrangement(cx);
@@ -529,66 +589,81 @@ impl<H: DawHost> DawApp<H> {
         monitor: MonitorMode,
         cx: &mut Context<Self>,
     ) {
-        let before = self.project.clone();
-        if let Some(track) = self.project.track_mut(track_id) {
-            if track.routing.monitor == monitor {
-                return;
-            }
-            track.routing.monitor = monitor;
-            if let Some(ref mut eng) = self.engine {
-                eng.send(EngineCommand::SetMonitorMode { track_id, monitor });
-                if let Some(err) = eng.update_audio_inputs(&self.project) {
-                    self.status_message = Some(format!("Audio input error: {err}"));
-                }
-            }
-            let focus = FocusTarget::Track { track_id };
-            self.record_undo(Edit::new("Change Monitor Mode", before, focus));
-            self.sync_overlay_monitoring();
-            self.notify_mixer(cx);
-            self.notify_arrangement(cx);
-            self.notify_transport(cx);
+        let mut tracks = self.project.tracks_to_change(track_id);
+        tracks.retain(|id| {
+            let track = self.project.track(*id);
+            track.is_some_and(|t| {
+                matches!(t.kind, TrackKind::Audio | TrackKind::Midi) && t.routing.monitor != monitor
+            })
+        });
+        if tracks.is_empty() {
+            return;
         }
+        let before = self.project.clone();
+        for &id in &tracks {
+            if let Some(track) = self.project.track_mut(id) {
+                track.routing.monitor = monitor;
+            }
+        }
+        if let Some(ref mut eng) = self.engine {
+            for track_id in tracks {
+                eng.send(EngineCommand::SetMonitorMode { track_id, monitor });
+            }
+            if let Some(err) = eng.update_audio_inputs(&self.project) {
+                self.status_message = Some(format!("Audio input error: {err}"));
+            }
+        }
+        self.record_mixer_undo("Change Monitor Mode", before, track_id);
+        self.sync_overlay_monitoring();
+        self.notify_mixer(cx);
+        self.notify_arrangement(cx);
+        self.notify_transport(cx);
     }
 
+    /// Change the routing of a track, and of those of its kind selected together with it, except
+    /// where one would lead to itself.
     pub fn update_track_routing(
         &mut self,
         track_id: TrackId,
         label: &'static str,
-        mutate: impl FnOnce(&mut TrackRouting),
+        mutate: impl Fn(&mut TrackRouting),
         cx: &mut Context<Self>,
     ) {
+        let kind = self.project.track(track_id).map(|t| t.kind);
         let before = self.project.clone();
-        let updated = if let Some(track) = self.project.track_mut(track_id) {
-            let prev = track.routing.clone();
-            mutate(&mut track.routing);
-            if track.routing == prev {
-                None
-            } else {
-                Some(track.routing.clone())
+        let mut updated = Vec::new();
+        for id in self.project.tracks_to_change(track_id) {
+            let Some(track) = self.project.track_mut(id).filter(|t| Some(t.kind) == kind) else {
+                continue;
+            };
+            let mut routing = track.routing.clone();
+            mutate(&mut routing);
+            if routing != track.routing && !routing.refers_to(id) {
+                track.routing = routing.clone();
+                updated.push((id, routing));
             }
-        } else {
-            None
-        };
-        if let Some(routing) = updated {
+        }
+        if !updated.is_empty() {
             if let Some(ref mut eng) = self.engine {
                 if let Some(err) = eng.update_audio_inputs(&self.project) {
                     self.status_message = Some(format!("Audio input error: {err}"));
                 }
-                let audio_in_slot = eng.resolve_audio_in_slot(&routing.audio_in);
-                let midi_in_port = eng.resolve_midi_in_port(&routing.midi_in);
-                let midi_out_port = eng.resolve_midi_out_port(&routing.midi_out);
-                eng.send(EngineCommand::SetTrackRouting(Box::new(
-                    daw_core::SetTrackRoutingPayload {
-                        track_id,
-                        routing: daw_core::RtTrackRouting::from(&routing),
-                        audio_in_slot,
-                        midi_in_port,
-                        midi_out_port,
-                    },
-                )));
+                for (track_id, routing) in updated {
+                    let audio_in_slot = eng.resolve_audio_in_slot(&routing.audio_in);
+                    let midi_in_port = eng.resolve_midi_in_port(&routing.midi_in);
+                    let midi_out_port = eng.resolve_midi_out_port(&routing.midi_out);
+                    eng.send(EngineCommand::SetTrackRouting(Box::new(
+                        daw_core::SetTrackRoutingPayload {
+                            track_id,
+                            routing: daw_core::RtTrackRouting::from(&routing),
+                            audio_in_slot,
+                            midi_in_port,
+                            midi_out_port,
+                        },
+                    )));
+                }
             }
-            let focus = FocusTarget::Track { track_id };
-            self.record_undo(Edit::new(label, before, focus));
+            self.record_mixer_undo(label, before, track_id);
         }
         self.sync_overlay_monitoring();
         self.notify_mixer(cx);
@@ -609,7 +684,7 @@ impl<H: DawHost> DawApp<H> {
         cx: &mut Context<Self>,
     ) {
         self.clear_time_selection(cx);
-        self.select_track_in(track_id, TrackPanel::Mixer, cx);
+        self.select_track_of_control(track_id, TrackPanel::Mixer, cx);
         if kind == RoutingMenuKind::AudioInType {
             self.settings_window.hardware.inputs = AudioEngine::list_input_devices();
         }
@@ -644,46 +719,40 @@ impl<H: DawHost> DawApp<H> {
     }
 
     pub fn reset_send(&mut self, track_id: TrackId, return_id: TrackId, cx: &mut Context<Self>) {
-        let current = self
-            .project
-            .track(track_id)
-            .and_then(|t| t.sends.iter().find(|s| s.return_id == return_id))
-            .map(|s| s.amount);
-        if current.is_none_or(|v| v.abs() < 1e-5) {
+        let mut tracks = self.project.tracks_to_change(track_id);
+        let is_on = |amount: f32| amount.abs() >= 1e-5;
+        tracks.retain(|id| self.project.send_amount(*id, return_id).is_some_and(is_on));
+        if tracks.is_empty() {
             return;
         }
         let before = self.project.clone();
-        self.set_send(track_id, return_id, 0.0, cx);
-        let focus = FocusTarget::Track { track_id };
-        self.record_undo(Edit::new("Reset Send", before, focus));
+        for id in tracks {
+            self.set_send(id, return_id, 0.0, cx);
+        }
+        self.record_mixer_undo("Reset Send", before, track_id);
     }
 
+    /// Bypass or enable a device. Those selected together with it get the same state.
     pub fn toggle_device_bypass(
         &mut self,
         track_id: TrackId,
         device_id: DeviceId,
         cx: &mut Context<Self>,
     ) {
+        let devices = self.devices_to_change(device_id);
         let before = self.project.clone();
-        if let Some(track) = self.project.track_mut(track_id) {
-            if let Some(dev) = track.devices.iter_mut().find(|d| d.id == device_id) {
-                dev.bypassed = !dev.bypassed;
-                let bypassed = dev.bypassed;
-                if let Some(ref mut eng) = self.engine {
-                    eng.send(EngineCommand::SetDeviceBypass {
-                        track_id,
-                        device_id,
-                        bypassed,
-                    });
-                }
-                let focus = FocusTarget::Device {
-                    track_id,
-                    device_id,
-                };
-                self.record_undo(Edit::new("Toggle Device Bypass", before, focus));
-                cx.notify();
+        let Some(bypassed) = self.project.device_mut(track_id, device_id).map(|d| !d.bypassed) else {
+            return;
+        };
+        for id in devices {
+            if let Some(device) = self.project.device_mut(track_id, id) {
+                device.bypassed = bypassed;
+                self.send_device_bypass(track_id, id, bypassed);
             }
         }
+        let focus = FocusTarget::Device { track_id, device_id };
+        self.record_undo(Edit::new("Toggle Device Bypass", before, focus));
+        cx.notify();
     }
 
     pub fn meter_for(&self, track_id: TrackId) -> MeterLevel {

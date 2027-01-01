@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    ClearExpression, CollectAudioFiles, ContinuePlay, CopySelection, CutNotes, DeleteSelection, DuplicateSelection, JoinClips,
+    ClearExpression, CollectAudioFiles, ContinuePlay, CopySelection, CutSelection, DeleteSelection, DuplicateSelection, JoinClips,
     MoveTrackDown, MoveTrackToBottom, MoveTrackToTop, MoveTrackUp, NarrowGrid, NewProject, OpenProject, OpenSettings, OptimizeTrackHeights, PasteSelection,
     PasteWithoutAutomation, PlayFromInsertMarker, PlaySelection, Redo, RenameTrack, SaveProject,
     SaveProjectAs, SearchBrowser, SelectAllNotes, ShowProjectFolder, SplitClip, StopAndRewind, ToggleBrowser, ToggleCollapseAllTracks,
@@ -31,7 +31,9 @@ use crate::actions::{
 };
 use crate::app::{
     ActivePanel, DawApp, MidiLane, MidiLaneKind, SettingsTab, TrackMove, TrackPanel, TransportEditField,
+    devices_noun,
 };
+use crate::ui::widgets::track_noun;
 
 /// Executable payload for a Command Palette row.
 ///
@@ -310,7 +312,7 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                 PaletteCommand::TransposeNotes(-12),
             );
             g.action("Duplicate Notes", &["midi", "note", "copy"], DuplicateSelection);
-            g.action("Cut Notes", &["midi", "note", "clipboard"], CutNotes);
+            g.action("Cut Notes", &["midi", "note", "clipboard"], CutSelection);
             g.action("Copy Notes", &["midi", "note", "clipboard"], CopySelection);
             if app.has_selected_expression() {
                 g.action("Clear Expression", &["midi", "note", "mpe", "bend"], ClearExpression);
@@ -478,9 +480,20 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
 
     // 4. Selected Track Controls
     if let Some(track) = selected_track {
-        let mut g = GroupBuilder::new(format!("Track — {}", track.name));
+        let count = app.project.selected_tracks().len();
+        let mut g = GroupBuilder::new(match count {
+            1 => format!("Track — {}", track.name),
+            _ => format!("{count} Selected Tracks — {}", track.name),
+        });
+        let noun = track_noun(&app.project, track.id);
         let is_master = track.kind == TrackKind::Master;
         let is_user_track = matches!(track.kind, TrackKind::Audio | TrackKind::Midi);
+
+        let copied = app.devices_to_paste(track.id);
+        if copied > 0 {
+            let label = format!("Paste {}", devices_noun(copied));
+            g.action(label, &["clipboard", "plugin", "chain", "track"], PasteSelection);
+        }
 
         // Content insertion tailored to track kind
         match track.kind {
@@ -548,20 +561,20 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                 (TrackMove::Top, MoveTrackToTop.boxed_clone()),
                 (TrackMove::Bottom, MoveTrackToBottom.boxed_clone()),
             ] {
-                if to.gap(&app.project, track.id).is_some() {
-                    let label = format!("Move Track {}", to.direction(TrackPanel::Arrangement));
+                if to.is_possible(&app.project, track.id) {
+                    let label = format!("Move {noun} {}", to.direction(TrackPanel::Arrangement));
                     let keywords = &["order", "reorder", to.direction(TrackPanel::Mixer), &track.name];
                     let item = item(label, keywords).action(action);
                     g.push(item, PaletteCommand::ActionDispatched);
                 }
             }
             g.command(
-                "Duplicate Track",
+                format!("Duplicate {noun}"),
                 &["clone", "copy", "track", &track.name],
                 PaletteCommand::DuplicateTrack(track.id),
             );
             g.command(
-                "Delete Track",
+                format!("Delete {noun}"),
                 &["remove", "track", &track.name],
                 PaletteCommand::DeleteTrack(track.id),
             );
@@ -643,6 +656,14 @@ pub fn build_palette_model<H: DawHost>(app: &DawApp<H>) -> PaletteModel {
                     &["remove", "delete", "device", "plugin", vendor, fmt],
                     PaletteCommand::RemoveDevice(track.id, slot.id),
                 );
+            }
+            let selected = app.selected_devices().len();
+            if selected > 0 {
+                let noun = devices_noun(selected);
+                let keywords = &["selected", "clipboard", "chain", "plugin"];
+                dg.action(format!("Cut {noun}"), keywords, CutSelection);
+                dg.action(format!("Copy {noun}"), keywords, CopySelection);
+                dg.action(format!("Duplicate {noun}"), keywords, DuplicateSelection);
             }
             dg.finish(&mut groups, &mut commands);
         }

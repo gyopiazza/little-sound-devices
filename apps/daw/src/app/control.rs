@@ -272,9 +272,7 @@ impl<H: DawHost> DawApp<H> {
         } = draft;
 
         // The user's selection is theirs; editing functions move it to what they create.
-        if project.track(self.project.selected_track).is_some() {
-            project.selected_track = self.project.selected_track;
-        }
+        project.select_tracks_as_in(&self.project);
         let selected_clips = self.project.selected_clips.iter();
         project.selected_clips = selected_clips
             .filter_map(|&(_, clip)| Some((project.track_of_clip(clip)?.id, clip)))

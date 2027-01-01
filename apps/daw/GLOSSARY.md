@@ -106,6 +106,10 @@ The searchable list of commands and **Plugins**, ordered by what is currently se
 A single signal lane in a **Project**, classified as an **Audio Track**, **MIDI Track**, **Return Track**, or **Master Track**. The user sets the order, which the **Arrangement** and the **Mixer** share: **Return Tracks** come after the other **Tracks**, and the **Master Track** is last.
 _Avoid_: Channel (for the whole track), Bus Track
 
+**Selected Tracks**:
+The **Tracks** that commands and **Mixer** controls apply to together. Shift-click selects all up to a **Track**, and Cmd- or Ctrl-click adds or removes one. A control of one of them changes all: switches and choosers give each the same setting, while **Volume**, **Pan** and **Sends** keep the differences between them. A control of any other **Track** changes only that one. The **Devices Panel** shows one of them.
+_Avoid_: Track Group, Linked Tracks
+
 **Audio Track**:
 A user **Track** that holds **Audio Clips** and processes stereo audio from clips or an input source.
 
@@ -250,11 +254,11 @@ A single processor slot in a **Track**'s **Device Chain**, backed by a hosted **
 _Avoid_: FX, Insert, Plugin (for the track slot itself)
 
 **Device Chain**:
-The ordered sequence of **Devices** on a **Track** through which its audio and MIDI signal flows.
+The ordered sequence of **Devices** on a **Track** through which its audio and MIDI signal flows. Dragging the cards of **Devices** changes the order; to get to another **Track**, they are cut or copied and pasted, with their settings but without their **Automation Lanes**.
 _Avoid_: Rack, FX Chain
 
 **Devices Panel**:
-The panel at the bottom that shows the **Device Chain** of the selected **Track**, a card for each **Device**. It is one, two or three rows of **Controls** high.
+The panel at the bottom that shows the **Device Chain** of the selected **Track**, a card for each **Device**. Several can be selected, like **Selected Tracks**, and pasted ones go in front of them, or else to the end. It is one, two or three rows of **Controls** high.
 _Avoid_: Device View, Rack
 
 **Control**:

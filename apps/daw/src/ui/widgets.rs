@@ -1,6 +1,6 @@
 //! Thin DAW-specific wiring adapters over reusable `daw_ui` components.
 
-use daw_core::{DawHost, DeviceId, PluginDescriptor, Track, TrackColor, TrackId, TrackKind};
+use daw_core::{DawHost, DeviceId, PluginDescriptor, Project, Track, TrackColor, TrackId, TrackKind};
 use daw_ui::{
     Chooser, HorizontalSlider, InlineTextInput, TogglePill, VerticalFader, append_plugin_submenus, drag_preview,
     format_db, format_pan, name_label, theme, track_rgb,
@@ -13,7 +13,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::{DawApp, DragState, MidiNoteResizeEdge, TrackMove, TrackPanel};
+use crate::app::{DawApp, DragState, MidiNoteResizeEdge, TrackMove, TrackPanel, devices_noun};
 
 /// What a view is taken to measure before its first layout, so that it has content in it.
 pub const UNMEASURED_W: f32 = 1600.0;
@@ -212,7 +212,8 @@ fn track_pill(
     TogglePill::new(id, label, active).active_bg(active_bg).width(theme().parts.toggle_w)
 }
 
-/// Append submenus of the plugins that fit `track_id`, wired to `DawApp::insert_plugin`.
+/// Append submenus of the plugins that fit `track_id`, wired to `DawApp::insert_plugin`, below a
+/// command that pastes copied devices, if there are any.
 pub fn append_track_plugin_submenus<H: DawHost>(
     menu: PopupMenu,
     track_id: TrackId,
@@ -221,14 +222,24 @@ pub fn append_track_plugin_submenus<H: DawHost>(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let fitting: Vec<PluginDescriptor> = app
+    let (fitting, copied): (Vec<PluginDescriptor>, usize) = app
         .upgrade()
         .map(|app| {
             let app = app.read(cx);
             let fits = |p: &&PluginDescriptor| app.plugin_fits(p, track_id);
-            plugins.iter().filter(fits).cloned().collect()
+            (plugins.iter().filter(fits).cloned().collect(), app.devices_to_paste(track_id))
         })
         .unwrap_or_default();
+    let menu = if copied > 0 {
+        let app = app.clone();
+        let item = PopupMenuItem::new(format!("Paste {}", devices_noun(copied)));
+        let item = item.on_click(move |_, _w, cx| {
+            let _ = app.update(cx, |this, cx| this.paste_devices(track_id, cx));
+        });
+        menu.item(item).separator()
+    } else {
+        menu
+    };
     append_plugin_submenus(menu, &fitting, window, cx, move |desc, _w, cx| {
         let _ = app.update(cx, |this, cx| {
             this.insert_plugin(track_id, desc, cx);
@@ -236,30 +247,64 @@ pub fn append_track_plugin_submenus<H: DawHost>(
     })
 }
 
-/// The commands about one device, wherever it is shown.
+/// The commands about one device, wherever it is shown, and those selected together with it.
 pub fn device_menu<H: DawHost>(
     menu: PopupMenu,
     (track_id, device_id): (TrackId, DeviceId),
     has_editor: bool,
     bypassed: bool,
     app: &WeakEntity<DawApp<H>>,
+    cx: &App,
 ) -> PopupMenu {
     type Run<H> = fn(&mut DawApp<H>, TrackId, DeviceId, &mut Context<DawApp<H>>);
-    let item = |label: &'static str, run: Run<H>| {
+    let item = |label: String, run: Run<H>| {
         let app = app.clone();
         PopupMenuItem::new(label).on_click(move |_, _w, cx| {
             let _ = app.update(cx, |this, cx| run(this, track_id, device_id, cx));
         })
     };
+    let count = app.upgrade().map_or(1, |app| app.read(cx).devices_to_change(device_id).len());
+    let noun = devices_noun(count);
     let menu = if has_editor {
-        menu.item(item("Open Plugin Editor", DawApp::open_device_editor))
+        menu.item(item("Open Plugin Editor".into(), DawApp::open_device_editor))
     } else {
         menu
     };
-    let bypass_label = if bypassed { "Enable Device" } else { "Bypass Device" };
-    menu.item(item(bypass_label, DawApp::toggle_device_bypass))
+    let bypass = if bypassed { "Enable" } else { "Bypass" };
+    menu.item(item(format!("{bypass} {noun}"), DawApp::toggle_device_bypass))
         .separator()
-        .item(item("Remove Device", DawApp::remove_device))
+        .item(item(format!("Cut {noun}"), |app, _, id, cx| {
+            app.cut_devices(&app.devices_to_change(id), cx);
+        }))
+        .item(item(format!("Copy {noun}"), |app, _, id, cx| {
+            app.copy_devices(&app.devices_to_change(id), cx);
+        }))
+        .item(item(format!("Duplicate {noun}"), |app, _, id, cx| {
+            app.duplicate_devices(&app.devices_to_change(id), cx);
+        }))
+        .item(item(format!("Remove {noun}"), DawApp::remove_device))
+}
+
+/// What commands on a track call it, or the tracks selected together with it.
+pub fn track_noun(project: &Project, track_id: TrackId) -> &'static str {
+    let is_return = |id| project.track(id).is_some_and(|track| track.kind == TrackKind::Return);
+    let mut tracks = project.tracks_to_change(track_id);
+    tracks.retain(|id| *id != Project::MASTER_ID);
+    match (tracks.iter().all(|id| is_return(*id)), tracks.len() > 1) {
+        (true, true) => "Return Tracks",
+        (true, false) => "Return Track",
+        (false, true) => "Tracks",
+        (false, false) => "Track",
+    }
+}
+
+/// See [`track_noun`].
+pub fn track_noun_in<H: DawHost>(
+    app: &WeakEntity<DawApp<H>>,
+    track_id: TrackId,
+    cx: &App,
+) -> &'static str {
+    app.upgrade().map_or("Track", |app| track_noun(&app.read(cx).project, track_id))
 }
 
 /// The switch for MPE, which only MIDI Tracks have.
@@ -293,9 +338,8 @@ pub fn append_track_moves<H: DawHost>(
         return menu;
     };
     let project = &entity.read(cx).project;
-    let is_return = project.track(track_id).is_some_and(|track| track.kind == TrackKind::Return);
-    let noun = if is_return { "Return Track" } else { "Track" };
-    let moves = TrackMove::ALL.into_iter().filter(|to| to.gap(project, track_id).is_some());
+    let noun = track_noun(project, track_id);
+    let moves = TrackMove::ALL.into_iter().filter(|to| to.is_possible(project, track_id));
     moves.fold(menu, |menu, to| {
         let app = app.clone();
         let item = PopupMenuItem::new(format!("Move {noun} {}", to.direction(panel)));
@@ -305,13 +349,14 @@ pub fn append_track_moves<H: DawHost>(
     })
 }
 
-/// Marks what is in `el` as controls of a track: a press on them does not drag the track.
-pub fn track_controls<H: DawHost>(el: Div, cx: &mut Context<DawApp<H>>) -> Div {
+/// Marks what is in `el` as controls of a track or device: a press on them drags neither, and leaves
+/// it selected with others, which they change too.
+pub fn header_controls<H: DawHost>(el: Div, cx: &mut Context<DawApp<H>>) -> Div {
     el.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.drag.pressed_control = true))
 }
 
-/// Follows the pointer while a track is dragged.
-pub fn track_drag_preview(name: &str, color: TrackColor) -> Div {
+/// Follows the pointer while tracks or devices are dragged, in the colour of their track.
+pub fn move_preview(label: &str, color: TrackColor) -> Div {
     let t = theme();
     drag_preview()
         .max_w(px(t.timeline.header_w))
@@ -330,12 +375,12 @@ pub fn track_drag_preview(name: &str, color: TrackColor) -> Div {
                 .rounded(px(t.radius.small))
                 .bg(track_rgb(color)),
         )
-        .child(div().truncate().font_weight(t.weight.medium).child(name.to_string()))
+        .child(div().truncate().font_weight(t.weight.medium).child(label.to_string()))
 }
 
-/// Shows the gap a dragged track would land in, across the tracks that are next to each other
-/// along `axis`.
-pub fn track_drop_line(axis: Axis, start: f32) -> Div {
+/// Shows the gap that something dragged would land in, across tracks or devices that are next to each
+/// other along `axis`.
+pub fn drop_line(axis: Axis, start: f32) -> Div {
     let t = theme();
     let line = div().absolute().bg(rgb(t.colors.accent));
     match axis {

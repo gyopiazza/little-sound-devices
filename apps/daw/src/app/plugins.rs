@@ -8,12 +8,14 @@ use std::time::Duration;
 use daw_core::{
     DawHost, DeviceHistory, DeviceId, DeviceParamChange, DeviceRestore, DeviceSlot, DeviceSnapshot,
     DeviceStates, Edit, EditorWindowId, EngineCommand, FocusTarget, PARAM_EPSILON, ParamChange,
-    PluginDescriptor, PluginInstance, PluginKind, Project, TrackId, TrackKind,
+    PluginDescriptor, PluginInstance, PluginKind, Project, Track, TrackId,
+    TrackKind,
 };
 use daw_host::PluginWindowEvent;
 use gpui_kit::Context;
 
 use super::DawApp;
+use super::clipboard::CopiedDevice;
 use super::device_loads::{DeviceLoads, DeviceStatus, live_index};
 
 /// How long a plugin window must be quiet before its changes are recorded as one step. Also
@@ -61,6 +63,11 @@ pub(super) fn device_slots(project: &Project) -> impl Iterator<Item = (TrackId, 
     project
         .all_tracks()
         .flat_map(|t| t.devices.iter().map(move |d| (t.id, d)))
+}
+
+/// What commands call that many devices.
+pub fn devices_noun(count: usize) -> &'static str {
+    if count == 1 { "Device" } else { "Devices" }
 }
 
 impl<H: DawHost> DawApp<H> {
@@ -749,23 +756,42 @@ impl<H: DawHost> DawApp<H> {
         true
     }
 
+    /// Remove a device, and those selected together with it.
     pub fn remove_device(
         &mut self,
         track_id: TrackId,
         device_id: DeviceId,
         cx: &mut Context<Self>,
     ) {
+        self.remove_devices("Remove", track_id, &self.devices_to_change(device_id), cx);
+    }
+
+    /// Remove devices of one track as one step, which is called `verb`. Returns their settings.
+    pub(super) fn remove_devices(
+        &mut self,
+        verb: &str,
+        track_id: TrackId,
+        devices: &[DeviceId],
+        cx: &mut Context<Self>,
+    ) -> DeviceStates {
         let before = self.project.clone();
-        if !self.project.remove_device(track_id, device_id) {
-            return;
+        let mut states = DeviceStates::new();
+        let mut removed = Vec::new();
+        for &device_id in devices {
+            if self.project.remove_device(track_id, device_id) {
+                states.extend(self.stop_device(track_id, device_id));
+                removed.push(device_id);
+            }
         }
-        let states = self.stop_device(track_id, device_id);
+        let Some(&device_id) = removed.first() else {
+            return states;
+        };
         if let Some(ref mut eng) = self.engine {
             eng.drain_retired();
         }
         self.sync_track_automation(track_id, cx);
         self.record_undo(Edit::new(
-            "Remove Device",
+            format!("{verb} {}", devices_noun(removed.len())),
             before,
             FocusTarget::Device {
                 track_id,
@@ -773,9 +799,95 @@ impl<H: DawHost> DawApp<H> {
             },
         )
         .then_focus(FocusTarget::Track { track_id })
-        .device_states(states, DeviceStates::new()));
+        .device_states(states.clone(), DeviceStates::new()));
         self.show_plugin_issues(None);
         cx.notify();
+        states
+    }
+
+    /// Add copies of devices, each with its settings, before the one at `index` of a chain, and
+    /// select them. Those that are of no use to the track are left out, and the user is told.
+    pub(super) fn insert_device_copies(
+        &mut self,
+        verb: &str,
+        track_id: TrackId,
+        index: usize,
+        devices: Vec<CopiedDevice>,
+        cx: &mut Context<Self>,
+    ) {
+        let (fitting, others): (Vec<_>, Vec<_>) =
+            devices.into_iter().partition(|(slot, _)| self.plugin_fits(&slot.descriptor, track_id));
+        self.status_message = others.first().map(|(slot, _)| {
+            format!("{} needs notes: add it to a MIDI track instead", slot.name)
+        });
+        let before = self.project.clone();
+        let selected_before = before.selected_track;
+        let (slots, settings): (Vec<_>, Vec<_>) = fitting.into_iter().unzip();
+        let copies = self.project.insert_devices(track_id, index, slots);
+        let Some(&device_id) = copies.first() else {
+            cx.notify();
+            return;
+        };
+        let states = copies.iter().zip(settings).filter_map(|(id, state)| Some((*id, state?)));
+        let states: DeviceStates = states.collect();
+        self.unloaded_device_states.extend(states.clone());
+        self.project.show_track(track_id);
+        self.record_undo(Edit::new(
+            format!("{verb} {}", devices_noun(copies.len())),
+            before,
+            FocusTarget::Track { track_id: selected_before },
+        )
+        .then_focus(FocusTarget::Device { track_id, device_id })
+        .device_states(DeviceStates::new(), states));
+        for &id in &copies {
+            self.queue_device(id, cx);
+        }
+        self.select_devices(Some(device_id), copies.into_iter().collect(), cx);
+        self.notify_all(cx);
+    }
+
+    /// Move devices into a gap of the chain they are in, see [`Project::move_devices`].
+    pub fn move_devices(
+        &mut self,
+        track_id: TrackId,
+        devices: &[DeviceId],
+        gap: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.project.clone();
+        if !self.project.move_devices(track_id, devices, gap) {
+            return;
+        }
+        self.sync_device_order(track_id);
+        let label = format!("Move {}", devices_noun(devices.len()));
+        let focus = devices.first().map_or(FocusTarget::Track { track_id }, |&device_id| {
+            FocusTarget::Device { track_id, device_id }
+        });
+        self.record_undo(Edit::new(label, before, focus));
+        self.notify_all(cx);
+    }
+
+    /// Bring the devices of a track that the engine has into the order of the project.
+    pub(super) fn sync_device_order(&mut self, track_id: TrackId) {
+        let (Some(engine), Some(track)) = (&mut self.engine, self.project.track(track_id)) else {
+            return;
+        };
+        let ids = track.devices.iter().map(|slot| slot.id);
+        for (index, device_id) in ids.filter(|id| self.plugin_instances.contains_key(id)).enumerate() {
+            engine.send(EngineCommand::MoveDevice { track_id, device_id, index });
+        }
+    }
+
+    /// The tracks on which devices that stay have another order in `next`.
+    pub(super) fn tracks_with_moved_devices(&self, next: &Project) -> Vec<TrackId> {
+        let shared = |track: &Track, other: &Track| -> Vec<DeviceId> {
+            let ids = track.devices.iter().map(|slot| slot.id);
+            ids.filter(|id| other.devices.iter().any(|slot| slot.id == *id)).collect()
+        };
+        let is_moved = |new: &&Track| {
+            self.project.track(new.id).is_some_and(|old| shared(old, new) != shared(new, old))
+        };
+        next.all_tracks().filter(is_moved).map(|t| t.id).collect()
     }
 
     pub fn open_device_editor(
@@ -1146,7 +1258,7 @@ mod tests {
 
         for (key, device, left) in [("backspace", first, vec![second]), ("delete", second, vec![])] {
             step(cx, handle, |w, cx| w.click(("device-card", device.0), cx));
-            app.read_with(cx, |a, _| assert_eq!(a.selected_device(), Some((track, device))));
+            app.read_with(cx, |a, _| assert_eq!(a.selected_devices(), [device]));
             step(cx, handle, |w, cx| w.press(key, cx));
             assert_eq!(devices(&app, cx), left);
             // Once more by accident: the clip and the track behind it stay.
@@ -1156,7 +1268,7 @@ mod tests {
         app.update(cx, |a, cx| {
             assert!(a.project.clip(track, clip).is_some());
             a.undo(cx);
-            assert_eq!(a.selected_device(), Some((track, second)), "back as it was");
+            assert_eq!(a.selected_devices(), [second], "back as it was");
             a.select_clip(track, clip, cx);
         });
     }
@@ -1175,23 +1287,22 @@ mod tests {
         let card = ("device-card", device.0);
 
         step(cx, handle, |w, cx| w.click(card, cx));
-        for key in ["secondary-d", "secondary-c", "secondary-j", "left"] {
+        for key in ["secondary-j", "left"] {
             step(cx, handle, |w, cx| w.press(key, cx));
         }
         app.read_with(cx, |a, _| {
             assert_eq!(a.project.tracks.len(), 2);
             assert_eq!(a.project.tracks[0].clips.len(), 1);
             assert_eq!(a.project.clip(track, clip).unwrap().start_beat, 4.0);
-            assert!(a.clipboard.is_none());
         });
         step(cx, handle, |w, cx| w.press("escape", cx));
-        app.read_with(cx, |a, _| assert_eq!(a.selected_device(), None));
+        app.read_with(cx, |a, _| assert!(a.selected_devices().is_empty()));
 
         step(cx, handle, |w, cx| w.click(card, cx));
         app.update(cx, |a, cx| {
             a.activate_panel(ActivePanel::Arrangement, cx);
             a.select_clip(track, clip, cx);
-            assert_eq!(a.selected_device(), None);
+            assert!(a.selected_devices().is_empty());
         });
         step(cx, handle, |w, cx| w.press("backspace", cx));
         assert_eq!(devices(&app, cx), [device]);
@@ -1201,12 +1312,14 @@ mod tests {
     #[gpui_kit::test]
     fn the_menu_of_a_card_removes_its_device(cx: &mut TestAppContext) {
         let (handle, app) = open_test_daw(cx);
-        let (track, first) = add_synth(&app, cx);
+        let (_, first) = add_synth(&app, cx);
         let (_, second) = add_synth(&app, cx);
         step(cx, handle, |w, cx| w.right_click(("device-card", first.0), cx));
-        app.read_with(cx, |a, _| assert_eq!(a.selected_device(), Some((track, first))));
-        // "Open Plugin Editor", "Bypass Device", a line, "Remove Device".
-        step(cx, handle, |w, cx| w.within("popup-menu").click(3usize, cx));
+        app.read_with(cx, |a, _| assert_eq!(a.selected_devices(), [first]));
+        // "Open Plugin Editor", "Bypass Device", a line, "Cut Device", "Copy Device",
+        // "Duplicate Device", "Remove Device".
+        step(cx, handle, |w, cx| w.within("popup-menu").click(6usize, cx));
         assert_eq!(devices(&app, cx), [second]);
+        app.read_with(cx, |a, _| assert!(a.clipboard.is_none()));
     }
 }

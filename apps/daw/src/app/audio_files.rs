@@ -442,7 +442,7 @@ mod tests {
             a.project.selected_clips = [(track, clip)].into();
             a.copy_selection(cx);
             a.reset_to_new_project_state(cx);
-            a.project.selected_track = a.project.add_track(TrackKind::Audio, None);
+            a.project.add_track(TrackKind::Audio, None);
             a.paste_selection(cx);
         });
         let track = app.update(cx, |a, _| a.project.selected_track);

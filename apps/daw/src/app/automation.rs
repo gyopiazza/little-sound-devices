@@ -124,14 +124,17 @@ pub fn automation_fallback_value(track: &Track, lane: &AutomationLane) -> f32 {
 
 impl<H: DawHost> DawApp<H> {
     /// Fold / unfold a track's automation lanes (view state only, no undo entry).
+    /// Unfold the automation of a track, or fold it, and that of the tracks selected together with it.
     pub fn toggle_track_automation_expanded(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
-        let Some(track) = self.project.track_mut(track_id) else {
+        let Some(track) = self.project.track(track_id) else {
             return;
         };
-        track.automation_expanded = !track.automation_lanes_visible();
-        let expanded = track.automation_expanded;
-        if expanded {
-            track.collapsed = false;
+        let expanded = !track.automation_lanes_visible();
+        for id in self.project.tracks_to_change(track_id) {
+            if let Some(track) = self.project.track_mut(id) {
+                track.automation_expanded = expanded;
+                track.collapsed &= !expanded;
+            }
         }
         if expanded {
             self.ensure_arrangement_track_visible(track_id, true);
@@ -460,7 +463,7 @@ impl<H: DawHost> DawApp<H> {
     ) {
         self.update_snap_bypass(&ev.modifiers);
         self.selection.track_active = false;
-        self.project.selected_track = track_id;
+        self.project.select_track(track_id);
         if std::mem::take(&mut self.point_just_deleted) && ev.click_count >= 2 {
             return;
         }

@@ -1,13 +1,14 @@
 use daw_core::{AutomationLane, AutomationTarget, MixerParam, Project, TrackId, TrackKind};
 use daw_ui::theme;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, Pixels, PlatformInput, Point, TestAppContext, point, px, size,
+    AnyWindowHandle, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels, PlatformInput, Point,
+    TestAppContext, point, px, size,
     test::TestWindowExt as _,
 };
 
 use super::super::super::test_support::TestPluginHost;
 use super::super::super::tests::{
-    cursor_after, drag_to, move_to, open_test_daw_sized, press_at, release_at,
+    cursor_after, drag_to, move_to, open_test_daw_sized, press_at, release_at, secondary,
 };
 use super::super::super::{DawApp, DragState, TimeSelection, TrackMove, TrackPanel};
 use crate::ui::arrangement::arrangement_track_y_range;
@@ -437,7 +438,7 @@ fn commands_are_there_for_moves_that_are_possible(cx: &mut TestAppContext) {
     let (_window, app, tracks, returns) = open(3, 1, cx);
     app.update(cx, |a, cx| {
         let possible = |a: &TestApp, id| {
-            TrackMove::ALL.into_iter().filter(|to| to.gap(&a.project, id).is_some()).collect::<Vec<_>>()
+            TrackMove::ALL.into_iter().filter(|to| to.is_possible(&a.project, id)).collect::<Vec<_>>()
         };
         assert_eq!(possible(a, tracks[0]), [Down, Bottom]);
         assert_eq!(possible(a, tracks[1]), [Up, Down, Top, Bottom]);
@@ -445,7 +446,7 @@ fn commands_are_there_for_moves_that_are_possible(cx: &mut TestAppContext) {
         assert_eq!(possible(a, returns[0]), []);
         assert_eq!(possible(a, Project::MASTER_ID), []);
         let palette_size = |a: &mut TestApp, id| {
-            a.project.selected_track = id;
+            a.project.select_track(id);
             build_palette_model(a).commands.iter().map(Vec::len).sum::<usize>()
         };
         let middle = palette_size(a, tracks[1]);
@@ -570,4 +571,69 @@ fn moving_a_track_keeps_following_the_playhead(cx: &mut TestAppContext) {
         a.undo(cx);
         assert!(!a.follow_is_paused());
     });
+}
+
+fn press_with(at: Point<Pixels>, modifiers: Modifiers) -> PlatformInput {
+    PlatformInput::MouseDown(MouseDownEvent {
+        position: at,
+        button: MouseButton::Left,
+        click_count: 1,
+        modifiers,
+        ..Default::default()
+    })
+}
+
+#[gpui_kit::test]
+fn clicks_select_several_tracks(cx: &mut TestAppContext) {
+    let (window, app, tracks, returns) = open(4, 1, cx);
+    let all = [&tracks[..], &returns[..]].concat();
+    let shift = Modifiers { shift: true, ..Default::default() };
+    let (plain, cmd) = (Modifiers::default(), secondary());
+    for panel in PANELS {
+        let mut after = |place: usize, modifiers: Modifiers| -> (usize, Vec<usize>) {
+            let at = app.read_with(cx, |a, _| on_track(a, panel, all[place], 0.1));
+            cursor_after(cx, window, [move_to(at), press_with(at, modifiers), release_at(at)]);
+            app.read_with(cx, |a, _| {
+                let shown = all.iter().position(|id| *id == a.project.selected_track).unwrap();
+                (shown, (0..5).filter(|i| a.project.is_track_selected(all[*i])).collect())
+            })
+        };
+        assert_eq!(after(1, plain), (1, vec![1]), "{panel:?}");
+        assert_eq!(after(3, shift), (1, vec![1, 2, 3]));
+        assert_eq!(after(0, shift), (1, vec![0, 1]), "from the same one again");
+        assert_eq!(after(4, cmd), (4, vec![0, 1, 4]));
+        assert_eq!(after(0, cmd), (4, vec![1, 4]));
+        assert_eq!(after(4, cmd), (1, vec![1]), "another one is shown");
+        assert_eq!(after(1, cmd), (1, vec![1]), "never none");
+        assert_eq!(after(2, cmd), (2, vec![1, 2]));
+        assert_eq!(after(1, plain), (1, vec![1]), "a click leaves one of several");
+    }
+}
+
+#[gpui_kit::test]
+fn selected_tracks_are_dragged_together(cx: &mut TestAppContext) {
+    let (window, app, tracks, returns) = open(4, 2, cx);
+    let [a, b, c, d] = tracks[..] else { unreachable!() };
+    for panel in PANELS {
+        app.update(cx, |app, cx| app.select_tracks(a, [c, returns[0]].into(), cx));
+        frames(1, window, cx);
+        let (start, to) =
+            app.read_with(cx, |app, _| (on_track(app, panel, c, 0.1), on_track(app, panel, d, 0.7)));
+        cursor_after(cx, window, press(start));
+        cursor_after(cx, window, [drag_to(to, false)]);
+        assert_eq!(drop_of(&app, panel, cx).map(|(gap, _)| gap), Some(4), "{panel:?}");
+        cursor_after(cx, window, [release_at(to)]);
+        app.update(cx, |app, cx| {
+            assert_eq!(ids(&app.project.tracks), [b, d, a, c], "{panel:?}");
+            assert_eq!(ids(&app.project.returns), returns);
+            assert_eq!(app.project.selected_tracks(), [a, c, returns[0]]);
+            app.undo(cx);
+            assert_eq!(ids(&app.project.tracks), tracks);
+            assert_eq!(app.project.selected_tracks(), [a, c, returns[0]]);
+        });
+    }
+    // By key, they stay apart.
+    app.update(cx, |app, cx| app.select_tracks(a, [c].into(), cx));
+    cx.update_window(window, |_, window, cx| window.press("alt-down", cx)).unwrap();
+    app.read_with(cx, |app, _| assert_eq!(ids(&app.project.tracks), [b, a, d, c]));
 }

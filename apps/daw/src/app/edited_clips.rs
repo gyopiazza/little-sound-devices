@@ -208,7 +208,7 @@ impl<H: DawHost> DawApp<H> {
         };
         self.project.selected_clips.extend([previous, clip]);
         self.project.selected_clip = Some(clip);
-        self.project.selected_track = track_id;
+        self.project.select_track(track_id);
         self.selection.track_active = false;
         self.hover.lane_note = None;
         self.hover.envelope = None;

@@ -1,6 +1,6 @@
 //! Whether a drag changed the project.
 
-use daw_core::{ClipKind, DawHost, FocusTarget, MidiNote, NoteKey, Project};
+use daw_core::{ClipKind, DawHost, FocusTarget, MidiNote, MixerParam, NoteKey, Project};
 
 use super::DragState;
 use super::super::DawApp;
@@ -11,42 +11,18 @@ impl<H: DawHost> DawApp<H> {
             return (true, focus);
         }
         match drag {
-            DragState::Volume { track_id, .. } => {
-                let old_v = before.track(track_id).map(|t| t.volume).unwrap_or(0.0);
-                let new_v = self
-                    .project
-                    .track(track_id)
-                    .map(|t| t.volume)
-                    .unwrap_or(0.0);
-                (
-                    (old_v - new_v).abs() > 1e-4,
-                    FocusTarget::Track { track_id },
-                )
-            }
-            DragState::Pan { track_id, .. } => {
-                let old_p = before.track(track_id).map(|t| t.pan).unwrap_or(0.0);
-                let new_p = self.project.track(track_id).map(|t| t.pan).unwrap_or(0.0);
-                (
-                    (old_p - new_p).abs() > 1e-4,
-                    FocusTarget::Track { track_id },
-                )
-            }
-            DragState::Send {
-                track_id,
-                return_id,
-                ..
-            } => {
-                let get_send = |p: &Project| {
-                    p.track(track_id)
-                        .and_then(|t| t.sends.iter().find(|s| s.return_id == return_id))
-                        .map(|s| s.amount)
-                        .unwrap_or(0.0)
-                };
-                (
-                    (get_send(before) - get_send(&self.project)).abs() > 1e-4,
-                    FocusTarget::Track { track_id },
-                )
-            }
+            DragState::Volume { track_id, .. } => (
+                self.mixer_param_changed(track_id, MixerParam::Volume, before),
+                FocusTarget::Track { track_id },
+            ),
+            DragState::Pan { track_id, .. } => (
+                self.mixer_param_changed(track_id, MixerParam::Pan, before),
+                FocusTarget::Track { track_id },
+            ),
+            DragState::Send { track_id, return_id, .. } => (
+                self.mixer_param_changed(track_id, MixerParam::Send(return_id), before),
+                FocusTarget::Track { track_id },
+            ),
             DragState::Bpm { .. } => (
                 (before.bpm - self.project.bpm).abs() > 1e-4,
                 FocusTarget::Global,
@@ -192,6 +168,7 @@ impl<H: DawHost> DawApp<H> {
             }
             // These change the project, or a plugin, when they are done.
             DragState::MoveTrack { .. }
+            | DragState::MoveDevice { .. }
             | DragState::DeviceControl { .. }
             | DragState::ResizeDevices { .. }
             | DragState::PanViewport { .. }

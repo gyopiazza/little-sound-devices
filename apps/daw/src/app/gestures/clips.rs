@@ -47,6 +47,9 @@ impl<H: DawHost> DawApp<H> {
                 has_dragged: true,
                 ..
             } => return Some((self.mixer_autoscroll_velocity(track_id, position.x), 0.0)),
+            DragState::MoveDevice { position, has_dragged: true, .. } => {
+                return Some((self.devices_autoscroll_velocity(position), 0.0));
+            }
             _ => return None,
         };
         let view = &self.arrangement.view;
@@ -72,6 +75,14 @@ impl<H: DawHost> DawApp<H> {
         let view = self.overlay_layout.borrow().mixer_scroll_clip;
         let v = edge_autoscroll_velocity(f32::from(x) - view.x, 0.0, view.w, AUTOSCROLL_EDGE_X);
         unless_at_end(v, self.mixer_scroll_x(), self.max_mixer_scroll_x())
+    }
+
+    fn devices_autoscroll_velocity(&self, position: Point<Pixels>) -> f32 {
+        let view = self.devices_scroll.bounds();
+        let (x, width) = (f32::from(position.x - view.left()), f32::from(view.size.width));
+        let v = edge_autoscroll_velocity(x, 0.0, width, AUTOSCROLL_EDGE_X);
+        let scroll = -f32::from(self.devices_scroll.offset().x);
+        unless_at_end(v, scroll, f32::from(self.devices_scroll.max_offset().x))
     }
 
     /// Scroll on the next frame if the drag in progress needs it.
@@ -118,6 +129,14 @@ impl<H: DawHost> DawApp<H> {
             if self.set_mixer_scroll_x(self.mixer_scroll_x() + vx * dt) {
                 self.notify_mixer(cx);
             }
+            return;
+        }
+        if let DragState::MoveDevice { .. } = drag {
+            let max = self.devices_scroll.max_offset().x;
+            let mut offset = self.devices_scroll.offset();
+            offset.x = (offset.x - px(vx * dt)).clamp(-max, px(0.0));
+            self.devices_scroll.set_offset(offset);
+            self.notify_devices(cx);
             return;
         }
         let old = (self.arrangement.view.scroll_x, self.arrangement_scroll_y());
@@ -482,7 +501,7 @@ impl<H: DawHost> DawApp<H> {
         self.project.selected_clip = None;
         self.selection.notes.clear();
         if let Some(tid) = anchor_track_id {
-            self.project.selected_track = tid;
+            self.project.select_track(tid);
             let lx = self.arrangement.view.local_x(start_window_x);
             let raw_beat = self.arrangement.view.beat_at_local_x(lx);
             let snapped = Self::snap_beat(raw_beat, self.arrangement_snap_beats());

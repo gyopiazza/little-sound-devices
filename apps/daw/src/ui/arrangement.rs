@@ -39,7 +39,7 @@ use crate::app::{
 use crate::ui::automation::{LaneView, render_automation_lane, render_track_automation_choosers};
 use crate::ui::widgets::{
     ResizableSpan, UNMEASURED_H, append_mpe_switch, append_track_moves, append_track_plugin_submenus,
-    arm_pill, measured_or, mute_pill, selected_edge_at, solo_pill, track_controls, track_drop_line, track_name,
+    arm_pill, drop_line, header_controls, measured_or, mute_pill, selected_edge_at, solo_pill, track_name, track_noun_in,
     volume_h_slider,
 };
 
@@ -822,7 +822,6 @@ pub fn render_arrangement_panel<H: DawHost>(
     let current_beat = app.current_playhead_beat();
     let playhead_x = app.arrangement.view.beat_to_local_x(current_beat);
 
-    let selected_id = app.project.selected_track;
     let selected_clip = app.project.selected_clip;
     let selected_clips = &app.project.selected_clips;
     let hovered_clip = app
@@ -910,7 +909,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                     render_user_track_row(
                         track,
                         idx + 1,
-                        selected_id,
+                        app.project.is_track_selected(track.id),
                         selected_clip,
                         selected_clips,
                         time_range,
@@ -976,7 +975,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                     render_fixed_track_row(
                         ret,
                         Some(ret_idx),
-                        selected_id,
+                        app.project.is_track_selected(ret.id),
                         rename_input,
                         plugins,
                         choosers,
@@ -990,8 +989,9 @@ pub fn render_arrangement_panel<H: DawHost>(
                 let choosers = master
                     .automation_expanded
                     .then(|| render_track_automation_choosers(app, master, cx));
+                let is_selected = app.project.is_track_selected(master.id);
                 track_rows.push(
-                    render_fixed_track_row(master, None, selected_id, None, plugins, choosers, cx)
+                    render_fixed_track_row(master, None, is_selected, None, plugins, choosers, cx)
                         .into_any_element(),
                 );
             }
@@ -1222,7 +1222,7 @@ pub fn render_arrangement_panel<H: DawHost>(
                             })),
                         )
                         .when_some(track_drop, |el, drop| {
-                            el.child(track_drop_line(Axis::Vertical, drop.line))
+                            el.child(drop_line(Axis::Vertical, drop.line))
                         })
                         .when_some(marquee_rect, |el, (mx, my, mw, mh)| {
                             el.child(
@@ -1685,7 +1685,7 @@ fn render_time_ruler<H: DawHost>(
 fn render_user_track_row<H: DawHost>(
     track: &Track,
     track_number: usize,
-    selected_id: TrackId,
+    is_selected: bool,
     selected_clip: Option<(TrackId, ClipId)>,
     selected_clips: &BTreeSet<(TrackId, ClipId)>,
     time_range: Option<(f64, f64)>,
@@ -1717,7 +1717,6 @@ fn render_user_track_row<H: DawHost>(
     // place when it unfolds.
     let controls_gap = t.arrangement.track_h - 2.0 * (t.space.s4 + t.control.small);
     let has_lanes = !track.automation.is_empty();
-    let is_selected = track_id == selected_id;
     let plugins_hdr = Arc::clone(plugins);
     let app_lane = cx.entity().downgrade();
     let app_hdr = cx.entity().downgrade();
@@ -2111,6 +2110,7 @@ fn render_user_track_row<H: DawHost>(
                         _ => menu,
                     };
 
+                    let noun = track_noun_in(&app_lane, track_id, cx);
                     let m = m
                         .separator()
                         .item(
@@ -2144,7 +2144,7 @@ fn render_user_track_row<H: DawHost>(
                             }),
                         );
                     append_track_moves(m, track_id, TrackPanel::Arrangement, &app_lane, cx).item(
-                        PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
+                        PopupMenuItem::new(format!("Delete {noun}")).on_click(move |_, _w, cx| {
                             let _ = a_del.update(cx, |this, cx| {
                                 this.delete_track(track_id, cx);
                             });
@@ -2223,9 +2223,7 @@ fn render_user_track_row<H: DawHost>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        this.clear_time_selection(cx);
-                        this.select_track_in(track_id, TrackPanel::Arrangement, cx);
-                        this.press_track(track_id, TrackPanel::Arrangement, ev.position);
+                        this.press_track(track_id, TrackPanel::Arrangement, ev, cx);
                     }),
                 )
                 .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -2241,6 +2239,7 @@ fn render_user_track_row<H: DawHost>(
                     this.add_browser_item(item, Some(track_id), 0.0, cx);
                 }))
                 .context_menu(move |menu, window, cx| {
+                    let noun = track_noun_in(&app_hdr, track_id, cx);
                     let a1 = app_hdr.clone();
                     let a2 = app_hdr.clone();
                     let a3 = app_hdr.clone();
@@ -2260,7 +2259,7 @@ fn render_user_track_row<H: DawHost>(
                             }),
                         )
                         .item(
-                            PopupMenuItem::new("Duplicate Track").on_click(move |_, _w, cx| {
+                            PopupMenuItem::new(format!("Duplicate {noun}")).on_click(move |_, _w, cx| {
                                 let _ = a_dup.update(cx, |this, cx| {
                                     this.duplicate_track(track_id, cx);
                                 });
@@ -2298,7 +2297,7 @@ fn render_user_track_row<H: DawHost>(
                     );
                     m.separator()
                         .item(
-                            PopupMenuItem::new("Delete Track").on_click(move |_, _w, cx| {
+                            PopupMenuItem::new(format!("Delete {noun}")).on_click(move |_, _w, cx| {
                                 let _ = a4.update(cx, |this, cx| this.delete_track(track_id, cx));
                             }),
                         )
@@ -2359,7 +2358,7 @@ fn render_user_track_row<H: DawHost>(
                                 // Fixed offset: controls stay put when the track unfolds.
                                 .mt(px(controls_gap))
                                 .child(
-                                    track_controls(div(), cx)
+                                    header_controls(div(), cx)
                                         .flex_none()
                                         .flex()
                                         .flex_row()
@@ -2392,7 +2391,7 @@ fn render_user_track_row<H: DawHost>(
                         ))
                         // Unfolded: automation device / parameter choosers + add-lane button
                         .when_some(automation_choosers, |el, choosers| {
-                            el.child(track_controls(div(), cx).mt(px(t.space.s8)).child(choosers))
+                            el.child(header_controls(div(), cx).mt(px(t.space.s8)).child(choosers))
                         }),
                 )
                 // Bottom-border handle: drag to resize the row (drag up past the minimum to collapse)
@@ -2421,7 +2420,7 @@ fn render_user_track_row<H: DawHost>(
 fn render_fixed_track_row<H: DawHost>(
     track: &Track,
     return_index: Option<usize>,
-    selected_id: TrackId,
+    is_selected: bool,
     rename_input: Option<&Entity<InputState>>,
     plugins: &Arc<[PluginDescriptor]>,
     automation_choosers: Option<AnyElement>,
@@ -2433,7 +2432,6 @@ fn render_fixed_track_row<H: DawHost>(
     let row_height = track_main_height(track);
     let expanded = track.automation_expanded;
     let has_lanes = !track.automation.is_empty();
-    let is_selected = track_id == selected_id;
     let is_master = track.kind == TrackKind::Master;
     let plugins_hdr = Arc::clone(plugins);
     let app_lane = cx.entity().downgrade();
@@ -2481,13 +2479,13 @@ fn render_fixed_track_row<H: DawHost>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        this.clear_time_selection(cx);
-                        this.select_track_in(track_id, TrackPanel::Arrangement, cx);
+                        this.click_track(track_id, TrackPanel::Arrangement, &ev.modifiers, cx);
                     }),
                 );
             if !is_master {
                 bus_lane
                     .context_menu(move |menu, _w, cx| {
+                        let noun = track_noun_in(&app_lane, track_id, cx);
                         let a_rename = app_lane.clone();
                         let a_ret = app_lane.clone();
                         let a_del = app_lane.clone();
@@ -2513,7 +2511,7 @@ fn render_fixed_track_row<H: DawHost>(
                         )
                         .separator()
                         .item(
-                            PopupMenuItem::new("Delete Return Track").on_click(move |_, _w, cx| {
+                            PopupMenuItem::new(format!("Delete {noun}")).on_click(move |_, _w, cx| {
                                 let _ = a_del.update(cx, |this, cx| {
                                     this.delete_track(track_id, cx);
                                 });
@@ -2553,12 +2551,11 @@ fn render_fixed_track_row<H: DawHost>(
                             this.start_pan(ActivePanel::Arrangement, ev.position, true, cx);
                             return;
                         }
-                        this.clear_time_selection(cx);
-                        this.select_track_in(track_id, TrackPanel::Arrangement, cx);
-                        this.press_track(track_id, TrackPanel::Arrangement, ev.position);
+                        this.press_track(track_id, TrackPanel::Arrangement, ev, cx);
                     }),
                 )
                 .context_menu(move |menu, window, cx| {
+                    let noun = track_noun_in(&app_hdr, track_id, cx);
                     let a_rename = app_hdr.clone();
                     let a_ret = app_hdr.clone();
                     let a_del = app_hdr.clone();
@@ -2597,7 +2594,7 @@ fn render_fixed_track_row<H: DawHost>(
                     );
                     if !is_master {
                         m.separator()
-                            .item(PopupMenuItem::new("Delete Return Track").on_click(
+                            .item(PopupMenuItem::new(format!("Delete {noun}")).on_click(
                                 move |_, _w, cx| {
                                     let _ = a_del.update(cx, |this, cx| {
                                         this.delete_track(track_id, cx);
@@ -2650,7 +2647,7 @@ fn render_fixed_track_row<H: DawHost>(
                                         .map(return_track_letter)
                                         .unwrap_or_else(|| "R".to_string());
                                     el.child(
-                                        track_controls(div(), cx)
+                                        header_controls(div(), cx)
                                             .flex_none()
                                             .flex()
                                             .flex_row()
@@ -2681,7 +2678,7 @@ fn render_fixed_track_row<H: DawHost>(
                                 )),
                         )
                         .when_some(automation_choosers, |el, choosers| {
-                            el.child(track_controls(div(), cx).mt(px(t.space.s8)).child(choosers))
+                            el.child(header_controls(div(), cx).mt(px(t.space.s8)).child(choosers))
                         }),
                 ),
         )

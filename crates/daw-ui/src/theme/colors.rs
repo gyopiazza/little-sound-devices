@@ -105,11 +105,6 @@ pub struct StudioPalette {
     pub key_line: u32,
     /// Line under each C.
     pub key_octave: u32,
-
-    pub format_vst3: u32,
-    pub format_clap: u32,
-    pub format_au: u32,
-    pub format_native: u32,
 }
 
 impl StudioPalette {

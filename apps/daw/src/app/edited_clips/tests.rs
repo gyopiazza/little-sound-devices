@@ -186,7 +186,7 @@ fn notes_are_cut_and_pasted_across_clips(cx: &mut TestAppContext) {
     app.update(cx, |app, cx| {
         let (a, b) = edit_two_clips(app);
         app.selection.notes = keys([(a, &[0, 1]), (b, &[1])]);
-        app.cut_notes(cx);
+        app.cut_selection(cx);
         assert_eq!(notes(app, a), []);
         assert_eq!(notes(app, b), [(50, 0.0), (74, 3.0)]);
         assert!(app.selection.notes.is_empty());
@@ -998,7 +998,7 @@ fn notes_cut_from_their_middle_are_pasted_whole(cx: &mut TestAppContext) {
         };
         let before = both(app);
         app.selection.time = Some(TimeSelection::range(a.0, a.0, 5.25, 8.25));
-        app.cut_notes(cx);
+        app.cut_selection(cx);
         assert_eq!((notes(app, a).len(), notes(app, b).len()), (0, 2));
         app.paste_selection(cx);
         assert_eq!(both(app), before);
@@ -1021,7 +1021,7 @@ fn a_time_selection_reaches_the_edited_clips_from_any_track(cx: &mut TestAppCont
         let first = app.project.tracks[0].id;
         assert!(first != a.0 && first != b.0);
         app.selection.time = Some(TimeSelection::range(first, b.0, 4.0, 12.0));
-        app.cut_notes(cx);
+        app.cut_selection(cx);
         assert_eq!((notes(app, a).len(), notes(app, b).len()), (0, 1));
         assert!(matches!(&app.clipboard, Some(DawClipboard::MidiNotes { notes, .. }) if notes.len() == 4));
 

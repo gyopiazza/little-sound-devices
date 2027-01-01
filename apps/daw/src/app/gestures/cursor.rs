@@ -1,19 +1,21 @@
 //! What the mouse does to everything else during a drag: nothing.
 
-use daw_core::{DawHost, TrackColor};
+use daw_core::{DawHost, TrackColor, TrackId};
 use daw_ui::{RegionHandle, theme};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::super::{DawApp, EnvelopePart, EnvelopeTarget};
 use super::DragState;
 use crate::ui::arrangement::ArrHoverZone;
-use crate::ui::widgets::track_drag_preview;
+use crate::ui::widgets::move_preview;
 
-/// What follows the pointer while a track is dragged.
+/// What follows the pointer while tracks or devices are dragged.
 #[derive(Clone, PartialEq)]
-struct DraggedTrack {
+struct Moved {
     position: Point<Pixels>,
-    name: String,
+    /// The name of the one, or how many there are.
+    label: String,
+    /// Of the track.
     color: TrackColor,
 }
 
@@ -23,7 +25,7 @@ struct DraggedTrack {
 #[derive(Default, PartialEq)]
 pub struct DragCursor {
     style: Option<CursorStyle>,
-    track: Option<DraggedTrack>,
+    moved: Option<Moved>,
 }
 
 impl Render for DragCursor {
@@ -34,9 +36,9 @@ impl Render for DragCursor {
                 move |_, _, window, _| window.set_window_cursor_style(style),
             ))
         })
-        .when_some(self.track.as_ref(), |el, track| {
-            let beside = track.position + point(px(theme().space.s8), px(theme().space.s8));
-            let preview = track_drag_preview(&track.name, track.color);
+        .when_some(self.moved.as_ref(), |el, moved| {
+            let beside = moved.position + point(px(theme().space.s8), px(theme().space.s8));
+            let preview = move_preview(&moved.label, moved.color);
             el.child(anchored().position(beside).snap_to_window().child(preview))
         })
     }
@@ -74,6 +76,7 @@ impl<H: DawHost> DawApp<H> {
             DragState::MoveClip { .. }
             | DragState::MoveMidiNote { .. }
             | DragState::MoveTrack { .. }
+            | DragState::MoveDevice { .. }
             | DragState::PanViewport { .. }
             | DragState::Envelope { .. }
             | DragState::AutomationPoint { .. } => CursorStyle::ClosedHand,
@@ -101,18 +104,41 @@ impl<H: DawHost> DawApp<H> {
         }
     }
 
+    fn moved(&self, drag: DragState) -> Option<Moved> {
+        let color = |id: TrackId| self.project.track(id).map(|t| t.color);
+        match drag {
+            DragState::MoveTrack { track_id, position, .. } => {
+                let label = match self.dragged_tracks(track_id).len() {
+                    0 | 1 => self.project.track(track_id)?.name.clone(),
+                    count => format!("{count} Tracks"),
+                };
+                Some(Moved { position, label, color: color(track_id)? })
+            }
+            DragState::MoveDevice { track_id, device_id, position, .. } => {
+                let label = match self.devices_to_change(device_id).len() {
+                    0 | 1 => self.device_slot(device_id)?.name.clone(),
+                    count => format!("{count} Devices"),
+                };
+                Some(Moved { position, label, color: color(track_id)? })
+            }
+            _ => None,
+        }
+    }
+
     /// Hold the cursor of the drag in progress, or let go of it after the drag.
     pub(in crate::app) fn sync_drag_cursor(&self, cx: &mut Context<Self>) {
-        // A press on a track may be a click on something in it.
-        let is_press = |drag: &DragState| matches!(drag, DragState::MoveTrack { has_dragged: false, .. });
+        // A press on a track or device may be a click on something in it.
+        let is_press = |drag: &DragState| {
+            matches!(
+                drag,
+                DragState::MoveTrack { has_dragged: false, .. }
+                    | DragState::MoveDevice { has_dragged: false, .. }
+            )
+        };
         let drag = self.drag.state.filter(|drag| !is_press(drag));
         let shown = DragCursor {
             style: drag.map(|drag| self.cursor_of_drag(drag)),
-            track: drag.and_then(|drag| {
-                let DragState::MoveTrack { track_id, position, .. } = drag else { return None };
-                let track = self.project.track(track_id)?;
-                Some(DraggedTrack { position, name: track.name.clone(), color: track.color })
-            }),
+            moved: drag.and_then(|drag| self.moved(drag)),
         };
         if *self.drag_cursor.read(cx) != shown {
             self.profile_mark_frame_demand();

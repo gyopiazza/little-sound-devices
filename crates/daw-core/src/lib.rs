@@ -21,6 +21,7 @@ pub mod model;
 pub mod param_groups;
 pub mod plugin;
 pub mod project_file;
+mod reorder;
 pub mod scope;
 pub mod settings;
 pub mod time;

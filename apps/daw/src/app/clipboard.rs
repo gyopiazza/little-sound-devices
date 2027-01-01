@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use daw_core::{
-    AudioFiles, AutomationLane, Clip, ClipId, ClipKind, ClipTimeline, DawHost, Edit, FocusTarget,
+    AudioFiles, AutomationLane, Clip, ClipId, ClipKind, ClipTimeline, DawHost, DeviceId, DeviceSlot,
+    DeviceStates, Edit, FocusTarget,
     MIN_LENGTH_BEATS, MidiNote, NoteKey, TrackId, TrackKind,
 };
 use gpui_kit::*;
@@ -50,7 +51,18 @@ fn notes_span(notes: &[(NoteKey, MidiNote, f64)]) -> Option<(f64, f64)> {
     Some((start, ends.max_by(f64::total_cmp)?))
 }
 
-/// Internal DAW clipboard for Copy / Paste of clip selections, full clips, or MIDI notes.
+/// A device and the settings of its plugin.
+pub(super) type CopiedDevice = (DeviceSlot, Option<Vec<u8>>);
+
+fn with_settings(slots: Vec<DeviceSlot>, mut states: DeviceStates) -> Vec<CopiedDevice> {
+    let copied = |slot: DeviceSlot| {
+        let state = states.remove(&slot.id);
+        (slot, state)
+    };
+    slots.into_iter().map(copied).collect()
+}
+
+/// Internal DAW clipboard for Copy / Paste of clip selections, full clips, MIDI notes, or devices.
 #[derive(Debug, Clone)]
 pub enum DawClipboard {
     Clips {
@@ -77,12 +89,19 @@ pub enum DawClipboard {
         /// (including leading/trailing silence) so Paste stays grid-aligned.
         frame_length_beats: Option<f64>,
     },
+    /// Devices in the order of their chain, each with the settings of its plugin.
+    Devices(Vec<CopiedDevice>),
 }
 
 impl<H: DawHost> DawApp<H> {
-    /// Copy the active time-range selection, selected clips, or selected MIDI notes.
+    /// Copy the selected devices, active time-range selection, selected clips, or selected MIDI
+    /// notes.
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
         if self.settings_window.open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        if self.selection.devices_active {
+            self.copy_devices(&self.selected_devices(), cx);
             return;
         }
         // 1. Piano roll MIDI notes / timespan when ClipDetail is active
@@ -247,12 +266,89 @@ impl<H: DawHost> DawApp<H> {
         })
     }
 
-    /// Copy the selected notes and delete them.
-    pub fn cut_notes(&mut self, cx: &mut Context<Self>) {
-        if self.settings_window.open
-            || self.pending_unsaved_action.is_some()
-            || self.active_panel != ActivePanel::ClipDetail
-        {
+    /// Copy devices of one track with their settings.
+    pub fn copy_devices(&mut self, devices: &[DeviceId], cx: &mut Context<Self>) {
+        let slots = self.slots_of(devices);
+        let states = self.capture_device_states(devices);
+        self.keep_devices("Copied", slots, states, cx);
+    }
+
+    /// Copy devices of one track with their settings and remove them.
+    pub fn cut_devices(&mut self, devices: &[DeviceId], cx: &mut Context<Self>) {
+        let track = devices.first().and_then(|id| self.project.track_of_device(*id));
+        if let Some(track_id) = track.map(|t| t.id) {
+            let slots = self.slots_of(devices);
+            let states = self.remove_devices("Cut", track_id, devices, cx);
+            self.keep_devices("Cut", slots, states, cx);
+        }
+    }
+
+    /// Put devices in the clipboard.
+    fn keep_devices(
+        &mut self,
+        done: &str,
+        slots: Vec<DeviceSlot>,
+        states: DeviceStates,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_message = Some(match &slots[..] {
+            [] => return,
+            [slot] => format!("{done} {}", slot.name),
+            several => format!("{done} {} devices", several.len()),
+        });
+        self.add_plugin_issues_to_status();
+        self.clipboard = Some(DawClipboard::Devices(with_settings(slots, states)));
+        cx.notify();
+    }
+
+    fn slots_of(&self, devices: &[DeviceId]) -> Vec<DeviceSlot> {
+        devices.iter().filter_map(|id| self.device_slot(*id).cloned()).collect()
+    }
+
+    /// Add copies of devices of one track after the last of them.
+    pub fn duplicate_devices(&mut self, devices: &[DeviceId], cx: &mut Context<Self>) {
+        let track = devices.first().and_then(|id| self.project.track_of_device(*id));
+        let Some(track) = track else {
+            return;
+        };
+        let track_id = track.id;
+        let last = track.devices.iter().rposition(|slot| devices.contains(&slot.id));
+        let index = last.map_or(usize::MAX, |last| last + 1);
+        let slots = self.slots_of(devices);
+        let states = self.capture_device_states(devices);
+        self.insert_device_copies("Duplicate", track_id, index, with_settings(slots, states), cx);
+    }
+
+    /// How many devices the clipboard holds that a track can use.
+    pub fn devices_to_paste(&self, track_id: TrackId) -> usize {
+        let Some(DawClipboard::Devices(devices)) = &self.clipboard else {
+            return 0;
+        };
+        devices.iter().filter(|(slot, _)| self.plugin_fits(&slot.descriptor, track_id)).count()
+    }
+
+    /// Paste copied devices on a track: in front of the first one selected in its chain, or else at
+    /// the end.
+    pub fn paste_devices(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        let Some(DawClipboard::Devices(devices)) = self.clipboard.clone() else {
+            return;
+        };
+        let selected = self.selected_devices();
+        let chain = self.project.track(track_id).map_or(&[][..], |t| &t.devices);
+        let first = chain.iter().position(|slot| selected.contains(&slot.id));
+        self.insert_device_copies("Paste", track_id, first.unwrap_or(usize::MAX), devices, cx);
+    }
+
+    /// Copy the selected notes or devices and delete them.
+    pub fn cut_selection(&mut self, cx: &mut Context<Self>) {
+        if self.settings_window.open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        if self.selection.devices_active {
+            self.cut_devices(&self.selected_devices(), cx);
+            return;
+        }
+        if self.active_panel != ActivePanel::ClipDetail {
             return;
         }
         if self.note_selection().is_some_and(|selection| !selection.notes.is_empty()) {
@@ -296,6 +392,7 @@ impl<H: DawHost> DawApp<H> {
         };
 
         match clipboard {
+            DawClipboard::Devices(_) => self.paste_devices(self.project.selected_track, cx),
             DawClipboard::MidiNotes {
                 notes,
                 active_clip,
@@ -503,12 +600,13 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Duplicate the active MIDI timespan/notes (in Clip Detail), active Arrangement time-frame
-    /// selection, selected clip(s), or selected track (`Cmd/Ctrl+D`, Edit menu, or context menu).
+    /// selection, selected clip(s), devices, or selected tracks (`Cmd/Ctrl+D`, Edit menu, or context menu).
     pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
-        if self.settings_window.open
-            || self.pending_unsaved_action.is_some()
-            || self.selection.devices_active
-        {
+        if self.settings_window.open || self.pending_unsaved_action.is_some() {
+            return;
+        }
+        if self.selection.devices_active {
+            self.duplicate_devices(&self.selected_devices(), cx);
             return;
         }
         if self.active_panel == ActivePanel::ClipDetail {
@@ -621,7 +719,7 @@ impl<H: DawHost> DawApp<H> {
         }
         if let Some(&(first_tid, first_cid, _)) = created.first() {
             self.project.selected_clip = Some((first_tid, first_cid));
-            self.project.selected_track = first_tid;
+            self.project.select_track(first_tid);
         }
         self.selection.time = Some(TimeSelection::range(
             sel.track_id,
@@ -768,7 +866,7 @@ impl<H: DawHost> DawApp<H> {
                 self.project.selected_clips.extend(beside);
             }
             self.project.selected_clip = Some((first_tid, first_cid));
-            self.project.selected_track = first_tid;
+            self.project.select_track(first_tid);
             self.selection.time = None;
             self.selection.notes.clear();
             if from_bars {
@@ -794,15 +892,14 @@ impl<H: DawHost> DawApp<H> {
     }
 
     /// Context-aware Delete (`Backspace` / `Delete` / Edit menu / Context menu):
-    /// deletes the selected device, MIDI notes, active time-range selection, or selected clip(s).
+    /// deletes the selected devices, tracks, MIDI notes, active time-range selection, or selected clip(s).
     pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
         if self.settings_window.open || self.pending_unsaved_action.is_some() {
             return;
         }
         if self.selection.devices_active {
-            if let Some((track_id, device_id)) = self.selected_device() {
-                self.remove_device(track_id, device_id, cx);
-            }
+            let track_id = self.project.selected_track;
+            self.remove_devices("Remove", track_id, &self.selected_devices(), cx);
             return;
         }
         if self.active_panel == ActivePanel::ClipDetail {

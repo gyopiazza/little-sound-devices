@@ -99,12 +99,12 @@ fn a_small_plugin_shows_its_parameters_by_itself(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn dragging_a_knob_is_one_undo_step(cx: &mut TestAppContext) {
     let (handle, app) = open_test_daw(cx);
-    let (track, device) = add(&app, small_synth_descriptor(), cx);
+    let (_, device) = add(&app, small_synth_descriptor(), cx);
     let knob = center(cx, handle, "control-knob", LEVEL);
     drag_up(cx, handle, knob, 40.0);
     assert_eq!(param(&app, device, LEVEL, cx), 0.75);
     app.read_with(cx, |a, _| {
-        assert_eq!(a.selected_device(), Some((track, device)));
+        assert_eq!(a.selected_devices(), [device]);
         assert_eq!(a.shown_controls(a.device_slot(device).unwrap())[0].text, "75 %");
     });
 

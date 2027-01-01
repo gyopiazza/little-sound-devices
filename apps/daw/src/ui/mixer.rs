@@ -30,8 +30,8 @@ use crate::app::{
 use crate::ui::routing_menu::routing_menu;
 use crate::ui::widgets::{
     append_mpe_switch, append_track_moves, append_track_plugin_submenus, arm_pill, device_menu,
-    inline_rename_input, mute_pill, pan_h_slider, send_h_slider, solo_pill, track_controls,
-    track_drop_line, value_menu, volume_v_fader,
+    inline_rename_input, mute_pill, pan_h_slider, send_h_slider, solo_pill, header_controls,
+    drop_line, track_noun_in, value_menu, volume_v_fader,
 };
 
 pub fn render_mixer_panel<H: DawHost>(
@@ -40,7 +40,6 @@ pub fn render_mixer_panel<H: DawHost>(
 ) -> impl IntoElement {
     let t = theme();
     let p = &t.colors;
-    let selected_id = app.project.selected_track;
     let show_io = app.mixer.show_io;
     let show_devices = app.mixer.show_devices;
     let max_devices = if show_devices {
@@ -95,7 +94,6 @@ pub fn render_mixer_panel<H: DawHost>(
             app,
             track,
             Some((abs_idx + 1).to_string()),
-            selected_id,
             show_io,
             visible_device_rows,
             meter,
@@ -119,7 +117,6 @@ pub fn render_mixer_panel<H: DawHost>(
             app,
             ret,
             Some(return_track_letter(ret_idx)),
-            selected_id,
             show_io,
             visible_device_rows,
             meter,
@@ -137,7 +134,6 @@ pub fn render_mixer_panel<H: DawHost>(
         app,
         &app.project.master,
         None,
-        selected_id,
         show_io,
         visible_device_rows,
         master_meter,
@@ -224,7 +220,7 @@ pub fn render_mixer_panel<H: DawHost>(
                         }),
                 )
                 .when_some(track_drop.filter(|drop| !drop.is_return), |el, drop| {
-                    el.child(track_drop_line(Axis::Horizontal, drop.line))
+                    el.child(drop_line(Axis::Horizontal, drop.line))
                 })
                 .child(
                     OverlayScrollbar::new(
@@ -306,7 +302,7 @@ pub fn render_mixer_panel<H: DawHost>(
                         ),
                 )
                 .when_some(track_drop.filter(|drop| drop.is_return), |el, drop| {
-                    el.child(track_drop_line(Axis::Horizontal, drop.line))
+                    el.child(drop_line(Axis::Horizontal, drop.line))
                 }),
         )
 }
@@ -316,7 +312,6 @@ fn render_channel_strip<H: DawHost>(
     app: &DawApp<H>,
     track: &Track,
     activator_label: Option<String>,
-    selected_id: TrackId,
     show_io: bool,
     visible_device_rows: usize,
     meter: MeterLevel,
@@ -330,7 +325,7 @@ fn render_channel_strip<H: DawHost>(
     let t = theme();
     let p = &t.colors;
     let track_id = track.id;
-    let is_selected = track_id == selected_id;
+    let is_selected = app.project.is_track_selected(track_id);
     let is_master = track.kind == TrackKind::Master;
     let is_return = track.kind == TrackKind::Return;
     let meter_source = match track.kind {
@@ -365,9 +360,7 @@ fn render_channel_strip<H: DawHost>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                this.clear_time_selection(cx);
-                this.select_track_in(track_id, TrackPanel::Mixer, cx);
-                this.press_track(track_id, TrackPanel::Mixer, ev.position);
+                this.press_track(track_id, TrackPanel::Mixer, ev, cx);
             }),
         )
         .drag_over::<BrowserItem>(move |style, _, _, _| {
@@ -390,11 +383,7 @@ fn render_channel_strip<H: DawHost>(
                 } else {
                     "Rename Track"
                 };
-                let dup_label = if is_return {
-                    "Duplicate Return Track"
-                } else {
-                    "Duplicate Track"
-                };
+                let dup_label = format!("Duplicate {}", track_noun_in(&app_weak, track_id, cx));
                 let a_dup = app_weak.clone();
                 m = m
                     .item(PopupMenuItem::new(rename_label).on_click(move |_, _w, cx| {
@@ -438,11 +427,7 @@ fn render_channel_strip<H: DawHost>(
             );
 
             if !is_master {
-                let delete_label = if is_return {
-                    "Delete Return Track"
-                } else {
-                    "Delete Track"
-                };
+                let delete_label = format!("Delete {}", track_noun_in(&app_weak, track_id, cx));
                 m = m
                     .separator()
                     .item(
@@ -513,12 +498,12 @@ fn render_channel_strip<H: DawHost>(
         // Device slots section (aligned across all tracks when any track has devices)
         .when(visible_device_rows > 0, |el| {
             let devices = render_devices_section(app, track, visible_device_rows, cx);
-            el.child(track_controls(div(), cx).flex_none().child(devices))
+            el.child(header_controls(div(), cx).flex_none().child(devices))
         })
         // Routing & I/O section (Audio From / MIDI From, Monitor, Audio To / MIDI To)
         .when(show_io, |el| {
             let io = render_io_section(app, track, cx);
-            el.child(track_controls(div(), cx).flex_none().child(io))
+            el.child(header_controls(div(), cx).flex_none().child(io))
         })
         // Sends section (only for Audio/MIDI tracks when returns exist)
         .when(
@@ -648,7 +633,7 @@ fn render_channel_strip<H: DawHost>(
         )
         // Bottom row: Track index / Mute + Solo + Record Arm buttons
         .child(
-            track_controls(div(), cx)
+            header_controls(div(), cx)
                 .flex_none()
                 .h(px(t.control.large))
                 .px(px(t.space.s4))
@@ -786,8 +771,8 @@ fn render_mixer_device_slot<H: DawHost>(
         .gap(px(t.space.s2))
         // The name is at the end where there is no icon.
         .when(!has_editor, |el| el.pr(px(t.space.s4)))
-        .context_menu(move |menu, _window, _cx| {
-            device_menu(menu, (track_id, device_id), has_editor, bypassed, &app_weak)
+        .context_menu(move |menu, _window, cx| {
+            device_menu(menu, (track_id, device_id), has_editor, bypassed, &app_weak, cx)
         })
         // On/off circular indicator button (toggles bypass without selecting the track)
         .child(

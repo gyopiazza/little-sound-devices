@@ -125,7 +125,7 @@ People look at this app for hours, often in a dark room, and at many tracks at o
 
 ## Colors
 
-- **Primary** (`accent` in the code) is for what is on, what is dragged and the main button of a dialog. It is not a decoration. A line of `stroke.thick` in it shows the gap where something dragged will land; without the line, dropping it changes nothing.
+- **Primary** (`accent` in the code) is for what is on, what is dragged and the main button of a dialog. It is not a decoration. A line of `stroke.thick` in it shows the gap where something dragged will land; without the line, dropping it changes nothing. What follows the pointer has the name of what is dragged, or says how many there are.
 - **Backgrounds** go from `bg-inset` for wells over `bg-dark`, `bg-panel` and `bg-surface` to `bg-elevated` for what can be pressed. `bg-selected` is what is selected.
 - **Text** is `text-primary`, or `text-muted` for what explains or is off.
 - **States have colours of their own**: `solo-active`, `arm-active`, `record`, `automation`, `probability`, `expression`, `warning`. Do not use one of them for something else.
@@ -220,6 +220,7 @@ There is one of each:
 | One of a few choices, all shown | `segment` |
 | Picking a value from a menu | `Chooser`, wired up with `value_menu`, which also hides the overlay while the menu is open |
 | A value to drag | `control_field`, `HorizontalSlider`, `VerticalFader` or `Knob` |
+| The kind of a track or the format of a plugin | `KindLabel`, always in the same quiet colour |
 | Every menu | `PopupMenu` of `gpui-kit` |
 
 ### Theme

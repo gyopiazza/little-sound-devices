@@ -228,7 +228,7 @@ impl<H: DawHost> DawApp<H> {
 
             if let Some((pt, pc, pb)) = primary {
                 self.project.selected_clip = Some((pt, pc));
-                self.project.selected_track = pt;
+                self.project.select_track(pt);
                 self.record_undo(Edit::new(
                     if self.project.selected_clips.len() > 1 {
                         "Split Clips"

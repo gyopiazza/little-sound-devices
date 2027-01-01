@@ -133,6 +133,6 @@ It reports loudness (LUFS), peak, RMS, stereo correlation, and the share of ener
 ## Known Limits
 
 - Instruments and MIDI effects can only be added to MIDI tracks; other tracks carry no notes. A VST3 plugin without `moduleinfo.json` passes for an audio effect until it was loaded once: an agent's edit is then refused, while the user is told that it needs a MIDI track.
-- New plugins go last in the chain; devices cannot be reordered.
+- New plugins go last in the chain; an agent cannot reorder devices, only the user can.
 - A preset chosen from a plugin's native menu is noticed at the next click in its window, or when the project would be closed.
 - With several DAWs open, an agent reaches only the most recently started one.

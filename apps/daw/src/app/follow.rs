@@ -146,6 +146,7 @@ fn holds_timeline(drag: DragState) -> bool {
             | DragState::MetronomeVolume { .. }
             | DragState::PreviewVolume { .. }
             | DragState::MoveTrack { .. }
+            | DragState::MoveDevice { .. }
             | DragState::Scroll { bar: Scrollbar::Mixer, .. }
     )
 }

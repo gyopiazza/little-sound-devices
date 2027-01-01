@@ -1,7 +1,7 @@
 //! Arrangement track row sizing: `Alt`+scroll and header-border drag resizing,
 //! optimize-to-fit (`H`), and collapse / uncollapse all tracks (`Alt`+`U`).
 
-use daw_core::{DawHost, TrackId};
+use daw_core::{DawHost, Track, TrackId};
 use gpui_kit::*;
 
 use crate::ui::arrangement::{apply_track_row_height, optimized_track_row_height, track_main_height};
@@ -11,6 +11,25 @@ use super::{DawApp, DragState};
 impl<H: DawHost> DawApp<H> {
     fn user_track_index(&self, track_id: TrackId) -> Option<usize> {
         self.project.tracks.iter().position(|t| t.id == track_id)
+    }
+
+    /// Set the heights of a track and of those selected together with it.
+    fn set_track_heights(
+        &mut self,
+        track_id: TrackId,
+        height: impl Fn(&Track) -> f32,
+        allow_collapse: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.project.tracks_to_change(track_id);
+        let mut changed = false;
+        for track in self.project.tracks.iter_mut().filter(|t| ids.contains(&t.id)) {
+            let height = height(track);
+            changed |= apply_track_row_height(track, height, allow_collapse);
+        }
+        if changed {
+            self.track_heights_changed(cx);
+        }
     }
 
     /// Re-clamp vertical scroll after row heights changed and repaint the Arrangement.
@@ -30,14 +49,7 @@ impl<H: DawHost> DawApp<H> {
         if dy.abs() < 0.01 {
             return;
         }
-        let Some(idx) = self.user_track_index(track_id) else {
-            return;
-        };
-        let track = &mut self.project.tracks[idx];
-        let target = track_main_height(track) + dy;
-        if apply_track_row_height(track, target, false) {
-            self.track_heights_changed(cx);
-        }
+        self.set_track_heights(track_id, |track| track_main_height(track) + dy, false, cx);
     }
 
     /// Start dragging a track header's bottom border.
@@ -66,13 +78,8 @@ impl<H: DawHost> DawApp<H> {
         y: Pixels,
         cx: &mut Context<Self>,
     ) {
-        let Some(idx) = self.user_track_index(track_id) else {
-            return;
-        };
         let target = start_h + f32::from(y - start_y);
-        if apply_track_row_height(&mut self.project.tracks[idx], target, true) {
-            self.track_heights_changed(cx);
-        }
+        self.set_track_heights(track_id, |_| target, true, cx);
     }
 
     /// `H`: fit all user tracks into the Arrangement viewport; pressing again while they

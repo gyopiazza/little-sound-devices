@@ -345,7 +345,7 @@ impl ProjectFile {
         project.tracks = tracks;
         project.returns = returns;
         project.master = master;
-        project.selected_track = self.selected_track;
+        project.select_track(self.selected_track);
         project.selected_clip = self.selected_clip;
         project.selected_clips = self.selected_clip.into_iter().collect();
         project.audio_files = audio.files;
@@ -353,11 +353,8 @@ impl ProjectFile {
 
         // Ensure selected_track is valid
         if project.track(project.selected_track).is_none() {
-            project.selected_track = project
-                .tracks
-                .first()
-                .map(|t| t.id)
-                .unwrap_or(Project::MASTER_ID);
+            let first = project.tracks.first().map(|t| t.id);
+            project.select_track(first.unwrap_or(Project::MASTER_ID));
         }
 
         LoadedProject {
